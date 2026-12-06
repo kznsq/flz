@@ -31,6 +31,13 @@ void usage()
         "\n"
         "Options:\n"
         "  -m0 .. -m4  compression level: 0 fastest .. 4 best (default 3)\n"
+        "  -x          code every symbol through context models: smaller, slower,\n"
+        "              much slower to decompress, unreadable by FLZ 1.0; with -m4,\n"
+        "              text is smaller still and decompresses over twice as slowly\n"
+        "  -y          code whole bytes through Huffman tables: fast to decompress,\n"
+        "              slower to compress, unreadable by FLZ 1.0\n"
+        "              (with -x or -y, the machine code of an executable is\n"
+        "              transformed first, so that calls to one function look alike)\n"
         "  -d          decompress (the default when <input> ends with .flz)\n"
         "  -c          compress (the default otherwise)\n"
         "  -t          test: decompress <input> and report, without writing a file\n"
@@ -89,6 +96,8 @@ int main(int argc, char* argv[])
 {
     enum class Mode { Auto, Compress, Decompress, Test } mode = Mode::Auto;
     int level = flz::kDefaultLevel;
+    bool context_model = false;
+    bool byte_codes = false;
     bool force = false;
     bool verbose = false;
     std::optional<fs::path> input, output;
@@ -97,6 +106,10 @@ int main(int argc, char* argv[])
         const std::string_view a = argv[i];
         if (a.size() == 3 && a[0] == '-' && a[1] == 'm' && a[2] >= '0' && a[2] <= '4')
             level = a[2] - '0';
+        else if (a == "-x")
+            context_model = true;
+        else if (a == "-y")
+            byte_codes = true;
         else if (a == "-d")
             mode = Mode::Decompress;
         else if (a == "-c")
@@ -137,6 +150,8 @@ int main(int argc, char* argv[])
         if (mode == Mode::Compress) {
             flz::CompressOptions options;
             options.level = level;
+            options.context_model = context_model;
+            options.byte_codes = byte_codes;
             if (isatty(STDERR_FILENO))
                 options.progress = [](double f) { std::fprintf(stderr, "\r%3d%%", static_cast<int>(f * 100)); };
             result = flz::compress(in, options);

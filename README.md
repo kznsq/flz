@@ -5,7 +5,23 @@ A lossless compressor from the LZ77 family, by Andrii Frolov aka kznsq.
 FLZ trades speed for density: it parses the input three times with different
 field widths ("contexts"), picks the cheapest context for each stretch of input,
 and codes literal bytes through a frequency-sorted alphabet in ranges of
-similar values.
+similar values. With `-x` it parses once instead and codes every symbol (flags,
+literal bytes, match offsets and lengths) through adaptive context models and a
+range coder: the output is 10–25% smaller, and decompression runs at a few
+megabytes per second instead of hundreds. With `-y` it codes whole bytes
+through Huffman tables chosen by the previous byte, and matches as Huffman-coded
+sequences found by a price-based optimal parse: the output is 10–22% smaller
+than classic FLZ while decompression stays at well over a hundred megabytes per
+second; compression takes two to three times as long.
+
+With `-x` and `-y`, the machine code of an executable (Mach-O, also universal,
+ELF or PE, for 64-bit Arm or x86) is transformed before compression and
+restored after decompression: a call stores the distance to the function it
+calls, so calls to the same function from different places are different
+bytes; the transform stores the target itself, which makes them alike, and
+does the same for the addresses of global data. A 64-bit Arm application
+compresses about a third smaller this way, 64-bit x86 libraries 15–20%
+smaller, and both decompress faster.
 
 ## Build
 
@@ -30,6 +46,13 @@ still targets `arm64`.
 ```
 flz [options] <input> [output]
   -m0 .. -m4  compression level: 0 fastest .. 4 best (default 3)
+  -x          code every symbol through context models: smaller, slower,
+              much slower to decompress, unreadable by FLZ 1.0; with -m4,
+              text is smaller still and decompresses over twice as slowly
+  -y          code whole bytes through Huffman tables: fast to decompress,
+              slower to compress, unreadable by FLZ 1.0
+              (with -x or -y, the machine code of an executable is
+              transformed first, so that calls to one function look alike)
   -d          decompress (the default when <input> ends with .flz)
   -c          compress (the default otherwise)
   -t          test: decompress <input> and report, without writing a file
@@ -45,6 +68,8 @@ flz [options] <input> [output]
 #include <flz/flz.hpp>
 
 std::vector<std::uint8_t> packed = flz::compress(data, {.level = 3});
+std::vector<std::uint8_t> smaller = flz::compress(data, {.level = 3, .context_model = true});
+std::vector<std::uint8_t> quick = flz::compress(data, {.level = 3, .byte_codes = true});
 std::vector<std::uint8_t> back = flz::decompress(packed);  // throws flz::Error on damaged input
 ```
 
@@ -66,9 +91,10 @@ The packed stream:
 
 | bytes | content |
 |---|---|
-| 0 | header flags: 1 = literals go through an alphabet, 2 = context 2 offsets are 24 bits wide (else 15), 4 = context 1 lengths are 7 bits wide (else 3) |
-| 1–4 | only with flag 1: offset of the alphabet, counted from byte 1, little-endian |
-| … | bit stream, most significant bit of each byte first |
+| 0 | header flags: 1 = literals go through an alphabet (with 8 or 16: a code region table follows), 2 = context 2 offsets are 24 bits wide (else 15), 4 = context 1 lengths are 7 bits wide (else 3), 8 = context model, 16 = byte codes, 32 = word contexts, 64 = text contexts, 128 = rich text contexts (16 never together with another flag; 8 only with at most one of 32, 64 and 128; 32, 64 and 128 only with 8) |
+| 1–4 | only with flag 1 without 8 and 16: offset of the alphabet, counted from byte 1, little-endian |
+| … | only with flag 1 and 8 or 16: the code region table (below) |
+| … | bit stream, most significant bit of each byte first; with flag 8, the modelled stream instead; with flag 16, the byte-coded stream instead |
 | … | only with flag 1: alphabet size minus 1 (one byte), then the alphabet |
 
 **Numbers.** A field that holds values of up to *w* bits is written as an
@@ -102,12 +128,171 @@ Every match offset (direct or relative) becomes the "previous offset". Lengths
 use the current context's length width. A match never overlaps the bytes it
 produces (distance ≥ length).
 
+**Context model (header flag 8).** Everything after byte 0 is one binary range
+code (LZMA style, without its leading zero byte). It holds the same kinds of
+symbol, with these differences:
+
+* there is a single context, with 24-bit offsets and 15-bit lengths;
+* there are no blocks, literal switches or context switches;
+* codes 0, 2 and 3 are matches at the most recent, second and third most recent
+  distinct match distances (runs do not count), followed by a length *n*: copy
+  *n* + 3 bytes from that distance; the distance used moves to the front, and
+  every other match puts its distance at the front (codes 4 and 5 are invalid);
+* a literal is a whole byte;
+* the two lowest bits of an offset of 64 or more come after the length, coded
+  as the two lowest bits of the distance.
+
+Every decision is coded with an adaptive probability, in symbol order:
+
+* a flag, with a probability chosen by the six flags before it; in streams of
+  256 KiB or more, by the four flags before it and the byte before it instead;
+* a literal byte, most significant bit first, each bit's probability mixed from
+  adaptive predictions keyed by the bits of the byte so far and by one to four
+  previous bytes, plus the byte at the distance of the most recent match (1
+  after a run) while the bits agree with it, then refined by the previous byte.
+  With word contexts (flag 32, for machine code and other data in 4-byte words)
+  the position of the byte modulo 4 joins the one-byte context and the choice
+  of mixing weights, and the prediction keyed by the bits of the byte so far is
+  keyed by that position and the byte four back as well. One more prediction
+  reads the words as 64-bit Arm instructions stored most significant byte
+  first, as the code transform leaves them: it is keyed by the position in the
+  word, by the opcode bits (31–21) and the top two bits of the first source
+  register (9–8) of the current word as far as they are known, and by the
+  opcode bits and destination register (4–0) of the word before, so that
+  instructions that differ only in their immediate fields share statistics
+  (about 3% smaller on a 64-bit Arm application, decompression about 15%
+  slower). With text contexts
+  (flag 64) the prediction keyed by the bits of the byte so far is keyed
+  instead by the letters of the word the byte continues (ASCII letters, case
+  folded, and the bytes of multi-byte UTF-8 characters), and the mixing weights
+  are chosen by all the bits of the byte so far. With rich text contexts (flag
+  128) the bits-only prediction stays, and three more join it: the one keyed by
+  the word, one keyed by the five previous bytes, and a context match: the byte
+  that followed the latest earlier occurrence of the six previous bytes,
+  trusted by how many bytes in a row that prediction has held and by whether
+  the previous byte is a letter. The mixing weights are then chosen by that
+  trust and by all the bits of the byte so far;
+* a code, length or index: its exponent bit by bit along a binary tree, then
+  the first four bits below its leading one along a tree chosen by the
+  exponent, then any further bits at probability one half. Codes keep separate
+  statistics by the kind of the symbol before (literal, match or run); lengths
+  by their code (run, repeated distance, relative offset, or the width of the
+  offset) and by the position of the symbol modulo 4;
+* the two low bits of a distance split off its offset: two bits along a tree
+  chosen by the two low bits of the most recent distance.
+
+The compressor codes its first candidate parse with plain contexts and, at the
+same time, with word contexts when the parse's distances lean towards multiples
+of 4 and with text contexts when the input is mostly text: rich text contexts
+at level 4, text contexts below. It keeps word or text contexts only when they
+make the output at least 1% smaller, since they cost decompression speed.
+
+At level 3 the parse of text gets one candidate whose literal prices are 1.2
+times what the text model spends on each byte: priced that high, the literals
+stay few, so decompression keeps its speed while the output shrinks (0.6% on
+the 10 MB test text).
+
+Level 4 trades decompression speed for size on text. Besides the rich text
+contexts, its parse prices the literals of text by what the rich text model
+actually spends on each byte, instead of an order 1 estimate, and so codes many
+short repeats as literals rather than matches. On the 10 MB test text this
+makes the output 6% smaller than level 3 (and 3% smaller than PPMd), and
+decompression about 2.4 times slower, because a literal costs far more to
+decode than a copy.
+
+The models are defined by [src/model.hpp](src/model.hpp); any change to them
+changes the format.
+
+**Byte codes (header flag 16).** Everything after byte 0 is one bit stream,
+read least significant bit first, made of blocks until the output is complete.
+Each block holds:
+
+* its output size and its number of sequences, 32 bits each;
+* the context mode (2 bits), the number of literal tables less one (8 bits)
+  and, when there are several, the context map: the table of each previous byte
+  (256 entries) for mode 0, of each context (1,024 entries) otherwise, each
+  entry of just enough bits;
+* the lengths of a "length code" (15 × 3 bits), then, coded with it, the code
+  lengths of every literal table (256 symbols), of the literal-count and length
+  tables (72 symbols each) and of the distance table (76 symbols). Lengths are
+  0–11; length-code symbols 12, 13 and 14 repeat the previous length 3–6
+  times or write 3–10 or 11–138 zeros (2, 3 or 7 extra bits);
+* the sequences: a literal count, that many literals, a distance, a length;
+* the literals that complete the block.
+
+Codes are canonical Huffman codes of at most 11 bits, sent least significant
+bit first; a table with one symbol takes no bits. Each literal is coded with the
+table of its context: the byte before it in the output (0 at the start) times 4,
+plus a sub-context that the block's mode picks: 0 for mode 0; the literal's
+position modulo 4 for mode 1 (instruction words of machine code); for mode 2 the
+class of the byte two before (letters and bytes from 0x80 up, digits and white
+space, other printable characters, control characters); for mode 3 that byte's
+top two bits. A literal count, a
+length less one, or a distance less one is a value *v*: symbols 0–15 are *v*
+itself; symbol 16 + 2(*t* − 4) + *b* stands for the values whose leading one
+is bit *t* and whose next bit is *b*, followed by the *t* − 1 bits below that.
+Distance symbols 0, 1 and 2 reuse the most recent, second and third most recent
+distinct match distances (the one used moves to the front); symbol 3 copies from
+distance 1 and leaves them alone; symbols 4 and up are an explicit distance,
+which moves to the front. Copies may overlap the bytes they produce.
+The code is defined by [src/table_coding.hpp](src/table_coding.hpp).
+
+**Code regions (header flag 1 with 8 or 16).** The table that follows byte 0
+lists regions of the unpacked data that hold machine code, which the encoder
+transformed before coding and the decoder restores after decoding. Numbers in
+the table are LEB128 varints (7 bits per byte, least significant first, the top
+bit set on every byte but the last). It holds the number of regions, then for
+each region, in order and without overlaps: its kind (one byte: 1 = 64-bit
+Arm, 2 = 32-bit x86, 3 = 64-bit x86), its distance from the end of the region before (from the start
+of the data for the first) and its size. 64-bit Arm regions start and end on
+multiples of 4. Positions below are offsets in the whole unpacked data.
+
+* 64-bit Arm: each aligned 4-byte word of the region is stored with its bytes in
+  reverse order (most significant first). Before that, a BL instruction (top six
+  bits 100101) has its 26-bit field replaced by the field plus the word's
+  position divided by 4, modulo 2^26; an ADRP instruction (bit 31 set, bits 28–24
+  equal to 10000) has its 21-bit page field (bits 23–5 above bits 30–29) replaced
+  by the field plus the word's position divided by 4096, modulo 2^21. The
+  decoder reverses the bytes, then subtracts.
+* 32-bit x86: the region is scanned from its start. At a byte E8 or E9 (CALL or JMP
+  with a 32-bit displacement) followed by four bytes in the region, the four
+  bytes are read little-endian as *v*; when the top byte of *v* is 00 or FF,
+  they are replaced by (*v* + *p* + 5) modulo 2^25, with bit 24 copied into bits
+  25–31, where *p* is the position of the E8 or E9 byte (the decoder subtracts
+  instead). Either way the scan continues after the four bytes; at any other
+  byte it continues at the next one.
+* 64-bit x86: the region is decoded instruction by instruction from its start:
+  legacy prefixes, a REX prefix, the opcode (one byte, 0F and one byte, 0F 38
+  or 0F 3A and one byte, or a VEX or EVEX instruction), the ModRM and SIB
+  bytes, then the sizes of the displacement and the immediate as the opcode and
+  prefixes give them. A byte where no instruction ends by the end of the region
+  is skipped. Two 32-bit fields are replaced by the field plus the position of
+  the end of the instruction, modulo 2^32: the displacement of a CALL (E8), and
+  the displacement of a memory operand relative to the instruction pointer
+  (ModRM mod 00 and r/m 101, without SIB), which addresses global data; the
+  decoder subtracts. The lengths depend only on bytes the transform leaves
+  alone, so the decoder finds the same instructions. The exact tables are in
+  the source.
+
+The encoder takes the regions from the input's own headers: the sections that
+hold instructions in 64-bit Mach-O images (also inside universal binaries), the
+executable sections of ELF files and the code sections of PE files, for 64-bit
+Arm and for x86 (32 and 64 bits). Classic streams never carry the table, so
+FLZ 1.0 reads them as before. The transforms are defined by
+[src/code_filter.hpp](src/code_filter.hpp).
+
 ## Notes
 
 * The three context parses run in parallel, so peak memory holds three match
-  finders at once.
+  finders at once (one with `-x`). The optimal parse of `-y` keeps a binary tree
+  of up to 16 MiB of positions: about 8 bytes per input byte while compressing.
 * Inputs larger than 4 GiB − 1 bytes are refused: the container stores 32-bit sizes.
 * Damaged input raises `flz::Error`; the decoder checks every read and copy.
+* The context model needs up to about 53 MB of model tables in both directions
+  (69 MB with word or text contexts, 101 MB with rich text contexts; less for inputs
+  under 1 MiB), and the encoder one
+  more byte per input byte. While choosing the literal contexts the encoder
+  codes up to three candidates at once, with tables for each.
 
 ## License
 

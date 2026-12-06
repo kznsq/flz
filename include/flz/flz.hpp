@@ -27,6 +27,15 @@ inline constexpr std::size_t kMaxInputSize = 0xFFFFFFFFu;
 
 struct CompressOptions {
     int level = kDefaultLevel;  // kMinLevel..kMaxLevel
+    // Code every symbol through adaptive context models and a range coder
+    // instead of fixed-width fields: smaller output, slower compression and
+    // much slower decompression. FLZ 1.0 cannot read such streams (header flag 8).
+    bool context_model = false;
+    // Code literals as whole bytes with Huffman tables chosen by the previous
+    // byte, and matches as Huffman-coded sequences: decompression at hundreds
+    // of megabytes per second, slower compression. FLZ 1.0 cannot read such
+    // streams (header flag 16).
+    bool byte_codes = false;
     // Called from the calling thread with the completed fraction in [0, 1].
     std::function<void(double)> progress;
 };

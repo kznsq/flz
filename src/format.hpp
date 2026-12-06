@@ -14,8 +14,29 @@
 // without its leading one bit: the exponent is the bit width of the value
 // (0 for the value 0). The exponent width depends on the largest value the
 // field may hold (`exponent_width`).
+//
+// When kModelled is set, no other flag is except at most one of kWordContexts,
+// kTextContexts and kRichTextContexts, and everything after byte 0 is one
+// range-coded stream
+// (model.hpp). It holds the
+// same kinds of symbol in the same order, with these differences: there is a
+// single context, with the fields kModelledFields; there are no blocks,
+// literal switches or context switches; codes 0, 2 and 3 are matches at the
+// recent distances (kRepeat, kRepeatSecond, kRepeatThird); a literal is a
+// whole byte; the two lowest bits of an offset of at least 64 follow its
+// length, coded as the two lowest bits of the distance. Every flag, byte,
+// code, length and index is coded through adaptive models. kWordContexts
+// selects literal contexts made for data in 4-byte words, kTextContexts
+// literal contexts made for text, and kRichTextContexts more of them for text:
+// smaller output, slower decoding.
+//
+// With kModelled or kByteCodes, kCodeRegions (the bit of kHasAlphabet) says
+// that a table of machine code regions follows byte 0 and the stream follows
+// the table: the unpacked data holds those regions transformed, and the
+// decoder undoes the transforms (code_filter.hpp).
 #pragma once
 
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -29,7 +50,15 @@ inline constexpr std::uint8_t kFlagLiteral = 1;
 inline constexpr std::uint8_t kHasAlphabet = 1;     // literals index a frequency-sorted alphabet
 inline constexpr std::uint8_t kWideOffsets2 = 2;    // context 2 offsets take 24 bits instead of 15
 inline constexpr std::uint8_t kLongLengths1 = 4;    // context 1 lengths take 7 bits instead of 3
-inline constexpr std::uint8_t kKnownHeaderFlags = kHasAlphabet | kWideOffsets2 | kLongLengths1;
+inline constexpr std::uint8_t kModelled = 8;       // the rest is a range-coded stream (model.hpp)
+inline constexpr std::uint8_t kByteCodes = 16;     // the rest is a stream of Huffman-coded blocks (table_coding.hpp)
+inline constexpr std::uint8_t kWordContexts = 32;  // with kModelled: literal contexts of 4-byte words (model.hpp)
+inline constexpr std::uint8_t kTextContexts = 64;  // with kModelled: literal contexts of text words (model.hpp)
+inline constexpr std::uint8_t kRichTextContexts = 128;  // with kModelled: more literal contexts for text (model.hpp)
+inline constexpr std::uint8_t kLiteralContextFlags = kWordContexts | kTextContexts | kRichTextContexts;
+inline constexpr std::uint8_t kCodeRegions = 1;  // with kModelled or kByteCodes: a code region table follows byte 0
+inline constexpr std::uint8_t kKnownHeaderFlags =
+    kHasAlphabet | kWideOffsets2 | kLongLengths1 | kModelled | kByteCodes | kLiteralContextFlags;
 
 // Codes of match-class symbols. Codes from kFirstOffset up are match offsets.
 enum Code : std::uint32_t {
@@ -42,6 +71,39 @@ enum Code : std::uint32_t {
     kRun = 6,            // followed by a length: repeat the previous byte length + kMinRunLength times
     kFirstOffset = 7,
 };
+
+// In modelled streams codes 0, 2 and 3 are matches at the most recent, second
+// and third most recent distinct match distances (runs excluded), followed by a
+// length; codes 4 and 5 are invalid.
+inline constexpr std::uint32_t kRepeat = 0;
+inline constexpr std::uint32_t kRepeatSecond = 2;
+inline constexpr std::uint32_t kRepeatThird = 3;
+
+// Code of the recent distance k (0..2) in modelled streams, and back.
+constexpr std::uint32_t repeat_code(std::size_t k) { return k == 0 ? kRepeat : static_cast<std::uint32_t>(k + 1); }
+constexpr bool is_repeat_code(std::uint64_t code) { return code == kRepeat || code == kRepeatSecond || code == kRepeatThird; }
+constexpr std::size_t repeat_index(std::uint64_t code) { return code == kRepeat ? 0 : static_cast<std::size_t>(code - 1); }
+
+// Recent distances: the one used moves to the front; a new distance enters at
+// the front and the oldest drops out. 0 marks one not yet set.
+inline constexpr std::size_t kRecentDistances = 3;
+
+// Moves recent[k] to the front.
+inline void use_recent(std::array<std::uint32_t, kRecentDistances>& recent, std::size_t k)
+{
+    const std::uint32_t d = recent[k];
+    for (; k > 0; --k)
+        recent[k] = recent[k - 1];
+    recent[0] = d;
+}
+
+// Puts an explicit distance at the front.
+inline void push_recent(std::array<std::uint32_t, kRecentDistances>& recent, std::uint32_t d)
+{
+    for (std::size_t k = kRecentDistances - 1; k > 0; --k)
+        recent[k] = recent[k - 1];
+    recent[0] = d;
+}
 
 inline constexpr int kMinMatchLength = 3;
 inline constexpr int kMinRunLength = 1;
@@ -75,6 +137,9 @@ constexpr int value_cost(std::uint32_t value, int max_value_bits)
     const int mantissa = bit_width(value);
     return exponent_width(max_value_bits) + (mantissa > 0 ? mantissa - 1 : 0);
 }
+
+// The single context of modelled streams.
+inline constexpr ContextFields kModelledFields{24, 15};
 
 constexpr ContextFields context_fields(std::size_t context, std::uint8_t header_flags)
 {

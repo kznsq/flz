@@ -2,6 +2,7 @@
 //
 // The .flz files in tests/data are fixed reference archives of the samples
 // there; they must keep decoding, whatever the encoder produces today.
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -38,10 +39,15 @@ Bytes read_file(const fs::path& p)
     return Bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 
-Bytes round_trip(const Bytes& data, int level)
+// Codings: 0 classic, 1 context model, 2 byte codes.
+constexpr std::array<const char*, 3> kCodings{"", " context model", " byte codes"};
+
+Bytes round_trip(const Bytes& data, int level, int coding = 0)
 {
     flz::CompressOptions options;
     options.level = level;
+    options.context_model = coding == 1;
+    options.byte_codes = coding == 2;
     return flz::decompress(flz::compress(data, options));
 }
 
@@ -71,6 +77,13 @@ std::vector<std::pair<std::string, Bytes>> generated_inputs(std::size_t size, st
         x = static_cast<std::uint8_t>('a' + rng() % 3);
     out.emplace_back("three_letters", b);
 
+    // Twelve-byte records: a field from a few templates, then a random one, so
+    // matches keep the same distance with literals between them.
+    for (std::size_t r = 0; r < size; r += 12)
+        for (std::size_t k = 0; k < 12 && r + k < size; ++k)
+            b[r + k] = k < 8 ? static_cast<std::uint8_t>("templateTEMPLATEtempLATE"[(r / 12 % 3) * 8 + k]) : static_cast<std::uint8_t>(rng());
+    out.emplace_back("records", b);
+
     // Runs, copies and noise mixed together.
     std::size_t i = 0;
     while (i < size) {
@@ -96,20 +109,276 @@ void test_small_sizes()
     for (std::size_t size = 0; size <= 130; ++size)
         for (const auto& [name, data] : generated_inputs(size, static_cast<std::uint32_t>(size)))
             for (int level = flz::kMinLevel; level <= flz::kMaxLevel; ++level)
-                if (round_trip(data, level) != data) {
-                    std::fprintf(stderr, "round trip failed: %s size %zu level %d\n", name.c_str(), size, level);
-                    ++g_failures;
-                }
+                for (int coding = 0; coding < 3; ++coding)
+                    if (round_trip(data, level, coding) != data) {
+                        std::fprintf(stderr, "round trip failed: %s size %zu level %d%s\n", name.c_str(), size, level,
+                                     kCodings[static_cast<std::size_t>(coding)]);
+                        ++g_failures;
+                    }
 }
 
 void test_large_inputs()
 {
     for (const auto& [name, data] : generated_inputs(300000, 42))
         for (int level = flz::kMinLevel; level <= flz::kMaxLevel; ++level)
-            if (round_trip(data, level) != data) {
-                std::fprintf(stderr, "round trip failed: %s level %d\n", name.c_str(), level);
+            for (int coding = 0; coding < 3; ++coding)
+                if (round_trip(data, level, coding) != data) {
+                    std::fprintf(stderr, "round trip failed: %s level %d%s\n", name.c_str(), level,
+                                 kCodings[static_cast<std::size_t>(coding)]);
+                    ++g_failures;
+                }
+}
+
+// The context model must pay on text and on binary data, be deterministic,
+// and leave the classic output unchanged.
+void test_context_model(const fs::path& dir)
+{
+    flz::CompressOptions classic, modelled;
+    modelled.context_model = true;
+    for (const char* name : {"sample.txt", "sample.bin"}) {
+        const Bytes data = read_file(dir / name);
+        const Bytes packed = flz::compress(data, modelled);
+        CHECK(packed.size() < flz::compress(data, classic).size());
+        CHECK(flz::compress(data, modelled) == packed);
+    }
+    CHECK(flz::compress(read_file(dir / "sample.txt"), classic) == read_file(dir / "sample_txt_m3.flz"));
+}
+
+// Byte codes must pay on text and on binary data and be deterministic.
+void test_byte_codes(const fs::path& dir)
+{
+    flz::CompressOptions classic, coded;
+    coded.byte_codes = true;
+    for (const char* name : {"sample.txt", "sample.bin"}) {
+        const Bytes data = read_file(dir / name);
+        const Bytes packed = flz::compress(data, coded);
+        CHECK(packed.size() < flz::compress(data, classic).size());
+        CHECK(flz::compress(data, coded) == packed);
+    }
+}
+
+// Small executables in the formats whose machine code FLZ transforms: a
+// 64-bit Arm Mach-O, an x86-64 ELF, an x86-64 PE, a 64-bit Arm ELF and a
+// universal Mach-O with an x86-64 and a 64-bit Arm image. Their code calls a
+// few functions from many places, which the transforms make alike.
+void put(Bytes& b, std::size_t at, std::uint64_t v, int bytes)
+{
+    if (b.size() < at + static_cast<std::size_t>(bytes))
+        b.resize(at + static_cast<std::size_t>(bytes));
+    for (int i = 0; i < bytes; ++i)
+        b[at + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(v >> (8 * i));
+}
+
+void put_be(Bytes& b, std::size_t at, std::uint32_t v)
+{
+    for (int i = 0; i < 4; ++i)
+        put(b, at + static_cast<std::size_t>(i), v >> (8 * (3 - i)) & 0xFF, 1);
+}
+
+// 64-bit Arm code of `words` words at file offset `at`: calls (BL) to a few
+// functions, page addresses (ADRP), returns and other instructions.
+void arm64_code(Bytes& b, std::size_t at, std::size_t words, std::mt19937& rng)
+{
+    for (std::size_t i = 0; i < words; ++i) {
+        const std::uint32_t index = static_cast<std::uint32_t>(at / 4 + i);
+        std::uint32_t w;
+        switch (rng() % 8) {
+            case 0:
+            case 1:
+            case 2: w = 0x94000000u | ((static_cast<std::uint32_t>(at / 4) + 64 * (rng() % 12) - index) & 0x03FFFFFFu); break;
+            case 3: {
+                const std::uint32_t page = (static_cast<std::uint32_t>(at >> 12) + 2 + rng() % 4 - index / 1024) & 0x1FFFFFu;
+                w = 0x90000000u | (page & 3u) << 29 | (page >> 2) << 5 | (rng() % 8);
+                break;
+            }
+            case 4: w = 0xD65F03C0u; break;
+            default: w = 0xAA0003E0u | (rng() % 4) << 16 | (rng() % 8); break;
+        }
+        put(b, at + 4 * i, w, 4);
+    }
+}
+
+// x86 code of `size` bytes at file offset `at`: calls and jumps (E8, E9) to a
+// few functions among short instructions.
+void x86_code(Bytes& b, std::size_t at, std::size_t size, std::mt19937& rng)
+{
+    for (std::size_t i = 0; i < size;) {
+        if (rng() % 4 == 0 && i + 5 <= size) {
+            const auto target = static_cast<std::uint32_t>(at + 128 * (rng() % 12));
+            put(b, at + i, rng() % 5 == 0 ? 0xE9 : 0xE8, 1);
+            put(b, at + i + 1, target - static_cast<std::uint32_t>(at + i + 5), 4);
+            i += 5;
+        } else {
+            static constexpr std::uint8_t kShort[] = {0x48, 0x89, 0xC7, 0x31, 0xC0, 0x5D, 0xC3, 0x90};
+            put(b, at + i, kShort[rng() % 8], 1);
+            ++i;
+        }
+    }
+}
+
+// A thin 64-bit Mach-O image at `base`: one segment with a code section of
+// `code` bytes at base + 4096 and a data section after it.
+void mach_o(Bytes& b, std::size_t base, bool arm, std::size_t code, std::mt19937& rng)
+{
+    put(b, base, 0xFEEDFACFu, 4);
+    put(b, base + 4, arm ? 0x0100000Cu : 0x01000007u, 4);
+    put(b, base + 12, 2, 4);
+    put(b, base + 16, 1, 4);
+    put(b, base + 20, 72 + 2 * 80, 4);
+    const std::size_t seg = base + 32;
+    put(b, seg, 0x19, 4);
+    put(b, seg + 4, 72 + 2 * 80, 4);
+    put(b, seg + 64, 2, 4);
+    const std::size_t text = seg + 72, data = text + 80;
+    put(b, text + 40, code, 8);
+    put(b, text + 48, 4096, 4);
+    put(b, text + 64, 0x80000400u, 4);
+    put(b, data + 40, 1024, 8);
+    put(b, data + 48, 4096 + code, 4);
+    put(b, data + 64, 0x2, 4);
+    if (arm)
+        arm64_code(b, base + 4096, code / 4, rng);
+    else
+        x86_code(b, base + 4096, code, rng);
+    for (std::size_t i = 0; i < 1024; ++i)
+        put(b, base + 4096 + code + i, static_cast<std::uint64_t>("data"[i % 4]), 1);
+}
+
+std::vector<std::pair<std::string, Bytes>> executables()
+{
+    std::mt19937 rng(5);
+    std::vector<std::pair<std::string, Bytes>> out;
+    Bytes b;
+    mach_o(b, 0, true, 40000, rng);
+    out.emplace_back("arm64 Mach-O", b);
+
+    b.clear();  // ELF: a null section, then .text (executable) at 0x1000
+    put(b, 0, 0x464C457Fu, 4);
+    put(b, 4, 2, 1);
+    put(b, 5, 1, 1);
+    put(b, 18, 62, 2);
+    put(b, 0x28, 0x200, 8);
+    put(b, 0x3A, 64, 2);
+    put(b, 0x3C, 2, 2);
+    put(b, 0x200 + 64 + 4, 1, 4);
+    put(b, 0x200 + 64 + 8, 6, 8);
+    put(b, 0x200 + 64 + 0x18, 0x1000, 8);
+    put(b, 0x200 + 64 + 0x20, 40000, 8);
+    x86_code(b, 0x1000, 40000, rng);
+    out.emplace_back("x86-64 ELF", b);
+    Bytes arm_elf = b;
+    put(arm_elf, 18, 183, 2);
+    arm64_code(arm_elf, 0x1000, 10000, rng);
+    out.emplace_back("arm64 ELF", arm_elf);
+
+    b.clear();  // PE: one code section at 0x400
+    put(b, 0, 0x5A4D, 2);
+    put(b, 0x3C, 0x80, 4);
+    put(b, 0x80, 0x00004550u, 4);
+    put(b, 0x84, 0x8664, 2);
+    put(b, 0x86, 1, 2);
+    put(b, 0x94, 0xF0, 2);
+    const std::size_t section = 0x80 + 24 + 0xF0;
+    put(b, section + 16, 40000, 4);
+    put(b, section + 20, 0x400, 4);
+    put(b, section + 36, 0x60000020u, 4);
+    x86_code(b, 0x400, 40000, rng);
+    out.emplace_back("x86-64 PE", b);
+
+    b.clear();  // universal: x86-64 at 0x1000, 64-bit Arm at 0x10000
+    put_be(b, 0, 0xCAFEBABEu);
+    put_be(b, 4, 2);
+    put_be(b, 8, 0x01000007u);
+    put_be(b, 16, 0x1000);
+    put_be(b, 20, 0xF000);
+    put_be(b, 28, 0x0100000Cu);
+    put_be(b, 36, 0x10000);
+    put_be(b, 40, 4096 + 20000 + 1024);
+    mach_o(b, 0x1000, false, 20000, rng);
+    mach_o(b, 0x10000, true, 20000, rng);
+    out.emplace_back("universal Mach-O", b);
+
+    // x86-64 code of whole instructions that calls a few functions and reads
+    // a few globals relative to the instruction pointer (MOV and LEA with
+    // ModRM mod 00, r/m 101), in an ELF file.
+    std::mt19937 rng64(9);
+    Bytes data_refs = out[1].second;
+    for (std::size_t i = 0; i < 40000;) {
+        const std::size_t at = 0x1000 + i;
+        const std::uint32_t pick = rng64() % 8;
+        if (pick < 3 && i + 7 <= 40000) {
+            const auto target = static_cast<std::uint32_t>(0x20000 + 64 * (rng64() % 16));
+            put(data_refs, at, pick == 0 ? 0x058B48 : 0x158D48, 3);  // MOV RAX / LEA RDX, [RIP + displacement]
+            put(data_refs, at + 3, target - static_cast<std::uint32_t>(at + 7), 4);
+            i += 7;
+        } else if (pick == 3 && i + 5 <= 40000) {
+            const auto target = static_cast<std::uint32_t>(0x1000 + 128 * (rng64() % 12));
+            put(data_refs, at, 0xE8, 1);  // CALL
+            put(data_refs, at + 1, target - static_cast<std::uint32_t>(at + 5), 4);
+            i += 5;
+        } else if (pick == 4 && i + 3 <= 40000) {
+            put(data_refs, at, 0xC78948, 3);  // MOV RDI, RAX
+            i += 3;
+        } else if (pick == 5 && i + 2 <= 40000) {
+            put(data_refs, at, 0xC031, 2);  // XOR EAX, EAX
+            i += 2;
+        } else {
+            static constexpr std::uint8_t kOneByte[] = {0x5D, 0xC3, 0x90, 0x55};  // POP RBP, RET, NOP, PUSH RBP
+            put(data_refs, at, kOneByte[rng64() % 4], 1);
+            i += 1;
+        }
+    }
+    out.emplace_back("x86-64 ELF with data references", data_refs);
+    // The x86-64 PE marked as 32-bit x86, whose code gets the 32-bit transform.
+    Bytes pe32 = out[3].second;
+    put(pe32, 0x84, 0x14C, 2);
+    out.emplace_back("x86 PE", pe32);
+    return out;
+}
+
+// Executables round-trip in every coding; with context models or byte codes
+// their code is transformed (a code region table follows the header byte) and
+// they compress smaller than the same bytes with a damaged header. Truncated
+// and damaged headers round-trip too.
+void test_code_filter()
+{
+    constexpr std::size_t kContainer = 8;  // container header before the packed stream
+    for (const auto& [name, data] : executables()) {
+        Bytes unknown = data;
+        unknown[0] ^= 0x55;  // no longer an executable FLZ knows
+        for (int coding = 0; coding < 3; ++coding) {
+            flz::CompressOptions options;
+            options.context_model = coding == 1;
+            options.byte_codes = coding == 2;
+            const Bytes packed = flz::compress(data, options);
+            if (flz::decompress(packed) != data) {
+                std::fprintf(stderr, "round trip failed: %s%s\n", name.c_str(), kCodings[static_cast<std::size_t>(coding)]);
                 ++g_failures;
             }
+            if (coding == 0)
+                continue;
+            CHECK((packed[kContainer] & 1) != 0);
+            const Bytes plain = flz::compress(unknown, options);
+            CHECK((plain[kContainer] & 1) == 0);
+            if (packed.size() >= plain.size()) {
+                std::fprintf(stderr, "code filter does not pay: %s%s: %zu >= %zu\n", name.c_str(),
+                             kCodings[static_cast<std::size_t>(coding)], packed.size(), plain.size());
+                ++g_failures;
+            }
+        }
+        std::mt19937 rng(11);
+        for (std::size_t size = 0; size < 700 && size < data.size(); size += 7) {
+            Bytes cut(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(size));
+            if (size > 64)
+                cut[rng() % 64] = static_cast<std::uint8_t>(rng());
+            for (int coding = 1; coding < 3; ++coding)
+                if (round_trip(cut, 0, coding) != cut) {
+                    std::fprintf(stderr, "round trip failed: %s cut to %zu%s\n", name.c_str(), size,
+                                 kCodings[static_cast<std::size_t>(coding)]);
+                    ++g_failures;
+                }
+        }
+    }
 }
 
 void test_compression_works()
@@ -138,8 +407,29 @@ void test_golden(const fs::path& dir)
             const Bytes packed = read_file(dir / (stem + "_m" + std::to_string(level) + ".flz"));
             CHECK(flz::decompress(packed) == original);
         }
-        for (int level = flz::kMinLevel; level <= flz::kMaxLevel; ++level)
+        for (int level = flz::kMinLevel; level <= flz::kMaxLevel; ++level) {
             CHECK(round_trip(original, level) == original);
+            CHECK(round_trip(original, level, 1) == original);
+            CHECK(round_trip(original, level, 2) == original);
+        }
+        // Archives made with the context model, fixed when each coding was
+        // introduced: level 3, and level 4 (rich text contexts for sample.txt).
+        CHECK(flz::decompress(read_file(dir / (stem + "_m3x.flz"))) == original);
+        CHECK(flz::decompress(read_file(dir / (stem + "_m4x.flz"))) == original);
+        // And one made with byte codes.
+        CHECK(flz::decompress(read_file(dir / (stem + "_m3y.flz"))) == original);
+    }
+    // Archives of generated executables, with code region tables; the 64-bit
+    // Arm one with word contexts.
+    for (const auto& [name, data] : executables()) {
+        if (name == "universal Mach-O") {
+            CHECK(flz::decompress(read_file(dir / "exe_universal_m3x.flz")) == data);
+            CHECK(flz::decompress(read_file(dir / "exe_universal_m3y.flz")) == data);
+        }
+        if (name == "arm64 Mach-O")
+            CHECK(flz::decompress(read_file(dir / "exe_arm64_m3x.flz")) == data);
+        if (name == "x86-64 ELF with data references")
+            CHECK(flz::decompress(read_file(dir / "exe_x86_64_m3x.flz")) == data);
     }
 }
 
@@ -172,8 +462,21 @@ void test_corrupt_input(const fs::path& dir)
 {
     std::mt19937 rng(1);
     std::size_t rejected = 0, decoded = 0;
-    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz"}) {
-        const Bytes good = read_file(dir / name);
+    std::vector<Bytes> archives;
+    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz"})
+        archives.push_back(read_file(dir / name));
+    // Archives with code region tables.
+    for (const auto& [name, data] : executables()) {
+        if (name != "universal Mach-O")
+            continue;
+        flz::CompressOptions options;
+        options.context_model = true;
+        archives.push_back(flz::compress(data, options));
+        options.context_model = false;
+        options.byte_codes = true;
+        archives.push_back(flz::compress(data, options));
+    }
+    for (const Bytes& good : archives) {
         for (int trial = 0; trial < 3000; ++trial) {
             Bytes bad = good;
             switch (trial % 4) {
@@ -225,6 +528,9 @@ int main(int argc, char* argv[])
         {"compression works", [](const fs::path&) { test_compression_works(); }},
         {"deterministic", [](const fs::path&) { test_deterministic(); }},
         {"golden files", test_golden},
+        {"context model", test_context_model},
+        {"byte codes", test_byte_codes},
+        {"code filter", [](const fs::path&) { test_code_filter(); }},
         {"arguments", [](const fs::path&) { test_arguments(); }},
         {"corrupt input", test_corrupt_input},
     };
