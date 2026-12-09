@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <future>
 #include <string>
 
 #include "code_filter.hpp"
@@ -170,7 +171,8 @@ void decode_byte_coded(std::span<const std::uint8_t> stream, std::span<std::uint
 {
     LsbReader in(stream);
     std::vector<std::uint16_t> literal_tables(kMaxLiteralTables * kTableEntries);
-    std::vector<std::uint16_t> literal_count_table(kTableEntries), length_table(kTableEntries), distance_table(kTableEntries);
+    std::vector<std::uint16_t> command_tables(kCommandContexts * kTableEntries), distance_tables(kDistanceClasses * kTableEntries);
+    std::vector<std::uint16_t> count_table(kTableEntries), length_table(kTableEntries);
     std::array<std::uint16_t, std::size_t{1} << kMaxLengthCodeLength> length_code{};
     std::array<std::size_t, kLiteralContexts> literal_table_of{};  // offset of the table of each context
     std::vector<std::uint8_t> lengths;
@@ -231,7 +233,9 @@ void decode_byte_coded(std::span<const std::uint8_t> stream, std::span<std::uint
         const std::size_t sequences = in.bits(32);
         if (block_bytes == 0 || block_bytes > size - pos)
             corrupt("bad block size");
-        const std::uint32_t mode = in.bits(2);
+        const std::uint32_t mode = in.bits(3);
+        if (mode >= kContextModes)
+            corrupt("bad literal context mode");
         const std::size_t tables = std::size_t{in.bits(8)} + 1;
         if (tables > kMaxLiteralTables)
             corrupt("too many literal tables");
@@ -248,6 +252,10 @@ void decode_byte_coded(std::span<const std::uint8_t> stream, std::span<std::uint
         } else {
             literal_table_of.fill(0);
         }
+        in.refill();
+        const std::uint32_t command_mode = in.bits(1);   // command tables by position modulo 4
+        const std::uint32_t distance_mode = in.bits(1);  // distance tables by class of match length
+        const std::uint32_t difference_mode = in.bits(1);  // literals as differences from the byte at the latest distance
         std::array<std::uint8_t, kLengthCodeSymbols> length_code_lengths{};
         for (auto& l : length_code_lengths) {
             in.refill();
@@ -261,11 +269,21 @@ void decode_byte_coded(std::span<const std::uint8_t> stream, std::span<std::uint
             if (!read_table(256, literal_tables.data() + g * kTableEntries) &&
                 std::any_of(lengths.begin(), lengths.end(), [](std::uint8_t l) { return l != 0; }))
                 corrupt("bad literal table");
-        const bool counts_ok = read_table(kValueSymbols, literal_count_table.data());
-        const bool lengths_ok = read_table(kValueSymbols, length_table.data());
-        const bool distances_ok = read_table(kDistanceSymbols, distance_table.data());
-        if (sequences > 0 && !(counts_ok && lengths_ok && distances_ok))
-            corrupt("bad sequence table");
+        // Any table but the literal tables may be empty when no sequence
+        // uses it (a command table by position, an escape or distance table);
+        // an empty table reads as symbol 0 without taking bits, which only
+        // damaged input asks for.
+        const auto read_optional = [&](std::size_t symbols, std::uint16_t* table) {
+            if (!read_table(symbols, table) && std::any_of(lengths.begin(), lengths.end(), [](std::uint8_t l) { return l != 0; }))
+                corrupt("bad sequence table");
+        };
+        for (std::size_t t = 0; t < (command_mode ? kCommandContexts : 1); ++t)
+            read_optional(kCommandSymbols, command_tables.data() + t * kTableEntries);
+        read_optional(kValueSymbols, count_table.data());
+        read_optional(kValueSymbols, length_table.data());
+        for (std::size_t t = 0; t < (distance_mode ? kDistanceClasses : 1); ++t)
+            read_optional(kDistanceSymbols, distance_tables.data() + t * kTableEntries);
+        const std::size_t command_mask = command_mode ? kCommandContexts - 1 : 0;
 
         const std::size_t block_end = pos + block_bytes;
         const auto literals = [&](std::size_t n) {
@@ -276,30 +294,43 @@ void decode_byte_coded(std::span<const std::uint8_t> stream, std::span<std::uint
                     in.refill();
                 const std::uint8_t previous = pos >= 1 ? out[pos - 1] : 0;
                 const std::uint8_t before = pos >= 2 ? out[pos - 2] : 0;
-                const std::size_t context = literal_context(previous, before, pos, mode);
-                out[pos] = static_cast<std::uint8_t>(symbol(literal_tables.data() + literal_table_of[context]));
+                const std::uint8_t fourth = pos >= 4 ? out[pos - 4] : 0;
+                const std::size_t context = literal_context(previous, before, fourth, pos, mode);
+                const std::uint8_t base = difference_mode && recent[0] && recent[0] <= pos ? out[pos - recent[0]] : 0;
+                out[pos] = static_cast<std::uint8_t>(symbol(literal_tables.data() + literal_table_of[context]) + base);
                 ++pos;
             }
         };
         for (std::size_t i = 0; i < sequences; ++i) {
-            literals(value(literal_count_table.data()));
             in.refill();
-            const std::uint32_t d = symbol(distance_table.data());
+            const std::uint32_t c = symbol(command_tables.data() + (pos & command_mask) * kTableEntries);
+            if (c >= kCommandSymbols)
+                corrupt("bad command code");
+            const Command cmd = split_command(c);
+            literals(cmd.count < kCountEscape ? cmd.count : std::size_t{value(count_table.data())} + kMinEscapedCount);
+            const std::uint64_t length = cmd.length < kLengthEscape ? std::uint64_t{cmd.length} + 1 : std::uint64_t{value(length_table.data())} + kMinEscapedLength;
             std::uint64_t distance;
-            if (d < kRecentDistances) {
-                distance = recent[d];
-                use_recent(recent, d);
-            } else if (d == kDistanceRun) {
+            if (cmd.kind < kRecentDistances) {
+                distance = recent[cmd.kind];
+                use_recent(recent, cmd.kind);
+            } else if (cmd.kind == kDistanceRun) {
                 distance = 1;
             } else {
-                if (d - kFirstDistanceBucket >= kValueSymbols)
+                in.refill();
+                const std::uint32_t d = symbol(distance_tables.data() + (distance_mode ? distance_class(length) : 0) * kTableEntries);
+                if (d >= kDistanceSymbols)
                     corrupt("bad distance code");
-                distance = std::uint64_t{bucket_base(d - kFirstDistanceBucket)} + in.bits(bucket_extra_bits(d - kFirstDistanceBucket)) + 1;
+                if (d >= kNearDistanceSymbol) {
+                    distance = near_distance(d, recent);
+                    if (distance == 0)
+                        corrupt("near repeat of a missing distance");
+                } else {
+                    distance = std::uint64_t{distance_base(d)} + (std::uint64_t{in.bits(distance_extra_bits(d))} << 2) + 1;
+                }
                 if (distance > size)
                     corrupt("match reaches before the start of output");
                 push_recent(recent, static_cast<std::uint32_t>(distance));
             }
-            const std::uint64_t length = std::uint64_t{value(length_table.data())} + 1;
             if (distance == 0 || distance > pos)
                 corrupt("match reaches before the start of output");
             if (length > block_end - pos)
@@ -319,6 +350,29 @@ void decode_byte_coded(std::span<const std::uint8_t> stream, std::span<std::uint
     }
 }
 
+// Decodes `stream`, the part after byte 0 of a stream with context models or
+// byte codes and without a code region table, whose byte 0 was `header_flags`.
+void decode_coded(std::uint8_t header_flags, std::span<const std::uint8_t> stream, std::span<std::uint8_t> output)
+{
+    if (header_flags & kByteCodes) {
+        if (header_flags != kByteCodes)
+            corrupt("byte-coded stream with other header flags");
+        decode_byte_coded(stream, output);
+        return;
+    }
+    const std::uint8_t literal_flags = header_flags & kLiteralContextFlags;
+    if ((header_flags & ~literal_flags) != kModelled || (literal_flags & (literal_flags - 1)) != 0)
+        corrupt("modelled stream with other header flags");
+    if (literal_flags == kWordContexts)
+        decode_modelled<LiteralContexts::kWords>(stream, output);
+    else if (literal_flags == kTextContexts)
+        decode_modelled<LiteralContexts::kText>(stream, output);
+    else if (literal_flags == kRichTextContexts)
+        decode_modelled<LiteralContexts::kRichText>(stream, output);
+    else
+        decode_modelled<LiteralContexts::kPlain>(stream, output);
+}
+
 }  // namespace
 
 void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t> output)
@@ -332,31 +386,55 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
     if (header_flags & ~kKnownHeaderFlags)
         corrupt("unknown header flags");
     if (header_flags & (kByteCodes | kModelled)) {
-        // The code region table, when present, sits between byte 0 and the stream.
+        // The code region table, when present, sits between byte 0 and the
+        // stream, followed by the branch streams when a region is split.
         std::size_t start = 1;
         std::vector<CodeRegion> regions;
+        std::size_t rest_size = output.size();
+        std::array<std::span<const std::uint8_t>, kBranchStreams> packed_branches;
+        std::array<std::vector<std::uint8_t>, kBranchStreams> branches;
+        std::array<bool, kBranchStreams> relative{};
         if (header_flags & kCodeRegions) {
             if (!read_code_regions(packed, start, output.size(), regions))
                 corrupt("bad code region table");
             header_flags &= static_cast<std::uint8_t>(~kCodeRegions);
+            if (has_split_regions(regions)) {
+                for (std::size_t k = 0; k < kBranchStreams; ++k) {
+                    std::uint64_t entry = 0, size = 0;
+                    if (!read_varint(packed, start, entry))
+                        corrupt("bad branch stream table");
+                    relative[k] = (entry & 1) != 0;
+                    const std::uint64_t count = entry >> 1;
+                    if (count == 0)
+                        continue;
+                    if (count > rest_size / 4 || !read_varint(packed, start, size) || size > packed.size() - start)
+                        corrupt("bad branch stream table");
+                    rest_size -= static_cast<std::size_t>(count * 4);
+                    branches[k].resize(static_cast<std::size_t>(count * 4));
+                    packed_branches[k] = packed.subspan(start, static_cast<std::size_t>(size));
+                    start += static_cast<std::size_t>(size);
+                }
+            }
         }
-        const std::span<const std::uint8_t> stream = packed.subspan(start);
-        if (header_flags & kByteCodes) {
-            if (header_flags != kByteCodes)
-                corrupt("byte-coded stream with other header flags");
-            decode_byte_coded(stream, output);
-        } else {
-            const std::uint8_t literal_flags = header_flags & kLiteralContextFlags;
-            if ((header_flags & ~literal_flags) != kModelled || (literal_flags & (literal_flags - 1)) != 0)
-                corrupt("modelled stream with other header flags");
-            if (literal_flags == kWordContexts)
-                decode_modelled<LiteralContexts::kWords>(stream, output);
-            else if (literal_flags == kTextContexts)
-                decode_modelled<LiteralContexts::kText>(stream, output);
-            else if (literal_flags == kRichTextContexts)
-                decode_modelled<LiteralContexts::kRichText>(stream, output);
-            else
-                decode_modelled<LiteralContexts::kPlain>(stream, output);
+        // The branch streams are decoded on a thread of their own while the
+        // bytes left are decoded on this one, into the end of `output`.
+        std::future<void> side;
+        if (rest_size != output.size())
+            side = std::async(std::launch::async, [&] {
+                for (std::size_t k = 0; k < kBranchStreams; ++k) {
+                    if (branches[k].empty())
+                        continue;
+                    const std::span<const std::uint8_t> s = packed_branches[k];
+                    if (s.empty() || (s[0] & kCodeRegions) != 0 || (s[0] & (kByteCodes | kModelled)) == 0)
+                        corrupt("bad branch stream");
+                    decode_coded(s[0], s.subspan(1), branches[k]);
+                }
+            });
+        decode_coded(header_flags, packed.subspan(start), output.last(rest_size));
+        if (side.valid()) {
+            side.get();
+            if (!join_branches(output, rest_size, regions, {branches[0], branches[1], branches[2]}, relative))
+                corrupt("branch streams do not fit the code");
         }
         filter_code(output, regions, false);
         return;

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "flz/flz.hpp"
+#include "table_coding.hpp"
 
 namespace fs = std::filesystem;
 using Bytes = std::vector<std::uint8_t>;
@@ -157,10 +158,86 @@ void test_byte_codes(const fs::path& dir)
     }
 }
 
+// A byte-coded block that takes command tables by position modulo 4 and
+// leaves three of them empty, as the encoder does when no sequence starts at
+// those positions: 4 literals and a copy from distance 4, then six copies
+// from the same distance, every sequence starting at a multiple of 4. The
+// decoder must accept the empty tables.
+void test_empty_command_table()
+{
+    using namespace flz::detail;
+    constexpr std::uint32_t kExplicit = 4;  // the distance kind of an explicit distance
+    std::vector<std::vector<std::uint8_t>> tables;
+    std::vector<std::uint8_t> literal(256, 0);
+    for (int c = 'a'; c <= 'd'; ++c)
+        literal[static_cast<std::size_t>(c)] = 2;
+    tables.push_back(literal);
+    const std::uint32_t first = command_symbol(4, kExplicit, 4), repeat = command_symbol(0, 0, 4);
+    std::vector<std::uint8_t> commands(kCommandSymbols, 0);
+    commands[first] = 1;
+    commands[repeat] = 1;
+    tables.push_back(commands);
+    for (int t = 1; t < 4; ++t)
+        tables.emplace_back(kCommandSymbols, 0);
+    tables.emplace_back(kValueSymbols, 0);  // count escapes
+    tables.emplace_back(kValueSymbols, 0);  // length escapes
+    std::vector<std::uint8_t> distances(kDistanceSymbols, 0);
+    distances[distance_code(3).symbol] = 1;  // a lone symbol: no bits
+    tables.push_back(distances);
+
+    LsbWriter w;
+    w.put(32, 32);  // output bytes
+    w.put(7, 32);   // sequences
+    w.put(0, 3);    // literal context mode
+    w.put(0, 8);    // one literal table
+    w.put(1, 1);    // command tables by position
+    w.put(0, 1);    // one distance table
+    w.put(0, 1);    // literals as bytes
+    std::vector<LengthToken> tokens;
+    for (const auto& t : tables)
+        append_length_tokens(t, tokens);
+    std::array<std::uint32_t, kLengthCodeSymbols> frequency{};
+    for (const LengthToken& t : tokens)
+        ++frequency[t.symbol];
+    const std::vector<std::uint8_t> length_code = huffman_lengths(frequency, kMaxLengthCodeLength);
+    for (std::uint8_t l : length_code)
+        w.put(l, 3);
+    const EncodeTable code(length_code);
+    for (const LengthToken& t : tokens) {
+        code.put(w, t.symbol);
+        w.put(t.extra, kLengthTokenExtraBits[t.symbol]);
+    }
+    const EncodeTable literals(tables[0]), command_table(tables[1]);
+    command_table.put(w, first);
+    for (int c = 'a'; c <= 'd'; ++c)
+        literals.put(w, static_cast<std::uint32_t>(c));
+    for (int i = 0; i < 6; ++i)
+        command_table.put(w, repeat);
+    const Bytes bits = w.finish();
+
+    Bytes container(8, 0);
+    container[0] = 32;
+    container[4] = static_cast<std::uint8_t>(bits.size() + 1);
+    container.push_back(kByteCodes);
+    container.insert(container.end(), bits.begin(), bits.end());
+    Bytes expected;
+    for (int i = 0; i < 8; ++i)
+        for (int c = 'a'; c <= 'd'; ++c)
+            expected.push_back(static_cast<std::uint8_t>(c));
+    try {
+        CHECK(flz::decompress(container) == expected);
+    } catch (const flz::Error& e) {
+        std::fprintf(stderr, "  %s\n", e.what());
+        CHECK(false);
+    }
+}
+
 // Small executables in the formats whose machine code FLZ transforms: a
-// 64-bit Arm Mach-O, an x86-64 ELF, an x86-64 PE, a 64-bit Arm ELF and a
-// universal Mach-O with an x86-64 and a 64-bit Arm image. Their code calls a
-// few functions from many places, which the transforms make alike.
+// 64-bit Arm Mach-O, an x86-64 ELF, an x86-64 PE, a 64-bit Arm ELF, a
+// universal Mach-O with an x86-64 and a 64-bit Arm image, an x86-64 ELF of
+// whole instructions, a 32-bit x86 PE and a 32-bit x86 ELF of whole
+// instructions. Their code calls a few functions from many places, which the
+// transforms make alike.
 void put(Bytes& b, std::size_t at, std::uint64_t v, int bytes)
 {
     if (b.size() < at + static_cast<std::size_t>(bytes))
@@ -333,7 +410,128 @@ std::vector<std::pair<std::string, Bytes>> executables()
     Bytes pe32 = out[3].second;
     put(pe32, 0x84, 0x14C, 2);
     out.emplace_back("x86 PE", pe32);
+
+    // 32-bit x86 code of whole instructions in an ELF file: calls to a few
+    // functions, jumps to functions and nearby, conditional jumps nearby,
+    // and other instructions, among them the forms that 32-bit mode decodes
+    // differently from 64-bit mode.
+    std::mt19937 rng32(13);
+    Bytes elf32;
+    put(elf32, 0, 0x464C457Fu, 4);
+    put(elf32, 4, 1, 1);
+    put(elf32, 5, 1, 1);
+    put(elf32, 18, 3, 2);
+    put(elf32, 0x20, 0x200, 4);
+    put(elf32, 0x2E, 40, 2);
+    put(elf32, 0x30, 2, 2);
+    put(elf32, 0x200 + 40 + 4, 1, 4);
+    put(elf32, 0x200 + 40 + 8, 6, 4);
+    put(elf32, 0x200 + 40 + 0x10, 0x1000, 4);
+    put(elf32, 0x200 + 40 + 0x14, 40000, 4);
+    for (std::size_t i = 0; i < 40000;) {
+        const std::size_t at = 0x1000 + i;
+        const auto near = [&](std::uint32_t reach) {
+            return static_cast<std::uint32_t>(at) + rng32() % (2 * reach) - reach;
+        };
+        const auto function = [&] { return static_cast<std::uint32_t>(0x1000 + 128 * (rng32() % 12)); };
+        const std::uint32_t pick = rng32() % 20;
+        std::size_t length = 1;
+        if (pick < 3 && i + 5 <= 40000) {
+            put(elf32, at, 0xE8, 1);  // CALL
+            put(elf32, at + 1, function() - static_cast<std::uint32_t>(at + 5), 4);
+            length = 5;
+        } else if (pick == 3 && i + 5 <= 40000) {
+            put(elf32, at, 0xE9, 1);  // JMP
+            put(elf32, at + 1, (rng32() % 2 ? function() : near(200)) - static_cast<std::uint32_t>(at + 5), 4);
+            length = 5;
+        } else if (pick < 6 && i + 6 <= 40000) {
+            put(elf32, at, 0x0F, 1);  // Jcc
+            put(elf32, at + 1, 0x80 + rng32() % 16, 1);
+            put(elf32, at + 2, near(300) - static_cast<std::uint32_t>(at + 6), 4);
+            length = 6;
+        } else if (pick == 6 && i + 3 <= 40000) {
+            put(elf32, at, 0x458B, 2);  // MOV EAX, [EBP + disp8]
+            put(elf32, at + 2, 8 + 4 * (rng32() % 8), 1);
+            length = 3;
+        } else if (pick == 7 && i + 4 <= 40000) {
+            put(elf32, at, 0x244489, 3);  // MOV [ESP + disp8], EAX
+            put(elf32, at + 3, 4 * (rng32() % 8), 1);
+            length = 4;
+        } else if (pick == 8 && i + 5 <= 40000) {
+            put(elf32, at, 0xB8 + rng32() % 8, 1);  // MOV r32, imm32
+            put(elf32, at + 1, rng32() % 256, 4);
+            length = 5;
+        } else if (pick == 9 && i + 5 <= 40000) {
+            put(elf32, at, 0xA1, 1);  // MOV EAX, [address]
+            put(elf32, at + 1, 0x30000 + 4 * (rng32() % 64), 4);
+            length = 5;
+        } else if (pick == 10 && i + 6 <= 40000) {
+            put(elf32, at, 0x05C4, 2);  // LES EAX, [address]
+            put(elf32, at + 2, 0x30000 + 4 * (rng32() % 64), 4);
+            length = 6;
+        } else if (pick == 11 && i + 3 <= 40000) {
+            put(elf32, at, 0x77F8C5, 3);  // VZEROUPPER
+            length = 3;
+        } else if (pick == 12 && i + 4 <= 40000) {
+            put(elf32, at, 0xE866, 2);  // CALL with a 16-bit displacement
+            put(elf32, at + 2, rng32() % 65536, 2);
+            length = 4;
+        } else {
+            static constexpr std::uint8_t kOneByte[] = {0x55, 0x5D, 0x40, 0x48, 0x50, 0x58, 0xC3, 0x90};  // PUSH/POP EBP, INC/DEC EAX, PUSH/POP EAX, RET, NOP
+            put(elf32, at, kOneByte[rng32() % 8], 1);
+        }
+        i += length;
+    }
+    out.emplace_back("x86 ELF", elf32);
     return out;
+}
+
+// An ELF file, 32-bit x86 or x86-64, with hundreds of small code sections of
+// bytes that are mostly prefixes, opcodes and ModRM bytes of long
+// instructions, so that the walk through many sections ends on an
+// instruction that does not fit. Some sections end in 0F E8 followed by a
+// CALL whose displacement starts 80: 0F E8 with ModRM 80 does not fit, and
+// with the byte the transform of the CALL puts there it would.
+Bytes tricky_code_elf(bool wide, std::uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    Bytes b;
+    constexpr std::size_t kSections = 600, kTable = 0x100;
+    const std::size_t entry = wide ? 64 : 40;
+    put(b, 0, 0x464C457Fu, 4);
+    put(b, 4, wide ? 2 : 1, 1);
+    put(b, 5, 1, 1);
+    put(b, 18, wide ? 62 : 3, 2);
+    put(b, wide ? 0x28 : 0x20, kTable, wide ? 8 : 4);
+    put(b, wide ? 0x3A : 0x2E, entry, 2);
+    put(b, wide ? 0x3C : 0x30, kSections, 2);
+    static constexpr std::uint8_t kTricky[] = {0xE8, 0xE9, 0x0F, 0x0F, 0x80, 0x85, 0x8F, 0x66, 0x67, 0xF2, 0xF3, 0xC4,
+                                               0xC5, 0x62, 0xF6, 0xF7, 0x9A, 0xEA, 0x48, 0xA1, 0x38, 0x3A, 0x05, 0x84};
+    std::size_t at = kTable + entry * kSections;
+    for (std::size_t k = 0; k < kSections; ++k) {
+        at += rng() % 4;  // sometimes adjacent to the section before
+        std::size_t size = 1 + rng() % 40;
+        const bool crafted = k % 10 == 0;
+        if (crafted) {  // ends where the CALL's transform turns 80 into C0 or more
+            size = 6 + rng() % 30;
+            while ((at + size) % 256 != 0x40)
+                ++at;
+        }
+        for (std::size_t i = 0; i < size; ++i)
+            put(b, at + i, rng() % 3 ? kTricky[rng() % sizeof(kTricky)] : rng() % 256, 1);
+        if (crafted) {
+            put(b, at + size - 6, 0x80E80F, 3);
+            put(b, at + size - 3, 0, 3);
+        }
+        const std::size_t s = kTable + entry * k;
+        put(b, s + 4, 1, 4);
+        put(b, s + 8, 6, wide ? 8 : 4);
+        put(b, s + (wide ? 0x18 : 0x10), at, wide ? 8 : 4);
+        put(b, s + (wide ? 0x20 : 0x14), size, wide ? 8 : 4);
+        at += size;
+    }
+    b.resize(at + 64, 0);
+    return b;
 }
 
 // Executables round-trip in every coding; with context models or byte codes
@@ -374,6 +572,24 @@ void test_code_filter()
             for (int coding = 1; coding < 3; ++coding)
                 if (round_trip(cut, 0, coding) != cut) {
                     std::fprintf(stderr, "round trip failed: %s cut to %zu%s\n", name.c_str(), size,
+                                 kCodings[static_cast<std::size_t>(coding)]);
+                    ++g_failures;
+                }
+        }
+    }
+}
+
+// The x86 transforms decode instructions; the walk through a region must
+// find the same instructions in the transformed data, also where a region ends
+// in the middle of an instruction.
+void test_instruction_walk()
+{
+    for (const bool wide : {false, true}) {
+        for (std::uint32_t seed = 1; seed <= 3; ++seed) {
+            const Bytes data = tricky_code_elf(wide, seed);
+            for (int coding = 1; coding < 3; ++coding)
+                if (round_trip(data, 3, coding) != data) {
+                    std::fprintf(stderr, "round trip failed: %s tricky code, seed %u%s\n", wide ? "x86-64" : "x86", seed,
                                  kCodings[static_cast<std::size_t>(coding)]);
                     ++g_failures;
                 }
@@ -430,6 +646,10 @@ void test_golden(const fs::path& dir)
             CHECK(flz::decompress(read_file(dir / "exe_arm64_m3x.flz")) == data);
         if (name == "x86-64 ELF with data references")
             CHECK(flz::decompress(read_file(dir / "exe_x86_64_m3x.flz")) == data);
+        if (name == "x86 ELF") {
+            CHECK(flz::decompress(read_file(dir / "exe_x86_m3x.flz")) == data);
+            CHECK(flz::decompress(read_file(dir / "exe_x86_m3y.flz")) == data);
+        }
     }
 }
 
@@ -467,7 +687,7 @@ void test_corrupt_input(const fs::path& dir)
         archives.push_back(read_file(dir / name));
     // Archives with code region tables.
     for (const auto& [name, data] : executables()) {
-        if (name != "universal Mach-O")
+        if (name != "universal Mach-O" && name != "x86 ELF")
             continue;
         flz::CompressOptions options;
         options.context_model = true;
@@ -530,7 +750,9 @@ int main(int argc, char* argv[])
         {"golden files", test_golden},
         {"context model", test_context_model},
         {"byte codes", test_byte_codes},
+        {"empty command table", [](const fs::path&) { test_empty_command_table(); }},
         {"code filter", [](const fs::path&) { test_code_filter(); }},
+        {"instruction walk", [](const fs::path&) { test_instruction_walk(); }},
         {"arguments", [](const fs::path&) { test_arguments(); }},
         {"corrupt input", test_corrupt_input},
     };

@@ -12,22 +12,32 @@
 //     of the page distance (modulo 2^21). Each word is then stored with its bytes
 //     in reverse order, most significant first, so that the opcode bits come
 //     before the operands.
-//   kX86 (32-bit x86): a CALL or JMP with a 32-bit displacement (opcode E8 or
-//     E9) whose displacement fits 25 signed bits gets the position of its
-//     target in place of the displacement (modulo 2^25, sign-extended back to
-//     32 bits).
+//   kX86 (32-bit x86, a byte scan): a CALL or JMP with a 32-bit displacement
+//     (opcode E8 or E9) whose displacement fits 25 signed bits gets the
+//     position of its target in place of the displacement (modulo 2^25,
+//     sign-extended back to 32 bits). The encoder does not produce this kind
+//     (it uses kX86Split for 32-bit code); the decoder reads it.
 //   kX86_64 (64-bit x86): the region is decoded instruction by instruction
-//     (x64_instruction), and two kinds of 32-bit field get the position of
+//     (x86_instruction), and two kinds of 32-bit field get the position of
 //     their target in place of the distance to it from the end of the
 //     instruction (modulo 2^32): the displacement of a CALL (E8), and the
 //     displacement of a memory operand addressed relative to the instruction
-//     pointer (ModRM mod 00, r/m 101), which reaches global data. Instruction
-//     boundaries depend only on prefixes, opcodes and ModRM and SIB bytes,
-//     which the transform leaves alone.
+//     pointer (ModRM mod 00, r/m 101), which reaches global data.
+//   kX86Split (32-bit x86, after the BCJ2 filter of 7-Zip): the region is
+//     decoded instruction by instruction, and the 32-bit displacement of every
+//     CALL (E8), JMP (E9) and conditional jump (0F 80-8F) leaves the data for
+//     one of three branch streams (split_branches): calls, jumps and
+//     conditional jumps. A stream holds either the positions of the targets
+//     (displacement + end of the instruction, modulo 2^32) or the
+//     displacements themselves, four bytes each, most significant first. The
+//     data left behind no longer differs between branches to different
+//     places, and the targets, which repeat, sit side by side.
 //
-// Positions are offsets in the whole input. Every transform is a bijection that
-// keeps the bytes that decide which words or bytes it touches, so the decoder
-// finds the same instructions in the transformed data.
+// Positions are offsets in the whole input. The x86 decoders read only
+// prefixes, opcodes and ModRM and SIB bytes, which no transform changes, and a
+// walk through a region stops at the first instruction that does not end
+// inside it, so the decoder finds the same instructions in the transformed data
+// as the encoder found in the original. Every transform is a bijection.
 //
 // The regions are the code sections named by the input's own headers: 64-bit
 // Mach-O (also inside universal binaries), ELF and PE executables for 64-bit
@@ -35,14 +45,28 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <vector>
 
 namespace flz::detail {
 
-enum class CodeKind : std::uint8_t { kArm64 = 1, kX86 = 2, kX86_64 = 3 };
+enum class CodeKind : std::uint8_t { kArm64 = 1, kX86 = 2, kX86_64 = 3, kX86Split = 4 };
+
+// The branch streams of kX86Split regions, in the order of the stream table.
+enum class Branch : std::uint8_t { kNone, kCall, kJump, kConditional };
+inline constexpr std::size_t kBranchStreams = 3;
+inline constexpr std::size_t branch_stream(Branch b) { return static_cast<std::size_t>(b) - 1; }
+
+// The three branch streams of a split input, and for each whether it holds
+// displacements (true) or target positions (false).
+struct BranchStreams {
+    std::array<std::vector<std::uint8_t>, kBranchStreams> data;
+    std::array<bool, kBranchStreams> relative{};
+};
 
 struct CodeRegion {
     std::uint64_t offset = 0;
@@ -178,7 +202,7 @@ inline void elf(const Bytes& b, std::vector<CodeRegion>& out)
     else if (machine == 62 && wide)
         kind = CodeKind::kX86_64;
     else if (machine == 3 && !wide)
-        kind = CodeKind::kX86;
+        kind = CodeKind::kX86Split;
     else
         return;
     const std::uint64_t table = wide ? b.le(0x28, 8) : b.le(0x20, 4);
@@ -215,7 +239,7 @@ inline void pe(const Bytes& b, std::vector<CodeRegion>& out)
     else if (machine == 0x8664)
         kind = CodeKind::kX86_64;
     else if (machine == 0x14C)
-        kind = CodeKind::kX86;
+        kind = CodeKind::kX86Split;
     else
         return;
     const std::uint64_t count = b.le(header + 6, 2);
@@ -293,34 +317,37 @@ inline void x86(std::span<std::uint8_t> data, const CodeRegion& r, bool encode)
     }
 }
 
-// What x64_instruction finds out about one instruction.
-struct X64Instruction {
+// What x86_instruction finds out about one instruction.
+struct X86Instruction {
     std::uint64_t length = 0;
-    std::uint64_t call = 0;  // offset of a CALL's 32-bit displacement in the instruction, 0 for none
-    std::uint64_t rip = 0;   // offset of an instruction-pointer-relative displacement, 0 for none
+    std::uint64_t rip = 0;     // offset of an instruction-pointer-relative displacement (64-bit mode), 0 for none
+    std::uint64_t branch = 0;  // offset of the 32-bit displacement of a CALL, JMP or conditional jump, 0 for none
+    Branch kind = Branch::kNone;
 };
 
-// Operand forms of the one- and two-byte opcode maps of 64-bit mode.
-enum X64Immediate : std::uint8_t {
+// Operand forms of the one- and two-byte opcode maps.
+enum X86Immediate : std::uint8_t {
     kImmNone,
     kImm8,
     kImm16,
     kImmZ,      // 16 bits with the operand size prefix, else 32
     kImmV,      // B8-BF: 64 bits with REX.W, 16 with the operand size prefix, else 32
-    kRel32,     // a 32-bit displacement to a branch target
-    kMoffs,     // A0-A3: a 64-bit address, 32-bit with the address size prefix
+    kRel32,     // a displacement to a branch target: 32 bits (16 with the operand size prefix in 32-bit mode)
+    kMoffs,     // A0-A3: an address of the address size (64 or 32 bits in 64-bit mode, 32 or 16 in 32-bit mode)
     kEnter,     // C8: 16 + 8 bits
     kTestByte,  // F6: 8 bits for TEST (ModRM reg 0 or 1), else none
     kTestWord,  // F7: like kImmZ for TEST, else none
+    kFar,       // 9A, EA (32-bit mode): a 16-bit segment and an offset of the operand size
 };
 
-struct X64Form {
+struct X86Form {
     bool modrm = false;
-    X64Immediate immediate = kImmNone;
+    X86Immediate immediate = kImmNone;
 };
 
-inline constexpr std::array<X64Form, 256> kX64OneByte = [] {
-    std::array<X64Form, 256> t{};
+// The one-byte map of 64-bit mode.
+inline constexpr std::array<X86Form, 256> kOneByte64 = [] {
+    std::array<X86Form, 256> t{};
     for (int base = 0; base < 0x40; base += 8) {
         for (int k = 0; k < 4; ++k)
             t[static_cast<std::size_t>(base + k)] = {true, kImmNone};
@@ -372,8 +399,24 @@ inline constexpr std::array<X64Form, 256> kX64OneByte = [] {
     return t;
 }();
 
-inline constexpr std::array<X64Form, 256> kX64TwoByte = [] {
-    std::array<X64Form, 256> t{};
+// The one-byte map of 32-bit mode: 40-4F are INC and DEC (one byte, no REX),
+// 62, C4 and C5 are BOUND, LES and LDS unless a VEX or EVEX prefix (checked
+// before this map), and a few opcodes invalid in 64-bit mode take operands.
+inline constexpr std::array<X86Form, 256> kOneByte32 = [] {
+    std::array<X86Form, 256> t = kOneByte64;
+    t[0x62] = {true, kImmNone};
+    t[0xC4] = {true, kImmNone};
+    t[0xC5] = {true, kImmNone};
+    t[0x9A] = {false, kFar};
+    t[0xEA] = {false, kFar};
+    t[0xD4] = {false, kImm8};
+    t[0xD5] = {false, kImm8};
+    return t;
+}();
+
+// The two-byte map (0F xx), both modes.
+inline constexpr std::array<X86Form, 256> kTwoByte = [] {
+    std::array<X86Form, 256> t{};
     for (auto& f : t)
         f = {true, kImmNone};
     for (int op : {0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0E, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36,
@@ -386,86 +429,104 @@ inline constexpr std::array<X64Form, 256> kX64TwoByte = [] {
     return t;
 }();
 
-// Decodes the length of the 64-bit x86 instruction at `at`, and where its
-// transformed fields are; false when the instruction would not end by `end`.
-// Only prefixes, opcodes and ModRM and SIB bytes are read.
-inline bool x64_instruction(const std::uint8_t* d, std::uint64_t at, std::uint64_t end, X64Instruction& out)
+// The longest run of bytes x86_instruction reads from the start of an
+// instruction: 14 prefixes, an EVEX prefix (4 bytes), the opcode, ModRM, SIB.
+inline constexpr std::uint64_t kMaxInstructionHead = 21;
+
+// Decodes the length of the x86 instruction at `p`, in 64-bit mode
+// (`kLong`) or 32-bit mode, and where its transformed fields are; false when
+// the instruction would not end within `avail` bytes. Only prefixes, opcodes
+// and ModRM and SIB bytes are read, at most kMaxInstructionHead of them and
+// none at or past `avail`.
+template <bool kLong>
+inline bool x86_instruction(const std::uint8_t* p, std::uint64_t avail, X86Instruction& out)
 {
-    std::uint64_t i = at;
-    bool operand16 = false, address32 = false;
-    while (i < end && i - at < 14) {
-        const std::uint8_t b = d[i];
+    std::uint64_t i = 0;
+    bool operand16 = false, address_prefix = false;
+    while (i < avail && i < 14) {
+        const std::uint8_t b = p[i];
         if (b != 0xF0 && b != 0xF2 && b != 0xF3 && b != 0x2E && b != 0x36 && b != 0x3E && b != 0x26 && b != 0x64 &&
             b != 0x65 && b != 0x66 && b != 0x67)
             break;
         operand16 |= b == 0x66;
-        address32 |= b == 0x67;
+        address_prefix |= b == 0x67;
         ++i;
     }
     bool rex_w = false;
-    if (i < end && (d[i] & 0xF0) == 0x40) {
-        rex_w = (d[i] & 8) != 0;
+    if (kLong && i < avail && (p[i] & 0xF0) == 0x40) {
+        rex_w = (p[i] & 8) != 0;
         ++i;
     }
-    if (i >= end)
+    if (i >= avail)
         return false;
-    const std::uint8_t op = d[i++];
-    X64Form form;
-    if (op == 0xC4 || op == 0xC5 || op == 0x62) {  // VEX (C4, C5) or EVEX (62)
+    const std::uint8_t op = p[i++];
+    X86Form form;
+    // In 32-bit mode C4, C5 and 62 start a VEX or EVEX prefix only when the
+    // next byte would be a ModRM byte with mod 11.
+    const bool vex = (op == 0xC4 || op == 0xC5 || op == 0x62) && (kLong || (i < avail && p[i] >= 0xC0));
+    if (vex) {  // VEX (C4, C5) or EVEX (62)
         std::uint8_t map = 1;
         const std::uint64_t payload = op == 0xC5 ? 1 : op == 0xC4 ? 2 : 3;
-        if (i + payload > end)
+        if (i + payload > avail)
             return false;
         if (op == 0xC4)
-            map = d[i] & 0x1F;
+            map = p[i] & 0x1F;
         else if (op == 0x62)
-            map = d[i] & 0x7;
+            map = p[i] & 0x7;
         i += payload;
-        if (i >= end)
+        if (i >= avail)
             return false;
-        const std::uint8_t vex_op = d[i++];
+        const std::uint8_t vex_op = p[i++];
         form.modrm = !(op != 0x62 && map == 1 && vex_op == 0x77);  // VZEROUPPER and VZEROALL have none
         const bool imm8 = map == 3 || (map == 1 && (vex_op == 0x70 || vex_op == 0x71 || vex_op == 0x72 || vex_op == 0x73 ||
                                                     vex_op == 0xC2 || vex_op == 0xC4 || vex_op == 0xC5 || vex_op == 0xC6));
         form.immediate = imm8 ? kImm8 : kImmNone;
     } else if (op == 0x0F) {
-        if (i >= end)
+        if (i >= avail)
             return false;
-        const std::uint8_t op2 = d[i++];
+        const std::uint8_t op2 = p[i++];
         if (op2 == 0x38 || op2 == 0x3A) {
-            if (i >= end)
+            if (i >= avail)
                 return false;
             ++i;
             form = {true, op2 == 0x3A ? kImm8 : kImmNone};
         } else {
-            form = kX64TwoByte[op2];
+            form = kTwoByte[op2];
         }
     } else {
-        form = kX64OneByte[op];
+        form = kLong ? kOneByte64[op] : kOneByte32[op];
     }
-    out = X64Instruction{};
+    out = X86Instruction{};
     std::uint64_t reg = 8;
     if (form.modrm) {
-        if (i >= end)
+        if (i >= avail)
             return false;
-        const std::uint8_t modrm = d[i++];
+        const std::uint8_t modrm = p[i++];
         const std::uint8_t mod = modrm >> 6, rm = modrm & 7;
         reg = modrm >> 3 & 7;
         if (mod != 3) {
-            if (rm == 4) {
-                if (i >= end)
-                    return false;
-                const std::uint8_t sib = d[i++];
-                if (mod == 0 && (sib & 7) == 5)
+            if (!kLong && address_prefix) {  // 16-bit addressing: no SIB byte
+                if ((mod == 0 && rm == 6) || mod == 2)
+                    i += 2;
+                else if (mod == 1)
+                    i += 1;
+            } else {
+                if (rm == 4) {
+                    if (i >= avail)
+                        return false;
+                    const std::uint8_t sib = p[i++];
+                    if (mod == 0 && (sib & 7) == 5)
+                        i += 4;
+                } else if (mod == 0 && rm == 5) {
+                    if (kLong)
+                        out.rip = i;
                     i += 4;
-            } else if (mod == 0 && rm == 5) {
-                out.rip = i - at;
-                i += 4;
+                }
+                if (mod == 1)
+                    i += 1;
+                else if (mod == 2)
+                    i += 4;
             }
-            if (mod == 1)
-                i += 1;
-            else if (mod == 2)
-                i += 4;
         }
     }
     std::uint64_t immediate = 0;
@@ -476,19 +537,24 @@ inline bool x64_instruction(const std::uint8_t* d, std::uint64_t at, std::uint64
         case kImmZ: immediate = operand16 ? 2 : 4; break;
         case kImmV: immediate = rex_w ? 8 : operand16 ? 2 : 4; break;
         case kRel32:
-            if (op == 0xE8)
-                out.call = i - at;
+            if (!kLong && operand16) {
+                immediate = 2;
+                break;
+            }
+            out.branch = i;
+            out.kind = op == 0xE8 ? Branch::kCall : op == 0xE9 ? Branch::kJump : Branch::kConditional;
             immediate = 4;
             break;
-        case kMoffs: immediate = address32 ? 4 : 8; break;
+        case kMoffs: immediate = kLong ? (address_prefix ? 4 : 8) : (address_prefix ? 2 : 4); break;
         case kEnter: immediate = 3; break;
         case kTestByte: immediate = reg <= 1 ? 1 : 0; break;
         case kTestWord: immediate = reg <= 1 ? (operand16 ? 2 : 4) : 0; break;
+        case kFar: immediate = operand16 ? 4 : 6; break;
     }
     i += immediate;
-    if (i > end)
+    if (i > avail)
         return false;
-    out.length = i - at;
+    out.length = i;
     return true;
 }
 
@@ -496,13 +562,15 @@ inline void x86_64(std::span<std::uint8_t> data, const CodeRegion& r, bool encod
 {
     const std::uint64_t end = r.offset + r.size;
     for (std::uint64_t at = r.offset; at < end;) {
-        X64Instruction ins;
-        if (!x64_instruction(data.data(), at, end, ins)) {
-            ++at;
-            continue;
-        }
+        X86Instruction ins;
+        // The bytes after an instruction that does not fit may hold fields of
+        // instructions found by stepping on, which differ between the
+        // original and the transformed data: the walk ends here.
+        if (!x86_instruction<true>(data.data() + at, end - at, ins))
+            break;
         const auto next = static_cast<std::uint32_t>(at + ins.length);
-        for (const std::uint64_t field : {ins.call, ins.rip}) {
+        const std::uint64_t call = ins.kind == Branch::kCall ? ins.branch : 0;
+        for (const std::uint64_t field : {call, ins.rip}) {
             if (field == 0)
                 continue;
             std::uint8_t* p = data.data() + at + field;
@@ -541,7 +609,8 @@ inline std::vector<CodeRegion> find_code_regions(std::span<const std::uint8_t> i
     return regions;
 }
 
-// Applies (`encode`) or undoes the transforms of `regions` in `data`.
+// Applies (`encode`) or undoes the transforms of `regions` in `data` that
+// leave every byte in its place: all but kX86Split (split_branches).
 inline void filter_code(std::span<std::uint8_t> data, const std::vector<CodeRegion>& regions, bool encode)
 {
     for (const CodeRegion& r : regions) {
@@ -549,27 +618,158 @@ inline void filter_code(std::span<std::uint8_t> data, const std::vector<CodeRegi
             code_detail::arm64(data, r, encode);
         else if (r.kind == CodeKind::kX86_64)
             code_detail::x86_64(data, r, encode);
-        else
+        else if (r.kind == CodeKind::kX86)
             code_detail::x86(data, r, encode);
     }
 }
 
+inline bool has_split_regions(const std::vector<CodeRegion>& regions)
+{
+    return std::any_of(regions.begin(), regions.end(), [](const CodeRegion& r) { return r.kind == CodeKind::kX86Split; });
+}
+
+// Takes the displacements of the branches of the kX86Split regions out of
+// `data` into `streams` (whose `relative` says, per stream, which form to
+// store) and returns the bytes left.
+inline std::vector<std::uint8_t> split_branches(std::span<const std::uint8_t> data, const std::vector<CodeRegion>& regions,
+                                                BranchStreams& streams)
+{
+    std::vector<std::uint8_t> rest;
+    rest.reserve(data.size());
+    std::uint64_t done = 0;  // data before this offset is in `rest` or a stream
+    for (const CodeRegion& r : regions) {
+        if (r.kind != CodeKind::kX86Split)
+            continue;
+        const std::uint64_t end = r.offset + r.size;
+        for (std::uint64_t at = r.offset; at < end;) {
+            code_detail::X86Instruction ins;
+            if (!code_detail::x86_instruction<false>(data.data() + at, end - at, ins))
+                break;
+            if (ins.kind != Branch::kNone) {
+                const std::uint64_t field = at + ins.branch;
+                rest.insert(rest.end(), data.begin() + static_cast<std::ptrdiff_t>(done), data.begin() + static_cast<std::ptrdiff_t>(field));
+                const std::size_t k = branch_stream(ins.kind);
+                std::uint32_t v = code_detail::load_le(data.data() + field);
+                if (!streams.relative[k])
+                    v += static_cast<std::uint32_t>(at + ins.length);
+                std::vector<std::uint8_t>& s = streams.data[k];
+                s.resize(s.size() + 4);
+                code_detail::store_be(s.data() + s.size() - 4, v);
+                done = field + 4;
+            }
+            at += ins.length;
+        }
+    }
+    rest.insert(rest.end(), data.begin() + static_cast<std::ptrdiff_t>(done), data.end());
+    return rest;
+}
+
+// Undoes split_branches: `data` holds the bytes left in its last `rest_size`
+// bytes, and gets the displacements in `streams` back in their places, in
+// place. False when the streams do not fit the code: not used up exactly, or
+// too short.
+inline bool join_branches(std::span<std::uint8_t> data, std::size_t rest_size, const std::vector<CodeRegion>& regions,
+                          const std::array<std::span<const std::uint8_t>, kBranchStreams>& streams,
+                          const std::array<bool, kBranchStreams>& relative)
+{
+    // The output grows at `w` from the bytes left, read at `r`. The bytes
+    // taken from the streams, at most data.size() - rest_size of them, keep
+    // `w` at or before `r`, so nothing is overwritten before it is read.
+    std::uint8_t* const d = data.data();
+    const std::size_t size = data.size();
+    std::size_t w = 0, r = size - rest_size;
+    std::array<std::size_t, kBranchStreams> used{};
+    const auto copy = [&](std::uint64_t n) {
+        if (n > size - r)
+            return false;
+        std::memmove(d + w, d + r, static_cast<std::size_t>(n));
+        w += static_cast<std::size_t>(n);
+        r += static_cast<std::size_t>(n);
+        return true;
+    };
+    for (const CodeRegion& region : regions) {
+        if (region.kind != CodeKind::kX86Split)
+            continue;
+        if (!copy(region.offset - w))
+            return false;
+        const std::uint64_t end = region.offset + region.size;
+        while (w < end) {
+            // Near the end the instruction is read from a zero-padded copy;
+            // in a valid stream the decoder never reads past the bytes left.
+            std::array<std::uint8_t, 32> padded{};
+            static_assert(padded.size() >= code_detail::kMaxInstructionHead);
+            const std::uint8_t* p = d + r;
+            if (size - r < padded.size()) {
+                std::memcpy(padded.data(), d + r, size - r);
+                p = padded.data();
+            }
+            code_detail::X86Instruction ins;
+            if (!code_detail::x86_instruction<false>(p, end - w, ins))
+                break;
+            const std::size_t at = w;
+            if (ins.kind == Branch::kNone) {
+                if (!copy(ins.length))
+                    return false;
+                continue;
+            }
+            if (!copy(ins.branch))
+                return false;
+            const std::size_t k = branch_stream(ins.kind);
+            if (streams[k].size() - used[k] < 4)
+                return false;
+            std::uint32_t v = code_detail::load_be(streams[k].data() + used[k]);
+            used[k] += 4;
+            if (!relative[k])
+                v -= static_cast<std::uint32_t>(at + ins.length);
+            code_detail::store_le(d + w, v);
+            w += 4;
+        }
+        if (!copy(end - w))
+            return false;
+    }
+    if (!copy(size - w))
+        return false;
+    for (std::size_t k = 0; k < kBranchStreams; ++k)
+        if (used[k] != streams[k].size())
+            return false;
+    return true;
+}
+
+// Numbers in region and stream tables: LEB128 varints.
+inline void write_varint(std::vector<std::uint8_t>& out, std::uint64_t v)
+{
+    for (; v >= 0x80; v >>= 7)
+        out.push_back(static_cast<std::uint8_t>(v | 0x80));
+    out.push_back(static_cast<std::uint8_t>(v));
+}
+
+// Reads a varint at `at` and moves `at` past it; false when it is truncated or
+// does not fit 64 bits.
+inline bool read_varint(std::span<const std::uint8_t> in, std::size_t& at, std::uint64_t& v)
+{
+    v = 0;
+    for (int shift = 0; shift < 64; shift += 7) {
+        if (at >= in.size())
+            return false;
+        const std::uint8_t byte = in[at++];
+        v |= static_cast<std::uint64_t>(byte & 0x7F) << shift;
+        if ((byte & 0x80) == 0)
+            return shift < 63 || byte <= 1;
+    }
+    return false;
+}
+
 // The region table that follows the header byte: the number of regions, then
 // per region its kind (1 byte), its distance from the end of the region
-// before (or from the start) and its size, numbers as LEB128 varints.
+// before (or from the start) and its size, numbers as varints.
 inline void write_code_regions(std::vector<std::uint8_t>& out, const std::vector<CodeRegion>& regions)
 {
-    const auto varint = [&](std::uint64_t v) {
-        for (; v >= 0x80; v >>= 7)
-            out.push_back(static_cast<std::uint8_t>(v | 0x80));
-        out.push_back(static_cast<std::uint8_t>(v));
-    };
-    varint(regions.size());
+    write_varint(out, regions.size());
     std::uint64_t end = 0;
     for (const CodeRegion& r : regions) {
         out.push_back(static_cast<std::uint8_t>(r.kind));
-        varint(r.offset - end);
-        varint(r.size);
+        write_varint(out, r.offset - end);
+        write_varint(out, r.size);
         end = r.offset + r.size;
     }
 }
@@ -578,20 +778,8 @@ inline void write_code_regions(std::vector<std::uint8_t>& out, const std::vector
 // past it; false for a table that is truncated or describes impossible regions.
 inline bool read_code_regions(std::span<const std::uint8_t> in, std::size_t& at, std::uint64_t size, std::vector<CodeRegion>& regions)
 {
-    const auto varint = [&](std::uint64_t& v) {
-        v = 0;
-        for (int shift = 0; shift < 64; shift += 7) {
-            if (at >= in.size())
-                return false;
-            const std::uint8_t byte = in[at++];
-            v |= static_cast<std::uint64_t>(byte & 0x7F) << shift;
-            if ((byte & 0x80) == 0)
-                return shift < 63 || byte <= 1;
-        }
-        return false;
-    };
     std::uint64_t count = 0;
-    if (!varint(count) || count == 0 || count > size)
+    if (!read_varint(in, at, count) || count == 0 || count > size)
         return false;
     std::uint64_t end = 0;
     for (std::uint64_t i = 0; i < count; ++i) {
@@ -599,8 +787,9 @@ inline bool read_code_regions(std::span<const std::uint8_t> in, std::size_t& at,
             return false;
         const std::uint8_t kind = in[at++];
         std::uint64_t gap = 0, length = 0;
-        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kX86_64) ||
-            !varint(gap) || !varint(length) || length == 0 || gap > size - end || length > size - end - gap)
+        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kX86Split) ||
+            !read_varint(in, at, gap) || !read_varint(in, at, length) || length == 0 || gap > size - end ||
+            length > size - end - gap)
             return false;
         const CodeRegion r{end + gap, length, static_cast<CodeKind>(kind)};
         if (r.kind == CodeKind::kArm64 && (r.offset % 4 != 0 || r.size % 4 != 0))

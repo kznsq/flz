@@ -9,19 +9,24 @@ similar values. With `-x` it parses once instead and codes every symbol (flags,
 literal bytes, match offsets and lengths) through adaptive context models and a
 range coder: the output is 10–25% smaller, and decompression runs at a few
 megabytes per second instead of hundreds. With `-y` it codes whole bytes
-through Huffman tables chosen by the previous byte, and matches as Huffman-coded
-sequences found by a price-based optimal parse: the output is 10–22% smaller
-than classic FLZ while decompression stays at well over a hundred megabytes per
-second; compression takes two to three times as long.
+through Huffman tables chosen by their context, and each match together with
+the number of literals before it as one Huffman-coded command, found by a
+price-based optimal parse; in tables of records it codes literals as their
+differences from the bytes the most recent match distance points at. The
+output is 10–50% smaller than classic FLZ and, over a mix of text, source
+code and executables, slightly smaller than `xz -9e`, while decompression
+stays at well over a hundred megabytes per second; compression takes two to
+four times as long as classic FLZ.
 
 With `-x` and `-y`, the machine code of an executable (Mach-O, also universal,
 ELF or PE, for 64-bit Arm or x86) is transformed before compression and
 restored after decompression: a call stores the distance to the function it
 calls, so calls to the same function from different places are different
 bytes; the transform stores the target itself, which makes them alike, and
-does the same for the addresses of global data. A 64-bit Arm application
-compresses about a third smaller this way, 64-bit x86 libraries 15–20%
-smaller, and both decompress faster.
+does the same for the addresses of global data. In 32-bit x86 code the
+targets of calls and jumps move to streams of their own, as in the BCJ2 filter
+of 7-Zip. A 64-bit Arm application compresses about a third smaller this way,
+x86 libraries 15–20% smaller, and both decompress faster.
 
 ## Build
 
@@ -93,7 +98,7 @@ The packed stream:
 |---|---|
 | 0 | header flags: 1 = literals go through an alphabet (with 8 or 16: a code region table follows), 2 = context 2 offsets are 24 bits wide (else 15), 4 = context 1 lengths are 7 bits wide (else 3), 8 = context model, 16 = byte codes, 32 = word contexts, 64 = text contexts, 128 = rich text contexts (16 never together with another flag; 8 only with at most one of 32, 64 and 128; 32, 64 and 128 only with 8) |
 | 1–4 | only with flag 1 without 8 and 16: offset of the alphabet, counted from byte 1, little-endian |
-| … | only with flag 1 and 8 or 16: the code region table (below) |
+| … | only with flag 1 and 8 or 16: the code region table, and the branch streams when a region has kind 4 (below) |
 | … | bit stream, most significant bit of each byte first; with flag 8, the modelled stream instead; with flag 16, the byte-coded stream instead |
 | … | only with flag 1: alphabet size minus 1 (one byte), then the alphabet |
 
@@ -208,34 +213,74 @@ read least significant bit first, made of blocks until the output is complete.
 Each block holds:
 
 * its output size and its number of sequences, 32 bits each;
-* the context mode (2 bits), the number of literal tables less one (8 bits)
+* the context mode (3 bits), the number of literal tables less one (8 bits)
   and, when there are several, the context map: the table of each previous byte
   (256 entries) for mode 0, of each context (1,024 entries) otherwise, each
   entry of just enough bits;
+* one bit that is 1 when there are four command tables, chosen by the position
+  modulo 4 of the first byte of each sequence (else one); one bit that is 1
+  when there are four distance tables, chosen by the length of the match: 3 or
+  less, 4, 5–7, 8 or more (else one); and one bit that is 1 when the block's
+  literals are coded as differences (below);
 * the lengths of a "length code" (15 × 3 bits), then, coded with it, the code
-  lengths of every literal table (256 symbols), of the literal-count and length
-  tables (72 symbols each) and of the distance table (76 symbols). Lengths are
-  0–11; length-code symbols 12, 13 and 14 repeat the previous length 3–6
-  times or write 3–10 or 11–138 zeros (2, 3 or 7 extra bits);
-* the sequences: a literal count, that many literals, a distance, a length;
+  lengths of every literal table (256 symbols), of the command tables (640
+  symbols each), of the count and length escape tables (72 symbols each) and
+  of the distance tables (288 symbols each). Lengths are 0–11; length-code
+  symbols 12, 13 and 14 repeat the previous length 3–6 times or write 3–10 or
+  11–138 zeros (2, 3 or 7 extra bits);
+* the sequences: a command; when its count is an escape, the count; that many
+  literals; when its length is an escape, the length; when its distance is
+  explicit, the distance;
 * the literals that complete the block.
 
 Codes are canonical Huffman codes of at most 11 bits, sent least significant
-bit first; a table with one symbol takes no bits. Each literal is coded with the
+bit first; a table with one symbol takes no bits, and a command table by
+position, an escape table or a distance table that no sequence uses may be
+empty. Each literal is coded with the
 table of its context: the byte before it in the output (0 at the start) times 4,
 plus a sub-context that the block's mode picks: 0 for mode 0; the literal's
 position modulo 4 for mode 1 (instruction words of machine code); for mode 2 the
 class of the byte two before (letters and bytes from 0x80 up, digits and white
 space, other printable characters, control characters); for mode 3 that byte's
-top two bits. A literal count, a
-length less one, or a distance less one is a value *v*: symbols 0–15 are *v*
-itself; symbol 16 + 2(*t* − 4) + *b* stands for the values whose leading one
-is bit *t* and whose next bit is *b*, followed by the *t* − 1 bits below that.
-Distance symbols 0, 1 and 2 reuse the most recent, second and third most recent
-distinct match distances (the one used moves to the front); symbol 3 copies from
-distance 1 and leaves them alone; symbols 4 and up are an explicit distance,
-which moves to the front. Copies may overlap the bytes they produce.
-The code is defined by [src/table_coding.hpp](src/table_coding.hpp).
+top two bits. Mode 4 suits instruction words: a literal at a position that is a
+multiple of 4 takes the byte four before it times 4, any other literal the
+byte before it times 4 plus its position modulo 4. In a block whose literals
+are differences, the symbol of a literal is the literal minus the byte that
+distance kind 0 would copy from at that point, modulo 256 (minus 0 while
+there is no recent distance); records and tables of numbers code much smaller
+so.
+
+A command *c* stands for a literal count *c* / 80, a distance kind
+(*c* / 16) mod 5 and a length (*c* mod 16) + 1. A count of 7 and a length of
+16 are escapes: the count is then 7 plus a value from the count escape table,
+and the length 16 plus a value from the length escape table. Distance
+kinds 0, 1 and 2 reuse the most recent, second and third most recent distinct
+match distances (the one used moves to the front); kind 3 copies from distance
+1 and leaves them alone; kind 4 is an explicit distance, which moves to the
+front. A value *v* is coded as a symbol: symbols 0–15 are *v* itself; symbol
+16 + 2(*t* − 4) + *b* stands for the values whose leading one is bit *t* and
+whose next bit is *b*, followed by the *t* − 1 bits below that. An explicit
+distance less one, *v*, is coded alike, except that a symbol from 16 up also
+holds the two lowest bits of *v*: symbol 16 + 4(2(*t* − 4) + *b*) + (*v* mod 4),
+followed by the *t* − 3 bits above those two. Distance symbols 240–287 are near
+repeats: symbol 240 + 16*k* + *j* stands for recent distance *k* (0, 1 or 2)
+minus *j* + 1 for *j* < 8, plus *j* − 7 for *j* ≥ 8. Copies may overlap the bytes
+they produce. The code is defined by [src/table_coding.hpp](src/table_coding.hpp).
+
+The compressor makes every choice a block offers (context mode, tables,
+bytes or differences) by estimating the coded size, and chooses the block
+lengths too: it cuts the input into spans of 2 MiB, estimates each span and
+its halves, quarters and eighths from their symbol counts, keeps the cheapest
+partition, and keeps a partition into several blocks only if it really codes
+smaller than one block. Blocks then end where the data changes, between the
+code and the tables of an executable or between the two images of a
+universal binary. At level 4 the parse takes a third pass and also tries, at
+every position, the distances within 8 of the recent ones (near repeats):
+the output is slightly smaller, and compression much slower.
+
+With byte codes, a branch stream (below) of up to 64 KiB is coded with
+context models instead when that is smaller: Huffman tables weigh on so few
+bytes, while decoding them with context models takes little time.
 
 **Code regions (header flag 1 with 8 or 16).** The table that follows byte 0
 lists regions of the unpacked data that hold machine code, which the encoder
@@ -243,7 +288,7 @@ transformed before coding and the decoder restores after decoding. Numbers in
 the table are LEB128 varints (7 bits per byte, least significant first, the top
 bit set on every byte but the last). It holds the number of regions, then for
 each region, in order and without overlaps: its kind (one byte: 1 = 64-bit
-Arm, 2 = 32-bit x86, 3 = 64-bit x86), its distance from the end of the region before (from the start
+Arm, 2 = 32-bit x86 by byte scan, 3 = 64-bit x86, 4 = 32-bit x86 with branch streams), its distance from the end of the region before (from the start
 of the data for the first) and its size. 64-bit Arm regions start and end on
 multiples of 4. Positions below are offsets in the whole unpacked data.
 
@@ -254,7 +299,7 @@ multiples of 4. Positions below are offsets in the whole unpacked data.
   equal to 10000) has its 21-bit page field (bits 23–5 above bits 30–29) replaced
   by the field plus the word's position divided by 4096, modulo 2^21. The
   decoder reverses the bytes, then subtracts.
-* 32-bit x86: the region is scanned from its start. At a byte E8 or E9 (CALL or JMP
+* 32-bit x86, byte scan (kind 2; the encoder no longer writes it): the region is scanned from its start. At a byte E8 or E9 (CALL or JMP
   with a 32-bit displacement) followed by four bytes in the region, the four
   bytes are read little-endian as *v*; when the top byte of *v* is 00 or FF,
   they are replaced by (*v* + *p* + 5) modulo 2^25, with bit 24 copied into bits
@@ -265,14 +310,38 @@ multiples of 4. Positions below are offsets in the whole unpacked data.
   legacy prefixes, a REX prefix, the opcode (one byte, 0F and one byte, 0F 38
   or 0F 3A and one byte, or a VEX or EVEX instruction), the ModRM and SIB
   bytes, then the sizes of the displacement and the immediate as the opcode and
-  prefixes give them. A byte where no instruction ends by the end of the region
-  is skipped. Two 32-bit fields are replaced by the field plus the position of
+  prefixes give them. The walk ends at the first instruction that would not end
+  by the end of the region; the rest of the region is left alone. Two 32-bit fields are replaced by the field plus the position of
   the end of the instruction, modulo 2^32: the displacement of a CALL (E8), and
   the displacement of a memory operand relative to the instruction pointer
   (ModRM mod 00 and r/m 101, without SIB), which addresses global data; the
   decoder subtracts. The lengths depend only on bytes the transform leaves
   alone, so the decoder finds the same instructions. The exact tables are in
   the source.
+* 32-bit x86 with branch streams (kind 4, after the BCJ2 filter of 7-Zip): the
+  region is decoded instruction by instruction as for 64-bit x86, in 32-bit mode:
+  no REX prefix (40–4F are one-byte instructions); C4, C5 and 62 start a VEX or
+  EVEX prefix only when the next byte is C0 or above, else they take a ModRM
+  byte; 9A and EA take a 6-byte far address, D4 and D5 one byte; the address
+  size prefix selects 16-bit ModRM addressing; ModRM mod 00 r/m 101 is an
+  absolute address. The 32-bit displacement of every CALL (E8), JMP (E9) and
+  conditional jump (0F 80–8F) leaves the data (an operand size prefix makes it
+  16 bits, which stay): it goes to the end of one of three branch streams,
+  calls, jumps and conditional jumps, as four bytes, most significant first,
+  holding either the displacement or the position of the target (displacement
+  + position of the end of the instruction, modulo 2^32), as the stream's entry
+  in the branch stream table says. The walk ends as for 64-bit x86. The main
+  stream codes the bytes left, in order.
+
+**Branch streams.** When a region has kind 4, the region table is followed by
+three entries, for calls, jumps and conditional jumps in this order: a varint
+holding twice the number of displacements in the stream, plus 1 when the
+stream holds displacements rather than target positions; then, when that
+number is not zero, a varint with the size of the packed stream and the packed
+stream itself: a header byte with flag 8 or 16 (never 1) and its stream. The
+main stream follows; it unpacks to the unpacked size less four bytes per
+displacement. The encoder stores the targets of calls and the displacements
+of conditional jumps, and codes jumps both ways and keeps the smaller.
 
 The encoder takes the regions from the input's own headers: the sections that
 hold instructions in 64-bit Mach-O images (also inside universal binaries), the

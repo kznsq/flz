@@ -31,6 +31,7 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <limits>
 
@@ -933,20 +934,19 @@ std::vector<std::uint8_t> emit_modelled(std::span<const std::uint8_t> input, std
 // kByteCodeBlock input bytes; every block carries its own Huffman tables
 // (table_coding.hpp).
 constexpr std::int64_t kByteCodeBlock = std::int64_t{1} << 20;
+constexpr std::size_t kModelledSideStream = std::size_t{1} << 16;
+constexpr std::int64_t kSplitSpan = std::int64_t{1} << 21;
+constexpr std::int64_t kSplitPieces = 8;
+constexpr std::int64_t kMinSplitPiece = std::int64_t{1} << 15;
 constexpr int kOptimalPasses = 2;
 
 struct Sequence {
     std::uint32_t literals;  // literals before the match
-    std::uint32_t kind;      // a recent distance (0..2), kDistanceRun, or kExplicit
+    std::uint32_t kind;      // a recent distance (0..2), kDistanceRun or kDistanceExplicit
     std::uint32_t distance;  // explicit distance
     std::uint32_t length;    // bytes copied
 
-    static constexpr std::uint32_t kExplicit = kFirstDistanceBucket;
-
-    std::uint32_t distance_symbol() const
-    {
-        return kind < kExplicit ? kind : kFirstDistanceBucket + bucket(distance - 1).symbol;
-    }
+    std::uint32_t command() const { return command_symbol(literals, kind, length); }
 };
 
 // The sequences of a parse, with the recent distances tracked as the decoder does.
@@ -963,7 +963,7 @@ std::vector<Sequence> make_sequences(const Parse& parse, std::int64_t start)
         }
         const std::uint32_t distance = parse.distances[mi];
         const std::uint32_t length = parse.lengths[mi++];
-        Sequence q{static_cast<std::uint32_t>(pos - literal_start), Sequence::kExplicit, distance, length};
+        Sequence q{static_cast<std::uint32_t>(pos - literal_start), kDistanceExplicit, distance, length};
         if (distance == 0) {
             q.kind = kDistanceRun;
         } else {
@@ -1200,6 +1200,7 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
 // How a block codes its literals: the context mode, the table of each context
 // and the symbol counts of each table.
 struct LiteralPlan {
+    bool differences = false;  // literals coded as differences
     std::uint32_t mode = kContextPrevious;
     LiteralGrouping grouping;
     std::vector<std::array<std::uint32_t, 256>> frequency;
@@ -1208,7 +1209,8 @@ struct LiteralPlan {
     {
         const std::uint8_t previous = p >= 1 ? input[static_cast<std::size_t>(p - 1)] : 0;
         const std::uint8_t before = p >= 2 ? input[static_cast<std::size_t>(p - 2)] : 0;
-        return grouping.group[literal_context(previous, before, static_cast<std::uint64_t>(p), mode)];
+        const std::uint8_t fourth = p >= 4 ? input[static_cast<std::size_t>(p - 4)] : 0;
+        return grouping.group[literal_context(previous, before, fourth, static_cast<std::uint64_t>(p), mode)];
     }
 };
 
@@ -1218,89 +1220,129 @@ struct LiteralPlan {
 // or the byte context's.
 double context_mode_bits(const std::vector<std::array<std::uint32_t, 256>>& counts, std::uint32_t mode)
 {
-    const auto own = [](const std::array<double, 256>& c) {
-        double total = 0, sum = 0, used = 0;
-        for (double x : c)
-            if (x > 0) {
+    // log2(q + 0.5) of a count q.
+    static const std::vector<double> kLogHalf = [] {
+        std::vector<double> t(std::size_t{1} << 16);
+        for (std::size_t i = 0; i < t.size(); ++i)
+            t[i] = std::log2(static_cast<double>(i) + 0.5);
+        return t;
+    }();
+    const auto log_half = [](std::uint64_t q) {
+        return q < kLogHalf.size() ? kLogHalf[q] : std::log2(static_cast<double>(q) + 0.5);
+    };
+    // Size of counts `c` under their own statistics, plus a description.
+    const auto own = [](const auto& c) {
+        std::uint64_t total = 0;
+        double sum = 0, used = 0;
+        for (const auto x : c)
+            if (x) {
                 total += x;
-                sum += x * std::log2(x);
+                sum += n_log2_n(x);
                 ++used;
             }
-        return total > 0 ? total * std::log2(total) - sum + 16 + 4 * used : 0.0;
+        return total ? n_log2_n(total) - sum + 16 + 4 * used : 0.0;
     };
-    const auto cross = [](const std::array<double, 256>& c, const std::array<double, 256>& q) {
-        double total = 0;
-        for (double x : q)
-            total += x;
+    // Size of counts `c` under the statistics whose log2(q + 0.5) are `log_q`
+    // and whose total is q_total: -log2((q + 0.5) / (q_total + 128)) each.
+    const auto cross = [](const auto& c, const std::array<double, 256>& log_q, std::uint64_t q_total) {
+        const double log_total = std::log2(static_cast<double>(q_total) + 128.0);
         double bits = 0;
         for (std::size_t k = 0; k < 256; ++k)
-            if (c[k] > 0)
-                bits -= c[k] * std::log2((q[k] + 0.5) / (total + 128.0));
+            bits += static_cast<double>(c[k]) * (log_total - log_q[k]);
         return bits;
     };
-    std::array<double, 256> block{};
-    std::vector<std::array<double, 256>> byte_context(256, std::array<double, 256>{});
+    std::array<std::uint64_t, 256> block{};
+    std::vector<std::array<std::uint64_t, 256>> byte_context(256, std::array<std::uint64_t, 256>{});
     for (std::size_t c = 0; c < kLiteralContexts; ++c)
         for (std::size_t k = 0; k < 256; ++k) {
             byte_context[c >> 2][k] += counts[c][k];
             block[k] += counts[c][k];
         }
+    std::uint64_t block_total = 0;
+    std::array<double, 256> block_log{};
+    for (std::size_t k = 0; k < 256; ++k) {
+        block_total += block[k];
+        block_log[k] = log_half(block[k]);
+    }
     double bits = mode == kContextPrevious ? 0.0 : static_cast<double>(kLiteralContexts - 256) * 6;
+    std::array<double, 256> parent_log{};
     for (std::size_t b = 0; b < 256; ++b) {
         const auto& parent = byte_context[b];
-        const double whole = std::min(own(parent), cross(parent, block));
+        std::uint64_t parent_total = 0;
+        for (const auto x : parent)
+            parent_total += x;
+        if (!parent_total)
+            continue;
+        const double whole = std::min(own(parent), cross(parent, block_log, block_total));
         if (mode == kContextPrevious) {
             bits += whole;
             continue;
         }
+        for (std::size_t k = 0; k < 256; ++k)
+            parent_log[k] = log_half(parent[k]);
         double split = 0;
         bool shares = false;
         for (std::size_t sub = 0; sub < 4; ++sub) {
-            std::array<double, 256> child;
-            for (std::size_t k = 0; k < 256; ++k)
-                child[k] = counts[b << 2 | sub][k];
-            const double o = own(child), x = cross(child, parent);
+            const auto& child = counts[b << 2 | sub];
+            const double o = own(child), x = cross(child, parent_log, parent_total);
             split += std::min(o, x);
             shares = shares || x <= o;
         }
         if (shares)
-            split += 16 + 4 * static_cast<double>(std::count_if(parent.begin(), parent.end(), [](double x) { return x > 0; }));
+            split += 16 + 4 * static_cast<double>(std::count_if(parent.begin(), parent.end(), [](std::uint64_t x) { return x != 0; }));
         bits += std::min(whole, split);
     }
     return bits;
 }
 
-// Chooses the context mode and the tables of a block whose literals sit at
-// `positions`. Blocks with fewer than kModeChoiceLiterals literals keep
-// kContextPrevious: a context map four times as long cannot pay there.
-LiteralPlan plan_literals(std::span<const std::uint8_t> input, const std::vector<std::int64_t>& positions)
+// Chooses how a block codes its literals, which sit at `positions`: as
+// `bytes` or as `differences` (when given), with the context mode the
+// estimate of context_mode_bits favours; then groups the contexts into tables.
+// Blocks with fewer than kModeChoiceLiterals literals keep kContextPrevious:
+// a context map four times as long cannot pay there.
+LiteralPlan plan_literals(std::span<const std::uint8_t> input, const std::vector<std::int64_t>& positions,
+                          const std::vector<std::uint8_t>& bytes, const std::vector<std::uint8_t>& differences = {})
 {
     constexpr std::size_t kModeChoiceLiterals = 4096;
     const std::uint32_t modes = positions.size() < kModeChoiceLiterals ? 1 : kContextModes;
-    std::array<std::vector<std::array<std::uint32_t, 256>>, kContextModes> counts;
-    for (std::uint32_t m = 0; m < modes; ++m)
-        counts[m].assign(kLiteralContexts, std::array<std::uint32_t, 256>{});
-    for (const std::int64_t p : positions) {
+    const std::size_t streams = differences.empty() ? 1 : 2;
+    std::array<std::array<std::vector<std::array<std::uint32_t, 256>>, kContextModes>, 2> counts;
+    for (std::size_t s = 0; s < streams; ++s)
+        for (std::uint32_t m = 0; m < modes; ++m)
+            counts[s][m].assign(kLiteralContexts, std::array<std::uint32_t, 256>{});
+    for (std::size_t i = 0; i < positions.size(); ++i) {
+        const std::int64_t p = positions[i];
         const std::uint8_t previous = p >= 1 ? input[static_cast<std::size_t>(p - 1)] : 0;
         const std::uint8_t before = p >= 2 ? input[static_cast<std::size_t>(p - 2)] : 0;
-        const std::uint8_t byte = input[static_cast<std::size_t>(p)];
-        for (std::uint32_t m = 0; m < modes; ++m)
-            ++counts[m][literal_context(previous, before, static_cast<std::uint64_t>(p), m)][byte];
-    }
-    LiteralPlan plan;
-    double low = -1;
-    for (std::uint32_t m = 0; m < modes && modes > 1; ++m) {
-        const double bits = context_mode_bits(counts[m], m);
-        if (low < 0 || bits < low) {
-            low = bits;
-            plan.mode = m;
+        const std::uint8_t fourth = p >= 4 ? input[static_cast<std::size_t>(p - 4)] : 0;
+        for (std::uint32_t m = 0; m < modes; ++m) {
+            const std::size_t c = literal_context(previous, before, fourth, static_cast<std::uint64_t>(p), m);
+            ++counts[0][m][c][bytes[i]];
+            if (streams > 1)
+                ++counts[1][m][c][differences[i]];
         }
     }
-    plan.grouping = group_literal_contexts(counts[plan.mode], context_map_entries(plan.mode));
+    LiteralPlan plan;
+    std::size_t stream = 0;
+    double low = -1;
+    for (std::size_t s = 0; s < streams; ++s)
+        for (std::uint32_t m = 0; m < modes; ++m) {
+            if (modes == 1 && streams == 1)
+                break;
+            const double bits = context_mode_bits(counts[s][m], m);
+            if (low < 0 || bits < low) {
+                low = bits;
+                plan.mode = m;
+                stream = s;
+            }
+        }
+    plan.differences = stream == 1;
+    const auto& chosen = counts[stream][plan.mode];
+    plan.grouping = group_literal_contexts(chosen, context_map_entries(plan.mode));
     plan.frequency.assign(plan.grouping.tables, std::array<std::uint32_t, 256>{});
     for (std::size_t c = 0; c < kLiteralContexts; ++c)
         for (std::size_t k = 0; k < 256; ++k)
-            plan.frequency[plan.grouping.group[c]][k] += counts[plan.mode][c][k];
+            plan.frequency[plan.grouping.group[c]][k] += chosen[c][k];
     return plan;
 }
 
@@ -1323,6 +1365,25 @@ void write_tables(LsbWriter& w, const std::vector<std::vector<std::uint8_t>>& ta
     }
 }
 
+// Bits of a Huffman table for `frequency`: the coded symbols and an estimate
+// of the table's description (about 3.5 bits per length token, plus the
+// tokens' extra bits).
+template <std::size_t N>
+double table_bits(const std::array<std::uint32_t, N>& frequency)
+{
+    const std::vector<std::uint8_t> lengths = huffman_lengths(frequency, kMaxCodeLength);
+    double bits = 0;
+    if (std::count_if(lengths.begin(), lengths.end(), [](std::uint8_t l) { return l != 0; }) > 1)
+        for (std::size_t k = 0; k < N; ++k)
+            bits += static_cast<double>(frequency[k]) * lengths[k];
+    std::vector<LengthToken> tokens;
+    append_length_tokens(lengths, tokens);
+    for (const LengthToken& t : tokens)
+        bits += 3.5 + kLengthTokenExtraBits[t.symbol];
+    return bits;
+}
+
+
 void put_value(LsbWriter& w, const EncodeTable& table, std::uint32_t value)
 {
     const Bucket b = bucket(value);
@@ -1330,95 +1391,374 @@ void put_value(LsbWriter& w, const EncodeTable& table, std::uint32_t value)
     w.put(b.extra, b.extra_bits);
 }
 
+// The recent distances as the decoder holds them, after sequence `q`.
+void follow_recent(std::array<std::uint32_t, kRecentDistances>& r, const Sequence& q)
+{
+    if (q.kind < kRecentDistances)
+        use_recent(r, q.kind);
+    else if (q.kind == kDistanceExplicit)
+        push_recent(r, q.distance);
+}
+
+// Writes one block of byte codes: the sequences [first, last) of
+// `sequences`, which start at `pos`, and then the literals up to `block_bytes`
+// bytes in all. `recent` holds the decoder's recent distances at the start of
+// the block and is left as they stand after it.
+void emit_block(LsbWriter& w, std::span<const std::uint8_t> input, const std::vector<Sequence>& sequences, std::size_t first,
+                std::size_t last, std::int64_t pos, std::int64_t block_bytes, std::array<std::uint32_t, kRecentDistances>& recent)
+{
+    // A literal coded as a difference is taken from the byte at the most recent distance.
+    const auto base = [&](const std::array<std::uint32_t, kRecentDistances>& r, std::int64_t p) {
+        return r[0] && r[0] <= p ? input[static_cast<std::size_t>(p - r[0])] : std::uint8_t{0};
+    };
+    const auto follow = follow_recent;
+    // Statistics.
+    std::vector<std::int64_t> literal_positions;
+    std::vector<std::uint8_t> literal_bytes, literal_differences;
+    std::vector<std::array<std::uint32_t, kCommandSymbols>> command_frequency(kCommandContexts);
+    std::array<std::uint32_t, kValueSymbols> count_frequency{}, length_frequency{};
+    std::vector<std::array<std::uint32_t, kDistanceSymbols>> distance_frequency(kDistanceClasses);
+    {
+        std::int64_t p = pos;
+        std::array<std::uint32_t, kRecentDistances> r = recent;
+        const auto literals = [&](std::int64_t n) {
+            for (std::int64_t k = 0; k < n; ++k, ++p) {
+                const std::uint8_t byte = input[static_cast<std::size_t>(p)];
+                literal_positions.push_back(p);
+                literal_bytes.push_back(byte);
+                literal_differences.push_back(static_cast<std::uint8_t>(byte - base(r, p)));
+            }
+        };
+        for (std::size_t i = first; i < last; ++i) {
+            const Sequence& q = sequences[i];
+            ++command_frequency[static_cast<std::size_t>(p) & (kCommandContexts - 1)][q.command()];
+            if (q.literals >= kMinEscapedCount)
+                ++count_frequency[bucket(q.literals - kMinEscapedCount).symbol];
+            if (q.length >= kMinEscapedLength)
+                ++length_frequency[bucket(q.length - kMinEscapedLength).symbol];
+            if (q.kind == kDistanceExplicit)
+                ++distance_frequency[distance_class(q.length)][explicit_distance_code(q.distance, r).symbol];
+            literals(q.literals);
+            p += q.length;
+            follow(r, q);
+        }
+        literals(pos + block_bytes - p);
+    }
+    // Literals as bytes, or as differences from the byte at the most
+    // recent distance (records and tables), whichever codes smaller.
+    const LiteralPlan plan = plan_literals(input, literal_positions, literal_bytes, literal_differences);
+    const bool differences = plan.differences;
+    const LiteralGrouping& grouping = plan.grouping;
+
+    // One command table, or one per position modulo 4, whichever codes smaller.
+    std::array<std::uint32_t, kCommandSymbols> all_commands{};
+    for (const auto& f : command_frequency)
+        for (std::size_t k = 0; k < kCommandSymbols; ++k)
+            all_commands[k] += f[k];
+    double split_bits = 0;
+    for (const auto& f : command_frequency)
+        split_bits += table_bits(f);
+    const bool by_position = split_bits < table_bits(all_commands);
+    // Likewise one distance table, or one per class of match length.
+    std::array<std::uint32_t, kDistanceSymbols> all_distances{};
+    double class_bits = 0;
+    for (const auto& f : distance_frequency) {
+        for (std::size_t k = 0; k < kDistanceSymbols; ++k)
+            all_distances[k] += f[k];
+        class_bits += table_bits(f);
+    }
+    const bool by_length = class_bits < table_bits(all_distances);
+
+    std::vector<std::vector<std::uint8_t>> lengths;
+    for (const auto& f : plan.frequency)
+        lengths.push_back(huffman_lengths(f, kMaxCodeLength));
+    if (by_position)
+        for (const auto& f : command_frequency)
+            lengths.push_back(huffman_lengths(f, kMaxCodeLength));
+    else
+        lengths.push_back(huffman_lengths(all_commands, kMaxCodeLength));
+    lengths.push_back(huffman_lengths(count_frequency, kMaxCodeLength));
+    lengths.push_back(huffman_lengths(length_frequency, kMaxCodeLength));
+    if (by_length)
+        for (const auto& f : distance_frequency)
+            lengths.push_back(huffman_lengths(f, kMaxCodeLength));
+    else
+        lengths.push_back(huffman_lengths(all_distances, kMaxCodeLength));
+
+    // Header and tables.
+    w.put(static_cast<std::uint32_t>(block_bytes), 32);
+    w.put(static_cast<std::uint32_t>(last - first), 32);
+    w.put(plan.mode, 3);
+    w.put(grouping.tables - 1, 8);
+    if (grouping.tables > 1) {
+        const int width = static_cast<int>(std::bit_width(grouping.tables - 1));
+        const std::size_t step = kLiteralContexts / context_map_entries(plan.mode);
+        for (std::size_t c = 0; c < kLiteralContexts; c += step)
+            w.put(grouping.group[c], width);
+    }
+    w.put(by_position ? 1 : 0, 1);
+    w.put(by_length ? 1 : 0, 1);
+    w.put(differences ? 1 : 0, 1);
+    write_tables(w, lengths);
+
+    std::size_t t = 0;
+    std::vector<EncodeTable> literal_tables;
+    for (; t < grouping.tables; ++t)
+        literal_tables.emplace_back(lengths[t]);
+    std::vector<EncodeTable> command_tables;
+    for (std::size_t k = 0; k < (by_position ? kCommandContexts : 1); ++k)
+        command_tables.emplace_back(lengths[t++]);
+    const EncodeTable count_table(lengths[t++]);
+    const EncodeTable length_table(lengths[t++]);
+    std::vector<EncodeTable> distance_tables;
+    for (std::size_t k = 0; k < (by_length ? kDistanceClasses : 1); ++k)
+        distance_tables.emplace_back(lengths[t++]);
+    const std::size_t command_mask = by_position ? kCommandContexts - 1 : 0;
+
+    // Sequences.
+    const auto literals = [&](std::int64_t n) {
+        for (std::int64_t k = 0; k < n; ++k, ++pos) {
+            const std::uint8_t byte = input[static_cast<std::size_t>(pos)];
+            literal_tables[plan.table(input, pos)].put(w, differences ? static_cast<std::uint8_t>(byte - base(recent, pos)) : byte);
+        }
+    };
+    const std::int64_t block_end = pos + block_bytes;
+    for (std::size_t i = first; i < last; ++i) {
+        const Sequence& q = sequences[i];
+        command_tables[static_cast<std::size_t>(pos) & command_mask].put(w, q.command());
+        if (q.literals >= kMinEscapedCount)
+            put_value(w, count_table, q.literals - kMinEscapedCount);
+        literals(q.literals);
+        if (q.length >= kMinEscapedLength)
+            put_value(w, length_table, q.length - kMinEscapedLength);
+        if (q.kind == kDistanceExplicit) {
+            const DistanceCode d = explicit_distance_code(q.distance, recent);
+            distance_tables[by_length ? distance_class(q.length) : 0].put(w, d.symbol);
+            w.put(d.extra, d.extra_bits);
+        }
+        pos += q.length;
+        follow(recent, q);
+    }
+    literals(block_end - pos);
+}
+
+// Symbol counts of a stretch of sequences, for estimating how well it codes
+// as one block: literals by the byte before them, as bytes and as differences,
+// and the commands, escapes and distances by their table.
+struct Counts {
+    std::vector<std::array<std::uint32_t, 256>> bytes = std::vector<std::array<std::uint32_t, 256>>(256);
+    std::vector<std::array<std::uint32_t, 256>> differences = std::vector<std::array<std::uint32_t, 256>>(256);
+    std::vector<std::array<std::uint32_t, kCommandSymbols>> commands = std::vector<std::array<std::uint32_t, kCommandSymbols>>(kCommandContexts);
+    std::array<std::uint32_t, kValueSymbols> count_escapes{}, length_escapes{};
+    std::vector<std::array<std::uint32_t, kDistanceSymbols>> distances = std::vector<std::array<std::uint32_t, kDistanceSymbols>>(kDistanceClasses);
+
+    void add(const Counts& o)
+    {
+        for (std::size_t c = 0; c < 256; ++c)
+            for (std::size_t k = 0; k < 256; ++k) {
+                bytes[c][k] += o.bytes[c][k];
+                differences[c][k] += o.differences[c][k];
+            }
+        for (std::size_t c = 0; c < kCommandContexts; ++c)
+            for (std::size_t k = 0; k < kCommandSymbols; ++k)
+                commands[c][k] += o.commands[c][k];
+        for (std::size_t k = 0; k < kValueSymbols; ++k) {
+            count_escapes[k] += o.count_escapes[k];
+            length_escapes[k] += o.length_escapes[k];
+        }
+        for (std::size_t c = 0; c < kDistanceClasses; ++c)
+            for (std::size_t k = 0; k < kDistanceSymbols; ++k)
+                distances[c][k] += o.distances[c][k];
+    }
+};
+
+// Adds the symbols of the sequences [first, last) from `pos`, `bytes` bytes
+// in all, to `counts`; `recent` as in emit_block.
+void count_block(Counts& counts, std::span<const std::uint8_t> input, const std::vector<Sequence>& sequences, std::size_t first,
+                 std::size_t last, std::int64_t pos, std::int64_t bytes, std::array<std::uint32_t, kRecentDistances>& recent)
+{
+    const std::int64_t block_end = pos + bytes;
+    const auto literals = [&](std::int64_t n) {
+        for (std::int64_t k = 0; k < n; ++k, ++pos) {
+            const std::uint8_t byte = input[static_cast<std::size_t>(pos)];
+            const std::uint8_t previous = pos >= 1 ? input[static_cast<std::size_t>(pos - 1)] : 0;
+            const std::uint8_t base = recent[0] && recent[0] <= pos ? input[static_cast<std::size_t>(pos - recent[0])] : std::uint8_t{0};
+            ++counts.bytes[previous][byte];
+            ++counts.differences[previous][static_cast<std::uint8_t>(byte - base)];
+        }
+    };
+    for (std::size_t i = first; i < last; ++i) {
+        const Sequence& q = sequences[i];
+        ++counts.commands[static_cast<std::size_t>(pos) & (kCommandContexts - 1)][q.command()];
+        if (q.literals >= kMinEscapedCount)
+            ++counts.count_escapes[bucket(q.literals - kMinEscapedCount).symbol];
+        if (q.length >= kMinEscapedLength)
+            ++counts.length_escapes[bucket(q.length - kMinEscapedLength).symbol];
+        if (q.kind == kDistanceExplicit)
+            ++counts.distances[distance_class(q.length)][explicit_distance_code(q.distance, recent).symbol];
+        literals(q.literals);
+        pos += q.length;
+        follow_recent(recent, q);
+    }
+    literals(block_end - pos);
+}
+
+// Estimated bits of a block with `counts`: its literals as with context mode 0
+// (bytes or differences, the smaller), its commands, escapes and distances
+// with the table choices emit_block makes, and a fixed header.
+double estimate_block(const Counts& counts)
+{
+    // As context_mode_bits for kContextPrevious: each previous byte's counts
+    // under their own table or under the block's.
+    const auto literal_bits = [](const std::vector<std::array<std::uint32_t, 256>>& by_previous) {
+        std::array<std::uint64_t, 256> block{};
+        std::uint64_t block_total = 0;
+        for (const auto& c : by_previous)
+            for (std::size_t k = 0; k < 256; ++k)
+                block[k] += c[k];
+        std::array<double, 256> log_q{};
+        for (std::size_t k = 0; k < 256; ++k) {
+            block_total += block[k];
+            log_q[k] = std::log2(static_cast<double>(block[k]) + 0.5);
+        }
+        const double log_total = std::log2(static_cast<double>(block_total) + 128.0);
+        double bits = 0;
+        for (const auto& c : by_previous) {
+            std::uint64_t total = 0;
+            double sum = 0, used = 0, cross = 0;
+            for (std::size_t k = 0; k < 256; ++k)
+                if (c[k]) {
+                    total += c[k];
+                    sum += n_log2_n(c[k]);
+                    ++used;
+                    cross += static_cast<double>(c[k]) * (log_total - log_q[k]);
+                }
+            if (total)
+                bits += std::min(n_log2_n(total) - sum + 16 + 4 * used, cross);
+        }
+        return bits;
+    };
+    double bits = 200 + std::min(literal_bits(counts.bytes), literal_bits(counts.differences));
+    std::array<std::uint32_t, kCommandSymbols> all_commands{};
+    double split = 0;
+    for (const auto& f : counts.commands) {
+        for (std::size_t k = 0; k < kCommandSymbols; ++k)
+            all_commands[k] += f[k];
+        split += table_bits(f);
+    }
+    bits += std::min(split, table_bits(all_commands));
+    std::array<std::uint32_t, kDistanceSymbols> all_distances{};
+    split = 0;
+    for (const auto& f : counts.distances) {
+        for (std::size_t k = 0; k < kDistanceSymbols; ++k)
+            all_distances[k] += f[k];
+        split += table_bits(f);
+    }
+    bits += std::min(split, table_bits(all_distances));
+    return bits + table_bits(counts.count_escapes) + table_bits(counts.length_escapes);
+}
+
+// The byte-coded stream of `parse`. With `choose_blocks`, block lengths are
+// chosen per span from estimates (finer where the data changes); otherwise
+// blocks are about kByteCodeBlock bytes.
 std::vector<std::uint8_t> emit_byte_coded(std::span<const std::uint8_t> input, std::int64_t start, std::int64_t end,
-                                          const Parse& parse)
+                                          const Parse& parse, bool choose_blocks)
 {
     const std::vector<Sequence> sequences = make_sequences(parse, start);
 
+    // Blocks are chosen per span of up to kSplitSpan bytes: the span is cut
+    // into about kSplitPieces pieces, each with its symbol counts; a
+    // run of pieces is estimated from the sums of their counts, and the span is
+    // halved, recursively, while the halves are estimated smaller than the whole.
+    struct Piece {
+        std::size_t first = 0, last = 0;  // sequences
+        std::int64_t pos = 0, bytes = 0;
+        Counts counts;
+    };
+    std::array<std::uint32_t, kRecentDistances> recent{};
     LsbWriter w;
     std::int64_t pos = start;
     std::size_t first = 0;
     while (pos < end) {
-        // The block: whole sequences up to about kByteCodeBlock bytes; the last block also takes the trailing literals.
-        std::size_t last = first;
-        std::int64_t block_bytes = 0;
-        while (last < sequences.size() && block_bytes < kByteCodeBlock) {
-            block_bytes += sequences[last].literals + sequences[last].length;
-            ++last;
-        }
-        if (last == sequences.size())
-            block_bytes = end - pos;
-
-        // Statistics.
-        std::vector<std::int64_t> literal_positions;
-        std::array<std::uint32_t, kValueSymbols> literal_count_frequency{}, length_frequency{};
-        std::array<std::uint32_t, kDistanceSymbols> distance_frequency{};
-        {
-            std::int64_t p = pos;
-            const auto literals = [&](std::int64_t n) {
-                for (std::int64_t k = 0; k < n; ++k, ++p)
-                    literal_positions.push_back(p);
-            };
-            for (std::size_t i = first; i < last; ++i) {
-                const Sequence& q = sequences[i];
-                literals(q.literals);
-                ++literal_count_frequency[bucket(q.literals).symbol];
-                ++distance_frequency[q.distance_symbol()];
-                ++length_frequency[bucket(q.length - 1).symbol];
-                p += q.length;
+        // The span's length, then pieces of an eighth of it (at least kMinSplitPiece bytes).
+        std::int64_t span_length = 0;
+        for (std::size_t i = first; i < sequences.size() && span_length < kSplitSpan; ++i)
+            span_length += sequences[i].literals + sequences[i].length;
+        if (span_length < kSplitSpan)
+            span_length = end - pos;
+        if (!choose_blocks) {
+            // Fixed blocks.
+            std::size_t last = first;
+            std::int64_t block_bytes = 0;
+            while (last < sequences.size() && block_bytes < kByteCodeBlock) {
+                block_bytes += sequences[last].literals + sequences[last].length;
+                ++last;
             }
-            literals(pos + block_bytes - p);
+            if (last == sequences.size())
+                block_bytes = end - pos;
+            emit_block(w, input, sequences, first, last, pos, block_bytes, recent);
+            pos += block_bytes;
+            first = last;
+            continue;
         }
-        const LiteralPlan plan = plan_literals(input, literal_positions);
-        const LiteralGrouping& grouping = plan.grouping;
-
-        std::vector<std::vector<std::uint8_t>> lengths;
-        for (const auto& f : plan.frequency)
-            lengths.push_back(huffman_lengths(f, kMaxCodeLength));
-        lengths.push_back(huffman_lengths(literal_count_frequency, kMaxCodeLength));
-        lengths.push_back(huffman_lengths(length_frequency, kMaxCodeLength));
-        lengths.push_back(huffman_lengths(distance_frequency, kMaxCodeLength));
-
-        // Header and tables.
-        w.put(static_cast<std::uint32_t>(block_bytes), 32);
-        w.put(static_cast<std::uint32_t>(last - first), 32);
-        w.put(plan.mode, 2);
-        w.put(grouping.tables - 1, 8);
-        if (grouping.tables > 1) {
-            const int width = static_cast<int>(std::bit_width(grouping.tables - 1));
-            const std::size_t step = kLiteralContexts / context_map_entries(plan.mode);
-            for (std::size_t c = 0; c < kLiteralContexts; c += step)
-                w.put(grouping.group[c], width);
+        const std::int64_t piece_bytes = std::max(span_length / kSplitPieces, kMinSplitPiece);
+        std::vector<Piece> pieces;
+        std::array<std::uint32_t, kRecentDistances> r = recent;
+        std::int64_t span_bytes = 0;
+        while (pos + span_bytes < end && span_bytes < kSplitSpan) {
+            Piece piece;
+            piece.first = first;
+            piece.pos = pos + span_bytes;
+            std::size_t last = first;
+            while (last < sequences.size() && piece.bytes < piece_bytes) {
+                piece.bytes += sequences[last].literals + sequences[last].length;
+                ++last;
+            }
+            if (last == sequences.size())
+                piece.bytes = end - piece.pos;
+            piece.last = last;
+            count_block(piece.counts, input, sequences, piece.first, piece.last, piece.pos, piece.bytes, r);
+            span_bytes += piece.bytes;
+            first = last;
+            pieces.push_back(std::move(piece));
         }
-        write_tables(w, lengths);
-
-        std::vector<EncodeTable> literal_tables;
-        for (std::size_t g = 0; g < grouping.tables; ++g)
-            literal_tables.emplace_back(lengths[g]);
-        const EncodeTable literal_count_table(lengths[grouping.tables]);
-        const EncodeTable length_table(lengths[grouping.tables + 1]);
-        const EncodeTable distance_table(lengths[grouping.tables + 2]);
-
-        // Sequences.
-        const auto literals = [&](std::int64_t n) {
-            for (std::int64_t k = 0; k < n; ++k, ++pos)
-                literal_tables[plan.table(input, pos)].put(w, input[static_cast<std::size_t>(pos)]);
+        // The blocks: runs [i, j) of pieces.
+        std::vector<std::pair<std::size_t, std::size_t>> blocks;
+        const std::function<double(std::size_t, std::size_t)> choose = [&](std::size_t i, std::size_t j) {
+            Counts sum;
+            for (std::size_t k = i; k < j; ++k)
+                sum.add(pieces[k].counts);
+            const double whole = estimate_block(sum);
+            if (j - i == 1) {
+                blocks.emplace_back(i, j);
+                return whole;
+            }
+            const std::size_t mark = blocks.size();
+            const std::size_t m = (i + j) / 2;
+            const double halves = choose(i, m) + choose(m, j);
+            if (halves < whole)
+                return halves;
+            blocks.resize(mark);
+            blocks.emplace_back(i, j);
+            return whole;
         };
-        const std::int64_t block_end = pos + block_bytes;
-        for (std::size_t i = first; i < last; ++i) {
-            const Sequence& q = sequences[i];
-            put_value(w, literal_count_table, q.literals);
-            literals(q.literals);
-            distance_table.put(w, q.distance_symbol());
-            if (q.kind == Sequence::kExplicit) {
-                const Bucket b = bucket(q.distance - 1);
-                w.put(b.extra, b.extra_bits);
+        choose(0, pieces.size());
+        // A split is kept only if it really codes smaller than the whole span.
+        std::array<std::uint32_t, kRecentDistances> r_whole = recent;
+        if (blocks.size() == 1) {
+            emit_block(w, input, sequences, pieces.front().first, pieces.back().last, pos, span_bytes, recent);
+        } else {
+            LsbWriter split, whole;
+            for (const auto& [i, j] : blocks) {
+                std::int64_t bytes = 0;
+                for (std::size_t k = i; k < j; ++k)
+                    bytes += pieces[k].bytes;
+                emit_block(split, input, sequences, pieces[i].first, pieces[j - 1].last, pieces[i].pos, bytes, recent);
             }
-            put_value(w, length_table, q.length - 1);
-            pos += q.length;
+            emit_block(whole, input, sequences, pieces.front().first, pieces.back().last, pos, span_bytes, r_whole);
+            w.append(split.bits() < whole.bits() ? split : whole);
         }
-        literals(block_end - pos);
-        first = last;
+        pos += span_bytes;
     }
 
     std::vector<std::uint8_t> out{kByteCodes};
@@ -1430,29 +1770,58 @@ std::vector<std::uint8_t> emit_byte_coded(std::span<const std::uint8_t> input, s
 // Prices of the byte-code symbols, in sixteenths of a bit, taken from the
 // statistics of an earlier parse.
 struct Prices {
-    std::vector<std::uint16_t> literal;  // per input position
-    std::array<int, kValueSymbols> literal_count{}, length{};
-    std::array<int, kDistanceSymbols> distance{};
-    std::vector<int> count_table, length_table;  // whole prices of small values
+    std::vector<std::uint16_t> literal;  // per input position, as a byte
+    // Blocks whose literals are differences: their price tables, and the
+    // table of each position; a literal's price there depends on the most
+    // recent distance of the parse that reaches it (literal_price).
+    std::int64_t origin = 0;  // input position of the first block
+    std::vector<std::uint8_t> literal_table;
+    std::vector<std::vector<std::array<std::uint16_t, 256>>> difference_price;  // per block; empty for byte blocks
 
-    int count_price(std::uint32_t n) const
+    std::int64_t literal_price(std::span<const std::uint8_t> input, std::int64_t p, std::uint32_t recent) const
     {
-        if (n < count_table.size())
-            return count_table[n];
-        const Bucket b = bucket(n);
-        return literal_count[b.symbol] + kCostScale * b.extra_bits;
+        const auto& tables = difference_price[static_cast<std::size_t>((p - origin) / kByteCodeBlock)];
+        if (tables.empty())
+            return literal[static_cast<std::size_t>(p)];
+        const std::uint8_t base = recent && recent <= p ? input[static_cast<std::size_t>(p - recent)] : std::uint8_t{0};
+        return tables[literal_table[static_cast<std::size_t>(p)]][static_cast<std::uint8_t>(input[static_cast<std::size_t>(p)] - base)];
     }
-    int length_price(std::uint32_t len) const
+    std::array<int, kValueSymbols> count_escape{}, length_escape{};
+    std::vector<std::array<int, kDistanceSymbols>> distance = std::vector<std::array<int, kDistanceSymbols>>(kDistanceClasses);
+
+    // The command's price splits into the price of its literal count alone
+    // (count[context][count code]), which literals pay one by one as their
+    // sequence grows, and the rest (rest[context][command]), which the match
+    // pays together with the count of the sequence after it, still empty.
+    std::vector<std::array<int, kCommandCounts>> count = std::vector<std::array<int, kCommandCounts>>(kCommandContexts);
+    std::vector<std::array<int, kCommandSymbols>> rest = std::vector<std::array<int, kCommandSymbols>>(kCommandContexts);
+
+    static int value_price(const std::array<int, kValueSymbols>& table, std::uint32_t v)
     {
-        if (len < length_table.size())
-            return length_table[len];
-        const Bucket b = bucket(len - 1);
-        return length[b.symbol] + kCostScale * b.extra_bits;
+        const Bucket b = bucket(v);
+        return table[b.symbol] + kCostScale * b.extra_bits;
     }
-    int explicit_price(std::uint32_t d) const
+    // The count part of a sequence of `literals` literals from `start`.
+    int count_price(std::int64_t start, std::uint32_t literals) const
     {
-        const Bucket b = bucket(d - 1);
-        return distance[kFirstDistanceBucket + b.symbol] + kCostScale * b.extra_bits;
+        int price = count[static_cast<std::size_t>(start) & (kCommandContexts - 1)][std::min(literals, kCountEscape)];
+        if (literals >= kMinEscapedCount)
+            price += value_price(count_escape, literals - kMinEscapedCount);
+        return price;
+    }
+    // The rest of the command of such a sequence that ends in a copy of
+    // `length` bytes with a distance of `kind`; an explicit distance is priced apart.
+    int match_price(std::int64_t start, std::uint32_t literals, std::uint32_t kind, std::int64_t length) const
+    {
+        int price = rest[static_cast<std::size_t>(start) & (kCommandContexts - 1)][command_symbol(literals, kind, static_cast<std::uint64_t>(length))];
+        if (length >= kMinEscapedLength)
+            price += value_price(length_escape, static_cast<std::uint32_t>(length - kMinEscapedLength));
+        return price;
+    }
+    int explicit_price(std::uint32_t d, std::int64_t length, const std::array<std::uint32_t, kRecentDistances>& recent) const
+    {
+        const DistanceCode c = explicit_distance_code(d, recent);
+        return distance[distance_class(static_cast<std::uint64_t>(length))][c.symbol] + kCostScale * c.extra_bits;
     }
 };
 
@@ -1469,19 +1838,41 @@ Prices prices_from(std::span<const std::uint8_t> input, std::int64_t start, std:
                    const std::vector<Sequence>& sequences)
 {
     Prices prices;
+    std::vector<std::array<std::uint64_t, kCommandSymbols>> command_frequency(kCommandContexts);
     std::array<std::uint64_t, kValueSymbols> count_frequency{}, length_frequency{};
-    std::array<std::uint64_t, kDistanceSymbols> distance_frequency{};
+    std::vector<std::array<std::uint64_t, kDistanceSymbols>> distance_frequency(kDistanceClasses);
     std::vector<bool> is_literal(static_cast<std::size_t>(end - start), true);
+    // Each byte's difference from the byte at the most recent distance where
+    // it stands: before its sequence's copy for a literal, after it within the copy.
+    std::vector<std::uint8_t> difference(static_cast<std::size_t>(end - start));
+    std::array<std::uint32_t, kRecentDistances> recent{};
+    const auto set_differences = [&](std::int64_t from, std::int64_t to) {
+        for (std::int64_t p = from; p < to; ++p) {
+            const std::uint8_t base = recent[0] && recent[0] <= p ? input[static_cast<std::size_t>(p - recent[0])] : std::uint8_t{0};
+            difference[static_cast<std::size_t>(p - start)] = static_cast<std::uint8_t>(input[static_cast<std::size_t>(p)] - base);
+        }
+    };
     std::int64_t pos = start;
     for (const Sequence& q : sequences) {
-        ++count_frequency[bucket(q.literals).symbol];
-        ++length_frequency[bucket(q.length - 1).symbol];
-        ++distance_frequency[q.distance_symbol()];
+        set_differences(pos, pos + q.literals);
+        if (q.kind == kDistanceExplicit)
+            ++distance_frequency[distance_class(q.length)][explicit_distance_code(q.distance, recent).symbol];
+        if (q.kind < kRecentDistances)
+            use_recent(recent, q.kind);
+        else if (q.kind == kDistanceExplicit)
+            push_recent(recent, q.distance);
+        set_differences(pos + q.literals, pos + q.literals + q.length);
+        ++command_frequency[static_cast<std::size_t>(pos) & (kCommandContexts - 1)][q.command()];
+        if (q.literals >= kMinEscapedCount)
+            ++count_frequency[bucket(q.literals - kMinEscapedCount).symbol];
+        if (q.length >= kMinEscapedLength)
+            ++length_frequency[bucket(q.length - kMinEscapedLength).symbol];
         pos += q.literals;
         for (std::uint32_t k = 0; k < q.length; ++k)
             is_literal[static_cast<std::size_t>(pos - start + k)] = false;
         pos += q.length;
     }
+    set_differences(pos, end);
     const auto fill = [](auto& price, const auto& frequency) {
         std::uint64_t total = 0;
         for (auto f : frequency)
@@ -1489,27 +1880,41 @@ Prices prices_from(std::span<const std::uint8_t> input, std::int64_t start, std:
         for (std::size_t i = 0; i < price.size(); ++i)
             price[i] = symbol_price(frequency[i], total, price.size());
     };
-    fill(prices.literal_count, count_frequency);
-    fill(prices.length, length_frequency);
-    fill(prices.distance, distance_frequency);
-    prices.count_table.resize(4096);
-    prices.length_table.resize(4096);
-    for (std::uint32_t n = 0; n < 4096; ++n) {
-        const Bucket b = bucket(n);
-        prices.count_table[n] = prices.literal_count[b.symbol] + kCostScale * b.extra_bits;
-        const Bucket c = bucket(n == 0 ? 0 : n - 1);
-        prices.length_table[n] = prices.length[c.symbol] + kCostScale * c.extra_bits;
+    for (std::size_t c = 0; c < kCommandContexts; ++c) {
+        std::array<int, kCommandSymbols> whole;
+        fill(whole, command_frequency[c]);
+        std::array<std::uint64_t, kCommandCounts> counts{};
+        for (std::size_t k = 0; k < kCommandSymbols; ++k)
+            counts[split_command(static_cast<std::uint32_t>(k)).count] += command_frequency[c][k];
+        fill(prices.count[c], counts);
+        for (std::size_t k = 0; k < kCommandSymbols; ++k)
+            prices.rest[c][k] = std::max(whole[k] - prices.count[c][split_command(static_cast<std::uint32_t>(k)).count], 0);
     }
+    fill(prices.count_escape, count_frequency);
+    fill(prices.length_escape, length_frequency);
+    for (std::size_t c = 0; c < kDistanceClasses; ++c)
+        fill(prices.distance[c], distance_frequency[c]);
 
-    // Literals: per block, the previous-byte groups the emitter would form.
+    // Literals: per block, the tables the emitter would form, for bytes or
+    // for differences, whichever codes smaller.
     prices.literal.resize(input.size());
+    prices.literal_table.resize(input.size());
+    prices.origin = start;
     for (std::int64_t block = start; block < end; block += kByteCodeBlock) {
         const std::int64_t block_end = std::min(end, block + kByteCodeBlock);
         std::vector<std::int64_t> positions;
+        std::vector<std::uint8_t> bytes, differences;
         for (std::int64_t p = block; p < block_end; ++p)
-            if (is_literal[static_cast<std::size_t>(p - start)])
+            if (is_literal[static_cast<std::size_t>(p - start)]) {
                 positions.push_back(p);
-        const LiteralPlan plan = plan_literals(input, positions);
+                bytes.push_back(input[static_cast<std::size_t>(p)]);
+                differences.push_back(difference[static_cast<std::size_t>(p - start)]);
+            }
+        const LiteralPlan plan = plan_literals(input, positions, bytes, differences);
+        const bool use_differences = plan.differences;
+        const auto symbol = [&](std::int64_t p) {
+            return use_differences ? difference[static_cast<std::size_t>(p - start)] : input[static_cast<std::size_t>(p)];
+        };
         const std::size_t tables = plan.grouping.tables;
         std::vector<std::uint64_t> total(tables, 0);
         for (std::size_t g = 0; g < tables; ++g)
@@ -1519,7 +1924,7 @@ Prices prices_from(std::span<const std::uint8_t> input, std::int64_t start, std:
         // byte the earlier parse never left as a literal is not priced out.
         std::array<std::uint64_t, 256> overall{};
         for (std::int64_t p = block; p < block_end; ++p)
-            ++overall[input[static_cast<std::size_t>(p)]];
+            ++overall[symbol(p)];
         const auto block_bytes = static_cast<double>(block_end - block);
         std::vector<std::array<std::uint16_t, 256>> price(tables);
         for (std::size_t g = 0; g < tables; ++g)
@@ -1529,8 +1934,12 @@ Prices prices_from(std::span<const std::uint8_t> input, std::int64_t start, std:
                                  (static_cast<double>(total[g]) + kPriorWeight);
                 price[g][k] = static_cast<std::uint16_t>(std::lround(std::min(-std::log2(q), 24.0) * kCostScale));
             }
-        for (std::int64_t p = block; p < block_end; ++p)
-            prices.literal[static_cast<std::size_t>(p)] = price[plan.table(input, p)][input[static_cast<std::size_t>(p)]];
+        for (std::int64_t p = block; p < block_end; ++p) {
+            const std::size_t t = plan.table(input, p);
+            prices.literal[static_cast<std::size_t>(p)] = price[t][symbol(p)];
+            prices.literal_table[static_cast<std::size_t>(p)] = static_cast<std::uint8_t>(t);
+        }
+        prices.difference_price.push_back(use_differences ? std::move(price) : std::vector<std::array<std::uint16_t, 256>>{});
     }
     return prices;
 }
@@ -1624,8 +2033,9 @@ private:
 // of kNiceLength bytes or more is taken at once.
 //
 // `Pricing` gives prices in sixteenths of a bit and the coding's limits:
-//   literal(position, literals since the last match), recent(k, length, position),
-//   run(length, position), explicit_match(distance, length, position);
+//   literal(position, literals since the last match, most recent distance),
+//   recent(k, length, position, literals), run(length, position, literals),
+//   explicit_match(distance, length, position, literals, recent distances);
 //   kOverlap (whether copies may overlap the bytes they produce), kMinRecent
 //   (shortest match at a recent distance), max_length(), max_run(), max_distance().
 constexpr std::int64_t kOptimalWindow = 4096;
@@ -1686,7 +2096,7 @@ public:
                 // Literal.
                 {
                     Node& n = node[static_cast<std::size_t>(j + 1)];
-                    const std::int64_t price = cur.price + prices.literal(p, cur.literals);
+                    const std::int64_t price = cur.price + prices.literal(p, cur.literals, cur.recent[0]);
                     if (price < n.price) {
                         n.price = price;
                         n.length = 0;
@@ -1715,7 +2125,32 @@ public:
                         continue;
                     }
                     for (std::int64_t m = Pricing::kMinRecent; m <= len; ++m)
-                        reach(m, cur.price + prices.recent(k, m, p), d, recent);
+                        reach(m, cur.price + prices.recent(k, m, p, cur.literals), d, recent);
+                }
+                // Near repeats: distances within kNearOffsets / 2 of a recent
+                // distance, which the coding prices below other explicit ones
+                // (level 4: the probes make the parse 30-50% slower).
+                if (prices.near_repeats()) {
+                    for (std::size_t k = 0; k < kRecentDistances; ++k) {
+                        const std::uint32_t base = cur.recent[k];
+                        if (base == 0)
+                            continue;
+                        for (std::uint32_t offset = 1; offset <= kNearOffsets / 2; ++offset)
+                            for (const std::int64_t sign : {-1, 1}) {
+                                const std::int64_t d = static_cast<std::int64_t>(base) + sign * static_cast<std::int64_t>(offset);
+                                if (d <= 16 || d > p || d > prices.max_distance() ||
+                                    std::find(cur.recent.begin(), cur.recent.end(), static_cast<std::uint32_t>(d)) != cur.recent.end())
+                                    continue;
+                                const std::int64_t len = std::min<std::int64_t>(common_length(p, d, limit), kNiceLength - 1);
+                                if (len < kMinMatchLength)
+                                    continue;
+                                std::array<std::uint32_t, kRecentDistances> near_recent = cur.recent;
+                                push_recent(near_recent, static_cast<std::uint32_t>(d));
+                                for (std::int64_t m = kMinMatchLength; m <= len; ++m)
+                                    reach(m, cur.price + prices.explicit_match(static_cast<std::uint32_t>(d), m, p, cur.literals, cur.recent),
+                                          static_cast<std::uint32_t>(d), near_recent);
+                            }
+                    }
                 }
                 // Run of the previous byte.
                 if (p >= 1) {
@@ -1729,7 +2164,7 @@ public:
                         }
                     } else {
                         for (std::int64_t m = 1; m <= len; ++m)
-                            reach(m, cur.price + prices.run(m, p), 0, cur.recent);
+                            reach(m, cur.price + prices.run(m, p, cur.literals), 0, cur.recent);
                     }
                 }
                 // Matches from the finder.
@@ -1763,7 +2198,7 @@ public:
                             break;
                         }
                         for (std::int64_t m = shorter + 1; m <= c.length; ++m)
-                            reach(m, cur.price + prices.explicit_match(c.distance, m, p), c.distance, recent);
+                            reach(m, cur.price + prices.explicit_match(c.distance, m, p, cur.literals, cur.recent), c.distance, recent);
                         shorter = c.length;
                     }
                 }
@@ -1841,37 +2276,44 @@ private:
     std::int64_t indexed_ = 0;  // positions below this are in the finder
 };
 
-// Byte-code prices for OptimalParser. A literal's price includes the change
-// of its sequence's literal-count price; a match pays for the literal count of
-// the sequence after it.
+// Byte-code prices for OptimalParser. A literal pays for the growth of its
+// sequence's literal count; a match pays for the rest of its command and for
+// the count of the next sequence, which starts empty.
 struct BytePricing {
     static constexpr bool kOverlap = true;
     static constexpr std::int64_t kMinRecent = 2;
 
-    explicit BytePricing(const Prices& p) : prices(p), pending(p.count_price(0)) {}
+    BytePricing(std::span<const std::uint8_t> in, const Prices& p, bool probe_near) : input(in), prices(p), probe_near_(probe_near) {}
 
-    std::int64_t literal(std::int64_t p, std::uint32_t literals) const
+    // Whether the parser tries the distances near the recent ones.
+    bool near_repeats() const { return probe_near_; }
+
+    std::int64_t literal(std::int64_t p, std::uint32_t literals, std::uint32_t recent) const
     {
-        return prices.literal[static_cast<std::size_t>(p)] + prices.count_price(literals + 1) - prices.count_price(literals);
+        const std::int64_t start = p - literals;
+        return prices.literal_price(input, p, recent) + prices.count_price(start, literals + 1) - prices.count_price(start, literals);
     }
-    std::int64_t recent(std::size_t k, std::int64_t length, std::int64_t) const
+    std::int64_t recent(std::size_t k, std::int64_t length, std::int64_t p, std::uint32_t literals) const
     {
-        return prices.distance[k] + prices.length_price(static_cast<std::uint32_t>(length)) + pending;
+        return prices.match_price(p - literals, literals, static_cast<std::uint32_t>(k), length) + prices.count_price(p + length, 0);
     }
-    std::int64_t run(std::int64_t length, std::int64_t) const
+    std::int64_t run(std::int64_t length, std::int64_t p, std::uint32_t literals) const
     {
-        return prices.distance[kDistanceRun] + prices.length_price(static_cast<std::uint32_t>(length)) + pending;
+        return prices.match_price(p - literals, literals, kDistanceRun, length) + prices.count_price(p + length, 0);
     }
-    std::int64_t explicit_match(std::uint32_t distance, std::int64_t length, std::int64_t) const
+    std::int64_t explicit_match(std::uint32_t distance, std::int64_t length, std::int64_t p, std::uint32_t literals,
+                                const std::array<std::uint32_t, kRecentDistances>& recent) const
     {
-        return prices.explicit_price(distance) + prices.length_price(static_cast<std::uint32_t>(length)) + pending;
+        return prices.match_price(p - literals, literals, kDistanceExplicit, length) + prices.explicit_price(distance, length, recent) +
+               prices.count_price(p + length, 0);
     }
     std::int64_t max_length() const { return kMaxMatchLength; }
     std::int64_t max_run() const { return kMaxMatchLength; }
     std::int64_t max_distance() const { return (std::int64_t{1} << 24) - 1; }
 
+    std::span<const std::uint8_t> input;
     const Prices& prices;
-    int pending;
+    bool probe_near_;
 };
 
 // Context-model prices for OptimalParser: literals at the fixed estimate of
@@ -1883,19 +2325,20 @@ struct ModelPricing {
     static constexpr std::int64_t kMinRecent = kMinMatchLength;
     enum LengthClass : std::size_t { kRunLengths, kRecentLengths, kMatchLengths, kLengthClasses };
 
-    std::int64_t literal(std::int64_t p, std::uint32_t) const
+    std::int64_t literal(std::int64_t p, std::uint32_t, std::uint32_t) const
     {
         return literal_cost[static_cast<std::size_t>(p)] + literal_flag;
     }
-    std::int64_t recent(std::size_t k, std::int64_t length, std::int64_t) const
+    std::int64_t recent(std::size_t k, std::int64_t length, std::int64_t, std::uint32_t) const
     {
         return match_flag + recent_code[k] + field_price(kRecentLengths, length - kMinMatchLength);
     }
-    std::int64_t run(std::int64_t length, std::int64_t) const
+    std::int64_t run(std::int64_t length, std::int64_t, std::uint32_t) const
     {
         return match_flag + run_code + field_price(kRunLengths, length - kMinRunLength);
     }
-    std::int64_t explicit_match(std::uint32_t distance, std::int64_t length, std::int64_t) const
+    std::int64_t explicit_match(std::uint32_t distance, std::int64_t length, std::int64_t, std::uint32_t,
+                                const std::array<std::uint32_t, kRecentDistances>&) const
     {
         const int e = bit_width(offset_code(distance, static_cast<std::uint32_t>(length)));
         const int mantissa = e >= ValueModel::kSplitExponent
@@ -1908,6 +2351,7 @@ struct ModelPricing {
     std::int64_t max_run() const { return (std::int64_t{1} << kModelledFields.length_bits) - 1 + kMinRunLength; }
     // Every match length keeps the offset code within its field.
     std::int64_t max_distance() const { return (std::int64_t{1} << kModelledFields.offset_bits) - 1 - kFirstOffset + kMinMatchLength; }
+    bool near_repeats() const { return false; }
 
     std::int64_t field_price(std::size_t cls, std::int64_t field) const
     {
@@ -2094,7 +2538,7 @@ std::vector<std::uint8_t> encode_range(std::span<const std::uint8_t> input, cons
 {
     const auto parses = parse_all(input, s, start, end, progress);
     if (s.context_model() && s.byte_codes)
-        return emit_byte_coded(input, start, end, parses[kNumContexts - 1]);
+        return emit_byte_coded(input, start, end, parses[kNumContexts - 1], false);
     if (s.context_model())
         return emit_modelled(input, start, end, parses[kNumContexts - 1], 0);
     Symbols chosen;
@@ -2226,12 +2670,16 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
             const auto progress = options.progress;
             const auto greedy = parse_all(input, s, 0, size, progress ? [&](double f) { progress(f / 3); } : std::function<void(double)>{});
             Parse parse = greedy[kNumContexts - 1];
-            std::vector<std::uint8_t> out = emit_byte_coded(input, 0, size, parse);
-            for (int pass = 0; pass < kOptimalPasses; ++pass) {
+            std::vector<std::uint8_t> out = emit_byte_coded(input, 0, size, parse, false);
+            // Level 4 takes a third pass and tries the distances near the recent ones.
+            const int passes = s.level >= 4 ? kOptimalPasses + 1 : kOptimalPasses;
+            for (int pass = 0; pass < passes; ++pass) {
                 const Prices prices = prices_from(input, 0, size, make_sequences(parse, 0));
-                parse = optimal_pass(input, s.level, BytePricing(prices), progress, (1.0 + 2.0 * pass / kOptimalPasses) / 3,
-                                     (1.0 + 2.0 * (pass + 1) / kOptimalPasses) / 3);
-                std::vector<std::uint8_t> coded = emit_byte_coded(input, 0, size, parse);
+                parse = optimal_pass(input, s.level, BytePricing(input, prices, s.level >= 4), progress, (1.0 + 2.0 * pass / passes) / 3,
+                                     (1.0 + 2.0 * (pass + 1) / passes) / 3);
+                // Block lengths are chosen for the last parse only, which is
+                // almost always the smallest: choosing them costs time.
+                std::vector<std::uint8_t> coded = emit_byte_coded(input, 0, size, parse, pass + 1 == passes);
                 if (coded.size() < out.size())
                     out = std::move(coded);
             }
@@ -2292,9 +2740,66 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
         if (!regions.empty()) {
             std::vector<std::uint8_t> filtered(input.begin(), input.end());
             filter_code(filtered, regions, true);
-            std::vector<std::uint8_t> packed = encode_unfiltered(filtered, options);
             std::vector<std::uint8_t> table;
             write_code_regions(table, regions);
+            if (!has_split_regions(regions)) {
+                std::vector<std::uint8_t> packed = encode_unfiltered(filtered, options);
+                packed[0] |= kCodeRegions;
+                packed.insert(packed.begin() + 1, table.begin(), table.end());
+                return packed;
+            }
+            // Branch streams (format.hpp): calls hold target positions and
+            // conditional jumps displacements; jumps are coded both ways and
+            // the smaller kept. They are coded on one thread of their own
+            // while the bytes left are coded on this one.
+            BranchStreams streams, relative_jumps;
+            streams.relative = {false, false, true};
+            relative_jumps.relative = {false, true, true};
+            const std::vector<std::uint8_t> rest = split_branches(filtered, regions, streams);
+            (void)split_branches(filtered, regions, relative_jumps);
+            filtered = {};
+            CompressOptions quiet = options;
+            quiet.progress = {};
+            // With byte codes, a branch stream of up to kModelledSideStream
+            // bytes also tries context models, whose decoding costs little
+            // there while Huffman tables weigh on so few bytes; the smaller wins.
+            const auto code_side = [&](const std::vector<std::uint8_t>& data) {
+                std::vector<std::uint8_t> packed = encode_unfiltered(data, quiet);
+                if (quiet.byte_codes && data.size() <= kModelledSideStream) {
+                    CompressOptions modelled = quiet;
+                    modelled.byte_codes = false;
+                    modelled.context_model = true;
+                    std::vector<std::uint8_t> other = encode_unfiltered(data, modelled);
+                    if (other.size() < packed.size())
+                        packed = std::move(other);
+                }
+                return packed;
+            };
+            auto side = std::async(std::launch::async, [&] {
+                std::array<std::vector<std::uint8_t>, kBranchStreams> packed;
+                for (std::size_t k = 0; k < kBranchStreams; ++k)
+                    if (!streams.data[k].empty())
+                        packed[k] = code_side(streams.data[k]);
+                const std::size_t jumps = branch_stream(Branch::kJump);
+                if (!relative_jumps.data[jumps].empty()) {
+                    std::vector<std::uint8_t> other = code_side(relative_jumps.data[jumps]);
+                    if (other.size() < packed[jumps].size()) {
+                        packed[jumps] = std::move(other);
+                        streams.relative[jumps] = true;
+                    }
+                }
+                return packed;
+            });
+            std::vector<std::uint8_t> packed = encode_unfiltered(rest, options);
+            const auto packed_streams = side.get();
+            for (std::size_t k = 0; k < kBranchStreams; ++k) {
+                const std::uint64_t count = streams.data[k].size() / 4;
+                write_varint(table, count << 1 | (streams.relative[k] ? 1u : 0u));
+                if (count == 0)
+                    continue;
+                write_varint(table, packed_streams[k].size());
+                table.insert(table.end(), packed_streams[k].begin(), packed_streams[k].end());
+            }
             packed[0] |= kCodeRegions;
             packed.insert(packed.begin() + 1, table.begin(), table.end());
             return packed;

@@ -33,7 +33,13 @@
 // With kModelled or kByteCodes, kCodeRegions (the bit of kHasAlphabet) says
 // that a table of machine code regions follows byte 0 and the stream follows
 // the table: the unpacked data holds those regions transformed, and the
-// decoder undoes the transforms (code_filter.hpp).
+// decoder undoes the transforms (code_filter.hpp). When a region has kind
+// kX86Split, three branch streams sit between the table and the stream: for
+// calls, jumps and conditional jumps, a varint of twice the number of 4-byte
+// entries (plus 1 when they are displacements rather than target positions)
+// and, when there are entries, a varint of the packed size and the packed
+// stream (a header byte with kModelled or kByteCodes, never kCodeRegions). The
+// main stream then unpacks to the unpacked size less four bytes per entry.
 #pragma once
 
 #include <array>

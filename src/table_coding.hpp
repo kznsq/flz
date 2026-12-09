@@ -32,15 +32,41 @@ inline constexpr std::size_t kTableEntries = std::size_t{1} << kMaxCodeLength;
 inline constexpr int kMaxLengthCodeLength = 7;
 inline constexpr std::size_t kLengthCodeSymbols = 15;  // lengths 0..11, repeat, two zero runs
 inline constexpr std::size_t kValueSymbols = 72;       // bucket symbols of a 32-bit value
-// Distance symbols: 0..2 repeat the most recent, second and third most recent
-// distinct match distances (the one used moves to the front; an explicit
-// distance enters at the front and the third drops out); kDistanceRun copies
-// from distance 1 and leaves the recent distances alone; kFirstDistanceBucket
-// and up are the bucket symbols of an explicit distance less one.
-inline constexpr std::uint32_t kDistanceRun = 3;
-inline constexpr std::uint32_t kFirstDistanceBucket = 4;
-inline constexpr std::size_t kDistanceSymbols = kFirstDistanceBucket + kValueSymbols;
 inline constexpr std::size_t kMaxLiteralTables = 256;
+
+// Commands: one symbol per sequence holds its literal count, the kind of its
+// distance and its length. A literal count below kCountEscape and a length
+// less one below kLengthEscape are held whole; the escape codes stand for
+// larger ones, sent after the command as a value (count less
+// kMinEscapedCount, length less kMinEscapedLength). Kinds 0..2 repeat the most recent, second and
+// third most recent distinct match distances (the one used moves to the
+// front; an explicit distance enters at the front and the third drops out);
+// kDistanceRun copies from distance 1 and leaves the recent distances alone;
+// kDistanceExplicit is followed by a distance symbol.
+inline constexpr std::uint32_t kCommandCounts = 8;
+inline constexpr std::uint32_t kCommandKinds = 5;
+inline constexpr std::uint32_t kCommandLengths = 16;
+inline constexpr std::uint32_t kCountEscape = kCommandCounts - 1;
+inline constexpr std::uint32_t kLengthEscape = kCommandLengths - 1;
+inline constexpr std::uint32_t kDistanceRun = 3;
+inline constexpr std::uint32_t kDistanceExplicit = 4;
+inline constexpr std::size_t kCommandSymbols = std::size_t{kCommandCounts} * kCommandKinds * kCommandLengths;
+inline constexpr std::uint32_t kMinEscapedCount = kCountEscape;
+inline constexpr std::uint32_t kMinEscapedLength = kLengthEscape + 1;
+// Command tables: one per block, or one per position modulo 4 of the first
+// byte of the sequence.
+inline constexpr std::size_t kCommandContexts = 4;
+
+// Explicit distances: the distance less one, v. A value below 16 is its own
+// symbol; for a larger one the symbol holds its bucket (as in bucket()) and its
+// two lowest bits, 16 + 4 (bucket - 16) + (v & 3), and the bits between them
+// go raw. Symbols from kNearDistanceSymbol up are near repeats instead: the
+// recent distance k plus a small offset (near_distance). A block has one
+// distance table, or one per class of match length (distance_class).
+inline constexpr std::uint32_t kNearDistanceSymbol = 16 + 4 * (kValueSymbols - 16);
+inline constexpr std::uint32_t kNearOffsets = 16;  // -8..-1 and 1..8
+inline constexpr std::size_t kDistanceSymbols = kNearDistanceSymbol + kRecentDistances * kNearOffsets;
+inline constexpr std::size_t kDistanceClasses = 4;
 
 // Literal contexts: the byte before the literal times 4, plus a two-bit
 // sub-context that the block's context mode picks.
@@ -50,6 +76,7 @@ enum ContextMode : std::uint32_t {
     kContextPosition,   // the literal's position modulo 4 (instruction words of machine code)
     kContextTextClass,  // the class of the byte two before (kTextClass)
     kContextHighBits,   // the top two bits of the byte two before
+    kContextWord,       // instruction words: the byte four before at the start of a word, else the byte before
     kContextModes
 };
 
@@ -70,9 +97,10 @@ inline constexpr std::array<std::uint8_t, 256> kTextClass = [] {
     return c;
 }();
 
-// Context of a literal at `position` after the bytes `previous` and `before_previous`.
-inline std::size_t literal_context(std::uint8_t previous, std::uint8_t before_previous, std::uint64_t position,
-                                   std::uint32_t mode)
+// Context of a literal at `position` after the bytes `fourth` (four before),
+// `before_previous` and `previous`.
+inline std::size_t literal_context(std::uint8_t previous, std::uint8_t before_previous, std::uint8_t fourth,
+                                   std::uint64_t position, std::uint32_t mode)
 {
     std::size_t sub = 0;
     if (mode == kContextPosition)
@@ -81,6 +109,8 @@ inline std::size_t literal_context(std::uint8_t previous, std::uint8_t before_pr
         sub = kTextClass[before_previous];
     else if (mode == kContextHighBits)
         sub = before_previous >> 6;
+    else if (mode == kContextWord)
+        return std::size_t{(position & 3) == 0 ? fourth : previous} << 2 | (position & 3);
     return std::size_t{previous} << 2 | sub;
 }
 
@@ -118,6 +148,92 @@ inline std::uint32_t bucket_base(std::uint32_t symbol)
     return (2u | ((symbol - 16) & 1)) << (top - 1);
 }
 
+struct Command {
+    std::uint32_t count;   // literal count, or kCountEscape
+    std::uint32_t kind;
+    std::uint32_t length;  // length less one, or kLengthEscape
+};
+
+inline std::uint32_t command_symbol(std::uint32_t literals, std::uint32_t kind, std::uint64_t length)
+{
+    const std::uint32_t c = std::min(literals, kCountEscape);
+    const auto l = static_cast<std::uint32_t>(std::min<std::uint64_t>(length - 1, kLengthEscape));
+    return (c * kCommandKinds + kind) * kCommandLengths + l;
+}
+
+inline Command split_command(std::uint32_t symbol)
+{
+    return {symbol / (kCommandKinds * kCommandLengths), symbol / kCommandLengths % kCommandKinds, symbol % kCommandLengths};
+}
+
+inline std::size_t distance_class(std::uint64_t length)
+{
+    return length <= 3 ? 0 : length <= 4 ? 1 : length <= 7 ? 2 : 3;
+}
+
+struct DistanceCode {
+    std::uint32_t symbol;
+    int extra_bits;
+    std::uint32_t extra;
+};
+
+inline DistanceCode distance_code(std::uint32_t v)
+{
+    if (v < 16)
+        return {v, 0, 0};
+    const Bucket b = bucket(v);
+    return {16 + 4 * (b.symbol - 16) + (v & 3), b.extra_bits - 2, b.extra >> 2};
+}
+
+inline int distance_extra_bits(std::uint32_t symbol)
+{
+    return symbol < 16 ? 0 : bucket_extra_bits(16 + (symbol - 16) / 4) - 2;
+}
+
+// The value of `symbol` with no extra bits; the extra bits go above its two lowest bits.
+inline std::uint32_t distance_base(std::uint32_t symbol)
+{
+    return symbol < 16 ? symbol : bucket_base(16 + (symbol - 16) / 4) | ((symbol - 16) & 3);
+}
+
+// The distance of near-repeat symbol `symbol` (kNearDistanceSymbol and up):
+// recent distance k = (symbol - kNearDistanceSymbol) / 16 plus offset
+// -8..-1 or 1..8 for (symbol - kNearDistanceSymbol) mod 16 = 0..7 or 8..15;
+// 0 when there is no such recent distance or the result is below 1.
+inline std::uint64_t near_distance(std::uint32_t symbol, const std::array<std::uint32_t, kRecentDistances>& recent)
+{
+    const std::uint32_t n = symbol - kNearDistanceSymbol;
+    const std::uint64_t base = recent[n / kNearOffsets];
+    const std::uint32_t j = n % kNearOffsets;
+    if (base == 0)
+        return 0;
+    if (j < kNearOffsets / 2)
+        return base > j + 1 ? base - (j + 1) : 0;
+    return base + (j - kNearOffsets / 2 + 1);
+}
+
+// The code of explicit `distance` (not one of `recent`): a near repeat when
+// it lies within 8 of a recent distance and would otherwise send raw bits
+// (the nearest such, the most recent first), else distance_code.
+inline DistanceCode explicit_distance_code(std::uint32_t distance, const std::array<std::uint32_t, kRecentDistances>& recent)
+{
+    if (distance - 1 >= 16) {
+        std::uint32_t best = 0, gap = kNearOffsets;
+        for (std::uint32_t k = 0; k < kRecentDistances; ++k) {
+            if (!recent[k] || recent[k] == distance)
+                continue;
+            const std::uint32_t d = distance > recent[k] ? distance - recent[k] : recent[k] - distance;
+            if (d <= kNearOffsets / 2 && d < gap) {
+                gap = d;
+                best = kNearDistanceSymbol + k * kNearOffsets + (distance > recent[k] ? kNearOffsets / 2 + d - 1 : d - 1);
+            }
+        }
+        if (best)
+            return {best, 0, 0};
+    }
+    return distance_code(distance - 1);
+}
+
 // Least-significant-bit-first writer.
 class LsbWriter {
 public:
@@ -131,6 +247,18 @@ public:
             acc_ >>= 8;
             count_ -= 8;
         }
+    }
+
+    // Bits written so far.
+    std::size_t bits() const { return bytes_.size() * 8 + static_cast<std::size_t>(count_); }
+
+    // Writes the bits of `other` after these.
+    void append(const LsbWriter& other)
+    {
+        for (const std::uint8_t b : other.bytes_)
+            put(b, 8);
+        if (other.count_ > 0)
+            put(other.acc_ & ((std::uint64_t{1} << other.count_) - 1), other.count_);
     }
 
     std::vector<std::uint8_t> finish()
