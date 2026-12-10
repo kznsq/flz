@@ -26,6 +26,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <span>
+#include <thread>
+#include <mutex>
+#include <deque>
+#include <condition_variable>
+#include <bit>
 #include <cassert>
 #include <chrono>
 #include <climits>
@@ -935,6 +941,12 @@ std::vector<std::uint8_t> emit_modelled(std::span<const std::uint8_t> input, std
 // (table_coding.hpp).
 constexpr std::int64_t kByteCodeBlock = std::int64_t{1} << 20;
 constexpr std::size_t kModelledSideStream = std::size_t{1} << 16;
+// Inputs of kQuickSeedSize bytes or more get the quick search of level
+// kSeedLevel for the greedy parse that prices the first optimal pass, and
+// only their last optimal pass is coded (the earlier parses never code
+// smaller there).
+constexpr std::int64_t kQuickSeedSize = std::int64_t{1} << 20;
+constexpr int kSeedLevel = 1;
 constexpr std::int64_t kSplitSpan = std::int64_t{1} << 21;
 constexpr std::int64_t kSplitPieces = 8;
 constexpr std::int64_t kMinSplitPiece = std::int64_t{1} << 15;
@@ -1017,6 +1029,7 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
         std::array<std::uint32_t, 256> count{};
         std::uint64_t total = 0;
         double bits = 0;  // coded size under its own statistics
+        mutable double coded = -1;  // coded_bits, once known; -1 until then
         std::vector<std::uint16_t> members;
     };
     const auto size_of = [](const std::array<std::uint32_t, 256>& c, std::uint64_t total) {
@@ -1030,9 +1043,12 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
         return 16.0 + 4.0 * static_cast<double>(std::count_if(g.count.begin(), g.count.end(), [](std::uint32_t x) { return x != 0; }));
     };
     // Literal bits under the group's own Huffman code, plus its description
-    // (about 3.5 bits per length token and the tokens' extra bits).
+    // (about 3.5 bits per length token and the tokens' extra bits); kept in
+    // the group until it changes.
     std::vector<LengthToken> tokens;
     const auto coded_bits = [&](const Group& g) {
+        if (g.coded >= 0)
+            return g.coded;
         const std::vector<std::uint8_t> lengths = huffman_lengths(g.count, kMaxCodeLength);
         double bits = 0;
         const bool lone = std::count_if(lengths.begin(), lengths.end(), [](std::uint8_t l) { return l != 0; }) == 1;
@@ -1043,6 +1059,7 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
         append_length_tokens(lengths, tokens);
         for (const LengthToken& t : tokens)
             bits += 3.5 + kLengthTokenExtraBits[t.symbol];
+        g.coded = bits;
         return bits;
     };
     // Merges the cheapest pair while `go_on(groups left, its cost, the pair)`
@@ -1086,6 +1103,7 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
                 x.count[k] += y.count[k];
             x.total += y.total;
             x.bits = size_of(x.count, x.total);
+            x.coded = -1;
             x.members.insert(x.members.end(), y.members.begin(), y.members.end());
             alive[bj] = false;
             for (std::size_t k = 0; k < n; ++k)
@@ -1391,6 +1409,26 @@ void put_value(LsbWriter& w, const EncodeTable& table, std::uint32_t value)
     w.put(b.extra, b.extra_bits);
 }
 
+// Runs fn(i) for every i below n, on up to kMaxWorkers threads (this one
+// included), each i once. An exception in fn reaches the caller.
+constexpr std::size_t kMaxWorkers = 4;
+template <class F>
+void parallel_for(std::size_t n, F&& fn)
+{
+    const std::size_t workers = std::min({n, kMaxWorkers, std::max<std::size_t>(std::thread::hardware_concurrency(), 1)});
+    std::atomic<std::size_t> next{0};
+    const auto work = [&] {
+        for (std::size_t i; (i = next.fetch_add(1)) < n;)
+            fn(i);
+    };
+    std::vector<std::future<void>> others;
+    for (std::size_t k = 1; k < workers; ++k)
+        others.push_back(std::async(std::launch::async, work));
+    work();
+    for (auto& o : others)
+        o.get();
+}
+
 // The recent distances as the decoder holds them, after sequence `q`.
 void follow_recent(std::array<std::uint32_t, kRecentDistances>& r, const Sequence& q)
 {
@@ -1670,13 +1708,34 @@ std::vector<std::uint8_t> emit_byte_coded(std::span<const std::uint8_t> input, s
     // into about kSplitPieces pieces, each with its symbol counts; a
     // run of pieces is estimated from the sums of their counts, and the span is
     // halved, recursively, while the halves are estimated smaller than the whole.
+    // A split is kept only if it really codes smaller than the whole span.
+    // The blocks are first all decided, then coded in parallel, then joined.
     struct Piece {
         std::size_t first = 0, last = 0;  // sequences
         std::int64_t pos = 0, bytes = 0;
         Counts counts;
     };
+    struct Block {
+        std::size_t first, last;  // sequences
+        std::int64_t pos, bytes;
+        std::array<std::uint32_t, kRecentDistances> recent;  // at its start
+        LsbWriter coded;
+    };
+    struct Unit {
+        std::size_t whole;              // the block of the whole span
+        std::size_t split_first = 0;    // and, for a split, its blocks
+        std::size_t split_count = 0;
+    };
+    std::vector<Block> blocks;
+    std::vector<Unit> units;
+    const auto add_block = [&](std::size_t first, std::size_t last, std::int64_t pos, std::int64_t bytes,
+                               std::array<std::uint32_t, kRecentDistances>& recent) {
+        blocks.push_back({first, last, pos, bytes, recent, {}});
+        for (std::size_t i = first; i < last; ++i)
+            follow_recent(recent, sequences[i]);
+        return blocks.size() - 1;
+    };
     std::array<std::uint32_t, kRecentDistances> recent{};
-    LsbWriter w;
     std::int64_t pos = start;
     std::size_t first = 0;
     while (pos < end) {
@@ -1696,7 +1755,7 @@ std::vector<std::uint8_t> emit_byte_coded(std::span<const std::uint8_t> input, s
             }
             if (last == sequences.size())
                 block_bytes = end - pos;
-            emit_block(w, input, sequences, first, last, pos, block_bytes, recent);
+            units.push_back({add_block(first, last, pos, block_bytes, recent)});
             pos += block_bytes;
             first = last;
             continue;
@@ -1723,42 +1782,56 @@ std::vector<std::uint8_t> emit_byte_coded(std::span<const std::uint8_t> input, s
             pieces.push_back(std::move(piece));
         }
         // The blocks: runs [i, j) of pieces.
-        std::vector<std::pair<std::size_t, std::size_t>> blocks;
+        std::vector<std::pair<std::size_t, std::size_t>> runs;
         const std::function<double(std::size_t, std::size_t)> choose = [&](std::size_t i, std::size_t j) {
             Counts sum;
             for (std::size_t k = i; k < j; ++k)
                 sum.add(pieces[k].counts);
             const double whole = estimate_block(sum);
             if (j - i == 1) {
-                blocks.emplace_back(i, j);
+                runs.emplace_back(i, j);
                 return whole;
             }
-            const std::size_t mark = blocks.size();
+            const std::size_t mark = runs.size();
             const std::size_t m = (i + j) / 2;
             const double halves = choose(i, m) + choose(m, j);
             if (halves < whole)
                 return halves;
-            blocks.resize(mark);
-            blocks.emplace_back(i, j);
+            runs.resize(mark);
+            runs.emplace_back(i, j);
             return whole;
         };
         choose(0, pieces.size());
-        // A split is kept only if it really codes smaller than the whole span.
-        std::array<std::uint32_t, kRecentDistances> r_whole = recent;
-        if (blocks.size() == 1) {
-            emit_block(w, input, sequences, pieces.front().first, pieces.back().last, pos, span_bytes, recent);
-        } else {
-            LsbWriter split, whole;
-            for (const auto& [i, j] : blocks) {
+        std::array<std::uint32_t, kRecentDistances> r_split = recent;
+        Unit unit{add_block(pieces.front().first, pieces.back().last, pos, span_bytes, recent)};
+        if (runs.size() > 1) {
+            unit.split_first = blocks.size();
+            unit.split_count = runs.size();
+            for (const auto& [i, j] : runs) {
                 std::int64_t bytes = 0;
                 for (std::size_t k = i; k < j; ++k)
                     bytes += pieces[k].bytes;
-                emit_block(split, input, sequences, pieces[i].first, pieces[j - 1].last, pieces[i].pos, bytes, recent);
+                add_block(pieces[i].first, pieces[j - 1].last, pieces[i].pos, bytes, r_split);
             }
-            emit_block(whole, input, sequences, pieces.front().first, pieces.back().last, pos, span_bytes, r_whole);
-            w.append(split.bits() < whole.bits() ? split : whole);
         }
+        units.push_back(unit);
         pos += span_bytes;
+    }
+    parallel_for(blocks.size(), [&](std::size_t k) {
+        Block& b = blocks[k];
+        std::array<std::uint32_t, kRecentDistances> r = b.recent;
+        emit_block(b.coded, input, sequences, b.first, b.last, b.pos, b.bytes, r);
+    });
+    LsbWriter w;
+    for (const Unit& u : units) {
+        std::size_t split_bits = 0;
+        for (std::size_t k = 0; k < u.split_count; ++k)
+            split_bits += blocks[u.split_first + k].coded.bits();
+        if (u.split_count > 0 && split_bits < blocks[u.whole].coded.bits())
+            for (std::size_t k = 0; k < u.split_count; ++k)
+                w.append(blocks[u.split_first + k].coded);
+        else
+            w.append(blocks[u.whole].coded);
     }
 
     std::vector<std::uint8_t> out{kByteCodes};
@@ -1900,7 +1973,10 @@ Prices prices_from(std::span<const std::uint8_t> input, std::int64_t start, std:
     prices.literal.resize(input.size());
     prices.literal_table.resize(input.size());
     prices.origin = start;
-    for (std::int64_t block = start; block < end; block += kByteCodeBlock) {
+    const auto blocks = static_cast<std::size_t>((end - start + kByteCodeBlock - 1) / kByteCodeBlock);
+    prices.difference_price.resize(blocks);
+    parallel_for(blocks, [&](std::size_t index) {
+        const std::int64_t block = start + static_cast<std::int64_t>(index) * kByteCodeBlock;
         const std::int64_t block_end = std::min(end, block + kByteCodeBlock);
         std::vector<std::int64_t> positions;
         std::vector<std::uint8_t> bytes, differences;
@@ -1939,8 +2015,9 @@ Prices prices_from(std::span<const std::uint8_t> input, std::int64_t start, std:
             prices.literal[static_cast<std::size_t>(p)] = price[t][symbol(p)];
             prices.literal_table[static_cast<std::size_t>(p)] = static_cast<std::uint8_t>(t);
         }
-        prices.difference_price.push_back(use_differences ? std::move(price) : std::vector<std::array<std::uint16_t, 256>>{});
-    }
+        if (use_differences)
+            prices.difference_price[index] = std::move(price);
+    });
     return prices;
 }
 
@@ -1949,6 +2026,29 @@ Prices prices_from(std::span<const std::uint8_t> input, std::int64_t start, std:
 // strings that start there, the newest at the root. Inserting a position walks
 // down from the root, so it meets the closest strings first, re-links the tree
 // around the new root, and reports every match longer than those before it.
+// The number of bytes from `len` on, up to `limit`, in which `a` and `b`
+// agree, plus `len`; compared 8 bytes at a time, never reading at or past
+// `limit`.
+inline std::int64_t extend_match(const std::uint8_t* a, const std::uint8_t* b, std::int64_t len, std::int64_t limit)
+{
+    while (len + 8 <= limit) {
+        std::uint64_t x, y;
+        std::memcpy(&x, a + len, 8);
+        std::memcpy(&y, b + len, 8);
+        if (x != y) {
+            const std::uint64_t d = x ^ y;
+            if constexpr (std::endian::native == std::endian::little)
+                return len + std::countr_zero(d) / 8;
+            else
+                return len + std::countl_zero(d) / 8;
+        }
+        len += 8;
+    }
+    while (len < limit && a[len] == b[len])
+        ++len;
+    return len;
+}
+
 class TreeFinder {
 public:
     struct Match {
@@ -1957,10 +2057,28 @@ public:
     };
 
     TreeFinder(const std::uint8_t* data, std::int64_t end, int depth)
-        : in_(data), window_(std::min(end, kWindow)), depth_(depth),
+        : in_(data), window_(std::min(end, kWindow)), mask_(end > kWindow ? kWindow - 1 : ~std::int64_t{0}), depth_(depth),
           hash_bits_(std::clamp(static_cast<int>(std::bit_width(static_cast<std::uint64_t>(end))), 16, 22)),
           head_(std::size_t{1} << hash_bits_, kEmpty), child_(static_cast<std::size_t>(window_) * 2, kEmpty)
     {
+    }
+
+    // Asks the processor to fetch what inserting position `p` reads first:
+    // with `node`, the newest position of its hash and that position's bytes
+    // and children (call it one position ahead, after a call without `node`
+    // two positions ahead); a hint, which changes nothing found.
+    void prefetch(std::int64_t p, bool node) const
+    {
+        const std::size_t h = hash(p);
+        if (!node) {
+            __builtin_prefetch(&head_[h]);
+            return;
+        }
+        const std::uint32_t candidate = head_[h];
+        if (candidate != kEmpty) {
+            __builtin_prefetch(&child_[slot(candidate)]);
+            __builtin_prefetch(in_ + candidate);
+        }
     }
 
     // Adds position `p` (which has three bytes) and, when `out` is given,
@@ -1971,7 +2089,7 @@ public:
         if (out)
             out->clear();
         const std::uint8_t* cur = in_ + p;
-        const std::size_t h = (static_cast<std::uint32_t>(cur[0] | cur[1] << 8 | cur[2] << 16) * 0x9E3779B1u) >> (32 - hash_bits_);
+        const std::size_t h = hash(p);
         std::uint32_t candidate = head_[h];
         head_[h] = static_cast<std::uint32_t>(p);
         std::uint32_t* smaller = &child_[slot(p)];      // where the next smaller string goes
@@ -1984,9 +2102,7 @@ public:
             }
             std::uint32_t* pair = &child_[slot(candidate)];
             const std::uint8_t* other = in_ + candidate;
-            std::int64_t len = std::min(smaller_len, larger_len);
-            while (len < limit && other[len] == cur[len])
-                ++len;
+            const std::int64_t len = extend_match(other, cur, std::min(smaller_len, larger_len), limit);
             if (out && len > best) {
                 best = len;
                 out->push_back({len, static_cast<std::uint32_t>(p - candidate)});
@@ -2015,10 +2131,19 @@ private:
     static constexpr std::uint32_t kEmpty = 0xFFFFFFFFu;
     static constexpr std::int64_t kWindow = std::int64_t{1} << 24;
 
-    std::size_t slot(std::int64_t p) const { return static_cast<std::size_t>(p % window_) * 2; }
+    // Positions below the input's end are their own slot when the input fits
+    // the window; a larger input has a window of kWindow, a power of 2.
+    std::size_t slot(std::int64_t p) const { return static_cast<std::size_t>(p & mask_) * 2; }
+
+    std::size_t hash(std::int64_t p) const
+    {
+        const std::uint8_t* cur = in_ + p;
+        return (static_cast<std::uint32_t>(cur[0] | cur[1] << 8 | cur[2] << 16) * 0x9E3779B1u) >> (32 - hash_bits_);
+    }
 
     const std::uint8_t* in_;
     std::int64_t window_;
+    std::int64_t mask_;
     int depth_;
     int hash_bits_;
     std::vector<std::uint32_t> head_;
@@ -2043,6 +2168,113 @@ constexpr std::int64_t kNiceLength = 128;
 constexpr std::int64_t kMaxMatchLength = std::int64_t{1} << 24;
 
 // Tree nodes a search may visit, by compression level.
+// The matches of every position from `start` on, listed by a TreeFinder on
+// a thread of its own for `readers` readers (optimal parses with different
+// prices) while they work on earlier positions: chunks of kStreamChunk
+// positions, at most kStreamAhead of them ahead of the slowest reader. Every
+// position is listed with the limit an optimal parse gives it (kNiceLength,
+// or the bytes left), so the tree grows exactly as it would in a single
+// parser's own hands.
+class MatchStream {
+public:
+    MatchStream(const std::uint8_t* data, std::int64_t start, std::int64_t end, int depth, std::size_t readers)
+        : end_(end), readers_(readers), worker_([this, data, start, depth] { produce(data, start, depth); })
+    {
+    }
+
+    ~MatchStream()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        changed_.notify_all();
+        worker_.join();
+    }
+
+    MatchStream(const MatchStream&) = delete;
+    MatchStream& operator=(const MatchStream&) = delete;
+
+    // The matches of position `p` for reader `r`, shortest first; for each
+    // reader `p` never decreases from one call to the next, and
+    // p + kMinMatchLength <= end. Readers may call from different threads.
+    std::span<const TreeFinder::Match> at(std::size_t r, std::int64_t p)
+    {
+        Reader& reader = readers_[r];
+        while (!reader.current || p >= reader.current->first + static_cast<std::int64_t>(reader.current->offsets.size()) - 1) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            changed_.wait(lock, [&] { return reader.taken < produced_; });
+            reader.current = ready_[reader.taken - base_];
+            ++reader.taken;
+            std::size_t slowest = reader.taken;
+            for (const Reader& other : readers_)
+                slowest = std::min(slowest, other.taken);
+            while (base_ < slowest) {
+                ready_.pop_front();
+                ++base_;
+            }
+            lock.unlock();
+            changed_.notify_all();
+        }
+        const Chunk& c = *reader.current;
+        const auto i = static_cast<std::size_t>(p - c.first);
+        return std::span<const TreeFinder::Match>(c.list).subspan(c.offsets[i], c.offsets[i + 1] - c.offsets[i]);
+    }
+
+private:
+    static constexpr std::int64_t kStreamChunk = 8192;
+    static constexpr std::size_t kStreamAhead = 8;
+
+    struct Chunk {
+        std::int64_t first = 0;
+        std::vector<std::uint32_t> offsets{0};  // where each position's matches start, then the end
+        std::vector<TreeFinder::Match> list;
+    };
+    struct Reader {
+        std::shared_ptr<const Chunk> current;
+        std::size_t taken = 0;  // chunks taken so far
+    };
+
+    void produce(const std::uint8_t* data, std::int64_t start, int depth)
+    {
+        TreeFinder finder(data, end_, depth);
+        std::vector<TreeFinder::Match> found;
+        const std::int64_t last = end_ - kMinMatchLength;  // the last position with matches
+        for (std::int64_t first = start; first <= last; first += kStreamChunk) {
+            auto chunk = std::make_shared<Chunk>();
+            chunk->first = first;
+            const std::int64_t stop = std::min(first + kStreamChunk, last + 1);
+            chunk->offsets.reserve(static_cast<std::size_t>(stop - first) + 1);
+            for (std::int64_t p = first; p < stop; ++p) {
+                if (p + 2 <= last)
+                    finder.prefetch(p + 2, false);
+                if (p + 1 <= last)
+                    finder.prefetch(p + 1, true);
+                finder.insert(p, std::min(end_ - p, kNiceLength), &found);
+                chunk->list.insert(chunk->list.end(), found.begin(), found.end());
+                chunk->offsets.push_back(static_cast<std::uint32_t>(chunk->list.size()));
+            }
+            std::unique_lock<std::mutex> lock(mutex_);
+            changed_.wait(lock, [this] { return stop_ || produced_ - base_ < kStreamAhead; });
+            if (stop_)
+                return;
+            ready_.push_back(std::move(chunk));
+            ++produced_;
+            lock.unlock();
+            changed_.notify_all();
+        }
+    }
+
+    std::int64_t end_;
+    std::vector<Reader> readers_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::deque<std::shared_ptr<const Chunk>> ready_;  // chunks base_ .. produced_ - 1
+    std::size_t base_ = 0, produced_ = 0;
+    bool stop_ = false;
+    std::thread worker_;  // last: started once the members above exist
+};
+
 int tree_depth(int level)
 {
     constexpr std::array<int, kMaxLevel + 1> kDepth{8, 8, 32, 64, 256};
@@ -2052,17 +2284,14 @@ int tree_depth(int level)
 template <class Pricing>
 class OptimalParser {
 public:
-    OptimalParser(const std::uint8_t* data, std::int64_t end, int level)
-        : in_(data), end_(end), finder_(data, end, tree_depth(level))
-    {
-    }
+    OptimalParser(const std::uint8_t* data, std::int64_t end) : in_(data), end_(end) {}
 
-    Parse run(std::int64_t start, const Pricing& prices, std::atomic<std::int64_t>& done)
+    // The parse of the input from `start`, with the matches that reader
+    // `reader` of `stream` lists.
+    Parse run(MatchStream& stream, std::size_t reader, std::int64_t start, const Pricing& prices, std::atomic<std::int64_t>& done)
     {
         Parse out;
-        indexed_ = start;
         std::vector<Node> node(static_cast<std::size_t>(kOptimalWindow + kNiceLength + 1));
-        std::vector<TreeFinder::Match> matches;
         std::vector<Node> path;
         Node state;  // where the next window starts
 
@@ -2169,9 +2398,7 @@ public:
                 }
                 // Matches from the finder.
                 if (p + kMinMatchLength <= end_) {
-                    skip_to(p);
-                    finder_.insert(p, std::min(limit, kNiceLength), &matches);
-                    indexed_ = p + 1;
+                    const std::span<const TreeFinder::Match> matches = stream.at(reader, p);
                     std::int64_t shorter = kMinMatchLength - 1;
                     for (TreeFinder::Match c : matches) {
                         if (c.distance > prices.max_distance())
@@ -2255,25 +2482,11 @@ private:
     // Bytes at `p` equal to those `distance` before them, at most `limit` (copies may overlap).
     std::int64_t common_length(std::int64_t p, std::int64_t distance, std::int64_t limit) const
     {
-        std::int64_t len = 0;
-        const std::uint8_t* a = in_ + p - distance;
-        const std::uint8_t* b = in_ + p;
-        while (len < limit && a[len] == b[len])
-            ++len;
-        return len;
-    }
-
-    // Adds the positions from the last one added up to `p` to the finder, without searching.
-    void skip_to(std::int64_t p)
-    {
-        for (; indexed_ < std::min(p, end_ - kMinMatchLength + 1); ++indexed_)
-            finder_.insert(indexed_, std::min(end_ - indexed_, kNiceLength), nullptr);
+        return extend_match(in_ + p - distance, in_ + p, 0, limit);
     }
 
     const std::uint8_t* in_;
     std::int64_t end_;
-    TreeFinder finder_;
-    std::int64_t indexed_ = 0;  // positions below this are in the finder
 };
 
 // Byte-code prices for OptimalParser. A literal pays for the growth of its
@@ -2517,20 +2730,41 @@ ModelPricing model_pricing(const Parse& parse, const std::uint8_t* literal_cost)
     return pricing;
 }
 
-// Runs one optimal pass on its own thread, reporting progress from this one.
+// Optimal parses of the input with each of `prices`, side by side on threads
+// of their own, reporting progress from this one.
+template <class Pricing>
+std::vector<Parse> optimal_passes(std::span<const std::uint8_t> input, int level, const std::vector<Pricing>& prices,
+                                  const std::function<void(double)>& progress, double from, double to)
+{
+    // One finder lists the matches for all the parses, which run side by side.
+    const auto size = static_cast<std::int64_t>(input.size());
+    MatchStream stream(input.data(), 0, size, tree_depth(level), prices.size());
+    std::vector<std::atomic<std::int64_t>> done(prices.size());
+    std::vector<std::future<Parse>> jobs;
+    for (std::size_t k = 0; k < prices.size(); ++k)
+        jobs.push_back(std::async(std::launch::async, [&, k] {
+            OptimalParser<Pricing> parser(input.data(), size);
+            return parser.run(stream, k, 0, prices[k], done[k]);
+        }));
+    const auto progress_of = [&] {
+        std::int64_t sum = 0;
+        for (const auto& d : done)
+            sum += d.load(std::memory_order_relaxed);
+        return static_cast<double>(sum) / static_cast<double>(size * static_cast<std::int64_t>(prices.size()));
+    };
+    while (progress && jobs.back().wait_for(std::chrono::milliseconds(100)) != std::future_status::ready)
+        progress(from + (to - from) * progress_of());
+    std::vector<Parse> parses;
+    for (auto& j : jobs)
+        parses.push_back(j.get());
+    return parses;
+}
+
 template <class Pricing>
 Parse optimal_pass(std::span<const std::uint8_t> input, int level, const Pricing& prices,
                    const std::function<void(double)>& progress, double from, double to)
 {
-    std::atomic<std::int64_t> done{0};
-    const auto size = static_cast<std::int64_t>(input.size());
-    auto job = std::async(std::launch::async, [&] {
-        OptimalParser<Pricing> parser(input.data(), size, level);
-        return parser.run(0, prices, done);
-    });
-    while (progress && job.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready)
-        progress(from + (to - from) * static_cast<double>(done.load(std::memory_order_relaxed)) / static_cast<double>(size));
-    return job.get();
+    return std::move(optimal_passes(input, level, std::vector<Pricing>{prices}, progress, from, to).front());
 }
 
 std::vector<std::uint8_t> encode_range(std::span<const std::uint8_t> input, const Settings& s, std::int64_t start,
@@ -2587,11 +2821,20 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
         if (size >= kGreedyCandidateSize)
             seed.level = std::min(s.level, 1);
         const auto progress = options.progress;
+        // What the text model spends on each byte prices the literals of
+        // text at levels 3 and 4; it is worked out while the greedy parse runs.
+        const bool text = looks_like_text(input);
+        auto model_bits_job = std::async(std::launch::async, [&] {
+            if (s.level >= 4 && text)
+                return text_literal_bits<LiteralContexts::kRichText>(input);
+            if (s.level == 3 && text)
+                return text_literal_bits<LiteralContexts::kText>(input);
+            return std::vector<float>{};
+        });
         const auto greedy = parse_all(input, seed, 0, size, progress ? [&](double f) { progress(f / 8); } : std::function<void(double)>{});
         ModelPricing pricing = model_pricing(greedy[kNumContexts - 1], nullptr);
         std::vector<std::uint8_t> out;
         std::vector<std::uint8_t> literal_choices{0};
-        const bool text = looks_like_text(input);
         if (pricing.word_aligned)
             literal_choices.push_back(kWordContexts);
         // Level 4 takes the rich text contexts, smaller but much slower to
@@ -2637,19 +2880,19 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
                                                : s.level == 3 && text ? std::vector<Prices>{{0, -0.5}, {1.2, 0}}
                                                : s.level == 3        ? std::vector<Prices>{{0, -0.5}, {0, 0.0}}
                                                                      : std::vector<Prices>{{0, -0.5}};
-        std::vector<float> model_bits;
-        if (s.level >= 4 && text)
-            model_bits = text_literal_bits<LiteralContexts::kRichText>(input);
-        else if (s.level == 3 && text)
-            model_bits = text_literal_bits<LiteralContexts::kText>(input);
-        for (std::size_t i = 0; i < price_sets.size(); ++i) {
-            const std::vector<std::uint8_t> prices = price_sets[i].factor > 0
-                                                         ? literal_prices(model_bits, price_sets[i].factor)
-                                                         : estimate_literal_costs(input, 0.7, price_sets[i].offset);
-            pricing.literal_cost = prices.data();
-            const double from = 1.0 / 8 + 7.0 / 8 * static_cast<double>(i) / static_cast<double>(price_sets.size());
-            candidate(optimal_pass(input, s.level, pricing, progress, from, from + 7.0 / 8 / static_cast<double>(price_sets.size())));
+        const std::vector<float> model_bits = model_bits_job.get();
+        // The candidate parses, one per price set, are found side by side
+        // (they share their matches), then coded in order.
+        std::vector<std::vector<std::uint8_t>> literal_price_sets;
+        std::vector<ModelPricing> pricings;
+        for (const Prices& set : price_sets)
+            literal_price_sets.push_back(set.factor > 0 ? literal_prices(model_bits, set.factor) : estimate_literal_costs(input, 0.7, set.offset));
+        for (const auto& literal_prices_of_set : literal_price_sets) {
+            pricings.push_back(pricing);
+            pricings.back().literal_cost = literal_prices_of_set.data();
         }
+        for (const Parse& parse : optimal_passes(input, s.level, pricings, progress, 1.0 / 8, 7.0 / 8))
+            candidate(parse);
         if (progress)
             progress(1.0);
         return out;
@@ -2668,19 +2911,27 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
         if (options.byte_codes) {
             // The greedy parse prices the first optimal pass; each pass prices the next.
             const auto progress = options.progress;
-            const auto greedy = parse_all(input, s, 0, size, progress ? [&](double f) { progress(f / 3); } : std::function<void(double)>{});
+            Settings seed = s;
+            if (size >= kQuickSeedSize)
+                seed.level = std::min(s.level, kSeedLevel);
+            const auto greedy = parse_all(input, seed, 0, size, progress ? [&](double f) { progress(f / 3); } : std::function<void(double)>{});
             Parse parse = greedy[kNumContexts - 1];
-            std::vector<std::uint8_t> out = emit_byte_coded(input, 0, size, parse, false);
+            std::vector<std::uint8_t> out;
+            if (size < kQuickSeedSize)
+                out = emit_byte_coded(input, 0, size, parse, false);
             // Level 4 takes a third pass and tries the distances near the recent ones.
             const int passes = s.level >= 4 ? kOptimalPasses + 1 : kOptimalPasses;
             for (int pass = 0; pass < passes; ++pass) {
                 const Prices prices = prices_from(input, 0, size, make_sequences(parse, 0));
                 parse = optimal_pass(input, s.level, BytePricing(input, prices, s.level >= 4), progress, (1.0 + 2.0 * pass / passes) / 3,
                                      (1.0 + 2.0 * (pass + 1) / passes) / 3);
-                // Block lengths are chosen for the last parse only, which is
-                // almost always the smallest: choosing them costs time.
+                // Large inputs code the last parse only; block lengths are
+                // chosen for the last parse only, which is almost always the
+                // smallest: choosing them costs time.
+                if (pass + 1 < passes && size >= kQuickSeedSize)
+                    continue;
                 std::vector<std::uint8_t> coded = emit_byte_coded(input, 0, size, parse, pass + 1 == passes);
-                if (coded.size() < out.size())
+                if (out.empty() || coded.size() < out.size())
                     out = std::move(coded);
             }
             if (progress)

@@ -15,8 +15,8 @@ price-based optimal parse; in tables of records it codes literals as their
 differences from the bytes the most recent match distance points at. The
 output is 10–50% smaller than classic FLZ and, over a mix of text, source
 code and executables, slightly smaller than `xz -9e`, while decompression
-stays at well over a hundred megabytes per second; compression takes two to
-four times as long as classic FLZ.
+stays at well over a hundred megabytes per second; compression takes about a
+quarter longer than classic FLZ.
 
 With `-x` and `-y`, the machine code of an executable (Mach-O, also universal,
 ELF or PE, for 64-bit Arm or x86) is transformed before compression and
@@ -352,9 +352,13 @@ FLZ 1.0 reads them as before. The transforms are defined by
 
 ## Notes
 
-* The three context parses run in parallel, so peak memory holds three match
-  finders at once (one with `-x`). The optimal parse of `-y` keeps a binary tree
-  of up to 16 MiB of positions: about 8 bytes per input byte while compressing.
+* The three context parses of classic FLZ run in parallel, so peak memory
+  holds three match finders at once. The optimal parses of `-x` and `-y` take
+  their matches from a binary tree of up to 16 MiB of positions (about 8 bytes
+  per input byte), searched on a thread of its own ahead of the parse; the
+  candidate parses of `-x` share one such tree and run side by side. With
+  `-y`, the blocks are coded and the literal prices worked out on up to four
+  threads.
 * Inputs larger than 4 GiB − 1 bytes are refused: the container stores 32-bit sizes.
 * Damaged input raises `flz::Error`; the decoder checks every read and copy.
 * The context model needs up to about 53 MB of model tables in both directions
