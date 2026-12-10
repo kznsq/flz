@@ -15,6 +15,10 @@
 // (0 for the value 0). The exponent width depends on the largest value the
 // field may hold (`exponent_width`).
 //
+// When byte 0 is kTokenCells (kModelled and kByteCodes together, nothing
+// else), the rest is a token cell stream (token_coding.hpp) and nothing below
+// applies.
+//
 // When kModelled is set, no other flag is except at most one of kWordContexts,
 // kTextContexts and kRichTextContexts, and everything after byte 0 is one
 // range-coded stream
@@ -49,6 +53,13 @@
 
 namespace flz::detail {
 
+// The densest classic symbol, a 32770-byte copy, takes 25 bits, so a classic
+// stream never expands by more than about 10500 times. A container that claims
+// more than kMaxExpansion times its packed size is refused as corrupt before
+// the output is allocated; the other codings can pack tighter, and compress()
+// uses the classic one where they do.
+inline constexpr std::uint64_t kMaxExpansion = 16384;
+
 inline constexpr std::uint8_t kFlagMatch = 0;
 inline constexpr std::uint8_t kFlagLiteral = 1;
 
@@ -63,6 +74,7 @@ inline constexpr std::uint8_t kTextContexts = 64;  // with kModelled: literal co
 inline constexpr std::uint8_t kRichTextContexts = 128;  // with kModelled: more literal contexts for text (model.hpp)
 inline constexpr std::uint8_t kLiteralContextFlags = kWordContexts | kTextContexts | kRichTextContexts;
 inline constexpr std::uint8_t kCodeRegions = 1;  // with kModelled or kByteCodes: a code region table follows byte 0
+inline constexpr std::uint8_t kTokenCells = kModelled | kByteCodes;  // the whole byte: the rest is a token cell stream (token_coding.hpp)
 inline constexpr std::uint8_t kKnownHeaderFlags =
     kHasAlphabet | kWideOffsets2 | kLongLengths1 | kModelled | kByteCodes | kLiteralContextFlags;
 

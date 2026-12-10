@@ -1,4 +1,4 @@
-// FLZ tests. Usage: flz_tests <directory with the golden files>
+// FLZ tests. Usage: flz_tests <directory with the golden files> [test name]
 //
 // The .flz files in tests/data are fixed reference archives of the samples
 // there; they must keep decoding, whatever the encoder produces today.
@@ -14,6 +14,7 @@
 
 #include "flz/flz.hpp"
 #include "table_coding.hpp"
+#include "token_coding.hpp"
 
 namespace fs = std::filesystem;
 using Bytes = std::vector<std::uint8_t>;
@@ -40,8 +41,8 @@ Bytes read_file(const fs::path& p)
     return Bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 
-// Codings: 0 classic, 1 context model, 2 byte codes.
-constexpr std::array<const char*, 3> kCodings{"", " context model", " byte codes"};
+// Codings: 0 classic, 1 context model, 2 byte codes, 3 token cells.
+constexpr std::array<const char*, 4> kCodings{"", " context model", " byte codes", " token cells"};
 
 Bytes round_trip(const Bytes& data, int level, int coding = 0)
 {
@@ -49,6 +50,7 @@ Bytes round_trip(const Bytes& data, int level, int coding = 0)
     options.level = level;
     options.context_model = coding == 1;
     options.byte_codes = coding == 2;
+    options.token_cells = coding == 3;
     return flz::decompress(flz::compress(data, options));
 }
 
@@ -155,6 +157,143 @@ void test_byte_codes(const fs::path& dir)
         const Bytes packed = flz::compress(data, coded);
         CHECK(packed.size() < flz::compress(data, classic).size());
         CHECK(flz::compress(data, coded) == packed);
+    }
+}
+
+// Text of a few hundred words with numbers that count up, punctuation, words
+// of more than one token, characters of several bytes, runs of one character
+// and passages that come again: what token cells are made for.
+Bytes generated_text(std::size_t size, std::uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    std::vector<std::string> words;
+    for (int k = 0; k < 300; ++k) {
+        std::string w;
+        for (std::uint32_t n = 1 + rng() % 12; n > 0; --n)
+            w += static_cast<char>('a' + rng() % 26);
+        words.push_back(w);
+    }
+    constexpr std::array<const char*, 6> kBetween{" ", " ", ", ", ". ", "\n", " ("};
+    Bytes b;
+    std::uint32_t counter = 1000;
+    while (b.size() < size) {
+        const std::uint32_t what = rng() % 1000;
+        std::string piece;
+        if (what < 30 && b.size() > 100) {
+            // A passage from before, sometimes one that overlaps itself.
+            const std::size_t from = rng() % b.size(), n = 20 + rng() % 2000;
+            for (std::size_t k = 0; k < n; ++k)
+                b.push_back(b[from + k]);
+            continue;
+        }
+        if (what < 80)
+            piece = std::to_string(counter++);
+        else if (what < 90)
+            piece = std::string(40 + rng() % 60, static_cast<char>('A' + rng() % 26));
+        else if (what < 95)
+            piece = std::string(100 + rng() % 5000, "=-* "[rng() % 4]);
+        else if (what < 110)
+            piece = "\xC3\xA9t\xC3\xA9";
+        else
+            piece = words[rng() % words.size() % (1 + rng() % words.size())];
+        piece += kBetween[rng() % kBetween.size()];
+        b.insert(b.end(), piece.begin(), piece.end());
+    }
+    b.resize(size);
+    return b;
+}
+
+// Packs `data` as a token cell stream with the given limits and unpacks it.
+bool token_stream_round_trip(const Bytes& data, int level, const flz::detail::TokenLimits& limits)
+{
+    const Bytes packed = flz::detail::encode_token_cells(data, level, limits);
+    Bytes out(data.size(), 0xA5);
+    flz::decode_stream(packed, out);
+    return out == data;
+}
+
+// Token cells must round trip with every limit, pay on text, be deterministic
+// and leave other input to byte codes.
+void test_token_cells(const fs::path& dir)
+{
+    using flz::detail::TokenLimits;
+    // The stream itself, at every small size; the smallest limits leave tokens
+    // without numbers and repeats without reach.
+    for (std::size_t size = 0; size <= 130; ++size)
+        for (const auto& [name, data] : generated_inputs(size, static_cast<std::uint32_t>(size)))
+            for (int level = flz::kMinLevel; level <= flz::kMaxLevel; ++level)
+                for (const TokenLimits& limits : {TokenLimits{8, 4, 4}, TokenLimits{8, 22, 22}})
+                    if (!token_stream_round_trip(data, level, limits)) {
+                        std::fprintf(stderr, "token stream round trip failed: %s size %zu level %d\n", name.c_str(), size, level);
+                        ++g_failures;
+                    }
+    for (std::size_t size : {std::size_t{1}, std::size_t{31}, std::size_t{32}, std::size_t{33}, std::size_t{1000}, std::size_t{70000}})
+        for (int level = flz::kMinLevel; level <= flz::kMaxLevel; ++level) {
+            CHECK(token_stream_round_trip(generated_text(size, 5), level, {8, 5, 5}));
+            CHECK(token_stream_round_trip(Bytes(size, 'x'), level, {8, 22, 22}));
+        }
+    // Larger inputs of every kind, in several blocks, with limits small enough
+    // to be reached and with the largest.
+    std::vector<std::pair<std::string, Bytes>> inputs = generated_inputs(300000, 42);
+    inputs.emplace_back("text", generated_text(1500000, 3));
+    inputs.emplace_back("long run", Bytes(3000000, 'x'));
+    for (const auto& [name, data] : inputs)
+        for (int level = flz::kMinLevel; level <= flz::kMaxLevel; ++level)
+            for (const TokenLimits& limits : {TokenLimits{8, 6, 6}, TokenLimits{12, 10, 12}, TokenLimits{14, 22, 24}})
+                if (!token_stream_round_trip(data, level, limits)) {
+                    std::fprintf(stderr, "token stream round trip failed: %s level %d slot bits %d\n", name.c_str(), level, limits.slot_bits);
+                    ++g_failures;
+                }
+
+    // Through the container: long text is coded as token cells,
+    // deterministically; the highest level keeps the smaller of token cells
+    // and byte codes, also for short text.
+    flz::CompressOptions coded, tokens;
+    coded.byte_codes = true;
+    tokens.token_cells = true;
+    const Bytes sample = read_file(dir / "sample.txt");
+    const Bytes text = generated_text(1500000, 4);
+    for (int level = flz::kMinLevel; level <= flz::kMaxLevel; ++level) {
+        tokens.level = coded.level = level;
+        const Bytes packed = flz::compress(text, tokens);
+        const std::size_t byte_coded = flz::compress(text, coded).size();
+        CHECK(packed.size() > 8 && (packed[8] == flz::detail::kTokenCells || (level == flz::kMaxLevel && packed.size() == byte_coded)));
+        CHECK(level < flz::kMaxLevel || packed.size() <= byte_coded);
+        CHECK(flz::compress(text, tokens) == packed);
+        CHECK(flz::decompress(packed) == text);
+    }
+    tokens.level = coded.level = flz::kMaxLevel;
+    {
+        const Bytes packed = flz::compress(sample, tokens);
+        CHECK(packed.size() > 8 && packed[8] == flz::detail::kTokenCells);
+        CHECK(packed.size() < flz::compress(sample, coded).size());
+        CHECK(flz::decompress(packed) == sample);
+    }
+    tokens.level = coded.level = flz::kDefaultLevel;
+    // Input that is not text, is short or spells most of its tokens is coded
+    // with byte codes.
+    Bytes letters(400000);
+    std::mt19937 rng(9);
+    for (auto& x : letters)
+        x = static_cast<std::uint8_t>('a' + rng() % 26);
+    for (const Bytes& data : {read_file(dir / "sample.bin"), sample, generated_text(200000, 6), letters, Bytes{}}) {
+        const Bytes packed = flz::compress(data, tokens);
+        CHECK(packed == flz::compress(data, coded));
+        CHECK(flz::decompress(packed) == data);
+    }
+    for (std::size_t size : {std::size_t{0}, std::size_t{1}, std::size_t{33}, std::size_t{5000}})
+        for (const auto& [name, data] : generated_inputs(size, 11))
+            CHECK(round_trip(data, flz::kDefaultLevel, 3) == data);
+
+    // Limits that no stream may carry; 15 slot bits are too many for the sample's size.
+    for (const TokenLimits& limits : {TokenLimits{7, 22, 22}, TokenLimits{19, 22, 22}, TokenLimits{15, 22, 22}, TokenLimits{8, 3, 22}, TokenLimits{8, 23, 22}, TokenLimits{8, 22, 3}, TokenLimits{8, 22, 25}}) {
+        bool threw = false;
+        try {
+            (void)flz::detail::encode_token_cells(sample, flz::kDefaultLevel, limits);
+        } catch (const flz::Error&) {
+            threw = true;
+        }
+        CHECK(threw);
     }
 }
 
@@ -601,6 +740,14 @@ void test_compression_works()
 {
     const Bytes zeros(1 << 20, 0);
     CHECK(flz::compress(zeros).size() < 1000);
+    // Input that the other codings pack tighter than a container may claim
+    // must still unpack.
+    Bytes period(4 << 20);
+    for (std::size_t i = 0; i < period.size(); ++i)
+        period[i] = static_cast<std::uint8_t>("abcab"[i % 5]);
+    for (const Bytes& data : {Bytes(4 << 20, 'x'), period})
+        for (int coding = 0; coding < 4; ++coding)
+            CHECK(round_trip(data, flz::kDefaultLevel, coding) == data);
     const Bytes empty;
     CHECK(flz::compress(empty).size() == 8);
     CHECK(flz::decompress(flz::compress(empty)).empty());
@@ -635,6 +782,8 @@ void test_golden(const fs::path& dir)
         // And one made with byte codes.
         CHECK(flz::decompress(read_file(dir / (stem + "_m3y.flz"))) == original);
     }
+    // An archive of token cells.
+    CHECK(flz::decompress(read_file(dir / "sample_txt_m4z.flz")) == read_file(dir / "sample.txt"));
     // Archives of generated executables, with code region tables; the 64-bit
     // Arm one with word contexts.
     for (const auto& [name, data] : executables()) {
@@ -683,8 +832,22 @@ void test_corrupt_input(const fs::path& dir)
     std::mt19937 rng(1);
     std::size_t rejected = 0, decoded = 0;
     std::vector<Bytes> archives;
-    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz"})
+    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz"})
         archives.push_back(read_file(dir / name));
+    // Token cells in several blocks, with repeats, with small tables, and
+    // with limits that are reached.
+    {
+        const Bytes text = generated_text(400000, 8);
+        for (const flz::detail::TokenLimits& limits : {flz::detail::TokenLimits{10, 22, 22}, flz::detail::TokenLimits{10, 6, 6}}) {
+            const Bytes stream = flz::detail::encode_token_cells(text, flz::kDefaultLevel, limits);
+            Bytes container(8);
+            flz::detail::store_le32(container.data(), static_cast<std::uint32_t>(text.size()));
+            flz::detail::store_le32(container.data() + 4, static_cast<std::uint32_t>(stream.size()));
+            container.insert(container.end(), stream.begin(), stream.end());
+            CHECK(flz::decompress(container) == text);
+            archives.push_back(container);
+        }
+    }
     // Archives with code region tables.
     for (const auto& [name, data] : executables()) {
         if (name != "universal Mach-O" && name != "x86 ELF")
@@ -733,8 +896,8 @@ void test_corrupt_input(const fs::path& dir)
 
 int main(int argc, char* argv[])
 {
-    if (argc != 2) {
-        std::fprintf(stderr, "usage: flz_tests <test data directory>\n");
+    if (argc != 2 && argc != 3) {
+        std::fprintf(stderr, "usage: flz_tests <test data directory> [test name]\n");
         return 2;
     }
     const fs::path dir = argv[1];
@@ -750,6 +913,7 @@ int main(int argc, char* argv[])
         {"golden files", test_golden},
         {"context model", test_context_model},
         {"byte codes", test_byte_codes},
+        {"token cells", test_token_cells},
         {"empty command table", [](const fs::path&) { test_empty_command_table(); }},
         {"code filter", [](const fs::path&) { test_code_filter(); }},
         {"instruction walk", [](const fs::path&) { test_instruction_walk(); }},
@@ -757,6 +921,8 @@ int main(int argc, char* argv[])
         {"corrupt input", test_corrupt_input},
     };
     for (const auto& t : tests) {
+        if (argc == 3 && std::string(argv[2]) != t.name)
+            continue;
         const int before = g_failures;
         t.run(dir);
         std::printf("%s: %s\n", g_failures == before ? "PASS" : "FAIL", t.name);

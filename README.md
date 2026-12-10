@@ -16,7 +16,19 @@ differences from the bytes the most recent match distance points at. The
 output is 10–50% smaller than classic FLZ and, over a mix of text, source
 code and executables, slightly smaller than `xz -9e`, while decompression
 stays at well over a hundred megabytes per second; compression takes about a
-quarter longer than classic FLZ.
+quarter longer than classic FLZ. With `-z` it codes text without looking for
+matching bytes at all: the text is cut into tokens (words and the runs of
+other characters between them), and each token is picked from a table of the
+tokens that followed the same one to four tokens before; the state of the
+coder names a cell of the table, and the token in that cell is the output. A
+token the tables miss is found among the tokens used lately or by its rank
+among all tokens, or is spelled, and a run of tokens that stood earlier in the
+same order is copied as one repeat. On text of a megabyte or more the output is
+7–11% smaller than with `-y` (a third smaller on a system log) and from level
+with `-x` to 6% larger. Decompression runs at about 25–45 megabytes per
+second: far slower than `-y`, and on prose 2.5 to 3.3 times as fast as `-x`.
+Compression usually takes a third to a sixth of the time of `-y`. Input that
+is not text, or is shorter than 256 KiB, is coded as with `-y`.
 
 With `-x` and `-y`, the machine code of an executable (Mach-O, also universal,
 ELF or PE, for 64-bit Arm or x86) is transformed before compression and
@@ -56,6 +68,11 @@ flz [options] <input> [output]
               text is smaller still and decompresses over twice as slowly
   -y          code whole bytes through Huffman tables: fast to decompress,
               slower to compress, unreadable by FLZ 1.0
+  -z          code text as whole words through tables of what followed the
+              same words before: between -x and -y in size and in speed of
+              decompression, quickest to compress; other input is coded as
+              with -y, and with -m4 so is text that -y makes smaller;
+              unreadable by FLZ 1.0
               (with -x or -y, the machine code of an executable is
               transformed first, so that calls to one function look alike)
   -d          decompress (the default when <input> ends with .flz)
@@ -75,6 +92,7 @@ flz [options] <input> [output]
 std::vector<std::uint8_t> packed = flz::compress(data, {.level = 3});
 std::vector<std::uint8_t> smaller = flz::compress(data, {.level = 3, .context_model = true});
 std::vector<std::uint8_t> quick = flz::compress(data, {.level = 3, .byte_codes = true});
+std::vector<std::uint8_t> text = flz::compress(data, {.level = 3, .token_cells = true});
 std::vector<std::uint8_t> back = flz::decompress(packed);  // throws flz::Error on damaged input
 ```
 
@@ -96,7 +114,7 @@ The packed stream:
 
 | bytes | content |
 |---|---|
-| 0 | header flags: 1 = literals go through an alphabet (with 8 or 16: a code region table follows), 2 = context 2 offsets are 24 bits wide (else 15), 4 = context 1 lengths are 7 bits wide (else 3), 8 = context model, 16 = byte codes, 32 = word contexts, 64 = text contexts, 128 = rich text contexts (16 never together with another flag; 8 only with at most one of 32, 64 and 128; 32, 64 and 128 only with 8) |
+| 0 | header flags: 1 = literals go through an alphabet (with 8 or 16: a code region table follows), 2 = context 2 offsets are 24 bits wide (else 15), 4 = context 1 lengths are 7 bits wide (else 3), 8 = context model, 16 = byte codes, 32 = word contexts, 64 = text contexts, 128 = rich text contexts (8 and 16 together, with no other flag: token cells; otherwise 16 never together with another flag; 8 only with at most one of 32, 64 and 128; 32, 64 and 128 only with 8) |
 | 1–4 | only with flag 1 without 8 and 16: offset of the alphabet, counted from byte 1, little-endian |
 | … | only with flag 1 and 8 or 16: the code region table, and the branch streams when a region has kind 4 (below) |
 | … | bit stream, most significant bit of each byte first; with flag 8, the modelled stream instead; with flag 16, the byte-coded stream instead |
@@ -282,6 +300,77 @@ With byte codes, a branch stream (below) of up to 64 KiB is coded with
 context models instead when that is smaller: Huffman tables weigh on so few
 bytes, while decoding them with context models takes little time.
 
+**Token cells (header flags 8 and 16 together).** The data is taken as tokens:
+runs of word bytes (letters, digits, `_` and bytes from 0x80 up) and runs of
+all other bytes, of at most 32 bytes each. A token spelled for the first time
+gets the next number, from 1, while fewer than 2^*v* − 1 tokens are numbered;
+later new tokens stay without a number and are spelled every time they come.
+
+Bytes 1–3 hold three limits: the slot bits *s* (8–18, and no more than the
+bit width of the unpacked size less 2 when that is above 8), the vocabulary
+bits *v* (4–22) and the window bits *w* (4–24). Blocks follow until the
+output is complete: a varint with the size of the block, then its bytes.
+
+The coder is an asymmetric numeral system with a 32-bit state *x* kept in
+[2^23, 2^31). A step divides 2^*b* cells among its outcomes; the low *b* bits
+of *x* name a cell and with it the outcome. When the outcome has *f* cells, of
+which the named one is number *r*, *x* becomes *f* × (*x* >> *b*) + *r*, and
+while *x* is below 2^23 it is shifted left by 8 bits and the next byte of the
+block is added. A block starts with the four bytes of *x*, most significant
+first. It ends after the event that brings its number of steps to 2^18, or
+with the output; *x* is then 2^23 and every byte of the block has been read.
+The models carry over from block to block.
+
+Each event is one token or one repeat. A token is coded at the first of four
+levels that has it:
+
+1. *The cells.* A context is the 1, 2, 3 or 4 tokens before, by number,
+   together with the kind of token expected: a word after another kind of
+   token and the reverse, or the same kind again after a token of 32 bytes.
+   Each context has a slot, found by hashing among 2^*s* per context length,
+   that keeps the last 14 tokens that followed it, the newest first. The
+   slots found share 1,024 cells. Between 1 and 512 are kept for "none of
+   these", by how often the cells failed in the same situation; the rest are
+   split among the slots by the square of how often slots in the same state
+   held the token; and each slot deals its cells to its followers in turn,
+   the newest first, so a token that followed several times holds several.
+   The cell that *x* names is the token, and its cells in all the slots
+   together are the outcome.
+2. *The tokens used lately:* up to 256 per expected kind, the latest first. A
+   16-way table gives the bit width of the token's place (0–8), and the bits
+   below the leading one follow as they are. Value 9 starts a repeat
+   instead, and 15 passes to the next level.
+3. *The rank.* The numbered tokens are kept in order of use: a token used
+   once more changes places with the first of those used as often. A 16-way
+   table gives the class of the rank plus one (0: below 64; 1–13: 7–19 bits;
+   14: 20 bits and more; 15: pass on), and its bits follow.
+4. *The spelling:* the length less one as two 16-way values (the high and the
+   low four bits), then each byte the same way, each value through a mix of
+   two tables: the one chosen by the kind and the byte before, and the one
+   chosen by a hash of the kind and the two bytes before, which weighs 0, 1,
+   2 or 3 quarters when it was used 0 times, once, 2–3 times or more.
+
+A repeat says that the next *n* ≥ 2 tokens are those that stood *d* tokens
+back, in the same order; the two stretches may overlap. After value 9 at
+level 2 come the count, a 16-way value (*n* − 2 itself for 0–7, a bit width
+class with the bits below the leading one up to 1,023, or 15 with *n* − 1,026
+in 16 bits), and the distance, another (0: the distance of the repeat
+before; 1: below 256, in 8 bits; 2–14: 9–21 bits; 15: in 28 bits). *d* is
+below 2^*w*, and a repeat holds no token without a number. Its tokens are
+copied without being coded, and enter the slots, the tokens used lately and
+the order by use as coded tokens do.
+
+A 16-way table divides 2^15 among its values and moves towards each value
+that comes: by a half, a quarter, an eighth and a sixteenth for the first
+four, by 1/32 from then on; every value keeps at least 32.
+
+The encoder prices every token as coded with no repeats, then takes a repeat
+wherever it costs fewer bits than the tokens it replaces (level 0 takes
+none; higher levels try more earlier places). It uses 2^16 slots per context
+length for inputs of 512 KiB and more, fewer below, *v* = 22 and *w* = 22.
+The models are defined by [src/token_coding.hpp](src/token_coding.hpp); any
+change to them changes the format.
+
 **Code regions (header flag 1 with 8 or 16).** The table that follows byte 0
 lists regions of the unpacked data that hold machine code, which the encoder
 transformed before coding and the decoder restores after decoding. Numbers in
@@ -354,11 +443,21 @@ FLZ 1.0 reads them as before. The transforms are defined by
 
 * The three context parses of classic FLZ run in parallel, so peak memory
   holds three match finders at once. The optimal parses of `-x` and `-y` take
-  their matches from a binary tree of up to 16 MiB of positions (about 8 bytes
-  per input byte), searched on a thread of its own ahead of the parse; the
+  their matches from a binary tree of up to 8 MiB of positions at levels up
+  to 3 and 16 MiB at level 4 (about 8 bytes per position), searched on a
+  thread of its own ahead of the parse; the
   candidate parses of `-x` share one such tree and run side by side. With
   `-y`, the blocks are coded and the literal prices worked out on up to four
   threads.
+* Token cells need about 21 MB of tables for inputs of 512 KiB and more
+  (less below), 4 bytes for each of the last 4 million tokens and about 25
+  bytes per distinct token, in both directions. The encoder holds a second
+  set of tables to price the tokens, on a thread of its own, and 9 bytes per
+  token.
+* A `.flz` file never claims more than 16,384 times its packed size, so that
+  a damaged header cannot ask for an absurd amount of memory. `-x`, `-y` and
+  `-z` can pack very repetitive input tighter than that; such input is
+  stored with the classic coding instead.
 * Inputs larger than 4 GiB − 1 bytes are refused: the container stores 32-bit sizes.
 * Damaged input raises `flz::Error`; the decoder checks every read and copy.
 * The context model needs up to about 53 MB of model tables in both directions

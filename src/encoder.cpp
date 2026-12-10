@@ -40,12 +40,14 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <optional>
 
 #include "code_filter.hpp"
 #include "flz/flz.hpp"
 #include "format.hpp"
 #include "model.hpp"
 #include "table_coding.hpp"
+#include "token_coding.hpp"
 #include "match_finder.hpp"
 
 namespace flz {
@@ -70,6 +72,64 @@ constexpr int kTrialWindow = 8 * 1024;
 // always beats literals, so shorter ones only are compared with the literals
 // they replace. A repeated distance is priced at two bits plus its length.
 constexpr int kCostScale = 16;
+
+// Bit costs that steer the encoder are integers in units of 2^-kCostBits
+// bits (kBit is one bit): no choice depends on floating point, so the output
+// is the same on every machine and with every compiler.
+constexpr int kCostBits = 16;
+constexpr std::int64_t kBit = std::int64_t{1} << kCostBits;
+static_assert(kCostScale == 16, "to_price shifts by 4 for sixteenths of a bit");
+
+// Frees the storage of `v` (clear() keeps it).
+template <class T>
+void release(std::vector<T>& v)
+{
+    std::vector<T>().swap(v);
+}
+
+// log2(x) in units of 2^-kCostBits bits, rounded down, for x >= 1: the
+// leading one gives the whole bits; squaring the mantissa, kept to 31 bits
+// below its point, gives the fraction one bit at a time.
+constexpr std::int64_t compute_log2(std::uint64_t x)
+{
+    const int top = static_cast<int>(std::bit_width(x)) - 1;
+    std::uint64_t y = top >= 31 ? x >> (top - 31) : x << (31 - top);  // 1 <= y / 2^31 < 2
+    std::int64_t result = std::int64_t{top} << kCostBits;
+    for (int bit = kCostBits - 1; bit >= 0; --bit) {
+        y = (y * y) >> 31;
+        if (y >= (std::uint64_t{1} << 32)) {
+            y >>= 1;
+            result |= std::int64_t{1} << bit;
+        }
+    }
+    return result;
+}
+
+// log2(x) in units of 2^-kCostBits bits for x >= 1, from a table below 2^16.
+std::int64_t log2_cost(std::uint64_t x)
+{
+    static const std::vector<std::int32_t> table = [] {
+        std::vector<std::int32_t> t(std::size_t{1} << 16, 0);
+        for (std::size_t i = 1; i < t.size(); ++i)
+            t[i] = static_cast<std::int32_t>(compute_log2(i));
+        return t;
+    }();
+    return x < table.size() ? table[x] : compute_log2(x);
+}
+
+// n log2 n in units of 2^-kCostBits bits: the building block of the coded
+// size of a group of counts; 0 for n = 0.
+std::int64_t n_log2_n(std::uint64_t n)
+{
+    return n ? static_cast<std::int64_t>(n) * log2_cost(n) : 0;
+}
+
+// A cost in units of 2^-kCostBits bits as a price in units of 1 / kCostScale
+// bit, rounded to nearest (halves up).
+constexpr std::int64_t to_price(std::int64_t cost)
+{
+    return (cost + kBit / kCostScale / 2) >> (kCostBits - 4);
+}
 constexpr int kLiteralFlagCost = kCostScale / 2;
 constexpr std::int64_t kAlwaysCheaperLength = 96;
 constexpr int kRepeatCodeCost = 2;
@@ -97,13 +157,13 @@ struct Settings {
 
 // Estimated cost of each byte as a literal of the context model, from its
 // information under the input's static order 1 statistics: 0.7 times that, less one bit,
-// clamped to 0.25..15.9 bits. The adaptive model of orders up to 4 codes most
+// clamped to 0.25..15.9 bits (the factor in tenths, the offset in half bits). The adaptive model of orders up to 4 codes most
 // literals far below their order 1 information; the factor and offset are the
 // ones that gave the smallest output on text, source code and executables.
 // (Pricing each byte by the adaptive model itself, run over the whole input,
 // did worse: trained on every byte, it finds the bytes of repeats nearly free.)
-std::vector<std::uint8_t> estimate_literal_costs(std::span<const std::uint8_t> input, double factor = 0.7,
-                                                 double offset = -1.0)
+std::vector<std::uint8_t> estimate_literal_costs(std::span<const std::uint8_t> input, int factor_tenths = 7,
+                                                 int offset_halves = -2)
 {
     std::vector<std::uint32_t> count(std::size_t{1} << 16, 0);
     std::array<std::uint64_t, 256> total{};
@@ -114,8 +174,13 @@ std::vector<std::uint8_t> estimate_literal_costs(std::span<const std::uint8_t> i
     }
     std::vector<std::uint8_t> pair_cost(count.size());
     for (std::size_t i = 0; i < count.size(); ++i) {
-        const double bits = count[i] ? factor * std::log2(static_cast<double>(total[i >> 8]) / count[i]) + offset : 15.9;
-        pair_cost[i] = static_cast<std::uint8_t>(std::clamp(std::lround(bits * kCostScale), long{kCostScale / 4}, long{255}));
+        if (!count[i]) {
+            pair_cost[i] = 254;  // 15.9 bits
+            continue;
+        }
+        const std::int64_t information = log2_cost(total[i >> 8]) - log2_cost(count[i]);
+        const std::int64_t cost = information * factor_tenths / 10 + offset_halves * kBit / 2;
+        pair_cost[i] = static_cast<std::uint8_t>(std::clamp<std::int64_t>(to_price(cost), kCostScale / 4, 255));
     }
     std::vector<std::uint8_t> cost(input.size());
     for (std::size_t i = 0; i < input.size(); ++i)
@@ -994,17 +1059,6 @@ std::vector<Sequence> make_sequences(const Parse& parse, std::int64_t start)
     return sequences;
 }
 
-// n log2 n, the building block of the coded size of a group of counts.
-double n_log2_n(std::uint64_t n)
-{
-    static const std::vector<double> table = [] {
-        std::vector<double> t(std::size_t{1} << 16);
-        for (std::size_t i = 1; i < t.size(); ++i)
-            t[i] = static_cast<double>(i) * std::log2(static_cast<double>(i));
-        return t;
-    }();
-    return n < table.size() ? table[n] : static_cast<double>(n) * std::log2(static_cast<double>(n));
-}
 
 struct LiteralGrouping {
     std::array<std::uint8_t, kLiteralContexts> group{};  // literal table of each context
@@ -1028,19 +1082,19 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
     struct Group {
         std::array<std::uint32_t, 256> count{};
         std::uint64_t total = 0;
-        double bits = 0;  // coded size under its own statistics
-        mutable double coded = -1;  // coded_bits, once known; -1 until then
+        std::int64_t bits = 0;  // coded size under its own statistics
+        mutable std::int64_t coded = -1;  // coded_bits, once known; -1 until then
         std::vector<std::uint16_t> members;
     };
     const auto size_of = [](const std::array<std::uint32_t, 256>& c, std::uint64_t total) {
-        double sum = 0;
+        std::int64_t sum = 0;
         for (std::uint32_t x : c)
             if (x)
                 sum += n_log2_n(x);
         return n_log2_n(total) - sum;
     };
     const auto description_bits = [](const Group& g) {
-        return 16.0 + 4.0 * static_cast<double>(std::count_if(g.count.begin(), g.count.end(), [](std::uint32_t x) { return x != 0; }));
+        return (16 + 4 * std::count_if(g.count.begin(), g.count.end(), [](std::uint32_t x) { return x != 0; })) * kBit;
     };
     // Literal bits under the group's own Huffman code, plus its description
     // (about 3.5 bits per length token and the tokens' extra bits); kept in
@@ -1050,15 +1104,15 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
         if (g.coded >= 0)
             return g.coded;
         const std::vector<std::uint8_t> lengths = huffman_lengths(g.count, kMaxCodeLength);
-        double bits = 0;
+        std::int64_t bits = 0;
         const bool lone = std::count_if(lengths.begin(), lengths.end(), [](std::uint8_t l) { return l != 0; }) == 1;
         if (!lone)
             for (std::size_t k = 0; k < 256; ++k)
-                bits += static_cast<double>(g.count[k]) * lengths[k];
+                bits += std::int64_t{g.count[k]} * lengths[k] * kBit;
         tokens.clear();
         append_length_tokens(lengths, tokens);
         for (const LengthToken& t : tokens)
-            bits += 3.5 + kLengthTokenExtraBits[t.symbol];
+            bits += 7 * kBit / 2 + kLengthTokenExtraBits[t.symbol] * kBit;
         g.coded = bits;
         return bits;
     };
@@ -1067,7 +1121,7 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
     const auto merge = [&](std::vector<Group> g, auto&& go_on, auto&& visit) {
         const std::size_t n = g.size();
         std::vector<bool> alive(n, true);
-        std::vector<double> cost(n * n, 0.0);
+        std::vector<std::int64_t> cost(n * n, 0);
         const auto pair_cost = [&](std::size_t i, std::size_t j) {
             std::array<std::uint32_t, 256> c;
             for (std::size_t k = 0; k < 256; ++k)
@@ -1082,7 +1136,7 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
             if (left == 1)
                 break;
             std::size_t bi = 0, bj = 0;
-            double low = 0;
+            std::int64_t low = 0;
             bool found = false;
             for (std::size_t i = 0; i < n; ++i) {
                 if (!alive[i])
@@ -1141,7 +1195,7 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
                                      std::make_move_iterator(groups.begin() + static_cast<std::ptrdiff_t>(std::min(groups.size(), first + kGroupingChunk))));
             auto kept = merge(
                 std::move(chunk),
-                [&](std::size_t left, double cost, const Group& x, const Group& y) {
+                [&](std::size_t left, std::int64_t cost, const Group& x, const Group& y) {
                     return left > kChunkKeep || cost < std::min(description_bits(x), description_bits(y));
                 },
                 [](const std::vector<Group>&, const std::vector<bool>&, std::size_t) {});
@@ -1154,14 +1208,14 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
     // 2. Down to one group, keeping the cheapest count on the way.
     constexpr std::array<std::size_t, 30> kCandidates{1,  2,  3,  4,  5,  6,  7,  8,   10,  12,  14,  16,  20,  24,  28,
                                                        32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384};
-    double best_bits = -1;
+    std::int64_t best_bits = -1;
     std::vector<std::vector<std::uint16_t>> chosen;
     merge(
-        std::move(groups), [](std::size_t, double, const Group&, const Group&) { return true; },
+        std::move(groups), [](std::size_t, std::int64_t, const Group&, const Group&) { return true; },
         [&](const std::vector<Group>& g, const std::vector<bool>& alive, std::size_t left) {
             if (left > kMaxLiteralTables || std::find(kCandidates.begin(), kCandidates.end(), left) == kCandidates.end())
                 return;
-            double bits = left > 1 ? static_cast<double>(map_entries) * std::bit_width(left - 1) : 0.0;
+            std::int64_t bits = left > 1 ? static_cast<std::int64_t>(map_entries) * std::bit_width(left - 1) * kBit : 0;
             for (std::size_t i = 0; i < g.size(); ++i)
                 if (alive[i])
                     bits += coded_bits(g[i]);
@@ -1175,7 +1229,7 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
         });
 
     // 3. Every context to its cheapest table.
-    std::vector<std::array<double, 256>> cost_of(chosen.size());
+    std::vector<std::array<std::int64_t, 256>> cost_of(chosen.size());
     for (std::size_t t = 0; t < chosen.size(); ++t) {
         std::array<std::uint64_t, 256> sum{};
         std::uint64_t total = 0;
@@ -1185,14 +1239,14 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
                 total += counts[c][k];
             }
         for (std::size_t k = 0; k < 256; ++k)
-            cost_of[t][k] = -std::log2((static_cast<double>(sum[k]) + 0.5) / (static_cast<double>(total) + 128.0));
+            cost_of[t][k] = log2_cost(2 * (total + 128)) - log2_cost(2 * sum[k] + 1);  // -log2((sum + 0.5) / (total + 128))
     }
     std::vector<std::size_t> table_of(counts.size(), 0);
     std::vector<bool> used(chosen.size(), false);
     for (std::size_t c = 0; c < counts.size(); ++c) {
-        double low = -1;
+        std::int64_t low = -1;
         for (std::size_t t = 0; t < chosen.size(); ++t) {
-            double bits = 0;
+            std::int64_t bits = 0;
             for (std::size_t k = 0; k < 256; ++k)
                 if (counts[c][k])
                     bits += counts[c][k] * cost_of[t][k];
@@ -1236,37 +1290,29 @@ struct LiteralPlan {
 // either keeps one table (its own or the block's) or, unless the mode is
 // kContextPrevious, splits into its four sub-contexts, each with its own table
 // or the byte context's.
-double context_mode_bits(const std::vector<std::array<std::uint32_t, 256>>& counts, std::uint32_t mode)
+std::int64_t context_mode_bits(const std::vector<std::array<std::uint32_t, 256>>& counts, std::uint32_t mode)
 {
-    // log2(q + 0.5) of a count q.
-    static const std::vector<double> kLogHalf = [] {
-        std::vector<double> t(std::size_t{1} << 16);
-        for (std::size_t i = 0; i < t.size(); ++i)
-            t[i] = std::log2(static_cast<double>(i) + 0.5);
-        return t;
-    }();
-    const auto log_half = [](std::uint64_t q) {
-        return q < kLogHalf.size() ? kLogHalf[q] : std::log2(static_cast<double>(q) + 0.5);
-    };
+    // log2(q + 0.5) of a count q, in units of 2^-kCostBits bits.
+    const auto log_half = [](std::uint64_t q) { return log2_cost(2 * q + 1) - kBit; };
     // Size of counts `c` under their own statistics, plus a description.
     const auto own = [](const auto& c) {
         std::uint64_t total = 0;
-        double sum = 0, used = 0;
+        std::int64_t sum = 0, used = 0;
         for (const auto x : c)
             if (x) {
                 total += x;
                 sum += n_log2_n(x);
                 ++used;
             }
-        return total ? n_log2_n(total) - sum + 16 + 4 * used : 0.0;
+        return total ? n_log2_n(total) - sum + (16 + 4 * used) * kBit : 0;
     };
     // Size of counts `c` under the statistics whose log2(q + 0.5) are `log_q`
     // and whose total is q_total: -log2((q + 0.5) / (q_total + 128)) each.
-    const auto cross = [](const auto& c, const std::array<double, 256>& log_q, std::uint64_t q_total) {
-        const double log_total = std::log2(static_cast<double>(q_total) + 128.0);
-        double bits = 0;
+    const auto cross = [](const auto& c, const std::array<std::int64_t, 256>& log_q, std::uint64_t q_total) {
+        const std::int64_t log_total = log2_cost(q_total + 128);
+        std::int64_t bits = 0;
         for (std::size_t k = 0; k < 256; ++k)
-            bits += static_cast<double>(c[k]) * (log_total - log_q[k]);
+            bits += static_cast<std::int64_t>(c[k]) * (log_total - log_q[k]);
         return bits;
     };
     std::array<std::uint64_t, 256> block{};
@@ -1277,13 +1323,13 @@ double context_mode_bits(const std::vector<std::array<std::uint32_t, 256>>& coun
             block[k] += counts[c][k];
         }
     std::uint64_t block_total = 0;
-    std::array<double, 256> block_log{};
+    std::array<std::int64_t, 256> block_log{};
     for (std::size_t k = 0; k < 256; ++k) {
         block_total += block[k];
         block_log[k] = log_half(block[k]);
     }
-    double bits = mode == kContextPrevious ? 0.0 : static_cast<double>(kLiteralContexts - 256) * 6;
-    std::array<double, 256> parent_log{};
+    std::int64_t bits = mode == kContextPrevious ? 0 : static_cast<std::int64_t>(kLiteralContexts - 256) * 6 * kBit;
+    std::array<std::int64_t, 256> parent_log{};
     for (std::size_t b = 0; b < 256; ++b) {
         const auto& parent = byte_context[b];
         std::uint64_t parent_total = 0;
@@ -1291,23 +1337,23 @@ double context_mode_bits(const std::vector<std::array<std::uint32_t, 256>>& coun
             parent_total += x;
         if (!parent_total)
             continue;
-        const double whole = std::min(own(parent), cross(parent, block_log, block_total));
+        const std::int64_t whole = std::min(own(parent), cross(parent, block_log, block_total));
         if (mode == kContextPrevious) {
             bits += whole;
             continue;
         }
         for (std::size_t k = 0; k < 256; ++k)
             parent_log[k] = log_half(parent[k]);
-        double split = 0;
+        std::int64_t split = 0;
         bool shares = false;
         for (std::size_t sub = 0; sub < 4; ++sub) {
             const auto& child = counts[b << 2 | sub];
-            const double o = own(child), x = cross(child, parent_log, parent_total);
+            const std::int64_t o = own(child), x = cross(child, parent_log, parent_total);
             split += std::min(o, x);
             shares = shares || x <= o;
         }
         if (shares)
-            split += 16 + 4 * static_cast<double>(std::count_if(parent.begin(), parent.end(), [](std::uint64_t x) { return x != 0; }));
+            split += (16 + 4 * std::count_if(parent.begin(), parent.end(), [](std::uint64_t x) { return x != 0; })) * kBit;
         bits += std::min(whole, split);
     }
     return bits;
@@ -1342,12 +1388,12 @@ LiteralPlan plan_literals(std::span<const std::uint8_t> input, const std::vector
     }
     LiteralPlan plan;
     std::size_t stream = 0;
-    double low = -1;
+    std::int64_t low = -1;
     for (std::size_t s = 0; s < streams; ++s)
         for (std::uint32_t m = 0; m < modes; ++m) {
             if (modes == 1 && streams == 1)
                 break;
-            const double bits = context_mode_bits(counts[s][m], m);
+            const std::int64_t bits = context_mode_bits(counts[s][m], m);
             if (low < 0 || bits < low) {
                 low = bits;
                 plan.mode = m;
@@ -1387,17 +1433,17 @@ void write_tables(LsbWriter& w, const std::vector<std::vector<std::uint8_t>>& ta
 // of the table's description (about 3.5 bits per length token, plus the
 // tokens' extra bits).
 template <std::size_t N>
-double table_bits(const std::array<std::uint32_t, N>& frequency)
+std::int64_t table_bits(const std::array<std::uint32_t, N>& frequency)
 {
     const std::vector<std::uint8_t> lengths = huffman_lengths(frequency, kMaxCodeLength);
-    double bits = 0;
+    std::int64_t bits = 0;
     if (std::count_if(lengths.begin(), lengths.end(), [](std::uint8_t l) { return l != 0; }) > 1)
         for (std::size_t k = 0; k < N; ++k)
-            bits += static_cast<double>(frequency[k]) * lengths[k];
+            bits += std::int64_t{frequency[k]} * lengths[k] * kBit;
     std::vector<LengthToken> tokens;
     append_length_tokens(lengths, tokens);
     for (const LengthToken& t : tokens)
-        bits += 3.5 + kLengthTokenExtraBits[t.symbol];
+        bits += 7 * kBit / 2 + kLengthTokenExtraBits[t.symbol] * kBit;
     return bits;
 }
 
@@ -1493,13 +1539,13 @@ void emit_block(LsbWriter& w, std::span<const std::uint8_t> input, const std::ve
     for (const auto& f : command_frequency)
         for (std::size_t k = 0; k < kCommandSymbols; ++k)
             all_commands[k] += f[k];
-    double split_bits = 0;
+    std::int64_t split_bits = 0;
     for (const auto& f : command_frequency)
         split_bits += table_bits(f);
     const bool by_position = split_bits < table_bits(all_commands);
     // Likewise one distance table, or one per class of match length.
     std::array<std::uint32_t, kDistanceSymbols> all_distances{};
-    double class_bits = 0;
+    std::int64_t class_bits = 0;
     for (const auto& f : distance_frequency) {
         for (std::size_t k = 0; k < kDistanceSymbols; ++k)
             all_distances[k] += f[k];
@@ -1644,7 +1690,7 @@ void count_block(Counts& counts, std::span<const std::uint8_t> input, const std:
 // Estimated bits of a block with `counts`: its literals as with context mode 0
 // (bytes or differences, the smaller), its commands, escapes and distances
 // with the table choices emit_block makes, and a fixed header.
-double estimate_block(const Counts& counts)
+std::int64_t estimate_block(const Counts& counts)
 {
     // As context_mode_bits for kContextPrevious: each previous byte's counts
     // under their own table or under the block's.
@@ -1654,31 +1700,31 @@ double estimate_block(const Counts& counts)
         for (const auto& c : by_previous)
             for (std::size_t k = 0; k < 256; ++k)
                 block[k] += c[k];
-        std::array<double, 256> log_q{};
+        std::array<std::int64_t, 256> log_q{};  // log2(q + 0.5)
         for (std::size_t k = 0; k < 256; ++k) {
             block_total += block[k];
-            log_q[k] = std::log2(static_cast<double>(block[k]) + 0.5);
+            log_q[k] = log2_cost(2 * block[k] + 1) - kBit;
         }
-        const double log_total = std::log2(static_cast<double>(block_total) + 128.0);
-        double bits = 0;
+        const std::int64_t log_total = log2_cost(block_total + 128);
+        std::int64_t bits = 0;
         for (const auto& c : by_previous) {
             std::uint64_t total = 0;
-            double sum = 0, used = 0, cross = 0;
+            std::int64_t sum = 0, used = 0, cross = 0;
             for (std::size_t k = 0; k < 256; ++k)
                 if (c[k]) {
                     total += c[k];
                     sum += n_log2_n(c[k]);
                     ++used;
-                    cross += static_cast<double>(c[k]) * (log_total - log_q[k]);
+                    cross += static_cast<std::int64_t>(c[k]) * (log_total - log_q[k]);
                 }
             if (total)
-                bits += std::min(n_log2_n(total) - sum + 16 + 4 * used, cross);
+                bits += std::min(n_log2_n(total) - sum + (16 + 4 * used) * kBit, cross);
         }
         return bits;
     };
-    double bits = 200 + std::min(literal_bits(counts.bytes), literal_bits(counts.differences));
+    std::int64_t bits = 200 * kBit + std::min(literal_bits(counts.bytes), literal_bits(counts.differences));
     std::array<std::uint32_t, kCommandSymbols> all_commands{};
-    double split = 0;
+    std::int64_t split = 0;
     for (const auto& f : counts.commands) {
         for (std::size_t k = 0; k < kCommandSymbols; ++k)
             all_commands[k] += f[k];
@@ -1783,18 +1829,18 @@ std::vector<std::uint8_t> emit_byte_coded(std::span<const std::uint8_t> input, s
         }
         // The blocks: runs [i, j) of pieces.
         std::vector<std::pair<std::size_t, std::size_t>> runs;
-        const std::function<double(std::size_t, std::size_t)> choose = [&](std::size_t i, std::size_t j) {
+        const std::function<std::int64_t(std::size_t, std::size_t)> choose = [&](std::size_t i, std::size_t j) {
             Counts sum;
             for (std::size_t k = i; k < j; ++k)
                 sum.add(pieces[k].counts);
-            const double whole = estimate_block(sum);
+            const std::int64_t whole = estimate_block(sum);
             if (j - i == 1) {
                 runs.emplace_back(i, j);
                 return whole;
             }
             const std::size_t mark = runs.size();
             const std::size_t m = (i + j) / 2;
-            const double halves = choose(i, m) + choose(m, j);
+            const std::int64_t halves = choose(i, m) + choose(m, j);
             if (halves < whole)
                 return halves;
             runs.resize(mark);
@@ -1843,21 +1889,27 @@ std::vector<std::uint8_t> emit_byte_coded(std::span<const std::uint8_t> input, s
 // Prices of the byte-code symbols, in sixteenths of a bit, taken from the
 // statistics of an earlier parse.
 struct Prices {
-    std::vector<std::uint16_t> literal;  // per input position, as a byte
-    // Blocks whose literals are differences: their price tables, and the
-    // table of each position; a literal's price there depends on the most
-    // recent distance of the parse that reaches it (literal_price).
+    // Literals, per block of kByteCodeBlock bytes from `origin`: the tables
+    // the emitter would form and the price of each symbol in them. The table
+    // of a literal follows from the bytes before it; in blocks whose literals
+    // are differences, its symbol also depends on the most recent distance of
+    // the parse that reaches it.
+    struct LiteralBlock {
+        bool differences = false;
+        std::uint32_t mode = kContextPrevious;
+        std::array<std::uint8_t, kLiteralContexts> group{};  // table of each context
+        std::vector<std::array<std::uint16_t, 256>> price;   // per table
+    };
     std::int64_t origin = 0;  // input position of the first block
-    std::vector<std::uint8_t> literal_table;
-    std::vector<std::vector<std::array<std::uint16_t, 256>>> difference_price;  // per block; empty for byte blocks
+    std::vector<LiteralBlock> literal_blocks;
 
     std::int64_t literal_price(std::span<const std::uint8_t> input, std::int64_t p, std::uint32_t recent) const
     {
-        const auto& tables = difference_price[static_cast<std::size_t>((p - origin) / kByteCodeBlock)];
-        if (tables.empty())
-            return literal[static_cast<std::size_t>(p)];
-        const std::uint8_t base = recent && recent <= p ? input[static_cast<std::size_t>(p - recent)] : std::uint8_t{0};
-        return tables[literal_table[static_cast<std::size_t>(p)]][static_cast<std::uint8_t>(input[static_cast<std::size_t>(p)] - base)];
+        const LiteralBlock& b = literal_blocks[static_cast<std::size_t>((p - origin) / kByteCodeBlock)];
+        const auto at = [&](std::int64_t back) { return p >= back ? input[static_cast<std::size_t>(p - back)] : std::uint8_t{0}; };
+        const std::size_t table = b.group[literal_context(at(1), at(2), at(4), static_cast<std::uint64_t>(p), b.mode)];
+        const std::uint8_t base = b.differences && recent && recent <= p ? input[static_cast<std::size_t>(p - recent)] : std::uint8_t{0};
+        return b.price[table][static_cast<std::uint8_t>(input[static_cast<std::size_t>(p)] - base)];
     }
     std::array<int, kValueSymbols> count_escape{}, length_escape{};
     std::vector<std::array<int, kDistanceSymbols>> distance = std::vector<std::array<int, kDistanceSymbols>>(kDistanceClasses);
@@ -1898,13 +1950,14 @@ struct Prices {
     }
 };
 
-constexpr double kPriorWeight = 16.0;  // weight of the block's byte frequencies in literal prices
+constexpr std::uint64_t kPriorWeight = 16;  // weight of the block's byte frequencies in literal prices
 
-// -log2 of the smoothed frequency, in sixteenths of a bit.
+// -log2 of the smoothed frequency (count + 0.5) / (total + symbols / 2), at
+// most 24 bits, in sixteenths of a bit.
 int symbol_price(std::uint64_t count, std::uint64_t total, std::size_t symbols)
 {
-    const double p = (static_cast<double>(count) + 0.5) / (static_cast<double>(total) + 0.5 * static_cast<double>(symbols));
-    return static_cast<int>(std::lround(std::min(-std::log2(p), 24.0) * kCostScale));
+    const std::int64_t cost = log2_cost(2 * total + symbols) - log2_cost(2 * count + 1);
+    return static_cast<int>(to_price(std::min(cost, 24 * kBit)));
 }
 
 Prices prices_from(std::span<const std::uint8_t> input, std::int64_t start, std::int64_t end,
@@ -1970,11 +2023,9 @@ Prices prices_from(std::span<const std::uint8_t> input, std::int64_t start, std:
 
     // Literals: per block, the tables the emitter would form, for bytes or
     // for differences, whichever codes smaller.
-    prices.literal.resize(input.size());
-    prices.literal_table.resize(input.size());
     prices.origin = start;
     const auto blocks = static_cast<std::size_t>((end - start + kByteCodeBlock - 1) / kByteCodeBlock);
-    prices.difference_price.resize(blocks);
+    prices.literal_blocks.resize(blocks);
     parallel_for(blocks, [&](std::size_t index) {
         const std::int64_t block = start + static_cast<std::int64_t>(index) * kByteCodeBlock;
         const std::int64_t block_end = std::min(end, block + kByteCodeBlock);
@@ -2001,22 +2052,22 @@ Prices prices_from(std::span<const std::uint8_t> input, std::int64_t start, std:
         std::array<std::uint64_t, 256> overall{};
         for (std::int64_t p = block; p < block_end; ++p)
             ++overall[symbol(p)];
-        const auto block_bytes = static_cast<double>(block_end - block);
+        // q = (frequency + kPriorWeight * prior) / (total + kPriorWeight) with
+        // prior = (overall + 0.5) / (block bytes + 128), as one fraction of integers.
+        const auto room = static_cast<std::uint64_t>(block_end - block) + 128;
         std::vector<std::array<std::uint16_t, 256>> price(tables);
         for (std::size_t g = 0; g < tables; ++g)
             for (std::size_t k = 0; k < 256; ++k) {
-                const double prior = (static_cast<double>(overall[k]) + 0.5) / (block_bytes + 128.0);
-                const double q = (static_cast<double>(plan.frequency[g][k]) + kPriorWeight * prior) /
-                                 (static_cast<double>(total[g]) + kPriorWeight);
-                price[g][k] = static_cast<std::uint16_t>(std::lround(std::min(-std::log2(q), 24.0) * kCostScale));
+                const std::uint64_t numerator = 2 * plan.frequency[g][k] * room + kPriorWeight * (2 * overall[k] + 1);
+                const std::uint64_t denominator = 2 * (total[g] + kPriorWeight) * room;
+                const std::int64_t cost = log2_cost(denominator) - log2_cost(numerator);
+                price[g][k] = static_cast<std::uint16_t>(to_price(std::clamp<std::int64_t>(cost, 0, 24 * kBit)));
             }
-        for (std::int64_t p = block; p < block_end; ++p) {
-            const std::size_t t = plan.table(input, p);
-            prices.literal[static_cast<std::size_t>(p)] = price[t][symbol(p)];
-            prices.literal_table[static_cast<std::size_t>(p)] = static_cast<std::uint8_t>(t);
-        }
-        if (use_differences)
-            prices.difference_price[index] = std::move(price);
+        Prices::LiteralBlock& out = prices.literal_blocks[index];
+        out.differences = use_differences;
+        out.mode = plan.mode;
+        out.group = plan.grouping.group;
+        out.price = std::move(price);
     });
     return prices;
 }
@@ -2056,8 +2107,9 @@ public:
         std::uint32_t distance;
     };
 
-    TreeFinder(const std::uint8_t* data, std::int64_t end, int depth)
-        : in_(data), window_(std::min(end, kWindow)), mask_(end > kWindow ? kWindow - 1 : ~std::int64_t{0}), depth_(depth),
+    // `window`, a power of 2, is how many positions back the finder searches.
+    TreeFinder(const std::uint8_t* data, std::int64_t end, int depth, std::int64_t window)
+        : in_(data), window_(std::min(end, window)), mask_(end > window ? window - 1 : ~std::int64_t{0}), depth_(depth),
           hash_bits_(std::clamp(static_cast<int>(std::bit_width(static_cast<std::uint64_t>(end))), 16, 22)),
           head_(std::size_t{1} << hash_bits_, kEmpty), child_(static_cast<std::size_t>(window_) * 2, kEmpty)
     {
@@ -2129,10 +2181,9 @@ public:
 
 private:
     static constexpr std::uint32_t kEmpty = 0xFFFFFFFFu;
-    static constexpr std::int64_t kWindow = std::int64_t{1} << 24;
 
     // Positions below the input's end are their own slot when the input fits
-    // the window; a larger input has a window of kWindow, a power of 2.
+    // the window; otherwise slots are reused every window_ positions.
     std::size_t slot(std::int64_t p) const { return static_cast<std::size_t>(p & mask_) * 2; }
 
     std::size_t hash(std::int64_t p) const
@@ -2177,8 +2228,8 @@ constexpr std::int64_t kMaxMatchLength = std::int64_t{1} << 24;
 // parser's own hands.
 class MatchStream {
 public:
-    MatchStream(const std::uint8_t* data, std::int64_t start, std::int64_t end, int depth, std::size_t readers)
-        : end_(end), readers_(readers), worker_([this, data, start, depth] { produce(data, start, depth); })
+    MatchStream(const std::uint8_t* data, std::int64_t start, std::int64_t end, int depth, std::int64_t window, std::size_t readers)
+        : end_(end), readers_(readers), worker_([this, data, start, depth, window] { produce(data, start, depth, window); })
     {
     }
 
@@ -2235,9 +2286,9 @@ private:
         std::size_t taken = 0;  // chunks taken so far
     };
 
-    void produce(const std::uint8_t* data, std::int64_t start, int depth)
+    void produce(const std::uint8_t* data, std::int64_t start, int depth, std::int64_t window)
     {
-        TreeFinder finder(data, end_, depth);
+        TreeFinder finder(data, end_, depth, window);
         std::vector<TreeFinder::Match> found;
         const std::int64_t last = end_ - kMinMatchLength;  // the last position with matches
         for (std::int64_t first = start; first <= last; first += kStreamChunk) {
@@ -2274,6 +2325,15 @@ private:
     bool stop_ = false;
     std::thread worker_;  // last: started once the members above exist
 };
+
+// Positions back that the tree finder searches, each costing 8 bytes of
+// memory while compressing an input longer than that: 16 MiB at level 4,
+// 8 MiB below, which keeps peak memory about 64 MB lower for a slightly
+// larger output on such inputs.
+std::int64_t tree_window(int level)
+{
+    return std::int64_t{1} << (level >= 4 ? 24 : 23);
+}
 
 int tree_depth(int level)
 {
@@ -2619,48 +2679,41 @@ public:
         return bit;
     }
 
-    float bits() const { return bits_; }
+    // The bits spent so far, in units of 2^-kCostBits bits.
+    std::int64_t bits() const { return bits_; }
 
 private:
-    // -log2(p / kProbabilityOne) for every 12-bit probability p.
-    static inline const std::array<float, kProbabilityOne> kBitCost = [] {
-        std::array<float, kProbabilityOne> t{};
+    // -log2(p / kProbabilityOne) for every 12-bit probability p, in units of 2^-kCostBits bits.
+    static constexpr std::array<std::int32_t, kProbabilityOne> kBitCost = [] {
+        std::array<std::int32_t, kProbabilityOne> t{};
         for (std::size_t p = 1; p < t.size(); ++p)
-            t[p] = static_cast<float>(-std::log2(static_cast<double>(p) / kProbabilityOne));
+            t[p] = static_cast<std::int32_t>(compute_log2(kProbabilityOne) - compute_log2(p));
         return t;
     }();
 
-    float bits_ = 0;
+    std::int64_t bits_ = 0;
 };
 
-// What the literal model with the contexts kModel spends on each byte of
-// `input`, in bits, when every byte is a literal. Unlike the estimate of
+// Literal prices for the optimal parse from what the literal model with the
+// contexts kModel spends on each byte of `input` when every byte is a
+// literal: for each factor, factor / 10 times that, in units of 1 / kCostScale bit. Unlike the estimate of
 // estimate_literal_costs, it sees what the model knows: repeated phrases and
 // familiar words cost little, other bytes much more.
 template <LiteralContexts kModel>
-std::vector<float> text_literal_bits(std::span<const std::uint8_t> input)
+std::vector<std::vector<std::uint8_t>> text_literal_prices(std::span<const std::uint8_t> input, const std::vector<int>& factor_tenths)
 {
     LiteralModel<kModel> model(input.size());
-    std::vector<float> bits(input.size());
+    std::vector<std::vector<std::uint8_t>> prices(factor_tenths.size(), std::vector<std::uint8_t>(input.size()));
     for (std::size_t pos = 0; pos < input.size(); ++pos) {
         LiteralContext c;
         c.history = byte_history(input.data(), pos);
         model.prepare(input.data(), pos, c);
         CostMeter meter;
         model.code(meter, c, input[pos]);
-        bits[pos] = meter.bits();
+        for (std::size_t k = 0; k < factor_tenths.size(); ++k)
+            prices[k][pos] = static_cast<std::uint8_t>(
+                std::clamp<std::int64_t>(to_price(meter.bits() * factor_tenths[k] / 10), kCostScale / 8, 255));
     }
-    return bits;
-}
-
-// Literal prices for the optimal parse: `factor` times `bits`, in units of
-// 1 / kCostScale bit.
-std::vector<std::uint8_t> literal_prices(const std::vector<float>& bits, double factor)
-{
-    std::vector<std::uint8_t> prices(bits.size());
-    for (std::size_t i = 0; i < bits.size(); ++i)
-        prices[i] = static_cast<std::uint8_t>(
-            std::clamp(std::lround(factor * bits[i] * kCostScale), long{kCostScale / 8}, long{255}));
     return prices;
 }
 
@@ -2738,7 +2791,7 @@ std::vector<Parse> optimal_passes(std::span<const std::uint8_t> input, int level
 {
     // One finder lists the matches for all the parses, which run side by side.
     const auto size = static_cast<std::int64_t>(input.size());
-    MatchStream stream(input.data(), 0, size, tree_depth(level), prices.size());
+    MatchStream stream(input.data(), 0, size, tree_depth(level), tree_window(level), prices.size());
     std::vector<std::atomic<std::int64_t>> done(prices.size());
     std::vector<std::future<Parse>> jobs;
     for (std::size_t k = 0; k < prices.size(); ++k)
@@ -2781,7 +2834,373 @@ std::vector<std::uint8_t> encode_range(std::span<const std::uint8_t> input, cons
     return emit(s, chosen, segments);
 }
 
+// Token cells (CompressOptions::token_cells, token_coding.hpp).
+//
+// The input is cut into tokens and the tokens are numbered; the coding then
+// works through them in chunks. Unless the level is 0, a first model prices
+// every token of the chunk as coded with no repeats, and the coding pass takes
+// a repeat wherever it costs fewer bits than the tokens it replaces. Repeats
+// are looked for at the distance of the repeat before and through chains of
+// earlier places whose first three tokens hash alike; before one is taken, the
+// next token is tried as its start, and the better start wins.
+
+// Records the coding steps of a block, then codes them from the last to the
+// first, as the coder state requires.
+class TokenRecorder {
+public:
+    static constexpr bool kEncodes = true;
+    using Byte = const std::uint8_t;
+    using Parts = std::array<std::uint32_t, kTokenOrders>;
+
+    // The outcome holds the cells [base, base + freq) of 2^bits.
+    void range(std::uint32_t base, std::uint32_t freq, int bits)
+    {
+        steps_.push_back({base, static_cast<std::uint16_t>(freq), static_cast<std::uint8_t>(bits), false});
+    }
+
+    // The outcome holds `freq` of the cells dealt to the slots: of the cells of
+    // slot p, those of its followers in mask[p].
+    void cells(std::uint32_t freq, unsigned parts, const Parts& cells, const Parts& fill, const Parts& mask)
+    {
+        steps_.push_back({static_cast<std::uint32_t>(deals_.size()), static_cast<std::uint16_t>(freq), kCellBits, true});
+        Deal d{};
+        d.parts = static_cast<std::uint8_t>(parts);
+        for (unsigned p = 0; p < parts; ++p) {
+            d.cells[p] = static_cast<std::uint16_t>(cells[p]);
+            d.mask[p] = static_cast<std::uint16_t>(mask[p]);
+            d.fill[p] = static_cast<std::uint8_t>(fill[p]);
+        }
+        deals_.push_back(d);
+    }
+
+    std::size_t steps() const { return steps_.size(); }
+
+    // Appends the block of the recorded steps to `out` and forgets them.
+    void flush(std::vector<std::uint8_t>& out)
+    {
+        bytes_.clear();
+        std::uint32_t x = kStateFloor;
+        for (std::size_t k = steps_.size(); k-- > 0;) {
+            const Step& s = steps_[k];
+            // Above this the state would leave its range.
+            const std::uint64_t limit = (std::uint64_t{kStateFloor >> s.bits} << 8) * s.freq;
+            while (x >= limit) {
+                bytes_.push_back(static_cast<std::uint8_t>(x));
+                x >>= 8;
+            }
+            const std::uint32_t rank = x % s.freq;
+            x = (x / s.freq) << s.bits | (s.dealt ? cell_of(deals_[s.base], rank) : s.base + rank);
+        }
+        for (int i = 0; i < 4; ++i, x >>= 8)
+            bytes_.push_back(static_cast<std::uint8_t>(x));
+        write_varint(out, bytes_.size());
+        out.insert(out.end(), bytes_.rbegin(), bytes_.rend());
+        steps_.clear();
+        deals_.clear();
+    }
+
+private:
+    struct Step {
+        std::uint32_t base;  // the first cell, or the index of the deal
+        std::uint16_t freq;
+        std::uint8_t bits;
+        bool dealt;
+    };
+    struct Deal {
+        std::array<std::uint16_t, kTokenOrders> cells, mask;
+        std::array<std::uint8_t, kTokenOrders> fill;
+        std::uint8_t parts;
+    };
+
+    // The position of the set bit number n of `mask`.
+    static std::uint32_t nth_bit(std::uint32_t mask, std::uint32_t n)
+    {
+        for (; n; --n)
+            mask &= mask - 1;
+        return static_cast<std::uint32_t>(std::countr_zero(mask));
+    }
+
+    // The cell number `rank` among those of the outcome.
+    static std::uint32_t cell_of(const Deal& d, std::uint32_t rank)
+    {
+        std::uint32_t base = 0;
+        for (unsigned p = 0; p < d.parts; ++p) {
+            const std::uint32_t fill = d.fill[p], each = d.cells[p] / fill, extra = d.cells[p] % fill, mask = d.mask[p];
+            const auto held = static_cast<std::uint32_t>(std::popcount(mask));
+            const std::uint32_t last_round = mask & ((1u << extra) - 1);
+            const std::uint32_t mine = each * held + static_cast<std::uint32_t>(std::popcount(last_round));
+            if (rank < mine) {
+                if (rank < each * held)
+                    return base + (rank / held) * fill + nth_bit(mask, rank % held);
+                return base + each * fill + nth_bit(last_round, rank - each * held);
+            }
+            rank -= mine;
+            base += d.cells[p];
+        }
+        assert(false);
+        return 0;
+    }
+
+    std::vector<Step> steps_;
+    std::vector<Deal> deals_;
+    std::vector<std::uint8_t> bytes_;
+};
+
+// Stands in for the recorder to add up what the steps cost.
+class TokenPricer {
+public:
+    static constexpr bool kEncodes = true;
+    using Byte = const std::uint8_t;
+    using Parts = std::array<std::uint32_t, kTokenOrders>;
+
+    void range(std::uint32_t, std::uint32_t freq, int bits) { total_ += bits * kBit - log2_cost(freq); }
+    void cells(std::uint32_t freq, unsigned, const Parts&, const Parts&, const Parts&) { total_ += kCellBits * kBit - log2_cost(freq); }
+    std::int64_t total() const { return total_; }
+
+private:
+    std::int64_t total_ = 0;
+};
+
+// The input cut into tokens.
+struct Tokens {
+    std::vector<std::uint32_t> id;     // per token: its number, 0 for one without
+    std::vector<std::uint8_t> length;  // per token
+    std::size_t new_bytes = 0;         // bytes of the tokens that have to be spelled
+};
+
+// Numbers tokens in order of first appearance, up to `most` of them.
+Tokens tokenize(std::span<const std::uint8_t> input, std::uint32_t most)
+{
+    struct First {
+        std::uint32_t pos;
+        std::uint8_t length;
+    };
+    Tokens t;
+    std::vector<First> first{{0, 0}};  // per number: where the token first stood
+    // Open addressing by the token's bytes: a number, or 0 for a free place.
+    int bits = 12;
+    std::vector<std::uint32_t> table(std::size_t{1} << bits, 0);
+    const auto home = [&](std::size_t pos, std::size_t length) {
+        std::uint64_t h = length;
+        for (std::size_t k = 0; k < length; ++k)
+            h = (h ^ input[pos + k]) * 0x100000001B3ull;
+        return static_cast<std::size_t>(h * 0x9E3779B97F4A7C15ull >> (64 - bits));
+    };
+    for (std::size_t pos = 0; pos < input.size();) {
+        const std::size_t length = token_length(input, pos);
+        std::size_t at = home(pos, length);
+        std::uint32_t id = 0;
+        for (;; at = (at + 1) & (table.size() - 1)) {
+            id = table[at];
+            if (id == 0 || (first[id].length == length && std::memcmp(input.data() + first[id].pos, input.data() + pos, length) == 0))
+                break;
+        }
+        if (id == 0) {
+            t.new_bytes += length;
+            if (first.size() <= most) {
+                id = static_cast<std::uint32_t>(first.size());
+                first.push_back({static_cast<std::uint32_t>(pos), static_cast<std::uint8_t>(length)});
+                table[at] = id;
+                if (first.size() * 2 > table.size()) {
+                    ++bits;
+                    table.assign(std::size_t{1} << bits, 0);
+                    for (std::uint32_t k = 1; k < first.size(); ++k) {
+                        std::size_t to = home(first[k].pos, first[k].length);
+                        while (table[to])
+                            to = (to + 1) & (table.size() - 1);
+                        table[to] = k;
+                    }
+                }
+            }
+        }
+        t.id.push_back(id);
+        t.length.push_back(static_cast<std::uint8_t>(length));
+        pos += length;
+    }
+    return t;
+}
+
+// The token cell stream of `input`, cut into `tokens`.
+std::vector<std::uint8_t> code_tokens(std::span<const std::uint8_t> input, const Tokens& tokens, int level, const TokenLimits& limits,
+                                      const std::function<void(double)>& progress)
+{
+    constexpr std::size_t kChunk = std::size_t{1} << 16;  // tokens priced ahead of the coding
+    constexpr std::size_t kHashed = 3;                    // tokens that lead to the earlier places tried
+    constexpr std::array<int, kMaxLevel + 1> kDepth{0, 4, 16, 64, 256};  // earlier places tried per repeat
+    constexpr std::uint32_t kNoPlace = 0xFFFFFFFF;
+    // What a repeat costs besides leaving the cells, about: saying so, its
+    // length and its distance.
+    constexpr std::int64_t kSaying = 3 * kBit;
+    const auto length_price = [](std::uint32_t run) {
+        const std::uint32_t more = run - kMinRepeat;
+        return more < 8 ? kBit * 7 / 2 : kBit * (3 + static_cast<std::int64_t>(std::bit_width(more)));
+    };
+    const auto distance_price = [](std::uint32_t far, std::uint32_t last_far) {
+        if (far == last_far)
+            return kBit * 3 / 2;
+        const int w = std::clamp(static_cast<int>(std::bit_width(far)) - 7, 1, 15);
+        return kBit * 25 / 8 + kBit * (w == 1 ? 8 : w < 15 ? w + 6 : 28);
+    };
+
+    const int depth = kDepth[static_cast<std::size_t>(level)];
+    const std::size_t count = tokens.id.size();
+    const std::uint32_t* ids = tokens.id.data();
+    std::vector<std::uint8_t> out{kTokenCells, static_cast<std::uint8_t>(limits.slot_bits), static_cast<std::uint8_t>(limits.vocabulary_bits),
+                                  static_cast<std::uint8_t>(limits.window_bits)};
+    TokenModel model(limits, input.size());
+    TokenRecorder recorder;
+    std::optional<TokenModel> pricing_model;
+    TokenPricer pricer;
+    const int head_bits = std::clamp(static_cast<int>(std::bit_width(count)), 10, 20);
+    std::vector<std::uint32_t> head, previous;
+    // Of a chunk: the price of the tokens before each token, and of leaving
+    // the cells at each. The chunk after the one being coded is priced
+    // meanwhile on a thread of its own.
+    std::vector<std::int64_t> sum, leave, next_sum, next_leave;
+    std::future<void> pricing;
+    std::size_t priced_pos = 0;
+    std::uint32_t priced_known = 0;  // tokens the pricing model has numbered
+    const auto price_chunk = [&](std::size_t begin) {
+        const std::size_t end = std::min(count, begin + kChunk);
+        next_sum[0] = pricer.total();
+        for (std::size_t i = begin; i < end; ++i) {
+            const bool is_new = ids[i] == 0 || ids[i] > priced_known;
+            priced_known = std::max(priced_known, ids[i]);
+            priced_pos += pricing_model->code(pricer, input.data(), priced_pos, is_new ? 0 : ids[i], tokens.length[i], 0, 0);
+            next_sum[i - begin + 1] = pricer.total();
+            const std::uint32_t escape = pricing_model->escape_cells();
+            next_leave[i - begin] = escape ? kCellBits * kBit - log2_cost(escape) : 0;
+        }
+    };
+    if (depth) {
+        // The pricing model codes no repeats and so needs no window.
+        pricing_model.emplace(TokenLimits{limits.slot_bits, limits.vocabulary_bits, kMinWindowBits}, input.size());
+        head.assign(std::size_t{1} << head_bits, kNoPlace);
+        previous.assign(count, kNoPlace);
+        for (auto* v : {&sum, &next_sum})
+            v->assign(kChunk + 1, 0);
+        for (auto* v : {&leave, &next_leave})
+            v->assign(kChunk, 0);
+        if (count > 0)
+            pricing = std::async(std::launch::async, price_chunk, std::size_t{0});
+    }
+    const auto bucket = [&](std::size_t i) {
+        std::uint64_t h = 0;
+        for (std::size_t k = 0; k < kHashed; ++k)
+            h = (h ^ ids[i + k]) * 0x9E3779B97F4A7C15ull;
+        return static_cast<std::size_t>(h >> (64 - head_bits));
+    };
+    const auto enter = [&](std::size_t i) {
+        if (i + kHashed <= count) {
+            const std::size_t b = bucket(i);
+            previous[i] = head[b];
+            head[b] = static_cast<std::uint32_t>(i);
+        }
+    };
+
+    struct Found {
+        std::uint32_t far = 0, run = 0;
+        std::int64_t gain = 0;
+    };
+    std::size_t pos = 0;
+    std::uint32_t known = 0;  // tokens the coding model has numbered
+    for (std::size_t begin = 0; begin < count; begin += kChunk) {
+        const std::size_t end = std::min(count, begin + kChunk);
+        if (depth) {
+            pricing.get();
+            sum.swap(next_sum);
+            leave.swap(next_leave);
+            if (end < count)
+                pricing = std::async(std::launch::async, price_chunk, end);
+        }
+        // The repeat at token i that saves most.
+        const auto search = [&](std::size_t i) {
+            Found best;
+            const std::size_t reach = std::min(i, model.window() - 1);
+            const auto longest = static_cast<std::uint32_t>(std::min<std::size_t>(kMaxRepeat, end - i));
+            const auto offer = [&](std::size_t j) {
+                std::uint32_t run = 0;
+                while (run < longest && ids[i + run] != 0 && ids[j + run] == ids[i + run])
+                    ++run;
+                if (run < kMinRepeat)
+                    return;
+                const auto far = static_cast<std::uint32_t>(i - j);
+                const std::int64_t gain = sum[i + run - begin] - sum[i - begin] - leave[i - begin] - kSaying - length_price(run) -
+                                          distance_price(far, model.last_far());
+                if (gain > best.gain)
+                    best = {far, run, gain};
+            };
+            if (model.last_far() != 0 && model.last_far() <= reach)
+                offer(i - model.last_far());
+            if (i + kHashed > count)
+                return best;
+            int left = depth;
+            for (std::uint32_t j = head[bucket(i)]; j != kNoPlace && left-- > 0; j = previous[j]) {
+                if (i - j > reach)
+                    break;
+                offer(j);
+            }
+            return best;
+        };
+        Found next;  // what search found at the token after, when the step before looked ahead
+        bool have_next = false;
+        for (std::size_t i = begin; i < end;) {
+            Found found;
+            if (depth) {
+                found = have_next ? next : search(i);
+                have_next = false;
+                if (found.far != 0 && i + 1 < end) {
+                    // Coding this token by itself and starting a repeat at
+                    // the next may save more; the next may repeat from here.
+                    const std::uint32_t head_before = i + kHashed <= count ? head[bucket(i)] : kNoPlace;
+                    enter(i);
+                    next = search(i + 1);
+                    if (i + kHashed <= count)
+                        head[bucket(i)] = head_before;
+                    if (next.gain > found.gain) {
+                        found = {};
+                        have_next = true;
+                    }
+                }
+            }
+            const bool is_new = ids[i] == 0 || ids[i] > known;
+            known = std::max(known, ids[i]);
+            pos += model.code(recorder, input.data(), pos, is_new ? 0 : ids[i], tokens.length[i], found.far, found.run);
+            const std::size_t covered = model.last_run();
+            if (depth)
+                for (std::size_t k = 0; k < covered; ++k)
+                    enter(i + k);
+            i += covered;
+            if (recorder.steps() >= kBlockSteps)
+                recorder.flush(out);
+        }
+        if (progress)
+            progress(static_cast<double>(end) / static_cast<double>(count));
+    }
+    if (recorder.steps() > 0)
+        recorder.flush(out);
+    assert(pos == input.size());
+    return out;
+}
+
 }  // namespace
+
+namespace detail {
+
+std::vector<std::uint8_t> encode_token_cells(std::span<const std::uint8_t> input, int level, const TokenLimits& limits)
+{
+    if (level < kMinLevel || level > kMaxLevel)
+        throw Error("compression level must be between 0 and 4");
+    if (input.size() > kMaxInputSize)
+        throw Error("input is larger than 4 GiB - 1 bytes");
+    if (!valid_limits(limits, input.size()))
+        throw Error("unusable token cell limits");
+    if (input.empty())
+        return {};
+    return code_tokens(input, tokenize(input, (std::uint32_t{1} << limits.vocabulary_bits) - 1), level, limits, {});
+}
+
+}  // namespace detail
 
 namespace {
 
@@ -2813,7 +3232,7 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
         // choice codes the other candidates.
         constexpr std::size_t kContextGain = 100;
         constexpr std::int64_t kGreedyCandidateSize = std::int64_t{1} << 20;
-        const std::vector<std::uint8_t> literal_cost = estimate_literal_costs(input);
+        std::vector<std::uint8_t> literal_cost = estimate_literal_costs(input);
         s.literal_cost = literal_cost.data();
         s.fields[kNumContexts - 1] = kModelledFields;
         s.enabled = {false, false, true};
@@ -2821,18 +3240,40 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
         if (size >= kGreedyCandidateSize)
             seed.level = std::min(s.level, 1);
         const auto progress = options.progress;
-        // What the text model spends on each byte prices the literals of
-        // text at levels 3 and 4; it is worked out while the greedy parse runs.
         const bool text = looks_like_text(input);
-        auto model_bits_job = std::async(std::launch::async, [&] {
-            if (s.level >= 4 && text)
-                return text_literal_bits<LiteralContexts::kRichText>(input);
-            if (s.level == 3 && text)
-                return text_literal_bits<LiteralContexts::kText>(input);
-            return std::vector<float>{};
+        // Literal prices of the candidate parses: the order 1 estimate with
+        // several offsets. For text, level 4 prices literals instead by what
+        // the rich text model spends on them, at two factors below 1: the
+        // parse then turns many short matches into literals, which makes text
+        // smaller but much slower to decompress, as literals cost far more to
+        // decode than copies (the order 1 estimate at offset 0 stays as a
+        // fallback). Level 3 prices text once by what the fast text model
+        // spends, at a factor above 1, which keeps the literals few.
+        struct Prices {
+            int factor_tenths;  // 0: the order 1 estimate
+            int offset_halves;
+        };
+        const std::vector<Prices> price_sets = s.level >= 4 && text ? std::vector<Prices>{{8, 0}, {6, 0}, {0, 0}}
+                                               : s.level >= 4        ? std::vector<Prices>{{0, -2}, {0, -1}, {0, 0}}
+                                               : s.level == 3 && text ? std::vector<Prices>{{0, -1}, {12, 0}}
+                                               : s.level == 3        ? std::vector<Prices>{{0, -1}, {0, 0}}
+                                                                     : std::vector<Prices>{{0, -1}};
+        // The text model's prices are worked out while the greedy parse runs.
+        auto model_prices_job = std::async(std::launch::async, [&] {
+            std::vector<int> factors;
+            for (const Prices& set : price_sets)
+                if (set.factor_tenths > 0)
+                    factors.push_back(set.factor_tenths);
+            if (factors.empty())
+                return std::vector<std::vector<std::uint8_t>>{};
+            return s.level >= 4 ? text_literal_prices<LiteralContexts::kRichText>(input, factors)
+                                : text_literal_prices<LiteralContexts::kText>(input, factors);
         });
-        const auto greedy = parse_all(input, seed, 0, size, progress ? [&](double f) { progress(f / 8); } : std::function<void(double)>{});
-        ModelPricing pricing = model_pricing(greedy[kNumContexts - 1], nullptr);
+        Parse greedy = std::move(
+            parse_all(input, seed, 0, size, progress ? [&](double f) { progress(f / 8); } : std::function<void(double)>{})[kNumContexts - 1]);
+        release(literal_cost);
+        s.literal_cost = nullptr;
+        ModelPricing pricing = model_pricing(greedy, nullptr);
         std::vector<std::uint8_t> out;
         std::vector<std::uint8_t> literal_choices{0};
         if (pricing.word_aligned)
@@ -2862,37 +3303,29 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
                 out = std::move(coded);
         };
         if (size < kGreedyCandidateSize)
-            candidate(greedy[kNumContexts - 1]);
-        // Literal prices of the candidate parses: the order 1 estimate with
-        // several offsets. For text, level 4 prices literals instead by what
-        // the rich text model spends on them, at two factors below 1: the
-        // parse then turns many short matches into literals, which makes text
-        // smaller but much slower to decompress, as literals cost far more to
-        // decode than copies (the order 1 estimate at offset 0 stays as a
-        // fallback). Level 3 prices text once by what the fast text model
-        // spends, at a factor above 1, which keeps the literals few.
-        struct Prices {
-            double factor;  // 0: the order 1 estimate
-            double offset;
-        };
-        const std::vector<Prices> price_sets = s.level >= 4 && text ? std::vector<Prices>{{0.8, 0}, {0.6, 0}, {0, 0.0}}
-                                               : s.level >= 4        ? std::vector<Prices>{{0, -1.0}, {0, -0.5}, {0, 0.0}}
-                                               : s.level == 3 && text ? std::vector<Prices>{{0, -0.5}, {1.2, 0}}
-                                               : s.level == 3        ? std::vector<Prices>{{0, -0.5}, {0, 0.0}}
-                                                                     : std::vector<Prices>{{0, -0.5}};
-        const std::vector<float> model_bits = model_bits_job.get();
+            candidate(greedy);
+        greedy = Parse{};
+        std::vector<std::vector<std::uint8_t>> model_prices = model_prices_job.get();
         // The candidate parses, one per price set, are found side by side
-        // (they share their matches), then coded in order.
+        // (they share their matches), then coded in order; what each needs is
+        // freed as soon as it is done with.
         std::vector<std::vector<std::uint8_t>> literal_price_sets;
         std::vector<ModelPricing> pricings;
+        std::size_t next_model_prices = 0;
         for (const Prices& set : price_sets)
-            literal_price_sets.push_back(set.factor > 0 ? literal_prices(model_bits, set.factor) : estimate_literal_costs(input, 0.7, set.offset));
+            literal_price_sets.push_back(set.factor_tenths > 0 ? std::move(model_prices[next_model_prices++])
+                                                              : estimate_literal_costs(input, 7, set.offset_halves));
         for (const auto& literal_prices_of_set : literal_price_sets) {
             pricings.push_back(pricing);
             pricings.back().literal_cost = literal_prices_of_set.data();
         }
-        for (const Parse& parse : optimal_passes(input, s.level, pricings, progress, 1.0 / 8, 7.0 / 8))
+        std::vector<Parse> parses = optimal_passes(input, s.level, pricings, progress, 1.0 / 8, 7.0 / 8);
+        pricings.clear();
+        literal_price_sets.clear();
+        for (Parse& parse : parses) {
             candidate(parse);
+            parse = Parse{};
+        }
         if (progress)
             progress(1.0);
         return out;
@@ -2903,8 +3336,8 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
         // Huffman table chosen by the previous byte gives it (1.2 times that,
         // less half a bit, gave the smallest output).
         s.byte_codes = options.byte_codes;
-        const std::vector<std::uint8_t> literal_cost =
-            options.byte_codes ? estimate_literal_costs(input, 1.2, -0.5) : estimate_literal_costs(input);
+        std::vector<std::uint8_t> literal_cost =
+            options.byte_codes ? estimate_literal_costs(input, 12, -1) : estimate_literal_costs(input);
         s.literal_cost = literal_cost.data();
         s.fields[kNumContexts - 1] = kModelledFields;
         s.enabled = {false, false, true};
@@ -2914,8 +3347,10 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
             Settings seed = s;
             if (size >= kQuickSeedSize)
                 seed.level = std::min(s.level, kSeedLevel);
-            const auto greedy = parse_all(input, seed, 0, size, progress ? [&](double f) { progress(f / 3); } : std::function<void(double)>{});
-            Parse parse = greedy[kNumContexts - 1];
+            Parse parse = std::move(
+                parse_all(input, seed, 0, size, progress ? [&](double f) { progress(f / 3); } : std::function<void(double)>{})[kNumContexts - 1]);
+            release(literal_cost);
+            s.literal_cost = nullptr;
             std::vector<std::uint8_t> out;
             if (size < kQuickSeedSize)
                 out = emit_byte_coded(input, 0, size, parse, false);
@@ -2923,6 +3358,7 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
             const int passes = s.level >= 4 ? kOptimalPasses + 1 : kOptimalPasses;
             for (int pass = 0; pass < passes; ++pass) {
                 const Prices prices = prices_from(input, 0, size, make_sequences(parse, 0));
+                parse = Parse{};
                 parse = optimal_pass(input, s.level, BytePricing(input, prices, s.level >= 4), progress, (1.0 + 2.0 * pass / passes) / 3,
                                      (1.0 + 2.0 * (pass + 1) / passes) / 3);
                 // Large inputs code the last parse only; block lengths are
@@ -2979,10 +3415,48 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
     return out;
 }
 
+// The limits token cells take for an input of `size` bytes: slots in
+// proportion to the input, up to 2^16 per context length.
+TokenLimits token_limits(std::size_t size)
+{
+    return {std::clamp(static_cast<int>(std::bit_width(size)) - 3, kMinSlotBits, 16), kMaxVocabularyBits, 22};
+}
+
 }  // namespace
 
 std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, const CompressOptions& options)
 {
+    if (options.token_cells) {
+        // Token cells are for text that is long enough for its tokens to
+        // come again, which the models need before they beat byte codes;
+        // anything else is coded with byte codes. The highest level codes
+        // text of any length both ways at once and keeps the smaller.
+        constexpr std::size_t kMinTokenInput = std::size_t{1} << 18, kMinComparedInput = std::size_t{1} << 12;
+        CompressOptions other = options;
+        other.token_cells = false;
+        other.context_model = false;
+        other.byte_codes = true;
+        const bool usable = options.level >= kMinLevel && options.level <= kMaxLevel && input.size() <= kMaxInputSize;
+        if (usable && input.size() >= (options.level == kMaxLevel ? kMinComparedInput : kMinTokenInput) && looks_like_text(input)) {
+            const TokenLimits limits = token_limits(input.size());
+            const Tokens tokens = tokenize(input, (std::uint32_t{1} << limits.vocabulary_bits) - 1);
+            if (tokens.new_bytes * 2 <= input.size()) {
+                std::future<std::vector<std::uint8_t>> rival;
+                CompressOptions quiet = other;
+                quiet.progress = {};
+                if (options.level == kMaxLevel)
+                    rival = std::async(std::launch::async, [&] { return encode_stream(input, quiet); });
+                std::vector<std::uint8_t> packed = code_tokens(input, tokens, options.level, limits, options.progress);
+                if (rival.valid()) {
+                    std::vector<std::uint8_t> coded = rival.get();
+                    if (coded.size() < packed.size())
+                        return coded;
+                }
+                return packed;
+            }
+        }
+        return encode_stream(input, other);
+    }
     // Streams with context models or byte codes carry the machine code of an
     // executable transformed (code_filter.hpp); classic streams stay readable
     // by FLZ 1.0.

@@ -36,6 +36,11 @@ void usage()
         "              text is smaller still and decompresses over twice as slowly\n"
         "  -y          code whole bytes through Huffman tables: fast to decompress,\n"
         "              slower to compress, unreadable by FLZ 1.0\n"
+        "  -z          code text as whole words through tables of what followed the\n"
+        "              same words before: between -x and -y in size and in speed of\n"
+        "              decompression, quickest to compress; other input is coded as\n"
+        "              with -y, and with -m4 so is text that -y makes smaller;\n"
+        "              unreadable by FLZ 1.0\n"
         "              (with -x or -y, the machine code of an executable is\n"
         "              transformed first, so that calls to one function look alike)\n"
         "  -d          decompress (the default when <input> ends with .flz)\n"
@@ -46,13 +51,17 @@ void usage()
         stderr);
 }
 
+// Reads a whole file into one buffer of its exact size.
 std::vector<std::uint8_t> read_file(const fs::path& path)
 {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in)
         throw flz::Error("cannot open " + path.string());
-    std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (in.bad())
+    const std::streamoff size = in.tellg();
+    if (size < 0 || !in.seekg(0))
+        throw flz::Error("cannot read " + path.string());
+    std::vector<std::uint8_t> data(static_cast<std::size_t>(size));
+    if (size > 0 && !in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(size)))
         throw flz::Error("cannot read " + path.string());
     return data;
 }
@@ -98,6 +107,7 @@ int main(int argc, char* argv[])
     int level = flz::kDefaultLevel;
     bool context_model = false;
     bool byte_codes = false;
+    bool token_cells = false;
     bool force = false;
     bool verbose = false;
     std::optional<fs::path> input, output;
@@ -110,6 +120,8 @@ int main(int argc, char* argv[])
             context_model = true;
         else if (a == "-y")
             byte_codes = true;
+        else if (a == "-z")
+            token_cells = true;
         else if (a == "-d")
             mode = Mode::Decompress;
         else if (a == "-c")
@@ -152,6 +164,7 @@ int main(int argc, char* argv[])
             options.level = level;
             options.context_model = context_model;
             options.byte_codes = byte_codes;
+            options.token_cells = token_cells;
             if (isatty(STDERR_FILENO))
                 options.progress = [](double f) { std::fprintf(stderr, "\r%3d%%", static_cast<int>(f * 100)); };
             result = flz::compress(in, options);

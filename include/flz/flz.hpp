@@ -36,6 +36,16 @@ struct CompressOptions {
     // of megabytes per second, slower compression. FLZ 1.0 cannot read such
     // streams (header flag 16).
     bool byte_codes = false;
+    // Code text as tokens (words and the runs between them), each picked from
+    // a table of the tokens that followed the same tokens before: output and
+    // decompression speed between those of context_model and byte_codes, and
+    // quicker to compress than either. Used for input of at least 256 KiB
+    // that looks like text and whose tokens mostly repeat; other input is
+    // coded as with byte_codes. Level 4 codes text of 4 KiB and more both
+    // ways and keeps the smaller. Takes precedence over context_model and
+    // byte_codes. FLZ 1.0 cannot read such streams (header flags 8 and 16
+    // together).
+    bool token_cells = false;
     // Called from the calling thread with the completed fraction in [0, 1].
     std::function<void(double)> progress;
 };

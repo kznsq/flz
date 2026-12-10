@@ -182,7 +182,7 @@ private:
     static constexpr std::array<std::int32_t, 1024> kRate = [] {
         std::array<std::int32_t, 1024> r{};
         for (std::size_t n = 0; n < r.size(); ++n)
-            r[n] = static_cast<std::int32_t>(65536.0 / (static_cast<double>(n) + 1.5));
+            r[n] = static_cast<std::int32_t>(131072 / (2 * n + 3));  // 65536 / (n + 1.5), rounded down
         return r;
     }();
 

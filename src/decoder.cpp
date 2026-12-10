@@ -9,6 +9,7 @@
 #include "format.hpp"
 #include "model.hpp"
 #include "table_coding.hpp"
+#include "token_coding.hpp"
 
 namespace flz {
 namespace {
@@ -350,6 +351,38 @@ void decode_byte_coded(std::span<const std::uint8_t> stream, std::span<std::uint
     }
 }
 
+// Token cells (kTokenCells): the limits, then blocks of coded events, decoded
+// with the models the encoder used (token_coding.hpp).
+void decode_token_cells(std::span<const std::uint8_t> stream, std::span<std::uint8_t> output)
+{
+    if (stream.size() < 3)
+        corrupt("token cell stream without its limits");
+    const TokenLimits limits{stream[0], stream[1], stream[2]};
+    if (!valid_limits(limits, output.size()))
+        corrupt("token cell limits out of range");
+    TokenModel model(limits, output.size());
+    TokenDecoder in;
+    std::size_t at = 3, pos = 0;
+    while (pos < output.size()) {
+        std::uint64_t size = 0;
+        if (!read_varint(stream, at, size) || size > stream.size() - at)
+            corrupt("token cell block larger than the data");
+        if (!in.start(stream.subspan(at, static_cast<std::size_t>(size))))
+            corrupt("bad token cell block");
+        at += static_cast<std::size_t>(size);
+        while (pos < output.size() && in.steps() < kBlockSteps) {
+            const std::size_t covered = model.code(in, output.data(), pos, 0, 0, 0, 0);
+            if (covered == 0)
+                corrupt("bad token");
+            pos += covered;
+        }
+        if (!in.finished())
+            corrupt("token cell block does not end with its events");
+    }
+    if (at != stream.size())
+        corrupt("data after the last token cell block");
+}
+
 // Decodes `stream`, the part after byte 0 of a stream with context models or
 // byte codes and without a code region table, whose byte 0 was `header_flags`.
 void decode_coded(std::uint8_t header_flags, std::span<const std::uint8_t> stream, std::span<std::uint8_t> output)
@@ -385,6 +418,12 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
     std::uint8_t header_flags = packed[0];
     if (header_flags & ~kKnownHeaderFlags)
         corrupt("unknown header flags");
+    if ((header_flags & kTokenCells) == kTokenCells) {
+        if (header_flags != kTokenCells)
+            corrupt("token cell stream with other header flags");
+        decode_token_cells(packed.subspan(1), output);
+        return;
+    }
     if (header_flags & (kByteCodes | kModelled)) {
         // The code region table, when present, sits between byte 0 and the
         // stream, followed by the branch streams when a region is split.
