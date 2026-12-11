@@ -37,8 +37,9 @@
 // as in the narrow field.
 //
 // With kModelled or kByteCodes, kCodeRegions (the bit of kHasAlphabet) says
-// that a table of machine code regions follows byte 0 and the stream follows
-// the table: the unpacked data holds those regions transformed, and the
+// that a table of regions (machine code and unwind tables) follows byte 0 and
+// the stream follows the table: the unpacked data holds those regions
+// transformed, and the
 // decoder undoes the transforms (code_filter.hpp). When a region has kind
 // kX86Split, three branch streams sit between the table and the stream: for
 // calls, jumps and conditional jumps, a varint of twice the number of 4-byte

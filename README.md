@@ -41,7 +41,12 @@ bytes; the transform stores the target itself, which makes them alike, and
 does the same for the addresses of global data. In 32-bit x86 code the
 targets of calls and jumps move to streams of their own, as in the BCJ2 filter
 of 7-Zip. A 64-bit Arm application compresses about a third smaller this way,
-x86 libraries 15–20% smaller, and both decompress faster.
+x86 libraries 15–20% smaller, and both decompress faster. The unwind and
+exception tables of ELF files, which describe every function for stack
+unwinding and C++ exceptions, are transformed as well: their pointers become
+distances from the pointer before, and the index of the functions is predicted
+from the functions themselves. Linux and Android libraries compress 2–9%
+smaller this way, the most where C++ exceptions are used.
 
 ## Build
 
@@ -76,8 +81,9 @@ flz [options] <input> [output]
               decompress, quickest to compress; other input is coded as
               with -y, and with -m4 so is text that -y makes smaller;
               unreadable by FLZ 1.0
-              (with -x or -y, the machine code of an executable is
-              transformed first, so that calls to one function look alike)
+              (with -x or -y, the machine code and the unwind tables of an
+              executable are transformed first: calls to one function look
+              alike, and table pointers become short distances)
   -d          decompress (the default when <input> ends with .flz)
   -c          compress (the default otherwise)
   -t          test: decompress <input> and report, without writing a file
@@ -386,14 +392,16 @@ The models are defined by [src/token_coding.hpp](src/token_coding.hpp); any
 change to them changes the format.
 
 **Code regions (header flag 1 with 8 or 16).** The table that follows byte 0
-lists regions of the unpacked data that hold machine code, which the encoder
-transformed before coding and the decoder restores after decoding. Numbers in
-the table are LEB128 varints (7 bits per byte, least significant first, the top
-bit set on every byte but the last). It holds the number of regions, then for
-each region, in order and without overlaps: its kind (one byte: 1 = 64-bit
-Arm, 2 = 32-bit x86 by byte scan, 3 = 64-bit x86, 4 = 32-bit x86 with branch streams), its distance from the end of the region before (from the start
-of the data for the first) and its size. 64-bit Arm regions start and end on
-multiples of 4. Positions below are offsets in the whole unpacked data.
+lists regions of the unpacked data that hold machine code or unwind tables,
+which the encoder transformed before coding and the decoder restores after
+decoding. Numbers in the table are LEB128 varints (7 bits per byte, least
+significant first, the top bit set on every byte but the last). It holds the
+number of regions, then for each region, in order and without overlaps: its
+kind (one byte: 1 = 64-bit Arm, 2 = 32-bit x86 by byte scan, 3 = 64-bit x86,
+4 = 32-bit x86 with branch streams, 5 to 9 = unwind and exception tables, below),
+its distance from the end of the region before (from the start of the data for
+the first) and its size. 64-bit Arm regions start and end on multiples of 4.
+Positions below are offsets in the whole unpacked data.
 
 * 64-bit Arm: each aligned 4-byte word of the region is stored with its bytes in
   reverse order (most significant first). Before that, a BL instruction (top six
@@ -436,6 +444,75 @@ multiples of 4. Positions below are offsets in the whole unpacked data.
   in the branch stream table says. The walk ends as for 64-bit x86. The main
   stream codes the bytes left, in order.
 
+**Unwind and exception tables (kinds 5 to 9).** These regions hold the tables
+of ELF files that describe every function: `.eh_frame` (5), `.eh_frame_hdr`
+(6), `.gcc_except_table` (7), `.ARM.exidx` (8) and `.ARM.extab` (9). Their
+pointers become distances from the pointer before, in place: a number of *b*
+bytes (little-endian) changes modulo 2^(8*b*); a LEB128 number of *n* bytes
+changes modulo 2^(7*n*) and is written back in *n* bytes with the same top bits;
+a 31-bit offset (the low 31 bits of a word, relative to the word) changes modulo
+2^31 and keeps bit 31. A pointer encoding (as in DWARF) that the transforms
+change is one of 2, 4 or 8 bytes (low four bits 2, 3, 4, A, B or C), absolute
+or relative to its own position (high four bits 0 or 1); a relative pointer
+is taken as its value plus its position. The decoder restores kinds 5 and 8
+before 6, 7 and 9, which read pointers in them; the encoder transforms them
+after.
+
+* `.eh_frame` (kind 5): records from the start of the region, each a 4-byte
+  length and that many bytes, the first 4 of them an id. The walk ends at a
+  length below 4, at FFFFFFFF, at a record that does not end inside the region,
+  and at an FDE whose CIE is not a CIE before it in the region. Id 0 starts a
+  CIE: version 1 or 3, an augmentation string of at most 8 letters starting with
+  `z`, two LEB128 numbers, the return address register (a byte in version 1, else
+  LEB128) and the LEB128 length of the augmentation data; then per letter after
+  the `z`, `R` and `L` an encoding byte, `P` an encoding byte and a pointer in
+  that encoding (FF: none), `S`, `B` and `G` nothing. Any other letter, an `R`
+  encoding the transforms do not change, or such an `L` encoding (other than FF),
+  leaves the FDEs of the CIE alone but for their id. Any other id starts an FDE
+  and is the distance back from the id to its CIE: it becomes the CIE's distance
+  from the start of the region plus 1. In an FDE of a CIE with an `R` encoding of
+  *b* bytes, the function start that follows the id becomes its distance from
+  the end of the function of the FDE before (start + the *b*-byte size that
+  follows it; 0 before the first). When the CIE has an `L` encoding of *c*
+  bytes and the augmentation data after the size (a LEB128 length, then the
+  data) holds *c* bytes or more, the LSDA pointer at its start becomes its
+  distance from the LSDA pointer of the FDE before (0 before the first).
+* `.eh_frame_hdr` (kind 6), when it starts 01 1B 03 3B: the FDEs of the kind 5
+  regions give pairs (function start − region start, FDE position − region
+  start) modulo 2^32, sorted by the first number as a signed number, then by the
+  second; of pairs with the same first number only the first stays. The table at
+  byte 12, of as many pairs as the 4 bytes at byte 8 say (at most (size − 12) / 8),
+  holds each number less the number in the same place of the predicted pairs
+  (0 past their end), modulo 2^32.
+* `.gcc_except_table` (kind 7): the LSDA pointers of the FDEs of the kind 5
+  regions, when their encoding is relative and they lead into the region,
+  sorted; each LSDA is visited when it does not start before the end of the
+  bytes the visit before read. An LSDA it changes starts FF, then a type table
+  encoding (unless FF, followed by a LEB128 number), then 01 and the LEB128
+  length of a call-site table that ends inside the region; each call site is
+  four LEB128 numbers of at most 9 bytes (start, length, landing pad, action),
+  and the visit stops at a call site that is not. The start becomes its distance
+  from the end of the call site before (start + length; 0 before the first). A
+  landing pad other than 0 becomes its distance *d* from the last landing pad
+  other than 0 before it (0 before the first), and when *d* is 0 it becomes
+  instead the distance of 0 from that landing pad. The bytes a visit reads end
+  at the end of the call-site table, or where the LSDA turned out not to be one it
+  changes.
+* `.ARM.exidx` (kind 8): entries of two words. The function, a 31-bit offset in
+  the first word, becomes its distance from the function of the entry before (0
+  before the first). The second word, unless it is 1 or has bit 31 set, is a
+  31-bit offset to an `.ARM.extab` entry, which becomes its distance from the
+  entry of such a word before (0 before the first); when that distance is 1, the
+  word becomes instead what 1 would have become.
+* `.ARM.extab` (kind 9): the entries the second words of the kind 8 regions
+  lead to, when 8 bytes of them lie in the region, sorted, visited as in kind 7.
+  An entry whose first word has bit 31 set holds unwind instructions; the visit
+  reads that word only. Otherwise the first word, a 31-bit offset to the
+  personality routine, becomes the routine's position modulo 2^31; the top byte
+  of the second word counts further words of unwind instructions, and the LSDA
+  after them, when it starts in the region, gets the call-site transform of
+  kind 7.
+
 **Branch streams.** When a region has kind 4, the region table is followed by
 three entries, for calls, jumps and conditional jumps in this order: a varint
 holding twice the number of displacements in the stream, plus 1 when the
@@ -449,9 +526,14 @@ of conditional jumps, and codes jumps both ways and keeps the smaller.
 The encoder takes the regions from the input's own headers: the sections that
 hold instructions in 64-bit Mach-O images (also inside universal binaries), the
 executable sections of ELF files and the code sections of PE files, for 64-bit
-Arm and for x86 (32 and 64 bits). Classic streams never carry the table, so
-FLZ 1.0 reads them as before. The transforms are defined by
-[src/code_filter.hpp](src/code_filter.hpp).
+Arm and for x86 (32 and 64 bits), and the unwind and exception tables of ELF
+files for any machine. A table region starts where its section starts (a table
+that overlaps the region before is left out); a kind 5 region ends after the
+last record the walk takes, a kind 8 region after its last whole entry; kinds 6
+and 7 come only with a kind 5 region, kind 9 only with a kind 8 region.
+Classic streams never carry the table, so FLZ 1.0 reads them as before. The
+transforms are defined by [src/code_filter.hpp](src/code_filter.hpp) and
+[src/unwind_filter.hpp](src/unwind_filter.hpp).
 
 ## Notes
 

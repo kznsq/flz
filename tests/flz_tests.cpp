@@ -2,9 +2,11 @@
 //
 // The .flz files in tests/data are fixed reference archives of the samples
 // there; they must keep decoding, whatever the encoder produces today.
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -12,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "code_filter.hpp"
 #include "flz/flz.hpp"
 #include "table_coding.hpp"
 #include "token_coding.hpp"
@@ -521,6 +524,201 @@ void mach_o(Bytes& b, std::size_t base, bool arm, std::size_t code, std::mt19937
         put(b, base + 4096 + code + i, static_cast<std::uint64_t>("data"[i % 4]), 1);
 }
 
+void append(Bytes& v, std::uint64_t x, int bytes)
+{
+    for (int i = 0; i < bytes; ++i)
+        v.push_back(static_cast<std::uint8_t>(x >> (8 * i)));
+}
+
+void append_leb(Bytes& v, std::uint64_t x)
+{
+    for (; x >= 0x80; x >>= 7)
+        v.push_back(static_cast<std::uint8_t>(x | 0x80));
+    v.push_back(static_cast<std::uint8_t>(x));
+}
+
+// An LSDA (language-specific data area) for a function of `size` bytes, as C++
+// compilers write it: landing pads relative to the function, LEB128 call
+// sites, an action table and, unless `types` is FF, a type table entry of
+// pointer encoding `types`; padded to a multiple of 4 bytes.
+Bytes lsda(std::uint64_t size, std::uint8_t types, std::mt19937& rng)
+{
+    Bytes sites;
+    std::uint64_t start = 4 * (rng() % 3);
+    bool actions = false;
+    const std::size_t count = 1 + rng() % 6;
+    for (std::size_t k = 0; k < count && start + 8 < size; ++k) {
+        const std::uint64_t length = 4 + 4 * (rng() % 12);
+        const bool action = rng() % 4 == 0;
+        append_leb(sites, start);
+        append_leb(sites, length);
+        append_leb(sites, rng() % 3 == 0 ? 0 : size - 4 * (1 + rng() % 6));
+        append_leb(sites, action ? 1 : 0);
+        actions = actions || action;
+        start += length + (rng() % 3 == 0 ? 4 * (rng() % 30) : 0);
+    }
+    Bytes body{0x01};
+    append_leb(body, sites.size());
+    body.insert(body.end(), sites.begin(), sites.end());
+    if (actions)
+        body.insert(body.end(), {1, 0});
+    if (types != 0xFF)
+        append(body, 0x40000 + 8 * (rng() % 4), 4);
+    Bytes out{0xFF, types};
+    if (types != 0xFF)
+        append_leb(out, body.size());
+    out.insert(out.end(), body.begin(), body.end());
+    while (out.size() % 4 != 0)
+        out.push_back(0);
+    return out;
+}
+
+// An ELF file with the unwind and exception tables that C++ compilers and
+// linkers write for its functions, in order: x86-64 with .eh_frame,
+// .eh_frame_hdr and .gcc_except_table, or (`arm`) 32-bit Arm with .ARM.exidx
+// and .ARM.extab. A third of the functions have an LSDA.
+Bytes unwind_elf(bool arm, std::uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    constexpr std::size_t kFunctions = 300, kNames = 0x100, kHeaders = 0x200, kText = 0x1000;
+    std::vector<std::uint64_t> functions, sizes;
+    std::size_t end = kText;
+    for (std::size_t i = 0; i < kFunctions; ++i) {
+        functions.push_back(end);
+        sizes.push_back(16 * (2 + rng() % 24));
+        end += sizes.back();
+    }
+    Bytes b;
+    if (arm) {
+        static constexpr std::uint32_t kWords[] = {0xE92D4800u, 0xE8BD8800u, 0xE1A00000u, 0xE59F0010u, 0xE3A00000u, 0xEB000000u};
+        for (std::size_t at = kText; at < end; at += 4)
+            put(b, at, kWords[rng() % 6] | (rng() % 2) << 12, 4);
+    } else {
+        x86_code(b, kText, end - kText, rng);
+    }
+    struct Section {
+        const char* name;
+        std::uint64_t type, flags, offset, size;
+    };
+    std::vector<Section> sections{{".text", 1, 6, kText, end - kText}};
+    std::vector<bool> has_lsda(kFunctions);
+    for (std::size_t i = 0; i < kFunctions; ++i)
+        has_lsda[i] = rng() % 3 == 0;
+    if (!arm) {
+        // .eh_frame_hdr, then .eh_frame: a CIE without and a CIE with an LSDA
+        // pointer, then an FDE per function; then .gcc_except_table.
+        const std::size_t header = (end + 7) & ~std::size_t{7}, header_size = 12 + 8 * kFunctions, frame_at = header + header_size;
+        Bytes frame{20, 0, 0, 0, 0, 0, 0, 0, 1, 'z', 'R', 0, 1, 0x78, 0x10, 1, 0x1B, 0x0C, 0x07, 0x08, 0x90, 0x01, 0, 0};
+        const std::size_t with_lsda = frame.size();
+        frame.insert(frame.end(), {28, 0, 0, 0, 0, 0, 0, 0, 1, 'z', 'P', 'L', 'R', 0, 1, 0x78, 0x10, 7, 0x9B});
+        append(frame, 0x40000 - (frame_at + frame.size()), 4);
+        frame.insert(frame.end(), {0x1B, 0x1B, 0x0C, 0x07, 0x08, 0x90, 0x01, 0, 0});
+        std::vector<std::size_t> fdes, lsda_fields;
+        for (std::size_t i = 0; i < kFunctions; ++i) {
+            Bytes fde;
+            append(fde, frame.size() + 4 - (has_lsda[i] ? with_lsda : 0), 4);
+            append(fde, functions[i] - (frame_at + frame.size() + 8), 4);
+            append(fde, sizes[i], 4);
+            fde.push_back(has_lsda[i] ? 4 : 0);
+            if (has_lsda[i]) {
+                lsda_fields.push_back(frame.size() + 4 + fde.size());
+                append(fde, 0, 4);
+            }
+            fde.insert(fde.end(), {static_cast<std::uint8_t>(0x41 + rng() % 4), 0x0E, 0x10, 0x86, 0x02, 0x43, 0x0D, 0x06});
+            if (rng() % 2 != 0)
+                fde.insert(fde.end(), {static_cast<std::uint8_t>(0x40 + rng() % 64), 0x0C, 0x07, 0x08});
+            while (fde.size() % 4 != 0)
+                fde.push_back(0);
+            fdes.push_back(frame.size());
+            append(frame, fde.size(), 4);
+            frame.insert(frame.end(), fde.begin(), fde.end());
+        }
+        append(frame, 0, 4);
+        const std::size_t table_at = frame_at + frame.size();
+        Bytes table;
+        for (std::size_t i = 0, k = 0; i < kFunctions; ++i) {
+            if (!has_lsda[i])
+                continue;
+            const std::size_t field = lsda_fields[k++];
+            put(frame, field, table_at + table.size() - (frame_at + field), 4);
+            const Bytes l = lsda(sizes[i], rng() % 3 == 0 ? 0x9B : 0xFF, rng);
+            table.insert(table.end(), l.begin(), l.end());
+        }
+        put(b, header, 0x3B031B01u, 4);  // version 1, then the encodings of the .eh_frame pointer, the count and the table
+        put(b, header + 4, frame_at - (header + 4), 4);
+        put(b, header + 8, kFunctions, 4);
+        for (std::size_t i = 0; i < kFunctions; ++i) {
+            put(b, header + 12 + 8 * i, functions[i] - header, 4);
+            put(b, header + 16 + 8 * i, frame_at + fdes[i] - header, 4);
+        }
+        for (std::size_t i = 0; i < frame.size(); ++i)
+            put(b, frame_at + i, frame[i], 1);
+        for (std::size_t i = 0; i < table.size(); ++i)
+            put(b, table_at + i, table[i], 1);
+        sections.push_back({".eh_frame_hdr", 1, 2, header, header_size});
+        sections.push_back({".eh_frame", 1, 2, frame_at, frame.size()});
+        sections.push_back({".gcc_except_table", 1, 2, table_at, table.size()});
+    } else {
+        // .ARM.extab: an entry with a personality routine and an LSDA for
+        // each function that has one, a compact entry for every fifth
+        // function; then .ARM.exidx, an entry per function.
+        const std::size_t table_at = (end + 3) & ~std::size_t{3};
+        Bytes table;
+        std::vector<std::size_t> entries(kFunctions, 0);
+        for (std::size_t i = 0; i < kFunctions; ++i) {
+            if (has_lsda[i]) {
+                entries[i] = table_at + table.size();
+                append(table, (kText - entries[i]) & 0x7FFFFFFFu, 4);
+                const std::uint32_t extra = rng() % 2;
+                append(table, extra << 24 | 0xB0B0A8u, 4);
+                for (std::uint32_t k = 0; k < extra; ++k)
+                    append(table, 0xB0B0B0B0u, 4);
+                const Bytes l = lsda(sizes[i], rng() % 3 == 0 ? 0x00 : 0xFF, rng);
+                table.insert(table.end(), l.begin(), l.end());
+            } else if (i % 5 == 0) {
+                entries[i] = table_at + table.size();
+                append(table, 0x8100B0B0u, 4);
+                append(table, 0, 4);
+            }
+        }
+        const std::size_t index_at = table_at + table.size();
+        for (std::size_t i = 0; i < kFunctions; ++i) {
+            const std::size_t at = index_at + 8 * i;
+            put(b, at, (functions[i] - at) & 0x7FFFFFFFu, 4);
+            put(b, at + 4, entries[i] != 0 ? (entries[i] - (at + 4)) & 0x7FFFFFFFu : i % 2 != 0 ? 1 : 0x80A8B0B0u, 4);
+        }
+        for (std::size_t i = 0; i < table.size(); ++i)
+            put(b, table_at + i, table[i], 1);
+        sections.push_back({".ARM.extab", 1, 2, table_at, table.size()});
+        sections.push_back({".ARM.exidx", 0x70000001u, 0x82, index_at, 8 * kFunctions});
+    }
+    // Headers: the section names at kNames, the section headers at kHeaders.
+    Bytes names{0};
+    sections.push_back({".shstrtab", 3, 0, kNames, 0});
+    const std::size_t entry = arm ? 40 : 64;
+    for (std::size_t i = 0; i < sections.size(); ++i) {
+        const Section& s = sections[i];
+        const std::size_t h = kHeaders + entry * (i + 1);
+        put(b, h, names.size(), 4);
+        names.insert(names.end(), s.name, s.name + std::strlen(s.name) + 1);
+        put(b, h + 4, s.type, 4);
+        put(b, h + 8, s.flags, arm ? 4 : 8);
+        put(b, h + (arm ? 0x10 : 0x18), s.offset, arm ? 4 : 8);
+        put(b, h + (arm ? 0x14 : 0x20), i + 1 == sections.size() ? names.size() + 10 : s.size, arm ? 4 : 8);
+    }
+    for (std::size_t i = 0; i < names.size(); ++i)
+        put(b, kNames + i, names[i], 1);
+    put(b, 0, 0x464C457Fu, 4);
+    put(b, 4, arm ? 1 : 2, 1);
+    put(b, 5, 1, 1);
+    put(b, 18, arm ? 40 : 62, 2);
+    put(b, arm ? 0x20 : 0x28, kHeaders, arm ? 4 : 8);
+    put(b, arm ? 0x2E : 0x3A, entry, 2);
+    put(b, arm ? 0x30 : 0x3C, sections.size() + 1, 2);
+    put(b, arm ? 0x32 : 0x3E, sections.size(), 2);
+    return b;
+}
+
 std::vector<std::pair<std::string, Bytes>> executables()
 {
     std::mt19937 rng(5);
@@ -683,6 +881,8 @@ std::vector<std::pair<std::string, Bytes>> executables()
         i += length;
     }
     out.emplace_back("x86 ELF", elf32);
+    out.emplace_back("x86-64 ELF with unwind tables", unwind_elf(false, 21));
+    out.emplace_back("Arm ELF with unwind tables", unwind_elf(true, 23));
     return out;
 }
 
@@ -779,6 +979,79 @@ void test_code_filter()
     }
 }
 
+// The table transforms must restore every table, also damaged ones whose
+// numbers lead anywhere: tables with bytes changed, pointers sent elsewhere,
+// LEB128 numbers cut or joined and sections moved go through the transforms
+// and back unchanged, and undoing them on arbitrary bytes stays inside the
+// data (run under the address sanitizer to check the latter).
+void test_unwind_tables()
+{
+    namespace d = flz::detail;
+    std::mt19937 rng(17);
+    for (const bool arm : {false, true}) {
+        const Bytes data = unwind_elf(arm, 29);
+        const std::vector<d::CodeRegion> regions = d::find_code_regions(data);
+        std::vector<d::CodeRegion> tables;
+        for (const d::CodeRegion& r : regions)
+            if (d::is_table(r.kind))
+                tables.push_back(r);
+        CHECK(tables.size() == (arm ? 2u : 3u));
+        if (tables.empty())
+            continue;
+        // The .eh_frame_hdr table of an intact file is predicted exactly.
+        Bytes filtered = data;
+        d::filter_code(filtered, regions, true);
+        for (const d::CodeRegion& r : tables)
+            if (r.kind == d::CodeKind::kEhFrameHeader)
+                CHECK(std::all_of(filtered.begin() + static_cast<std::ptrdiff_t>(r.offset + 12),
+                                  filtered.begin() + static_cast<std::ptrdiff_t>(r.offset + r.size), [](std::uint8_t v) { return v == 0; }));
+        const std::size_t entry = arm ? 40 : 64, sections = arm ? 4 : 5;
+        for (int trial = 0; trial < 4000; ++trial) {
+            Bytes bad = data;
+            const d::CodeRegion& t = tables[rng() % tables.size()];
+            switch (trial % 4) {
+                case 0:  // random bytes
+                    for (std::uint32_t k = 0; k <= rng() % 8; ++k)
+                        bad[t.offset + rng() % t.size] = static_cast<std::uint8_t>(rng());
+                    break;
+                case 1: {  // a 4-byte number pointing somewhere in a table, relative or absolute
+                    const std::size_t at = t.offset + 4 * (rng() % (t.size / 4));
+                    const d::CodeRegion& u = tables[rng() % tables.size()];
+                    const std::uint64_t target = u.offset + rng() % u.size;
+                    put(bad, at, rng() % 2 != 0 ? target - at : target, 4);
+                    break;
+                }
+                case 2:  // a LEB128 number cut or joined to the next
+                    for (std::uint32_t k = 0; k <= rng() % 3; ++k)
+                        bad[t.offset + rng() % t.size] ^= 0x80;
+                    break;
+                default: {  // a table section moved and resized
+                    const std::size_t h = 0x200 + entry * (2 + rng() % (sections - 1));
+                    const d::CodeRegion& u = tables[rng() % tables.size()];
+                    put(bad, h + (arm ? 0x10 : 0x18), u.offset + rng() % u.size, arm ? 4 : 8);
+                    put(bad, h + (arm ? 0x14 : 0x20), rng() % (2 * u.size), arm ? 4 : 8);
+                    break;
+                }
+            }
+            const std::vector<d::CodeRegion> found = d::find_code_regions(bad);
+            Bytes copy = bad;
+            d::filter_code(copy, found, true);
+            d::filter_code(copy, found, false);
+            if (copy != bad) {
+                std::fprintf(stderr, "table transforms do not restore %s tables, trial %d\n", arm ? "Arm" : "x86-64", trial);
+                ++g_failures;
+                break;
+            }
+            if (trial % 200 == 0)
+                for (int coding = 1; coding < 3; ++coding)
+                    CHECK(round_trip(bad, flz::kDefaultLevel, coding) == bad);
+            for (std::uint32_t k = 0; k < 64; ++k)
+                copy[t.offset + rng() % t.size] = static_cast<std::uint8_t>(rng());
+            d::filter_code(copy, found, false);
+        }
+    }
+}
+
 // The x86 transforms decode instructions; the walk through a region must
 // find the same instructions in the transformed data, also where a region ends
 // in the middle of an instruction.
@@ -846,7 +1119,8 @@ void test_golden(const fs::path& dir)
     // An archive of token cells.
     CHECK(flz::decompress(read_file(dir / "sample_txt_m4z.flz")) == read_file(dir / "sample.txt"));
     // Archives of generated executables, with code region tables; the 64-bit
-    // Arm one with word contexts.
+    // Arm one with word contexts, the last two with unwind and exception
+    // tables.
     for (const auto& [name, data] : executables()) {
         if (name == "universal Mach-O") {
             CHECK(flz::decompress(read_file(dir / "exe_universal_m3x.flz")) == data);
@@ -860,6 +1134,10 @@ void test_golden(const fs::path& dir)
             CHECK(flz::decompress(read_file(dir / "exe_x86_m3x.flz")) == data);
             CHECK(flz::decompress(read_file(dir / "exe_x86_m3y.flz")) == data);
         }
+        if (name == "x86-64 ELF with unwind tables")
+            CHECK(flz::decompress(read_file(dir / "exe_unwind_x86_64_m3y.flz")) == data);
+        if (name == "Arm ELF with unwind tables")
+            CHECK(flz::decompress(read_file(dir / "exe_unwind_arm_m3x.flz")) == data);
     }
 }
 
@@ -911,7 +1189,7 @@ void test_corrupt_input(const fs::path& dir)
     }
     // Archives with code region tables.
     for (const auto& [name, data] : executables()) {
-        if (name != "universal Mach-O" && name != "x86 ELF")
+        if (name != "universal Mach-O" && name != "x86 ELF" && name != "x86-64 ELF with unwind tables" && name != "Arm ELF with unwind tables")
             continue;
         flz::CompressOptions options;
         options.context_model = true;
@@ -979,6 +1257,7 @@ int main(int argc, char* argv[])
         {"empty command table", [](const fs::path&) { test_empty_command_table(); }},
         {"code filter", [](const fs::path&) { test_code_filter(); }},
         {"instruction walk", [](const fs::path&) { test_instruction_walk(); }},
+        {"unwind tables", [](const fs::path&) { test_unwind_tables(); }},
         {"arguments", [](const fs::path&) { test_arguments(); }},
         {"corrupt input", test_corrupt_input},
     };

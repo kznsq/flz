@@ -41,7 +41,8 @@
 //
 // The regions are the code sections named by the input's own headers: 64-bit
 // Mach-O (also inside universal binaries), ELF and PE executables for 64-bit
-// Arm and for x86 (32 and 64 bits).
+// Arm and for x86 (32 and 64 bits). Regions of the other kinds hold the unwind
+// and exception tables of ELF files, for any machine (unwind_filter.hpp).
 #pragma once
 
 #include <algorithm>
@@ -50,11 +51,28 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <utility>
 #include <vector>
+
+#include "unwind_filter.hpp"
 
 namespace flz::detail {
 
-enum class CodeKind : std::uint8_t { kArm64 = 1, kX86 = 2, kX86_64 = 3, kX86Split = 4 };
+// Machine code (kArm64 to kX86Split) and tables (unwind_filter.hpp):
+// .eh_frame, .eh_frame_hdr, .gcc_except_table, .ARM.exidx and .ARM.extab.
+enum class CodeKind : std::uint8_t {
+    kArm64 = 1,
+    kX86 = 2,
+    kX86_64 = 3,
+    kX86Split = 4,
+    kEhFrame = 5,
+    kEhFrameHeader = 6,
+    kExceptionTable = 7,
+    kArmIndex = 8,
+    kArmTable = 9,
+};
+
+inline constexpr bool is_table(CodeKind k) { return k >= CodeKind::kEhFrame; }
 
 // The branch streams of kX86Split regions, in the order of the stream table.
 enum class Branch : std::uint8_t { kNone, kCall, kJump, kConditional };
@@ -93,6 +111,16 @@ public:
         for (int i = count - 1; i >= 0; --i)
             v = v << 8 | data_[static_cast<std::size_t>(at) + static_cast<std::size_t>(i)];
         return v;
+    }
+    // Whether the bytes at `at` spell `name` followed by a zero byte.
+    bool names(std::uint64_t at, const char* name) const
+    {
+        for (std::uint64_t i = 0;; ++i) {
+            if (!has(at + i, 1) || data_[static_cast<std::size_t>(at + i)] != static_cast<std::uint8_t>(name[i]))
+                return false;
+            if (name[i] == 0)
+                return true;
+        }
     }
     std::uint64_t be(std::uint64_t at, int count) const
     {
@@ -187,7 +215,9 @@ inline void universal(const Bytes& b, std::vector<CodeRegion>& out)
     }
 }
 
-// A little-endian ELF file, 32 or 64 bits.
+// A little-endian ELF file, 32 or 64 bits: its executable sections when its
+// machine is one whose code FLZ transforms, and its unwind and exception
+// tables for any machine.
 inline void elf(const Bytes& b, std::vector<CodeRegion>& out)
 {
     if (b.be(0, 4) != 0x7F454C46u || b.le(5, 1) != 1)
@@ -196,7 +226,8 @@ inline void elf(const Bytes& b, std::vector<CodeRegion>& out)
     if (!wide && b.le(4, 1) != 1)
         return;
     const std::uint64_t machine = b.le(18, 2);
-    CodeKind kind;
+    bool code = true;
+    CodeKind kind = CodeKind::kArm64;
     if (machine == 183 && wide)
         kind = CodeKind::kArm64;
     else if (machine == 62 && wide)
@@ -204,23 +235,49 @@ inline void elf(const Bytes& b, std::vector<CodeRegion>& out)
     else if (machine == 3 && !wide)
         kind = CodeKind::kX86Split;
     else
-        return;
+        code = false;
     const std::uint64_t table = wide ? b.le(0x28, 8) : b.le(0x20, 4);
     const std::uint64_t entry = wide ? b.le(0x3A, 2) : b.le(0x2E, 2);
     const std::uint64_t count = wide ? b.le(0x3C, 2) : b.le(0x30, 2);
     if (entry < (wide ? 64u : 40u))
         return;
+    // The section that holds the section names.
+    const std::uint64_t names_index = wide ? b.le(0x3E, 2) : b.le(0x32, 2);
+    const std::uint64_t names_header = table + names_index * entry;
+    std::uint64_t names = 0, names_size = 0;
+    if (names_index < count && b.has(names_header, entry)) {
+        names = wide ? b.le(names_header + 0x18, 8) : b.le(names_header + 0x10, 4);
+        names_size = wide ? b.le(names_header + 0x20, 8) : b.le(names_header + 0x14, 4);
+    }
+    static constexpr std::pair<const char*, CodeKind> kTables[] = {
+        {".eh_frame", CodeKind::kEhFrame},
+        {".eh_frame_hdr", CodeKind::kEhFrameHeader},
+        {".gcc_except_table", CodeKind::kExceptionTable},
+        {".ARM.exidx", CodeKind::kArmIndex},
+        {".ARM.extab", CodeKind::kArmTable},
+    };
     for (std::uint64_t i = 0; i < count; ++i) {
         const std::uint64_t s = table + i * entry;
         if (!b.has(s, entry))
             return;
+        const std::uint64_t name = b.le(s, 4);
         const std::uint64_t type = b.le(s + 4, 4);
         const std::uint64_t flags = wide ? b.le(s + 8, 8) : b.le(s + 8, 4);
         const std::uint64_t offset = wide ? b.le(s + 0x18, 8) : b.le(s + 0x10, 4);
         const std::uint64_t size = wide ? b.le(s + 0x20, 8) : b.le(s + 0x14, 4);
         constexpr std::uint64_t kExecutable = 4, kNoBits = 8;
-        if ((flags & kExecutable) != 0 && type != kNoBits)
-            add(out, b, 0, b.size(), offset, size, kind);
+        if (type == kNoBits)
+            continue;
+        if ((flags & kExecutable) != 0) {
+            if (code)
+                add(out, b, 0, b.size(), offset, size, kind);
+            continue;
+        }
+        if (name >= names_size)
+            continue;
+        for (const auto& [section, table_kind] : kTables)
+            if (b.names(names + name, section))
+                add(out, b, 0, b.size(), offset, size, table_kind);
     }
 }
 
@@ -583,7 +640,11 @@ inline void x86_64(std::span<std::uint8_t> data, const CodeRegion& r, bool encod
 }  // namespace code_detail
 
 // The code regions of `input`, in order, without overlaps, 64-bit Arm regions
-// on 4-byte boundaries; empty when `input` is no executable FLZ knows.
+// on 4-byte boundaries; empty when `input` is no executable FLZ knows. A table
+// keeps the start of its section: one that overlaps the region before is
+// left out, an .eh_frame region ends after the last record its transform
+// takes, an .ARM.exidx region after its last whole entry, and tables that
+// find their entries through others are left out when there are none.
 inline std::vector<CodeRegion> find_code_regions(std::span<const std::uint8_t> input)
 {
     const code_detail::Bytes b(input);
@@ -595,7 +656,25 @@ inline std::vector<CodeRegion> find_code_regions(std::span<const std::uint8_t> i
     std::sort(found.begin(), found.end(), [](const CodeRegion& x, const CodeRegion& y) { return x.offset < y.offset; });
     std::vector<CodeRegion> regions;
     std::uint64_t covered = 0;
+    bool frames = false, indexes = false;
     for (CodeRegion r : found) {
+        if (is_table(r.kind)) {
+            if (r.offset < covered)
+                continue;
+            if (r.kind == CodeKind::kEhFrame)
+                r.size = unwind::walk_eh_frame(input, nullptr, false, r.offset, r.offset + r.size, nullptr) - r.offset;
+            else if (r.kind == CodeKind::kEhFrameHeader && !unwind::eh_frame_header_known(input, r.offset, r.size))
+                continue;
+            else if (r.kind == CodeKind::kArmIndex)
+                r.size &= ~std::uint64_t{7};
+            if (r.size == 0)
+                continue;
+            frames = frames || r.kind == CodeKind::kEhFrame;
+            indexes = indexes || r.kind == CodeKind::kArmIndex;
+            regions.push_back(r);
+            covered = r.offset + r.size;
+            continue;
+        }
         std::uint64_t start = std::max(r.offset, covered), end = r.offset + r.size;
         if (r.kind == CodeKind::kArm64) {
             start = (start + 3) & ~std::uint64_t{3};
@@ -606,13 +685,38 @@ inline std::vector<CodeRegion> find_code_regions(std::span<const std::uint8_t> i
         regions.push_back({start, end - start, r.kind});
         covered = end;
     }
+    std::erase_if(regions, [&](const CodeRegion& r) {
+        return ((r.kind == CodeKind::kEhFrameHeader || r.kind == CodeKind::kExceptionTable) && !frames) ||
+               (r.kind == CodeKind::kArmTable && !indexes);
+    });
     return regions;
 }
 
 // Applies (`encode`) or undoes the transforms of `regions` in `data` that
-// leave every byte in its place: all but kX86Split (split_branches).
+// leave every byte in its place: all but kX86Split (split_branches). The
+// tables that read pointers in .eh_frame and .ARM.exidx regions read them
+// untransformed: before those are transformed, after they are restored.
 inline void filter_code(std::span<std::uint8_t> data, const std::vector<CodeRegion>& regions, bool encode)
 {
+    std::vector<unwind::Extent> frames, indexes;
+    for (const CodeRegion& r : regions) {
+        if (r.kind == CodeKind::kEhFrame)
+            frames.push_back({r.offset, r.size});
+        else if (r.kind == CodeKind::kArmIndex)
+            indexes.push_back({r.offset, r.size});
+    }
+    const auto pointing = [&] {
+        for (const CodeRegion& r : regions) {
+            if (r.kind == CodeKind::kEhFrameHeader)
+                unwind::eh_frame_header(data, r.offset, r.size, frames, encode);
+            else if (r.kind == CodeKind::kExceptionTable)
+                unwind::exception_table(data, r.offset, r.size, frames, encode);
+            else if (r.kind == CodeKind::kArmTable)
+                unwind::arm_table(data, r.offset, r.size, indexes, encode);
+        }
+    };
+    if (encode)
+        pointing();
     for (const CodeRegion& r : regions) {
         if (r.kind == CodeKind::kArm64)
             code_detail::arm64(data, r, encode);
@@ -620,7 +724,13 @@ inline void filter_code(std::span<std::uint8_t> data, const std::vector<CodeRegi
             code_detail::x86_64(data, r, encode);
         else if (r.kind == CodeKind::kX86)
             code_detail::x86(data, r, encode);
+        else if (r.kind == CodeKind::kEhFrame)
+            unwind::eh_frame(data, r.offset, r.size, encode);
+        else if (r.kind == CodeKind::kArmIndex)
+            unwind::arm_index(data, r.offset, r.size, encode);
     }
+    if (!encode)
+        pointing();
 }
 
 inline bool has_split_regions(const std::vector<CodeRegion>& regions)
@@ -787,7 +897,7 @@ inline bool read_code_regions(std::span<const std::uint8_t> in, std::size_t& at,
             return false;
         const std::uint8_t kind = in[at++];
         std::uint64_t gap = 0, length = 0;
-        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kX86Split) ||
+        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kArmTable) ||
             !read_varint(in, at, gap) || !read_varint(in, at, length) || length == 0 || gap > size - end ||
             length > size - end - gap)
             return false;
