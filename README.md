@@ -54,8 +54,10 @@ XML documents (those that start with an XML declaration) are transformed
 too: a closing tag that closes the innermost open element becomes one byte,
 and attribute values move to streams of their own, one per attribute name, so
 that numbers, colours and identifiers sit with their kind. Documents rich in
-attributes compress up to a quarter smaller this way, others up to 6%; a few
-grow by up to 0.2%. Text that `-z` codes as words is left as it is.
+attributes compress up to a quarter smaller this way, others up to 6% (a list
+of words in a property list 17% at level 4); at level 3 a few grow by up to
+0.3%, while level 4 keeps whichever of the document and its transform packs
+smaller. Text that `-z` codes as words is left as it is.
 
 ## Build
 
@@ -593,8 +595,8 @@ last container (63). A value whose closing quote is missing stays in the main
 stream, with the rest of the data. The encoder transforms documents that
 start with an XML declaration (after a UTF-8 byte order mark and white space)
 and hold no byte 00, 01 or 02; containers of fewer than 4 KiB share the
-shared stream, and documents of fewer than 256 KiB are also coded as they
-are, the smaller kept.
+shared stream, and documents of fewer than 256 KiB, and every document at
+level 4, are also coded as they are, the smaller kept.
 
 The encoder takes the regions from the input's own headers: the sections that
 hold instructions in 64-bit Mach-O images (also inside universal binaries), the

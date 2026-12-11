@@ -1193,6 +1193,10 @@ void test_xml()
             std::fprintf(stderr, "XML transform does not pay%s\n", kCodings[static_cast<std::size_t>(coding)]);
             ++g_failures;
         }
+        // At the highest level the document is also coded as it is, on a
+        // thread of its own, and the smaller kept.
+        options.level = flz::kMaxLevel;
+        CHECK(flz::decompress(flz::compress(doc, options)) == doc);
     }
 }
 

@@ -1022,8 +1022,10 @@ constexpr std::uint64_t kMinFieldSplit = 2048;
 // slowly.
 constexpr std::size_t kModelledFieldStream = 4096;
 
-// XML containers of fewer bytes share one stream; documents of fewer bytes
-// are also coded as they are, the smaller kept.
+// XML containers of fewer bytes share one stream; documents of fewer bytes,
+// and every document at kMaxLevel, are also coded as they are, the smaller
+// kept (rich text contexts may predict long text in elements better with the
+// markup around it).
 constexpr std::size_t kXmlOwnStream = 4096;
 constexpr std::size_t kXmlTryPlain = std::size_t{1} << 18;
 
@@ -3568,12 +3570,16 @@ std::vector<std::uint8_t> encode_side(const std::vector<std::uint8_t>& data, con
 
 // An XML document (xml_filter.hpp): the main stream is coded on this thread
 // and the attribute containers on one of their own; containers of fewer than
-// kXmlOwnStream bytes share a stream, one after the other.
+// kXmlOwnStream bytes share a stream, one after the other. The document as it
+// is, when it is also coded (kXmlTryPlain), is coded on a third thread.
 std::vector<std::uint8_t> encode_xml(std::span<const std::uint8_t> input, const CompressOptions& options)
 {
-    XmlSplit split = split_xml(input);
     CompressOptions quiet = options;
     quiet.progress = {};
+    std::future<std::vector<std::uint8_t>> plain;
+    if (input.size() < kXmlTryPlain || options.level == kMaxLevel)
+        plain = std::async(std::launch::async, [&] { return encode_unfiltered(input, quiet); });
+    XmlSplit split = split_xml(input);
     std::vector<std::vector<std::uint8_t>> streams;  // the containers with a stream of their own, then the shared one
     std::vector<std::uint8_t> shared;
     for (std::vector<std::uint8_t>& c : split.containers) {
@@ -3604,10 +3610,10 @@ std::vector<std::uint8_t> encode_xml(std::span<const std::uint8_t> input, const 
     }
     packed[0] |= kCodeRegions;
     packed.insert(packed.begin() + 1, table.begin(), table.end());
-    if (input.size() < kXmlTryPlain) {
-        std::vector<std::uint8_t> plain = encode_unfiltered(input, options);
-        if (plain.size() <= packed.size())
-            return plain;
+    if (plain.valid()) {
+        std::vector<std::uint8_t> as_is = plain.get();
+        if (as_is.size() <= packed.size())
+            return as_is;
     }
     return packed;
 }
