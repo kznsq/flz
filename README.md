@@ -114,7 +114,7 @@ The packed stream:
 
 | bytes | content |
 |---|---|
-| 0 | header flags: 1 = literals go through an alphabet (with 8 or 16: a code region table follows), 2 = context 2 offsets are 24 bits wide (else 15), 4 = context 1 lengths are 7 bits wide (else 3), 8 = context model, 16 = byte codes, 32 = word contexts, 64 = text contexts, 128 = rich text contexts (8 and 16 together, with no other flag: token cells; otherwise 16 never together with another flag; 8 only with at most one of 32, 64 and 128; 32, 64 and 128 only with 8) |
+| 0 | header flags: 1 = literals go through an alphabet (with 8 or 16: a code region table follows), 2 = context 2 offsets are 24 bits wide (else 15; with 8: offsets are 31 bits wide, else 24), 4 = context 1 lengths are 7 bits wide (else 3), 8 = context model, 16 = byte codes, 32 = word contexts, 64 = text contexts, 128 = rich text contexts (8 and 16 together, with no other flag: token cells; otherwise 16 never together with another flag; 8 only with at most one of 32, 64 and 128, and with 2; 32, 64 and 128 only with 8) |
 | 1–4 | only with flag 1 without 8 and 16: offset of the alphabet, counted from byte 1, little-endian |
 | … | only with flag 1 and 8 or 16: the code region table, and the branch streams when a region has kind 4 (below) |
 | … | bit stream, most significant bit of each byte first; with flag 8, the modelled stream instead; with flag 16, the byte-coded stream instead |
@@ -155,7 +155,10 @@ produces (distance ≥ length).
 code (LZMA style, without its leading zero byte). It holds the same kinds of
 symbol, with these differences:
 
-* there is a single context, with 24-bit offsets and 15-bit lengths;
+* there is a single context, with 24-bit offsets (31-bit with header flag 2,
+  which the encoder sets only when a match reaches further back than 24 bits
+  allow; a value that fits 24 bits is coded the same either way) and 15-bit
+  lengths;
 * there are no blocks, literal switches or context switches;
 * codes 0, 2 and 3 are matches at the most recent, second and third most recent
   distinct match distances (runs do not count), followed by a length *n*: copy
@@ -449,6 +452,13 @@ FLZ 1.0 reads them as before. The transforms are defined by
   candidate parses of `-x` share one such tree and run side by side. With
   `-y`, the blocks are coded and the literal prices worked out on up to four
   threads.
+* Repeats of 128 bytes or more that lie beyond that window (as in model files
+  that store their weights more than once) are found before the parse: a
+  rolling hash of 32 bytes picks about one position in 32 by content, and a
+  table of these, 4 bytes per entry and up to 64 MB, finds the earlier copy,
+  which is then checked and extended both ways. The parse takes such a repeat
+  at once, and the tree skips its positions. `-y` reaches back up to 4 GiB,
+  `-x` up to 2 GiB.
 * Token cells need about 21 MB of tables for inputs of 512 KiB and more
   (less below), 4 bytes for each of the last 4 million tokens and about 25
   bytes per distinct token, in both directions. The encoder holds a second

@@ -71,11 +71,10 @@ private:
 };
 
 // Modelled stream (kModelled): the range-coded stream that follows the
-// header byte, decoded with the models the encoder used.
+// header byte, decoded with the models the encoder used and the fields `f`.
 template <LiteralContexts kContexts>
-void decode_modelled(std::span<const std::uint8_t> stream, std::span<std::uint8_t> output)
+void decode_modelled(std::span<const std::uint8_t> stream, std::span<std::uint8_t> output, const ContextFields f)
 {
-    const ContextFields f = kModelledFields;
     RangeDecoder in(stream);
     StreamModels m(output.size());
     LiteralModel<kContexts> literals(output.size());
@@ -394,16 +393,18 @@ void decode_coded(std::uint8_t header_flags, std::span<const std::uint8_t> strea
         return;
     }
     const std::uint8_t literal_flags = header_flags & kLiteralContextFlags;
-    if ((header_flags & ~literal_flags) != kModelled || (literal_flags & (literal_flags - 1)) != 0)
+    const std::uint8_t wide = header_flags & kWideDistances;
+    if ((header_flags & ~literal_flags & ~wide) != kModelled || (literal_flags & (literal_flags - 1)) != 0)
         corrupt("modelled stream with other header flags");
+    const ContextFields f = wide ? kWideModelledFields : kModelledFields;
     if (literal_flags == kWordContexts)
-        decode_modelled<LiteralContexts::kWords>(stream, output);
+        decode_modelled<LiteralContexts::kWords>(stream, output, f);
     else if (literal_flags == kTextContexts)
-        decode_modelled<LiteralContexts::kText>(stream, output);
+        decode_modelled<LiteralContexts::kText>(stream, output, f);
     else if (literal_flags == kRichTextContexts)
-        decode_modelled<LiteralContexts::kRichText>(stream, output);
+        decode_modelled<LiteralContexts::kRichText>(stream, output, f);
     else
-        decode_modelled<LiteralContexts::kPlain>(stream, output);
+        decode_modelled<LiteralContexts::kPlain>(stream, output, f);
 }
 
 }  // namespace

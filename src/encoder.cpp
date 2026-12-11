@@ -910,9 +910,8 @@ std::vector<std::uint8_t> emit(const Settings& s, Symbols& chosen, const std::ve
 // model.hpp into one range-coded stream, without the header byte.
 template <LiteralContexts kContexts>
 std::vector<std::uint8_t> emit_modelled_stream(std::span<const std::uint8_t> input, std::int64_t start,
-                                               std::int64_t end, const Parse& parse)
+                                               std::int64_t end, const Parse& parse, const ContextFields f)
 {
-    const ContextFields f = kModelledFields;
     StreamModels m(static_cast<std::size_t>(end - start));
     LiteralModel<kContexts> literals(static_cast<std::size_t>(end - start));
     RangeEncoder coder;
@@ -985,17 +984,23 @@ std::vector<std::uint8_t> emit_modelled_stream(std::span<const std::uint8_t> inp
 }
 
 // The modelled stream of one parse behind its header byte. `literal_flags`
-// is 0, kWordContexts, kTextContexts or kRichTextContexts.
+// is 0, kWordContexts, kTextContexts or kRichTextContexts. The wide offset
+// fields (kWideDistances) are used only when an offset code needs them.
 std::vector<std::uint8_t> emit_modelled(std::span<const std::uint8_t> input, std::int64_t start, std::int64_t end,
                                         const Parse& parse, std::uint8_t literal_flags)
 {
-    std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kModelled | literal_flags)};
+    bool wide = false;
+    for (std::size_t k = 0; k < parse.distances.size() && !wide; ++k)
+        wide = parse.distances[k] != 0 &&
+               offset_code(parse.distances[k], parse.lengths[k]) >> kModelledFields.offset_bits != 0;
+    const ContextFields f = wide ? kWideModelledFields : kModelledFields;
+    std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kModelled | literal_flags | (wide ? kWideDistances : 0))};
     const std::vector<std::uint8_t> stream =
-        literal_flags == kWordContexts   ? emit_modelled_stream<LiteralContexts::kWords>(input, start, end, parse)
-        : literal_flags == kTextContexts ? emit_modelled_stream<LiteralContexts::kText>(input, start, end, parse)
+        literal_flags == kWordContexts   ? emit_modelled_stream<LiteralContexts::kWords>(input, start, end, parse, f)
+        : literal_flags == kTextContexts ? emit_modelled_stream<LiteralContexts::kText>(input, start, end, parse, f)
         : literal_flags == kRichTextContexts
-            ? emit_modelled_stream<LiteralContexts::kRichText>(input, start, end, parse)
-                                         : emit_modelled_stream<LiteralContexts::kPlain>(input, start, end, parse);
+            ? emit_modelled_stream<LiteralContexts::kRichText>(input, start, end, parse, f)
+                                         : emit_modelled_stream<LiteralContexts::kPlain>(input, start, end, parse, f);
     out.insert(out.end(), stream.begin(), stream.end());
     return out;
 }
@@ -2105,6 +2110,7 @@ public:
     struct Match {
         std::int64_t length;
         std::uint32_t distance;
+        bool far = false;  // from find_far_matches: beyond the window, up to the pricing's max_far_distance()
     };
 
     // `window`, a power of 2, is how many positions back the finder searches.
@@ -2201,6 +2207,79 @@ private:
     std::vector<std::uint32_t> child_;  // smaller and larger child of each position in the window
 };
 
+// A stretch of the input that also stood `distance` bytes earlier.
+struct FarMatch {
+    std::int64_t start;
+    std::int64_t length;
+    std::uint32_t distance;
+};
+
+constexpr std::int64_t kFarHashBytes = 32;    // bytes a far match is found by
+constexpr std::int64_t kFarMinLength = 128;   // shortest far match kept: kNiceLength, so the parse takes it at once
+constexpr int kFarAnchorBits = 5;             // about one position in 2^kFarAnchorBits is looked up and remembered
+
+// Repeats in `data` from `start` to `end` of at least kFarMinLength bytes
+// whose earlier copy stands at least `near` and at most `far` bytes back:
+// sorted, not overlapping. A rolling hash of the kFarHashBytes bytes at each
+// position picks anchors by the hash alone, so the two copies of a repeat
+// pick the same places; each anchor is looked up in a table of the latest
+// anchor with that hash and then takes its place. A hit is checked byte by
+// byte and extended both ways. Positions inside a repeat found are skipped:
+// a later repeat of them finds the earlier copy.
+std::vector<FarMatch> find_far_matches(const std::uint8_t* data, std::int64_t start, std::int64_t end, std::int64_t near,
+                                       std::int64_t far)
+{
+    std::vector<FarMatch> out;
+    if (end - near < kFarMinLength || end < kFarHashBytes)
+        return out;
+    constexpr std::uint64_t kMultiplier = 0x9E3779B97F4A7C15ull;
+    std::uint64_t outgoing = 1;  // kMultiplier^kFarHashBytes: the weight of the byte that leaves the window
+    for (std::int64_t k = 0; k < kFarHashBytes; ++k)
+        outgoing *= kMultiplier;
+    const int table_bits = std::clamp(static_cast<int>(std::bit_width(static_cast<std::uint64_t>(end) >> kFarAnchorBits)), 10, 24);
+    constexpr std::uint32_t kEmpty = 0xFFFFFFFFu;
+    std::vector<std::uint32_t> table(std::size_t{1} << table_bits, kEmpty);
+    const auto hash_at = [&](std::int64_t p) {
+        std::uint64_t h = 0;
+        for (std::int64_t k = 0; k < kFarHashBytes; ++k)
+            h = h * kMultiplier + data[p + k];
+        return h;
+    };
+
+    std::int64_t taken = start;  // no repeat starts before this
+    std::int64_t p = 0;
+    std::uint64_t h = hash_at(0);
+    while (true) {
+        if ((h >> (64 - kFarAnchorBits)) == 0) {
+            const std::size_t slot = static_cast<std::size_t>(((h ^ (h >> 29)) * kMultiplier) >> (64 - table_bits));
+            const std::uint32_t q = table[slot];
+            table[slot] = static_cast<std::uint32_t>(p);
+            const std::int64_t d = p - static_cast<std::int64_t>(q);
+            if (q != kEmpty && p >= taken && d >= near && d <= far &&
+                extend_match(data + q, data + p, 0, kFarHashBytes) == kFarHashBytes) {
+                std::int64_t first = p;
+                while (first > taken && first - d > 0 && data[first - 1] == data[first - 1 - d])
+                    --first;
+                const std::int64_t last = p + extend_match(data + q, data + p, kFarHashBytes, end - p);
+                if (last - first >= kFarMinLength) {
+                    out.push_back({first, last - first, static_cast<std::uint32_t>(d)});
+                    taken = last;
+                    if (last + kFarHashBytes > end)
+                        break;
+                    p = last;
+                    h = hash_at(p);
+                    continue;
+                }
+            }
+        }
+        if (p + kFarHashBytes >= end)
+            break;
+        h = h * kMultiplier + data[p + kFarHashBytes] - outgoing * data[p];
+        ++p;
+    }
+    return out;
+}
+
 // Price-based parse. The input is parsed in windows of kOptimalWindow
 // positions: for every position, in order, the cheapest known way to reach it
 // is extended by a literal, by matches at the recent distances, by a run, and
@@ -2213,7 +2292,8 @@ private:
 //   recent(k, length, position, literals), run(length, position, literals),
 //   explicit_match(distance, length, position, literals, recent distances);
 //   kOverlap (whether copies may overlap the bytes they produce), kMinRecent
-//   (shortest match at a recent distance), max_length(), max_run(), max_distance().
+//   (shortest match at a recent distance), max_length(), max_run(), max_distance()
+//   (of the finder's matches) and max_far_distance() (of far matches).
 constexpr std::int64_t kOptimalWindow = 4096;
 constexpr std::int64_t kNiceLength = 128;
 constexpr std::int64_t kMaxMatchLength = std::int64_t{1} << 24;
@@ -2226,10 +2306,17 @@ constexpr std::int64_t kMaxMatchLength = std::int64_t{1} << 24;
 // position is listed with the limit an optimal parse gives it (kNiceLength,
 // or the bytes left), so the tree grows exactly as it would in a single
 // parser's own hands.
+//
+// With `far` above the window, the repeats of find_far_matches that lie
+// beyond the window and at most `far` bytes back are listed too: at every
+// position of such a repeat with kFarMinLength bytes of it left, as its
+// longest match. The tree skips the positions inside them.
 class MatchStream {
 public:
-    MatchStream(const std::uint8_t* data, std::int64_t start, std::int64_t end, int depth, std::int64_t window, std::size_t readers)
-        : end_(end), readers_(readers), worker_([this, data, start, depth, window] { produce(data, start, depth, window); })
+    MatchStream(const std::uint8_t* data, std::int64_t start, std::int64_t end, int depth, std::int64_t window, std::int64_t far,
+                std::size_t readers)
+        : end_(end), readers_(readers),
+          worker_([this, data, start, depth, window, far] { produce(data, start, depth, window, far); })
     {
     }
 
@@ -2286,8 +2373,13 @@ private:
         std::size_t taken = 0;  // chunks taken so far
     };
 
-    void produce(const std::uint8_t* data, std::int64_t start, int depth, std::int64_t window)
+    void produce(const std::uint8_t* data, std::int64_t start, int depth, std::int64_t window, std::int64_t far)
     {
+        // A window as long as the input finds every repeat, and far matches
+        // reach beyond the window only.
+        const std::vector<FarMatch> far_matches =
+            far > window && end_ > window ? find_far_matches(data, start, end_, window, far) : std::vector<FarMatch>{};
+        std::size_t next_far = 0;
         TreeFinder finder(data, end_, depth, window);
         std::vector<TreeFinder::Match> found;
         const std::int64_t last = end_ - kMinMatchLength;  // the last position with matches
@@ -2297,12 +2389,19 @@ private:
             const std::int64_t stop = std::min(first + kStreamChunk, last + 1);
             chunk->offsets.reserve(static_cast<std::size_t>(stop - first) + 1);
             for (std::int64_t p = first; p < stop; ++p) {
-                if (p + 2 <= last)
-                    finder.prefetch(p + 2, false);
-                if (p + 1 <= last)
-                    finder.prefetch(p + 1, true);
-                finder.insert(p, std::min(end_ - p, kNiceLength), &found);
-                chunk->list.insert(chunk->list.end(), found.begin(), found.end());
+                while (next_far < far_matches.size() && far_matches[next_far].start + far_matches[next_far].length - kFarMinLength < p)
+                    ++next_far;
+                const FarMatch* repeat = next_far < far_matches.size() && far_matches[next_far].start <= p ? &far_matches[next_far] : nullptr;
+                if (repeat == nullptr) {
+                    if (p + 2 <= last)
+                        finder.prefetch(p + 2, false);
+                    if (p + 1 <= last)
+                        finder.prefetch(p + 1, true);
+                    finder.insert(p, std::min(end_ - p, kNiceLength), &found);
+                    chunk->list.insert(chunk->list.end(), found.begin(), found.end());
+                } else {
+                    chunk->list.push_back({repeat->start + repeat->length - p, repeat->distance, true});
+                }
                 chunk->offsets.push_back(static_cast<std::uint32_t>(chunk->list.size()));
             }
             std::unique_lock<std::mutex> lock(mutex_);
@@ -2461,7 +2560,7 @@ public:
                     const std::span<const TreeFinder::Match> matches = stream.at(reader, p);
                     std::int64_t shorter = kMinMatchLength - 1;
                     for (TreeFinder::Match c : matches) {
-                        if (c.distance > prices.max_distance())
+                        if (c.distance > (c.far ? prices.max_far_distance() : prices.max_distance()))
                             continue;
                         if (c.length >= kNiceLength)
                             c.length = common_length(p, c.distance, limit);
@@ -2583,6 +2682,8 @@ struct BytePricing {
     std::int64_t max_length() const { return kMaxMatchLength; }
     std::int64_t max_run() const { return kMaxMatchLength; }
     std::int64_t max_distance() const { return (std::int64_t{1} << 24) - 1; }
+    // Explicit distances are coded as 32-bit values.
+    std::int64_t max_far_distance() const { return 0xFFFFFFFF; }
 
     std::span<const std::uint8_t> input;
     const Prices& prices;
@@ -2622,8 +2723,10 @@ struct ModelPricing {
     }
     std::int64_t max_length() const { return (std::int64_t{1} << kModelledFields.length_bits) - 1 + kMinMatchLength; }
     std::int64_t max_run() const { return (std::int64_t{1} << kModelledFields.length_bits) - 1 + kMinRunLength; }
-    // Every match length keeps the offset code within its field.
+    // Every match length keeps the offset code within its field: the narrow
+    // one for the finder's matches, the wide one (kWideDistances) for far ones.
     std::int64_t max_distance() const { return (std::int64_t{1} << kModelledFields.offset_bits) - 1 - kFirstOffset + kMinMatchLength; }
+    std::int64_t max_far_distance() const { return (std::int64_t{1} << kWideModelledFields.offset_bits) - 1 - kFirstOffset + kMinMatchLength; }
     bool near_repeats() const { return false; }
 
     std::int64_t field_price(std::size_t cls, std::int64_t field) const
@@ -2791,7 +2894,7 @@ std::vector<Parse> optimal_passes(std::span<const std::uint8_t> input, int level
 {
     // One finder lists the matches for all the parses, which run side by side.
     const auto size = static_cast<std::int64_t>(input.size());
-    MatchStream stream(input.data(), 0, size, tree_depth(level), tree_window(level), prices.size());
+    MatchStream stream(input.data(), 0, size, tree_depth(level), tree_window(level), prices.front().max_far_distance(), prices.size());
     std::vector<std::atomic<std::int64_t>> done(prices.size());
     std::vector<std::future<Parse>> jobs;
     for (std::size_t k = 0; k < prices.size(); ++k)

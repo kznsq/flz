@@ -297,6 +297,67 @@ void test_token_cells(const fs::path& dir)
     }
 }
 
+// Repeats further back than the match finder's window: context models and
+// byte codes must find them, and context models must widen their distance
+// field (header flag 2) once a distance needs more than 24 bits.
+void test_far_matches()
+{
+    std::mt19937 rng(21);
+    const auto random_bytes = [&](std::size_t n) {
+        Bytes b(n);
+        for (auto& x : b)
+            x = static_cast<std::uint8_t>(rng());
+        return b;
+    };
+    const auto join = [](std::initializer_list<const Bytes*> parts) {
+        Bytes out;
+        for (const Bytes* part : parts)
+            out.insert(out.end(), part->begin(), part->end());
+        return out;
+    };
+    const Bytes block = random_bytes(200000), tail = random_bytes(3000);
+    const Bytes near_gap = random_bytes(9 << 20), far_gap(17 << 20, 0);
+    // 9 MiB back: beyond the window of levels up to 3, within 24-bit distances.
+    const Bytes near_input = join({&block, &near_gap, &block, &tail});
+    // 17 MiB back: beyond every window and every 24-bit distance.
+    const Bytes far_input = join({&block, &far_gap, &block, &tail});
+    for (const Bytes* input : {&near_input, &far_input})
+        for (int coding = 1; coding <= 2; ++coding) {
+            flz::CompressOptions options;
+            options.level = 1;
+            options.context_model = coding == 1;
+            options.byte_codes = coding == 2;
+            const Bytes packed = flz::compress(*input, options);
+            CHECK(flz::decompress(packed) == *input);
+            // The second copy of the block costs next to nothing.
+            const std::size_t unique = input == &near_input ? block.size() + near_gap.size() + tail.size() : block.size() + tail.size();
+            CHECK(packed.size() < unique + unique / 50 + 1000);
+            if (coding == 1)
+                CHECK(packed.size() > 8 && ((packed[8] & 2) != 0) == (input == &far_input));
+        }
+
+    // Damaged copies of a stream with wide distances are refused or decode to some bytes.
+    flz::CompressOptions options;
+    options.level = 1;
+    options.context_model = true;
+    const Bytes good = flz::compress(far_input, options);
+    std::size_t rejected = 0;
+    for (int trial = 0; trial < 60; ++trial) {
+        Bytes bad = good;
+        if (trial % 3 == 0)
+            bad.resize(9 + rng() % (bad.size() - 9));
+        else
+            for (int k = 0; k < 1 + trial % 3; ++k)
+                bad[9 + rng() % (bad.size() - 9)] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+        try {
+            (void)flz::decompress(bad);
+        } catch (const flz::Error&) {
+            ++rejected;
+        }
+    }
+    CHECK(rejected > 0);
+}
+
 // A byte-coded block that takes command tables by position modulo 4 and
 // leaves three of them empty, as the encoder does when no sequence starts at
 // those positions: 4 literals and a copy from distance 4, then six copies
@@ -914,6 +975,7 @@ int main(int argc, char* argv[])
         {"context model", test_context_model},
         {"byte codes", test_byte_codes},
         {"token cells", test_token_cells},
+        {"far matches", [](const fs::path&) { test_far_matches(); }},
         {"empty command table", [](const fs::path&) { test_empty_command_table(); }},
         {"code filter", [](const fs::path&) { test_code_filter(); }},
         {"instruction walk", [](const fs::path&) { test_instruction_walk(); }},

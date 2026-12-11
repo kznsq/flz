@@ -789,7 +789,7 @@ public:
     {
     }
 
-    // Codes `value` in a field of up to `max_value_bits` bits (at most 24)
+    // Codes `value` in a field of up to `max_value_bits` bits (at most 31)
     // through `coder`, a RangeEncoder or a RangeDecoder, and returns the value
     // coded: `value` itself when encoding, the decoded value (or kInvalid) when
     // decoding.

@@ -20,8 +20,8 @@
 // applies.
 //
 // When kModelled is set, no other flag is except at most one of kWordContexts,
-// kTextContexts and kRichTextContexts, and everything after byte 0 is one
-// range-coded stream
+// kTextContexts and kRichTextContexts and, optionally, kWideDistances, and
+// everything after byte 0 is one range-coded stream
 // (model.hpp). It holds the
 // same kinds of symbol in the same order, with these differences: there is a
 // single context, with the fields kModelledFields; there are no blocks,
@@ -32,7 +32,9 @@
 // code, length and index is coded through adaptive models. kWordContexts
 // selects literal contexts made for data in 4-byte words, kTextContexts
 // literal contexts made for text, and kRichTextContexts more of them for text:
-// smaller output, slower decoding.
+// smaller output, slower decoding. kWideDistances widens the offset field from
+// 24 to 31 bits (kWideModelledFields); every value of up to 24 bits is coded
+// as in the narrow field.
 //
 // With kModelled or kByteCodes, kCodeRegions (the bit of kHasAlphabet) says
 // that a table of machine code regions follows byte 0 and the stream follows
@@ -74,6 +76,7 @@ inline constexpr std::uint8_t kTextContexts = 64;  // with kModelled: literal co
 inline constexpr std::uint8_t kRichTextContexts = 128;  // with kModelled: more literal contexts for text (model.hpp)
 inline constexpr std::uint8_t kLiteralContextFlags = kWordContexts | kTextContexts | kRichTextContexts;
 inline constexpr std::uint8_t kCodeRegions = 1;  // with kModelled or kByteCodes: a code region table follows byte 0
+inline constexpr std::uint8_t kWideDistances = 2;  // with kModelled: offsets take 31 bits (kWideModelledFields)
 inline constexpr std::uint8_t kTokenCells = kModelled | kByteCodes;  // the whole byte: the rest is a token cell stream (token_coding.hpp)
 inline constexpr std::uint8_t kKnownHeaderFlags =
     kHasAlphabet | kWideOffsets2 | kLongLengths1 | kModelled | kByteCodes | kLiteralContextFlags;
@@ -156,8 +159,9 @@ constexpr int value_cost(std::uint32_t value, int max_value_bits)
     return exponent_width(max_value_bits) + (mantissa > 0 ? mantissa - 1 : 0);
 }
 
-// The single context of modelled streams.
+// The single context of modelled streams, and its offsets widened by kWideDistances.
 inline constexpr ContextFields kModelledFields{24, 15};
+inline constexpr ContextFields kWideModelledFields{31, 15};
 
 constexpr ContextFields context_fields(std::size_t context, std::uint8_t header_flags)
 {
