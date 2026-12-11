@@ -5,6 +5,7 @@
 #include <string>
 
 #include "code_filter.hpp"
+#include "xml_filter.hpp"
 #include "flz/flz.hpp"
 #include "format.hpp"
 #include "model.hpp"
@@ -439,6 +440,13 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
         std::array<std::span<const std::uint8_t>, kFieldStreams> packed_fields;
         std::array<std::vector<std::uint8_t>, kFieldStreams> fields;
         bool split_fields = false;
+        // An XML document: per container its size and whether it shares a
+        // stream; the streams are the containers' own ones in order, then the
+        // shared one, the other containers one after the other.
+        bool xml = false;
+        std::vector<std::pair<std::uint64_t, bool>> xml_containers;
+        std::vector<std::span<const std::uint8_t>> packed_xml;
+        std::vector<std::vector<std::uint8_t>> xml_streams;
         if (header_flags & kCodeRegions) {
             if (!read_code_regions(packed, start, output.size(), regions))
                 corrupt("bad code region table");
@@ -446,6 +454,38 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
             split_fields = has_field_regions(regions);
             if (split_fields && has_split_regions(regions))
                 corrupt("branch streams and field streams together");
+            xml = std::any_of(regions.begin(), regions.end(), [](const CodeRegion& r) { return r.kind == CodeKind::kXml; });
+            if (xml) {
+                if (regions.size() != 1 || regions[0].offset != 0 || regions[0].size != output.size())
+                    corrupt("bad XML region");
+                std::uint64_t structure = 0, count = 0, shared = 0, total = 0;
+                if (!read_varint(packed, start, structure) || structure > output.size() || !read_varint(packed, start, count) ||
+                    count > kXmlContainers)
+                    corrupt("bad XML stream table");
+                rest_size = static_cast<std::size_t>(structure);
+                // Values hold document bytes and one 00 each: at most twice the document.
+                for (std::uint64_t k = 0; k < count; ++k) {
+                    std::uint64_t entry = 0;
+                    if (!read_varint(packed, start, entry) || (entry >> 1) == 0 ||
+                        (entry >> 1) > 2 * static_cast<std::uint64_t>(output.size()) - total)
+                        corrupt("bad XML stream table");
+                    total += entry >> 1;
+                    xml_containers.emplace_back(entry >> 1, (entry & 1) != 0);
+                    if ((entry & 1) != 0)
+                        shared += entry >> 1;
+                    else
+                        xml_streams.emplace_back(static_cast<std::size_t>(entry >> 1));
+                }
+                if (shared != 0)
+                    xml_streams.emplace_back(static_cast<std::size_t>(shared));
+                for (std::size_t k = 0; k < xml_streams.size(); ++k) {
+                    std::uint64_t size = 0;
+                    if (!read_varint(packed, start, size) || size > packed.size() - start)
+                        corrupt("bad XML stream table");
+                    packed_xml.push_back(packed.subspan(start, static_cast<std::size_t>(size)));
+                    start += static_cast<std::size_t>(size);
+                }
+            }
             for (std::size_t k = 0; split_fields && k < kFieldStreams; ++k) {
                 std::uint64_t count = 0, size = 0;
                 if (!read_varint(packed, start, count))
@@ -486,7 +526,7 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
             decode_coded(s[0], s.subspan(1), out);
         };
         std::future<void> side;
-        if (rest_size != output.size())
+        if (rest_size != output.size() || !xml_streams.empty())
             side = std::async(std::launch::async, [&] {
                 for (std::size_t k = 0; k < kBranchStreams; ++k)
                     if (!branches[k].empty())
@@ -494,9 +534,29 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                 for (std::size_t k = 0; k < kFieldStreams; ++k)
                     if (!fields[k].empty())
                         decode_side(packed_fields[k], fields[k]);
+                for (std::size_t k = 0; k < xml_streams.size(); ++k)
+                    decode_side(packed_xml[k], xml_streams[k]);
             });
         decode_coded(header_flags, packed.subspan(start), output.last(rest_size));
-        if (side.valid()) {
+        if (xml) {
+            if (side.valid())
+                side.get();
+            std::vector<std::span<const std::uint8_t>> spans;
+            std::size_t own = 0, shared_at = 0;
+            for (const auto& [size, in_shared] : xml_containers) {
+                if (in_shared) {
+                    spans.push_back(std::span<const std::uint8_t>(xml_streams.back()).subspan(shared_at, static_cast<std::size_t>(size)));
+                    shared_at += static_cast<std::size_t>(size);
+                } else {
+                    spans.push_back(xml_streams[own++]);
+                }
+            }
+            std::vector<std::span<const std::uint8_t>*> containers;
+            for (std::span<const std::uint8_t>& s : spans)
+                containers.push_back(&s);
+            if (!join_xml(output, rest_size, containers))
+                corrupt("XML streams do not fit the document");
+        } else if (side.valid()) {
             side.get();
             if (split_fields) {
                 std::array<std::span<const std::uint8_t>, kFieldStreams> f;

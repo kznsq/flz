@@ -43,6 +43,7 @@
 #include <optional>
 
 #include "code_filter.hpp"
+#include "xml_filter.hpp"
 #include "flz/flz.hpp"
 #include "format.hpp"
 #include "model.hpp"
@@ -1015,10 +1016,16 @@ constexpr std::size_t kModelledSideStream = std::size_t{1} << 16;
 // x86 code of at least this many bytes is coded as field streams;
 // below it the tables of the streams outweigh what they save.
 constexpr std::uint64_t kMinFieldSplit = 2048;
-// With byte codes, field streams of up to this many bytes also try context
-// models (as branch streams do up to kModelledSideStream): there are eight of
-// them, and context models decode them several times as slowly.
+// With byte codes, field streams and XML containers of up to this many bytes
+// also try context models (as branch streams do up to kModelledSideStream):
+// there are many of them, and context models decode them several times as
+// slowly.
 constexpr std::size_t kModelledFieldStream = 4096;
+
+// XML containers of fewer bytes share one stream; documents of fewer bytes
+// are also coded as they are, the smaller kept.
+constexpr std::size_t kXmlOwnStream = 4096;
+constexpr std::size_t kXmlTryPlain = std::size_t{1} << 18;
 
 // Inputs of kQuickSeedSize bytes or more get the quick search of level
 // kSeedLevel for the greedy parse that prices the first optimal pass, and
@@ -3541,6 +3548,70 @@ TokenLimits token_limits(std::size_t size, int level)
             level == kMaxLevel ? static_cast<int>(kTokenOrders) : kFastTokenContexts};
 }
 
+// A side stream (branch, field or XML container stream): with byte codes, a
+// stream of up to `modelled_limit` bytes also tries context models, whose
+// decoding costs little there while Huffman tables weigh on so few bytes; the
+// smaller wins.
+std::vector<std::uint8_t> encode_side(const std::vector<std::uint8_t>& data, const CompressOptions& quiet, std::size_t modelled_limit)
+{
+    std::vector<std::uint8_t> packed = encode_unfiltered(data, quiet);
+    if (quiet.byte_codes && data.size() <= modelled_limit) {
+        CompressOptions modelled = quiet;
+        modelled.byte_codes = false;
+        modelled.context_model = true;
+        std::vector<std::uint8_t> other = encode_unfiltered(data, modelled);
+        if (other.size() < packed.size())
+            packed = std::move(other);
+    }
+    return packed;
+}
+
+// An XML document (xml_filter.hpp): the main stream is coded on this thread
+// and the attribute containers on one of their own; containers of fewer than
+// kXmlOwnStream bytes share a stream, one after the other.
+std::vector<std::uint8_t> encode_xml(std::span<const std::uint8_t> input, const CompressOptions& options)
+{
+    XmlSplit split = split_xml(input);
+    CompressOptions quiet = options;
+    quiet.progress = {};
+    std::vector<std::vector<std::uint8_t>> streams;  // the containers with a stream of their own, then the shared one
+    std::vector<std::uint8_t> shared;
+    for (std::vector<std::uint8_t>& c : split.containers) {
+        if (c.size() < kXmlOwnStream)
+            shared.insert(shared.end(), c.begin(), c.end());
+        else
+            streams.push_back(c);
+    }
+    if (!shared.empty())
+        streams.push_back(std::move(shared));
+    auto side = std::async(std::launch::async, [&] {
+        std::vector<std::vector<std::uint8_t>> packed;
+        for (const std::vector<std::uint8_t>& s : streams)
+            packed.push_back(encode_side(s, quiet, kModelledFieldStream));
+        return packed;
+    });
+    std::vector<std::uint8_t> packed = encode_unfiltered(split.structure, options);
+    const std::vector<std::vector<std::uint8_t>> packed_side = side.get();
+    std::vector<std::uint8_t> table;
+    write_code_regions(table, {CodeRegion{0, input.size(), CodeKind::kXml}});
+    write_varint(table, split.structure.size());
+    write_varint(table, split.containers.size());
+    for (const std::vector<std::uint8_t>& c : split.containers)
+        write_varint(table, c.size() << 1 | (c.size() < kXmlOwnStream ? 1u : 0u));
+    for (const std::vector<std::uint8_t>& p : packed_side) {
+        write_varint(table, p.size());
+        table.insert(table.end(), p.begin(), p.end());
+    }
+    packed[0] |= kCodeRegions;
+    packed.insert(packed.begin() + 1, table.begin(), table.end());
+    if (input.size() < kXmlTryPlain) {
+        std::vector<std::uint8_t> plain = encode_unfiltered(input, options);
+        if (plain.size() <= packed.size())
+            return plain;
+    }
+    return packed;
+}
+
 }  // namespace
 
 std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, const CompressOptions& options)
@@ -3601,20 +3672,8 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
             write_code_regions(table, regions);
             CompressOptions quiet = options;
             quiet.progress = {};
-            // With byte codes, a side stream of up to kModelledSideStream
-            // bytes also tries context models, whose decoding costs little
-            // there while Huffman tables weigh on so few bytes; the smaller wins.
             const auto code_side = [&](const std::vector<std::uint8_t>& data, std::size_t modelled_limit = kModelledSideStream) {
-                std::vector<std::uint8_t> packed = encode_unfiltered(data, quiet);
-                if (quiet.byte_codes && data.size() <= modelled_limit) {
-                    CompressOptions modelled = quiet;
-                    modelled.byte_codes = false;
-                    modelled.context_model = true;
-                    std::vector<std::uint8_t> other = encode_unfiltered(data, modelled);
-                    if (other.size() < packed.size())
-                        packed = std::move(other);
-                }
-                return packed;
+                return encode_side(data, quiet, modelled_limit);
             };
             if (has_field_regions(regions)) {
                 // Field streams (format.hpp), coded on one thread of their
@@ -3688,6 +3747,8 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
             return packed;
         }
     }
+    if ((options.context_model || options.byte_codes) && looks_like_xml(input))
+        return encode_xml(input, options);
     return encode_unfiltered(input, options);
 }
 

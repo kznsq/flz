@@ -50,6 +50,13 @@ pointer before, and the index of the functions is predicted from the functions
 themselves. Linux and Android libraries compress 2–9% smaller this way, the
 most where C++ exceptions are used.
 
+XML documents (those that start with an XML declaration) are transformed
+too: a closing tag that closes the innermost open element becomes one byte,
+and attribute values move to streams of their own, one per attribute name, so
+that numbers, colours and identifiers sit with their kind. Documents rich in
+attributes compress up to a quarter smaller this way, others up to 6%; a few
+grow by up to 0.2%. Text that `-z` codes as words is left as it is.
+
 ## Build
 
 ```bash
@@ -85,7 +92,9 @@ flz [options] <input> [output]
               unreadable by FLZ 1.0
               (with -x or -y, the machine code and the unwind tables of an
               executable are transformed first: calls to one function look
-              alike, and table pointers become short distances)
+              alike, and table pointers become short distances; in XML
+              documents, closing tags shrink and attribute values move to
+              streams of their own)
   -d          decompress (the default when <input> ends with .flz)
   -c          compress (the default otherwise)
   -t          test: decompress <input> and report, without writing a file
@@ -127,7 +136,7 @@ The packed stream:
 |---|---|
 | 0 | header flags: 1 = literals go through an alphabet (with 8 or 16: a code region table follows), 2 = context 2 offsets are 24 bits wide (else 15; with 8: offsets are 31 bits wide, else 24), 4 = context 1 lengths are 7 bits wide (else 3), 8 = context model, 16 = byte codes, 32 = word contexts, 64 = text contexts, 128 = rich text contexts (8 and 16 together, with no other flag: token cells; otherwise 16 never together with another flag; 8 only with at most one of 32, 64 and 128, and with 2; 32, 64 and 128 only with 8) |
 | 1–4 | only with flag 1 without 8 and 16: offset of the alphabet, counted from byte 1, little-endian |
-| … | only with flag 1 and 8 or 16: the code region table, then the branch streams when a region has kind 4, or the field streams when a region has kind 10 or 11 (below) |
+| … | only with flag 1 and 8 or 16: the code region table, then the branch streams when a region has kind 4, the field streams when a region has kind 10 or 11, or the XML stream table when the region has kind 12 (below) |
 | … | bit stream, most significant bit of each byte first; with flag 8, the modelled stream instead; with flag 16, the byte-coded stream instead |
 | … | only with flag 1: alphabet size minus 1 (one byte), then the alphabet |
 
@@ -401,7 +410,8 @@ significant first, the top bit set on every byte but the last). It holds the
 number of regions, then for each region, in order and without overlaps: its
 kind (one byte: 1 = 64-bit Arm, 2 = 32-bit x86 by byte scan, 3 = 64-bit x86,
 4 = 32-bit x86 with branch streams, 5 to 9 = unwind and exception tables, 10 =
-64-bit x86 with field streams, 11 = 32-bit x86 with field streams, below),
+64-bit x86 with field streams, 11 = 32-bit x86 with field streams, 12 = an XML
+document, below),
 its distance from the end of the region before (from the start of the data for
 the first) and its size. 64-bit Arm regions start and end on multiples of 4.
 Positions below are offsets in the whole unpacked data.
@@ -551,6 +561,41 @@ flag 8 or 16 (never 1) and its stream. The main stream follows; it unpacks to
 the unpacked size less the bytes of the field streams. A table never holds
 kinds 4 and 10 or 11 together.
 
+**XML documents (kind 12).** A region of kind 12 covers the whole unpacked
+data and is the only one. The region table is followed by a varint with the
+size of the main stream, a varint with the number of containers (at most 64),
+and per container a varint holding twice its number of bytes, plus 1 when it
+shares the shared stream; then, for each container that does not share it in
+order, and last for the shared stream when any container shares it, a varint
+with the size of the packed stream and the packed stream (a header byte with
+flag 8 or 16, never 1). The shared stream holds the containers that share it,
+one after the other. The main stream follows.
+
+The decoder walks the main stream with this parser, writing the document:
+content runs up to "<"; "<?" starts a processing instruction up to "?>",
+"<!--" a comment up to "-->", "<![CDATA[" a section up to "]]>", any other
+"<!" a declaration up to the first ">" outside square brackets (each up to the
+end of the data when it does not end); "</" starts a closing tag up to ">";
+"<" followed by a byte that is not white space, "/" or ">" starts a start tag,
+any other "<" is content. A start tag has a name (up to white space, "/" or
+">") and then, up to ">", white space, "/", other single bytes, and attributes:
+a name (bytes other than white space, "=", ">", "/", quotes), optional white
+space, "=", optional white space, and a value in double or single quotes. Open
+elements form a stack of at most 65,536 names: a start tag pushes its name
+unless the last byte before its ">" that is not white space is "/"; a closing tag whose name is the innermost one pops it, and
+one that names an element among the 64 innermost pops up to it. Two bytes of
+the main stream stand for what the encoder took out: 01 in content for the
+closing tag ("</", name, ">") of the innermost open element, which it pops;
+02 right after the opening quote of a value for the next value of the
+attribute's container, which ends at a 00 there. Containers are numbered by
+the first value of each attribute name; the 64th and later names share the
+last container (63). A value whose closing quote is missing stays in the main
+stream, with the rest of the data. The encoder transforms documents that
+start with an XML declaration (after a UTF-8 byte order mark and white space)
+and hold no byte 00, 01 or 02; containers of fewer than 4 KiB share the
+shared stream, and documents of fewer than 256 KiB are also coded as they
+are, the smaller kept.
+
 The encoder takes the regions from the input's own headers: the sections that
 hold instructions in 64-bit Mach-O images (also inside universal binaries), the
 executable sections of ELF files and the code sections of PE files, for 64-bit
@@ -564,7 +609,8 @@ takes, a kind 8 region after its last whole entry; kinds 6 and 7 come only
 with a kind 5 region, kind 9 only with a kind 8 region.
 Classic streams never carry the table, so FLZ 1.0 reads them as before. The
 transforms are defined by [src/code_filter.hpp](src/code_filter.hpp) and
-[src/unwind_filter.hpp](src/unwind_filter.hpp).
+[src/unwind_filter.hpp](src/unwind_filter.hpp), and the XML transform by
+[src/xml_filter.hpp](src/xml_filter.hpp).
 
 ## Notes
 

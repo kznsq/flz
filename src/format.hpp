@@ -51,6 +51,10 @@
 // kX86Split), kFieldStreams field streams sit there instead, each a varint of
 // its number of bytes and, when not zero, a varint of the packed size and the
 // packed stream; the main stream unpacks to the unpacked size less their bytes.
+// A region of kind kXml (an XML document, xml_filter.hpp) is the only region;
+// its stream table follows: the size of the main stream, the number of
+// containers, per container twice its size plus 1 when it shares the shared
+// stream, and the packed streams (own ones in order, the shared one last).
 #pragma once
 
 #include <array>

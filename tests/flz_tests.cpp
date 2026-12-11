@@ -16,6 +16,7 @@
 
 #include "code_filter.hpp"
 #include "flz/flz.hpp"
+#include "xml_filter.hpp"
 #include "table_coding.hpp"
 #include "token_coding.hpp"
 
@@ -1070,6 +1071,131 @@ void test_instruction_walk()
     }
 }
 
+// An XML document of about `size` bytes: a declaration, a DOCTYPE with an
+// internal subset, then elements whose attributes hold numbers, colours and
+// names in double or single quotes, text, comments, CDATA sections,
+// processing instructions, empty elements, elements left open, closing tags
+// that close no open element, and odd spacing inside tags.
+Bytes generated_xml(std::size_t size, std::uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    std::string x = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE doc [ <!ENTITY e \"x\"> <!-- [no] --> ]>\n<doc version=\"2.1\">\n";
+    static const char* const kNames[] = {"item", "point", "style", "group", "label", "path"};
+    static const char* const kAttributes[] = {"id", "x", "y", "color", "name", "width", "kind", "d"};
+    int depth = 1;
+    while (x.size() < size) {
+        const std::uint32_t pick = rng() % 20;
+        const std::string name = kNames[rng() % 6];
+        if (pick < 9) {
+            x += std::string(static_cast<std::size_t>(depth) * 2, ' ') + "<" + name;
+            for (std::uint32_t k = 0, n = rng() % 5; k < n; ++k) {
+                const std::string a = kAttributes[rng() % 8];
+                std::string v = a == "color" ? "#" + std::to_string(100000 + rng() % 900000)
+                                : a == "name" ? "label " + std::to_string(rng() % 50) + (rng() % 9 == 0 ? " > b" : "")
+                                              : std::to_string(static_cast<int>(rng() % 2000) - 1000) + "." + std::to_string(rng() % 100);
+                const char quote = rng() % 7 == 0 ? '\'' : '"';
+                x += (rng() % 10 == 0 ? "  " : " ") + a + (rng() % 12 == 0 ? " = " : "=") + quote + v + quote;
+            }
+            if (rng() % 4 == 0) {
+                x += "/>\n";
+            } else {
+                x += ">" + std::string(rng() % 3 == 0 ? "text &amp; more " + std::to_string(rng() % 1000) : "") + "\n";
+                ++depth;
+                x += std::string(static_cast<std::size_t>(depth) * 2, ' ') + "<" + name + "/>";
+                if (rng() % 3 != 0) {
+                    x += "</" + name + ">\n";
+                    --depth;
+                } else {
+                    x += "\n";
+                }
+            }
+        } else if (pick < 13 && depth > 1) {
+            x += "</" + std::string(rng() % 2 == 0 ? "group" : kNames[rng() % 6]) + (rng() % 15 == 0 ? " >" : ">") + "\n";
+            --depth;
+        } else if (pick == 13) {
+            x += "<!-- note " + std::to_string(rng() % 100) + " </item> -->\n";
+        } else if (pick == 14) {
+            x += "<![CDATA[ raw <" + name + " a=\"1\"> & ]]>\n";
+        } else if (pick == 15) {
+            x += "<?pi target " + std::to_string(rng() % 10) + "?>\n";
+        } else if (pick == 16) {
+            x += "<br>\n";
+        } else {
+            x += "plain text " + std::to_string(rng() % 10000) + " < not a tag\n";
+        }
+    }
+    x += "</doc>\n";
+    return Bytes(x.begin(), x.end());
+}
+
+// The XML transform must restore any document, also damaged ones, and
+// joining damaged streams must fail or give some bytes, staying inside the
+// buffers (run under the address sanitizer to check the latter); documents
+// with attributes pack smaller through it.
+void test_xml()
+{
+    namespace d = flz::detail;
+    const Bytes doc = generated_xml(300000, 41);
+    CHECK(d::looks_like_xml(doc));
+    std::mt19937 rng(43);
+    for (int trial = 0; trial < 600; ++trial) {
+        Bytes bad = doc;
+        if (trial > 0) {
+            bad.resize(100 + rng() % bad.size());
+            for (std::uint32_t k = 0, n = rng() % 12; k < n; ++k) {
+                static constexpr char kMarkup[] = "<>/!?\"'=[]- \n-abc";
+                bad[rng() % bad.size()] = rng() % 2 != 0 ? static_cast<std::uint8_t>(kMarkup[rng() % (sizeof(kMarkup) - 1)])
+                                                         : static_cast<std::uint8_t>(3 + rng() % 253);
+            }
+        }
+        const d::XmlSplit split = d::split_xml(bad);
+        std::vector<std::span<const std::uint8_t>> spans(split.containers.begin(), split.containers.end());
+        const auto join = [&](const Bytes& structure, std::vector<std::span<const std::uint8_t>> parts, Bytes& out) {
+            out.assign(bad.size(), 0);
+            if (structure.size() > out.size())
+                return false;
+            std::copy(structure.begin(), structure.end(), out.end() - static_cast<std::ptrdiff_t>(structure.size()));
+            std::vector<std::span<const std::uint8_t>*> pointers;
+            for (std::span<const std::uint8_t>& p : parts)
+                pointers.push_back(&p);
+            return d::join_xml(out, structure.size(), pointers);
+        };
+        Bytes out;
+        if (!join(split.structure, spans, out) || out != bad) {
+            std::fprintf(stderr, "XML transform does not restore the document, trial %d\n", trial);
+            ++g_failures;
+            break;
+        }
+        // Damaged: bytes of the main stream changed, a value cut short.
+        Bytes structure = split.structure;
+        for (int k = 0; k < 6; ++k)
+            structure[rng() % structure.size()] = static_cast<std::uint8_t>(rng() % 4 == 0 ? rng() % 3 : rng());
+        (void)join(structure, spans, out);
+        if (!spans.empty() && !spans[0].empty())
+            spans[0] = spans[0].first(spans[0].size() - 1);
+        (void)join(split.structure, spans, out);
+        if (trial % 100 == 0)
+            for (int coding = 1; coding < 3; ++coding)
+                CHECK(round_trip(bad, flz::kDefaultLevel, coding) == bad);
+    }
+    // Through the coder: the document takes the transform and packs smaller
+    // than the same bytes without the declaration that makes it XML.
+    Bytes plain = doc;
+    plain[4] = 'y';  // "<?xyl"
+    for (int coding = 1; coding < 3; ++coding) {
+        flz::CompressOptions options;
+        options.context_model = coding == 1;
+        options.byte_codes = coding == 2;
+        const Bytes packed = flz::compress(doc, options);
+        CHECK(flz::decompress(packed) == doc);
+        CHECK(packed.size() > 9 && (packed[8] & 1) != 0 && packed[10] == static_cast<std::uint8_t>(d::CodeKind::kXml));
+        if (packed.size() >= flz::compress(plain, options).size()) {
+            std::fprintf(stderr, "XML transform does not pay%s\n", kCodings[static_cast<std::size_t>(coding)]);
+            ++g_failures;
+        }
+    }
+}
+
 // The field split must restore any bytes, also ones that are no code, in
 // regions that end inside instructions, in both modes; joining damaged
 // streams must fail or give some bytes, and stay inside the buffers (run
@@ -1176,6 +1302,10 @@ void test_golden(const fs::path& dir)
     }
     // An archive of token cells.
     CHECK(flz::decompress(read_file(dir / "sample_txt_m4z.flz")) == read_file(dir / "sample.txt"));
+    // Archives of a generated XML document, transformed.
+    const Bytes xml = generated_xml(300000, 41);
+    CHECK(flz::decompress(read_file(dir / "xml_m3x.flz")) == xml);
+    CHECK(flz::decompress(read_file(dir / "xml_m3y.flz")) == xml);
     // Archives of generated executables, with code region tables; the 64-bit
     // Arm one with word contexts, x86 ones with branch streams and with field
     // streams, the last two with unwind and exception tables.
@@ -1232,7 +1362,7 @@ void test_corrupt_input(const fs::path& dir)
     std::mt19937 rng(1);
     std::size_t rejected = 0, decoded = 0;
     std::vector<Bytes> archives;
-    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz"})
+    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
     // with limits that are reached.
@@ -1319,6 +1449,7 @@ int main(int argc, char* argv[])
         {"code filter", [](const fs::path&) { test_code_filter(); }},
         {"instruction walk", [](const fs::path&) { test_instruction_walk(); }},
         {"field streams", [](const fs::path&) { test_field_streams(); }},
+        {"xml", [](const fs::path&) { test_xml(); }},
         {"unwind tables", [](const fs::path&) { test_unwind_tables(); }},
         {"arguments", [](const fs::path&) { test_arguments(); }},
         {"corrupt input", test_corrupt_input},
