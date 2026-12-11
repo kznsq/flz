@@ -350,18 +350,20 @@ void decode_byte_coded(std::span<const std::uint8_t> stream, std::span<std::uint
     }
 }
 
-// Token cells (kTokenCells): the limits, then blocks of coded events, decoded
+// Token cells (kTokenCells): the model version and the limits, then blocks of coded events, decoded
 // with the models the encoder used (token_coding.hpp).
 void decode_token_cells(std::span<const std::uint8_t> stream, std::span<std::uint8_t> output)
 {
-    if (stream.size() < 3)
+    if (stream.size() < 5)
         corrupt("token cell stream without its limits");
-    const TokenLimits limits{stream[0], stream[1], stream[2]};
+    if (stream[0] != kTokenModelVersion)
+        corrupt("token cell stream of an unknown model version");
+    const TokenLimits limits{stream[2], stream[3], stream[4], stream[1]};
     if (!valid_limits(limits, output.size()))
         corrupt("token cell limits out of range");
     TokenModel model(limits, output.size());
     TokenDecoder in;
-    std::size_t at = 3, pos = 0;
+    std::size_t at = 5, pos = 0;
     while (pos < output.size()) {
         std::uint64_t size = 0;
         if (!read_varint(stream, at, size) || size > stream.size() - at)

@@ -7,7 +7,8 @@
 // while fewer than 2^vocabulary_bits - 1 are numbered; later new tokens stay
 // without a number (number 0) and are spelled each time they come.
 //
-// Layout after byte 0: the slot bits, the vocabulary bits and the window bits
+// Layout after byte 0: the model version (kTokenModelVersion), then the
+// number of contexts, the slot bits, the vocabulary bits and the window bits
 // (TokenLimits), one byte each, then blocks until the output is complete. A
 // block is a varint of its size and that many bytes, read through one coder
 // state (TokenDecoder); it ends after the event that brings its number of
@@ -26,18 +27,23 @@
 // Each event is a token or a repeat. A token is coded at the first of these
 // levels that has it:
 //
-//   1. The cells. A context is the 1, 2, 3 or 4 tokens before, with the kind
-//      of token expected (a word after anything else and the reverse, the
-//      same kind again after a token of kMaxTokenLength bytes); its slot
-//      keeps the numbers of the last kSlotDepth tokens that followed it, the
-//      newest first. The slots found, from the longest context down, share
+//   1. The cells. A context is some of the eight tokens before: the first
+//      contexts of kContexts, as many as the stream says (the 1, 2, 3 and 4
+//      tokens before, then those that skip the separators between words),
+//      with the kind of token expected (a word after
+//      anything else and the reverse, the same kind again after a token of
+//      kMaxTokenLength bytes); its slot keeps the numbers of the last
+//      kSlotDepth tokens that followed it, the newest first. The slots
+//      found, from the last context of kContexts to the first, share
 //      2^kCellBits cells: some are kept for "none of these" (a share learnt
 //      per situation), the rest are split among the slots by the square of
 //      how often slots in that state held the token, and each slot deals its
 //      cells out one per follower in turn. The cell named by x is the token.
 //   2. The tokens used lately, kept by expected kind with the latest first:
 //      a 16-way table codes the bit width of the token's place (0..8), then
-//      the bits below the leading one follow. Value kStartsRepeat of the
+//      the bits below the leading one follow. The place is counted without
+//      the tokens that had cells at level 1, which this token cannot be.
+//      Value kStartsRepeat of the
 //      same table starts a repeat and kPassOn passes to the next level.
 //   3. The rank of the token among all numbered tokens ordered by use: a
 //      16-way table codes its width class, then the rank's bits follow;
@@ -74,7 +80,15 @@
 namespace flz::detail {
 
 inline constexpr std::size_t kMaxTokenLength = 32;
-inline constexpr std::size_t kTokenOrders = 4;  // contexts: the 1..4 tokens before
+inline constexpr std::uint8_t kTokenModelVersion = 1;
+// The contexts, in the order a stream takes them: bit k set for the token
+// k + 1 back. The first four are the 1, 2, 3 and 4 tokens before; the others
+// skip the tokens 1, 3, 5 and 7 back, which before a word are usually
+// separators: the two words before, the word before alone, and the three and
+// four words before.
+inline constexpr std::array<std::uint8_t, 8> kContexts{0x01, 0x03, 0x07, 0x0F, 0x0A, 0x02, 0x2A, 0xAA};
+inline constexpr std::size_t kTokenOrders = kContexts.size();  // the most contexts a stream may take
+inline constexpr std::size_t kTokenHistory = 8;  // tokens before that the contexts reach
 inline constexpr unsigned kSlotDepth = 14;      // followers a slot keeps
 inline constexpr int kCellBits = 10;
 inline constexpr std::uint32_t kCells = std::uint32_t{1} << kCellBits;
@@ -92,9 +106,10 @@ inline constexpr std::uint32_t kBlockSteps = std::uint32_t{1} << 18;
 
 // Parameters of a stream.
 struct TokenLimits {
-    int slot_bits;        // 2^slot_bits slots for each context length
+    int slot_bits;        // 2^slot_bits slots for each context
     int vocabulary_bits;  // at most 2^vocabulary_bits - 1 tokens are numbered
     int window_bits;      // a repeat reaches less than 2^window_bits tokens back
+    int contexts = static_cast<int>(kTokenOrders);  // the first contexts of kContexts taken
 };
 
 inline constexpr int kMinSlotBits = 8, kMaxSlotBits = 18;
@@ -109,7 +124,8 @@ constexpr bool valid_limits(const TokenLimits& l, std::size_t size)
     return l.slot_bits >= kMinSlotBits && l.slot_bits <= kMaxSlotBits &&
            l.slot_bits <= std::max(kMinSlotBits, static_cast<int>(std::bit_width(size)) - 2) &&
            l.vocabulary_bits >= kMinVocabularyBits && l.vocabulary_bits <= kMaxVocabularyBits &&
-           l.window_bits >= kMinWindowBits && l.window_bits <= kMaxWindowBits;
+           l.window_bits >= kMinWindowBits && l.window_bits <= kMaxWindowBits && l.contexts >= 1 &&
+           l.contexts <= static_cast<int>(kTokenOrders);
 }
 
 constexpr bool word_byte(std::uint8_t b)
@@ -304,10 +320,11 @@ public:
         : size_(size),
           slot_bits_(limits.slot_bits),
           pair_bits_(std::clamp(limits.slot_bits - 3, 8, 13)),
+          contexts_(static_cast<std::size_t>(limits.contexts)),
           most_tokens_((std::uint32_t{1} << limits.vocabulary_bits) - 1),
-          slots_(kTokenOrders << limits.slot_bits),
+          slots_(contexts_ << limits.slot_bits),
           reliable_(kTokenOrders * 256, 20000),
-          held_rate_(8 * 4096, 40000),
+          held_rate_((kTokenOrders + 1) * 4096, 40000),
           first_with_(kMostUses + 1, 0),
           after_byte_(2 * 256 * 17),
           after_pair_((std::size_t{1} << pair_bits_) * 17),
@@ -327,6 +344,7 @@ public:
         reset(run_);
         reset(far_);
         places_.push_back({0, 0, 0});  // number 0 is no token
+        prepare_slots(expected_kind(), before_);
     }
 
     // Codes the event at `pos` of `data`. Encoding: the token there has number
@@ -339,16 +357,15 @@ public:
                      std::uint32_t far, std::uint32_t run)
     {
         const unsigned kind = expected_kind();
-        std::array<Slot*, kTokenOrders> slot;
-        std::array<std::uint32_t, kTokenOrders> check;
-        find_slots(kind, slot, check);
+        std::array<Slot*, kTokenOrders> slot = next_slot_;
+        std::array<std::uint32_t, kTokenOrders> check = next_check_;
 
         // 1. The cells.
         std::array<const Slot*, kTokenOrders> part;
         std::array<std::uint32_t, kTokenOrders> fill, state, cells, weight, held{};
         unsigned parts = 0, heaviest = 0;
         std::uint32_t weight_sum = 0;
-        for (std::size_t i = kTokenOrders; i-- > 0;) {
+        for (std::size_t i = contexts_; i-- > 0;) {
             const Slot& s = *slot[i];
             if (s.check != check[i] || s.fill == 0)
                 continue;
@@ -429,16 +446,45 @@ public:
         unsigned place = kRecentTokens;  // the token's place among those used lately, when known
         std::size_t source = 0;          // a repeat: the index of the token its first token copies
         if (!found) {
-            // 2. The tokens used lately, or a repeat.
+            // 2. The tokens used lately, or a repeat. The tokens that had
+            // cells are left out of the count.
+            // An open-addressed table of their numbers (0 is never a
+            // follower), large enough for every follower of every slot.
+            std::array<std::uint32_t, kCellTable> had{};
+            for (unsigned p = 0; p < parts; ++p) {
+                const std::uint32_t each = cells[p] / fill[p], extra = cells[p] % fill[p];
+                for (std::uint32_t m = each ? (1u << fill[p]) - 1 : (1u << extra) - 1; m; m &= m - 1) {
+                    const std::uint32_t t = part[p]->token[std::countr_zero(m)];
+                    std::uint32_t at = cell_table_index(t);
+                    while (had[at] != 0 && had[at] != t)
+                        at = (at + 1) & (kCellTable - 1);
+                    had[at] = t;
+                }
+            }
+            const auto had_cells = [&](std::uint32_t t) {
+                for (std::uint32_t at = cell_table_index(t);; at = (at + 1) & (kCellTable - 1)) {
+                    if (had[at] == t)
+                        return true;
+                    if (had[at] == 0)
+                        return false;
+                }
+            };
+            const std::uint32_t* list = recent_[kind].data();
             unsigned band = kPassOn;
+            unsigned counted = 0;  // the place without the tokens that had cells
             if constexpr (Coder::kEncodes) {
                 if (repeat) {
                     band = kStartsRepeat;
                 } else {
                     if (id)
                         place = recent_place(kind, id);
-                    if (place != kRecentTokens)
-                        band = static_cast<unsigned>(std::bit_width(place));
+                    if (place != kRecentTokens) {
+                        counted = place;
+                        if (parts)
+                            for (unsigned j = 0; j < place; ++j)
+                                counted -= had_cells(list[j]);
+                        band = static_cast<unsigned>(std::bit_width(counted));
+                    }
                 }
             }
             band = code_with(coder, lately_[kind], band);
@@ -492,14 +538,22 @@ public:
                         return 0;
                 if (band >= 2) {
                     const int below = static_cast<int>(band) - 1;
-                    place = 1u << below | code_bits(coder, place & ((1u << below) - 1), below);
+                    counted = 1u << below | code_bits(coder, counted & ((1u << below) - 1), below);
                 } else {
-                    place = band;
+                    counted = band;
                 }
-                if constexpr (!Coder::kEncodes)
-                    if (place >= recent_count_[kind])
-                        return 0;
-                id = recent_[kind][place];
+                if constexpr (!Coder::kEncodes) {
+                    place = 0;
+                    for (unsigned left = counted;; ++place) {
+                        if (place >= recent_count_[kind])
+                            return 0;
+                        if (parts && had_cells(list[place]))
+                            continue;
+                        if (left-- == 0)
+                            break;
+                    }
+                    id = list[place];
+                }
                 found = true;
             }
         }
@@ -585,6 +639,8 @@ public:
             }
         }
 
+        prepare_after(id, token_kind, length);
+
         // Learn how much of each slot was the token, and whether the cells had it.
         for (unsigned p = 0; p < parts; ++p) {
             std::int32_t& r = reliable_[state[p]];
@@ -620,7 +676,9 @@ public:
                 copy_token(data, pos + total, first.pos, first.length);
             }
             const unsigned expected = expected_kind();
-            find_slots(expected, slot, check);
+            slot = next_slot_;
+            check = next_check_;
+            prepare_after(t, first.kind, first.length);
             follow(slot, check, t);
             use(expected, t, recent_place(expected, t));
             pass(t, first.kind, first.length);
@@ -676,21 +734,44 @@ private:
         return each * static_cast<std::uint32_t>(std::popcount(mask)) + static_cast<std::uint32_t>(std::popcount(mask & ((1u << extra) - 1)));
     }
 
-    void find_slots(unsigned kind, std::array<Slot*, kTokenOrders>& slot, std::array<std::uint32_t, kTokenOrders>& check)
+    // The table of the tokens that had cells: twice as many places as followers.
+    static constexpr std::size_t kCellTable = std::bit_ceil(2 * kTokenOrders * kSlotDepth);
+    static std::uint32_t cell_table_index(std::uint32_t t) { return (t * 0x9E3779B1u) >> (32 - std::countr_zero(kCellTable)); }
+
+    // The slots of the contexts of the token that follows the tokens
+    // `history` (the latest first), of kind `kind`, into next_slot_ and
+    // next_check_, and asks the processor to fetch them: they are read by the
+    // next call to code(), or by the next token of a repeat.
+    void prepare_slots(unsigned kind, const std::array<std::uint32_t, kTokenHistory>& history)
     {
-        std::uint64_t key = kind ? 0x9E3779B97F4A7C15ull : 0xC2B2AE3D27D4EB4Full;
-        for (std::size_t i = 0; i < kTokenOrders; ++i) {
-            key = (key ^ before_[i]) * 0x9E3779B97F4A7C15ull;
+        const std::uint64_t seed = kind ? 0x9E3779B97F4A7C15ull : 0xC2B2AE3D27D4EB4Full;
+        for (std::size_t i = 0; i < contexts_; ++i) {
+            std::uint64_t key = seed ^ std::uint64_t{kContexts[i]} << 40;
+            for (std::size_t b = 0; b < kTokenHistory; ++b)
+                if (kContexts[i] >> b & 1)
+                    key = (key ^ history[b]) * 0x9E3779B97F4A7C15ull;
             const std::uint64_t x = (key + i) * 0xD6E8FEB86659FD93ull;
-            slot[i] = &slots_[(i << slot_bits_) + static_cast<std::size_t>(x >> (64 - slot_bits_))];
-            check[i] = static_cast<std::uint32_t>(x >> 8) | 1;
+            next_slot_[i] = &slots_[(i << slot_bits_) + static_cast<std::size_t>(x >> (64 - slot_bits_))];
+            next_check_[i] = static_cast<std::uint32_t>(x >> 8) | 1;
+            __builtin_prefetch(next_slot_[i]);
         }
     }
 
-    // The token becomes the newest follower of each of its contexts.
-    static void follow(const std::array<Slot*, kTokenOrders>& slot, const std::array<std::uint32_t, kTokenOrders>& check, std::uint32_t id)
+    // Prepares the slots of the token after this one, which has number `id`,
+    // kind `kind` and `length` bytes: what pass() will make of them.
+    void prepare_after(std::uint32_t id, unsigned kind, std::size_t length)
     {
-        for (std::size_t i = 0; i < kTokenOrders; ++i) {
+        std::array<std::uint32_t, kTokenHistory> history;
+        history[0] = id;
+        for (std::size_t b = 1; b < kTokenHistory; ++b)
+            history[b] = before_[b - 1];
+        prepare_slots(length == kMaxTokenLength ? kind : kind ^ 1u, history);
+    }
+
+    // The token becomes the newest follower of each of its contexts.
+    void follow(const std::array<Slot*, kTokenOrders>& slot, const std::array<std::uint32_t, kTokenOrders>& check, std::uint32_t id)
+    {
+        for (std::size_t i = 0; i < contexts_; ++i) {
             Slot& s = *slot[i];
             if (s.check != check[i]) {
                 s.check = check[i];
@@ -756,7 +837,9 @@ private:
     // The token is behind: it joins the tokens before and the window.
     void pass(std::uint32_t id, unsigned kind, std::size_t length)
     {
-        before_ = {id, before_[0], before_[1], before_[2]};
+        for (std::size_t b = kTokenHistory - 1; b > 0; --b)
+            before_[b] = before_[b - 1];
+        before_[0] = id;
         last_kind_ = kind;
         last_length_ = length;
         ring_[count_ & (ring_.size() - 1)] = id;
@@ -786,6 +869,7 @@ private:
 
     std::size_t size_;
     int slot_bits_, pair_bits_;
+    std::size_t contexts_;
     std::uint32_t most_tokens_;
     std::vector<Slot> slots_;
     std::vector<std::int32_t> reliable_;   // per slot state: the share of its followers that were the token, of 65535
@@ -804,13 +888,15 @@ private:
     std::vector<Place> places_;
     std::vector<std::uint32_t> ring_;  // the numbers of the latest tokens
     std::size_t count_ = 0;            // tokens so far
-    std::array<std::uint32_t, kTokenOrders> before_{};
+    std::array<std::uint32_t, kTokenHistory> before_{};
+    std::array<Slot*, kTokenOrders> next_slot_{};  // the slots of the next token's contexts
+    std::array<std::uint32_t, kTokenOrders> next_check_{};
     unsigned last_kind_ = 1;
     std::size_t last_length_ = 0;
     std::uint32_t last_far_ = 0, last_run_ = 1, escape_cells_ = 0;
 };
 
-// The packed stream of `input` as token cells: byte 0, the limits, the
+// The packed stream of `input` as token cells: byte 0, the model version, the limits, the
 // blocks. Levels as in CompressOptions; level 0 codes no repeats.
 std::vector<std::uint8_t> encode_token_cells(std::span<const std::uint8_t> input, int level, const TokenLimits& limits);
 

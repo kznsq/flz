@@ -19,16 +19,19 @@ stays at well over a hundred megabytes per second; compression takes about a
 quarter longer than classic FLZ. With `-z` it codes text without looking for
 matching bytes at all: the text is cut into tokens (words and the runs of
 other characters between them), and each token is picked from a table of the
-tokens that followed the same one to four tokens before; the state of the
-coder names a cell of the table, and the token in that cell is the output. A
-token the tables miss is found among the tokens used lately or by its rank
-among all tokens, or is spelled, and a run of tokens that stood earlier in the
-same order is copied as one repeat. On text of a megabyte or more the output is
-7–11% smaller than with `-y` (a third smaller on a system log) and from level
-with `-x` to 6% larger. Decompression runs at about 25–45 megabytes per
-second: far slower than `-y`, and on prose 2.5 to 3.3 times as fast as `-x`.
-Compression usually takes a third to a sixth of the time of `-y`. Input that
-is not text, or is shorter than 256 KiB, is coded as with `-y`.
+tokens that followed the same tokens before, or the same words with the
+separators between them skipped; the state of the coder names a cell of the
+table, and the token in that cell is the output. A token the tables miss is
+found among the tokens used lately or by its rank among all tokens, or is
+spelled, and a run of tokens that stood earlier in the same order is copied
+as one repeat. On text of a megabyte or more the output is 9–14% smaller than
+with `-y` (a third smaller on a system log) and from 3.5% smaller than `-x` to
+3.6% larger. Decompression is far slower than with `-y` and faster than with
+`-x`: 2.5 times as fast on prose, 1.2 to 1.8 times on source code, manual
+pages and HTML. Compression usually takes a third to a sixth of the time of
+`-y`. Level 4 uses more contexts: about 1% smaller, a quarter slower to
+decompress. Input that is not text, or is shorter than 256 KiB, is coded as
+with `-y`.
 
 With `-x` and `-y`, the machine code of an executable (Mach-O, also universal,
 ELF or PE, for 64-bit Arm or x86) is transformed before compression and
@@ -69,8 +72,8 @@ flz [options] <input> [output]
   -y          code whole bytes through Huffman tables: fast to decompress,
               slower to compress, unreadable by FLZ 1.0
   -z          code text as whole words through tables of what followed the
-              same words before: between -x and -y in size and in speed of
-              decompression, quickest to compress; other input is coded as
+              same words before: close to -x in size, faster than -x to
+              decompress, quickest to compress; other input is coded as
               with -y, and with -m4 so is text that -y makes smaller;
               unreadable by FLZ 1.0
               (with -x or -y, the machine code of an executable is
@@ -309,10 +312,11 @@ all other bytes, of at most 32 bytes each. A token spelled for the first time
 gets the next number, from 1, while fewer than 2^*v* − 1 tokens are numbered;
 later new tokens stay without a number and are spelled every time they come.
 
-Bytes 1–3 hold three limits: the slot bits *s* (8–18, and no more than the
-bit width of the unpacked size less 2 when that is above 8), the vocabulary
-bits *v* (4–22) and the window bits *w* (4–24). Blocks follow until the
-output is complete: a varint with the size of the block, then its bytes.
+Byte 1 is the model version, 1. Bytes 2–5 hold four limits: the number of
+contexts *c* (1–8), the slot bits *s* (8–18, and no more than the bit width
+of the unpacked size less 2 when that is above 8), the vocabulary bits *v*
+(4–22) and the window bits *w* (4–24). Blocks follow until the output is
+complete: a varint with the size of the block, then its bytes.
 
 The coder is an asymmetric numeral system with a 32-bit state *x* kept in
 [2^23, 2^31). A step divides 2^*b* cells among its outcomes; the low *b* bits
@@ -327,11 +331,16 @@ The models carry over from block to block.
 Each event is one token or one repeat. A token is coded at the first of four
 levels that has it:
 
-1. *The cells.* A context is the 1, 2, 3 or 4 tokens before, by number,
+1. *The cells.* A context is some of the eight tokens before, by number,
    together with the kind of token expected: a word after another kind of
    token and the reverse, or the same kind again after a token of 32 bytes.
-   Each context has a slot, found by hashing among 2^*s* per context length,
-   that keeps the last 14 tokens that followed it, the newest first. The
+   The stream takes the first *c* of these contexts: the 1, 2, 3 and 4
+   tokens before, the tokens 2 and 4 back, the token 2 back, the tokens 2,
+   4 and 6 back, and the tokens 2, 4, 6 and 8 back (before a word, the
+   tokens 1, 3, 5 and 7 back are usually separators, so these contexts are
+   words alone). Each context has a slot, found by hashing among 2^*s* per
+   context, that keeps the last 14 tokens that followed it, the newest
+   first. The
    slots found share 1,024 cells. Between 1 and 512 are kept for "none of
    these", by how often the cells failed in the same situation; the rest are
    split among the slots by the square of how often slots in the same state
@@ -341,8 +350,9 @@ levels that has it:
    together are the outcome.
 2. *The tokens used lately:* up to 256 per expected kind, the latest first. A
    16-way table gives the bit width of the token's place (0–8), and the bits
-   below the leading one follow as they are. Value 9 starts a repeat
-   instead, and 15 passes to the next level.
+   below the leading one follow as they are. The place is counted without
+   the tokens that held cells at level 1, which this token cannot be. Value
+   9 starts a repeat instead, and 15 passes to the next level.
 3. *The rank.* The numbered tokens are kept in order of use: a token used
    once more changes places with the first of those used as often. A 16-way
    table gives the class of the rank plus one (0: below 64; 1–13: 7–19 bits;
@@ -369,8 +379,9 @@ four, by 1/32 from then on; every value keeps at least 32.
 
 The encoder prices every token as coded with no repeats, then takes a repeat
 wherever it costs fewer bits than the tokens it replaces (level 0 takes
-none; higher levels try more earlier places). It uses 2^16 slots per context
-length for inputs of 512 KiB and more, fewer below, *v* = 22 and *w* = 22.
+none; higher levels try more earlier places). It uses 5 contexts below level
+4 and all 8 at level 4, 2^16 slots per context for inputs of 512 KiB and
+more, fewer below, *v* = 22 and *w* = 22.
 The models are defined by [src/token_coding.hpp](src/token_coding.hpp); any
 change to them changes the format.
 
@@ -459,8 +470,8 @@ FLZ 1.0 reads them as before. The transforms are defined by
   which is then checked and extended both ways. The parse takes such a repeat
   at once, and the tree skips its positions. `-y` reaches back up to 4 GiB,
   `-x` up to 2 GiB.
-* Token cells need about 21 MB of tables for inputs of 512 KiB and more
-  (less below), 4 bytes for each of the last 4 million tokens and about 25
+* Token cells need about 25 MB of tables for inputs of 512 KiB and more
+  (37 MB at level 4; less below), 4 bytes for each of the last 4 million tokens and about 25
   bytes per distinct token, in both directions. The encoder holds a second
   set of tables to price the tokens, on a thread of its own, and 9 bytes per
   token.

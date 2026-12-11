@@ -239,7 +239,7 @@ void test_token_cells(const fs::path& dir)
     inputs.emplace_back("long run", Bytes(3000000, 'x'));
     for (const auto& [name, data] : inputs)
         for (int level = flz::kMinLevel; level <= flz::kMaxLevel; ++level)
-            for (const TokenLimits& limits : {TokenLimits{8, 6, 6}, TokenLimits{12, 10, 12}, TokenLimits{14, 22, 24}})
+            for (const TokenLimits& limits : {TokenLimits{8, 6, 6}, TokenLimits{12, 10, 12, 5}, TokenLimits{14, 22, 24}, TokenLimits{12, 22, 22, 1}})
                 if (!token_stream_round_trip(data, level, limits)) {
                     std::fprintf(stderr, "token stream round trip failed: %s level %d slot bits %d\n", name.c_str(), level, limits.slot_bits);
                     ++g_failures;
@@ -286,7 +286,7 @@ void test_token_cells(const fs::path& dir)
             CHECK(round_trip(data, flz::kDefaultLevel, 3) == data);
 
     // Limits that no stream may carry; 15 slot bits are too many for the sample's size.
-    for (const TokenLimits& limits : {TokenLimits{7, 22, 22}, TokenLimits{19, 22, 22}, TokenLimits{15, 22, 22}, TokenLimits{8, 3, 22}, TokenLimits{8, 23, 22}, TokenLimits{8, 22, 3}, TokenLimits{8, 22, 25}}) {
+    for (const TokenLimits& limits : {TokenLimits{7, 22, 22}, TokenLimits{19, 22, 22}, TokenLimits{15, 22, 22}, TokenLimits{8, 3, 22}, TokenLimits{8, 23, 22}, TokenLimits{8, 22, 3}, TokenLimits{8, 22, 25}, TokenLimits{8, 22, 22, 0}, TokenLimits{8, 22, 22, 9}}) {
         bool threw = false;
         try {
             (void)flz::detail::encode_token_cells(sample, flz::kDefaultLevel, limits);

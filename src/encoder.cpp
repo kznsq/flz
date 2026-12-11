@@ -3148,7 +3148,8 @@ std::vector<std::uint8_t> code_tokens(std::span<const std::uint8_t> input, const
     const int depth = kDepth[static_cast<std::size_t>(level)];
     const std::size_t count = tokens.id.size();
     const std::uint32_t* ids = tokens.id.data();
-    std::vector<std::uint8_t> out{kTokenCells, static_cast<std::uint8_t>(limits.slot_bits), static_cast<std::uint8_t>(limits.vocabulary_bits),
+    std::vector<std::uint8_t> out{kTokenCells, kTokenModelVersion, static_cast<std::uint8_t>(limits.contexts),
+                                  static_cast<std::uint8_t>(limits.slot_bits), static_cast<std::uint8_t>(limits.vocabulary_bits),
                                   static_cast<std::uint8_t>(limits.window_bits)};
     TokenModel model(limits, input.size());
     TokenRecorder recorder;
@@ -3177,7 +3178,7 @@ std::vector<std::uint8_t> code_tokens(std::span<const std::uint8_t> input, const
     };
     if (depth) {
         // The pricing model codes no repeats and so needs no window.
-        pricing_model.emplace(TokenLimits{limits.slot_bits, limits.vocabulary_bits, kMinWindowBits}, input.size());
+        pricing_model.emplace(TokenLimits{limits.slot_bits, limits.vocabulary_bits, kMinWindowBits, limits.contexts}, input.size());
         head.assign(std::size_t{1} << head_bits, kNoPlace);
         previous.assign(count, kNoPlace);
         for (auto* v : {&sum, &next_sum})
@@ -3518,11 +3519,17 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
     return out;
 }
 
-// The limits token cells take for an input of `size` bytes: slots in
-// proportion to the input, up to 2^16 per context length.
-TokenLimits token_limits(std::size_t size)
+// Contexts token cells take below the highest level: each further one makes
+// decoding about a tenth slower for less than a percent of output.
+constexpr int kFastTokenContexts = 5;
+
+// The limits token cells take for an input of `size` bytes at `level`: slots
+// in proportion to the input, up to 2^16 per context; all the contexts at the
+// highest level, kFastTokenContexts below it.
+TokenLimits token_limits(std::size_t size, int level)
 {
-    return {std::clamp(static_cast<int>(std::bit_width(size)) - 3, kMinSlotBits, 16), kMaxVocabularyBits, 22};
+    return {std::clamp(static_cast<int>(std::bit_width(size)) - 3, kMinSlotBits, 16), kMaxVocabularyBits, 22,
+            level == kMaxLevel ? static_cast<int>(kTokenOrders) : kFastTokenContexts};
 }
 
 }  // namespace
@@ -3541,7 +3548,7 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
         other.byte_codes = true;
         const bool usable = options.level >= kMinLevel && options.level <= kMaxLevel && input.size() <= kMaxInputSize;
         if (usable && input.size() >= (options.level == kMaxLevel ? kMinComparedInput : kMinTokenInput) && looks_like_text(input)) {
-            const TokenLimits limits = token_limits(input.size());
+            const TokenLimits limits = token_limits(input.size(), options.level);
             const Tokens tokens = tokenize(input, (std::uint32_t{1} << limits.vocabulary_bits) - 1);
             if (tokens.new_bytes * 2 <= input.size()) {
                 std::future<std::vector<std::uint8_t>> rival;
