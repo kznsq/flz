@@ -47,6 +47,10 @@
 // and, when there are entries, a varint of the packed size and the packed
 // stream (a header byte with kModelled or kByteCodes, never kCodeRegions). The
 // main stream then unpacks to the unpacked size less four bytes per entry.
+// When a region has kind kX86_64Fields or kX86Fields (never together with
+// kX86Split), kFieldStreams field streams sit there instead, each a varint of
+// its number of bytes and, when not zero, a varint of the packed size and the
+// packed stream; the main stream unpacks to the unpacked size less their bytes.
 #pragma once
 
 #include <array>

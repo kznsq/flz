@@ -58,8 +58,9 @@
 
 namespace flz::detail {
 
-// Machine code (kArm64 to kX86Split) and tables (unwind_filter.hpp):
-// .eh_frame, .eh_frame_hdr, .gcc_except_table, .ARM.exidx and .ARM.extab.
+// Machine code (kArm64 to kX86Split, kX86_64Fields, kX86Fields) and tables
+// (unwind_filter.hpp): .eh_frame, .eh_frame_hdr, .gcc_except_table,
+// .ARM.exidx and .ARM.extab.
 enum class CodeKind : std::uint8_t {
     kArm64 = 1,
     kX86 = 2,
@@ -70,9 +71,13 @@ enum class CodeKind : std::uint8_t {
     kExceptionTable = 7,
     kArmIndex = 8,
     kArmTable = 9,
+    kX86_64Fields = 10,
+    kX86Fields = 11,
 };
 
-inline constexpr bool is_table(CodeKind k) { return k >= CodeKind::kEhFrame; }
+inline constexpr bool has_fields(CodeKind k) { return k == CodeKind::kX86_64Fields || k == CodeKind::kX86Fields; }
+
+inline constexpr bool is_table(CodeKind k) { return k >= CodeKind::kEhFrame && k <= CodeKind::kArmTable; }
 
 // The branch streams of kX86Split regions, in the order of the stream table.
 enum class Branch : std::uint8_t { kNone, kCall, kJump, kConditional };
@@ -85,6 +90,24 @@ struct BranchStreams {
     std::array<std::vector<std::uint8_t>, kBranchStreams> data;
     std::array<bool, kBranchStreams> relative{};
 };
+
+// The field streams of kX86_64Fields and kX86Fields regions, in the order of
+// the stream table: absolute targets of addresses relative to the instruction pointer,
+// absolute targets of calls, displacements of 32-bit jumps and conditional
+// jumps, displacements of 8-bit jumps, 8-bit and other displacements of
+// memory operands, 8-bit and other immediates.
+enum class Field : std::uint8_t {
+    kAddresses,
+    kCalls,
+    kJumps,
+    kShortJumps,
+    kSmallDisplacements,
+    kDisplacements,
+    kSmallImmediates,
+    kImmediates,
+};
+inline constexpr std::size_t kFieldStreams = 8;
+using FieldStreams = std::array<std::vector<std::uint8_t>, kFieldStreams>;
 
 struct CodeRegion {
     std::uint64_t offset = 0;
@@ -375,11 +398,17 @@ inline void x86(std::span<std::uint8_t> data, const CodeRegion& r, bool encode)
 }
 
 // What x86_instruction finds out about one instruction.
+// An instruction is its head (prefixes, opcode, ModRM and SIB bytes), then a
+// displacement and an immediate, each of which may be empty.
 struct X86Instruction {
     std::uint64_t length = 0;
     std::uint64_t rip = 0;     // offset of an instruction-pointer-relative displacement (64-bit mode), 0 for none
     std::uint64_t branch = 0;  // offset of the 32-bit displacement of a CALL, JMP or conditional jump, 0 for none
     Branch kind = Branch::kNone;
+    std::uint64_t head = 0;          // length of the head: the offset of the displacement
+    std::uint64_t displacement = 0;  // size of the displacement: 0, 1, 2 or 4 bytes
+    std::uint64_t immediate = 0;     // size of the immediate, branch displacements and addresses included
+    bool short_branch = false;       // the immediate is the 8-bit displacement of a jump (70-7F, E0-E3, EB)
 };
 
 // Operand forms of the one- and two-byte opcode maps.
@@ -517,6 +546,7 @@ inline bool x86_instruction(const std::uint8_t* p, std::uint64_t avail, X86Instr
     if (i >= avail)
         return false;
     const std::uint8_t op = p[i++];
+    bool one_byte = false;
     X86Form form;
     // In 32-bit mode C4, C5 and 62 start a VEX or EVEX prefix only when the
     // next byte would be a ModRM byte with mod 11.
@@ -552,9 +582,10 @@ inline bool x86_instruction(const std::uint8_t* p, std::uint64_t avail, X86Instr
         }
     } else {
         form = kLong ? kOneByte64[op] : kOneByte32[op];
+        one_byte = true;
     }
     out = X86Instruction{};
-    std::uint64_t reg = 8;
+    std::uint64_t reg = 8, displacement = 0;
     if (form.modrm) {
         if (i >= avail)
             return false;
@@ -564,28 +595,31 @@ inline bool x86_instruction(const std::uint8_t* p, std::uint64_t avail, X86Instr
         if (mod != 3) {
             if (!kLong && address_prefix) {  // 16-bit addressing: no SIB byte
                 if ((mod == 0 && rm == 6) || mod == 2)
-                    i += 2;
+                    displacement = 2;
                 else if (mod == 1)
-                    i += 1;
+                    displacement = 1;
             } else {
                 if (rm == 4) {
                     if (i >= avail)
                         return false;
                     const std::uint8_t sib = p[i++];
                     if (mod == 0 && (sib & 7) == 5)
-                        i += 4;
+                        displacement = 4;
                 } else if (mod == 0 && rm == 5) {
                     if (kLong)
                         out.rip = i;
-                    i += 4;
+                    displacement = 4;
                 }
                 if (mod == 1)
-                    i += 1;
+                    displacement = 1;
                 else if (mod == 2)
-                    i += 4;
+                    displacement = 4;
             }
         }
     }
+    out.head = i;
+    out.displacement = displacement;
+    i += displacement;
     std::uint64_t immediate = 0;
     switch (form.immediate) {
         case kImmNone: break;
@@ -608,6 +642,8 @@ inline bool x86_instruction(const std::uint8_t* p, std::uint64_t avail, X86Instr
         case kTestWord: immediate = reg <= 1 ? (operand16 ? 2 : 4) : 0; break;
         case kFar: immediate = operand16 ? 4 : 6; break;
     }
+    out.immediate = immediate;
+    out.short_branch = one_byte && immediate == 1 && ((op >= 0x70 && op < 0x80) || (op >= 0xE0 && op < 0xE4) || op == 0xEB);
     i += immediate;
     if (i > avail)
         return false;
@@ -845,6 +881,164 @@ inline bool join_branches(std::span<std::uint8_t> data, std::size_t rest_size, c
     return true;
 }
 
+inline bool has_field_regions(const std::vector<CodeRegion>& regions)
+{
+    return std::any_of(regions.begin(), regions.end(), [](const CodeRegion& r) { return has_fields(r.kind); });
+}
+
+namespace code_detail {
+
+// The field streams of an instruction's displacement and immediate.
+inline Field displacement_field(const X86Instruction& ins)
+{
+    if (ins.rip != 0)
+        return Field::kAddresses;
+    return ins.displacement == 1 ? Field::kSmallDisplacements : Field::kDisplacements;
+}
+
+inline Field immediate_field(const X86Instruction& ins)
+{
+    if (ins.kind == Branch::kCall)
+        return Field::kCalls;
+    if (ins.kind != Branch::kNone)
+        return Field::kJumps;
+    if (ins.short_branch)
+        return Field::kShortJumps;
+    return ins.immediate == 1 ? Field::kSmallImmediates : Field::kImmediates;
+}
+
+// Streams whose entries are 4-byte numbers, most significant byte first:
+// addresses and calls hold the position of the target (the field plus the
+// position of the end of the instruction, modulo 2^32), jumps the field.
+inline bool numbered(Field f) { return f == Field::kAddresses || f == Field::kCalls || f == Field::kJumps; }
+
+}  // namespace code_detail
+
+// Takes the displacements and immediates of the instructions of the
+// kX86_64Fields and kX86Fields regions (64-bit and 32-bit mode) out of `data`
+// into `streams` and returns the bytes left: the heads of those instructions
+// and every other byte, in order. The walk through a region ends as for
+// kX86_64.
+inline std::vector<std::uint8_t> split_fields(std::span<const std::uint8_t> data, const std::vector<CodeRegion>& regions,
+                                              FieldStreams& streams)
+{
+    std::vector<std::uint8_t> rest;
+    rest.reserve(data.size());
+    std::uint64_t done = 0;  // data before this offset is in `rest` or a stream
+    const auto take = [&](std::uint64_t at, std::uint64_t size, Field f, std::uint64_t next) {
+        std::vector<std::uint8_t>& s = streams[static_cast<std::size_t>(f)];
+        if (code_detail::numbered(f)) {
+            std::uint32_t v = code_detail::load_le(data.data() + at);
+            if (f != Field::kJumps)
+                v += static_cast<std::uint32_t>(next);
+            s.resize(s.size() + 4);
+            code_detail::store_be(s.data() + s.size() - 4, v);
+        } else {
+            s.insert(s.end(), data.begin() + static_cast<std::ptrdiff_t>(at), data.begin() + static_cast<std::ptrdiff_t>(at + size));
+        }
+    };
+    for (const CodeRegion& r : regions) {
+        if (!has_fields(r.kind))
+            continue;
+        const bool wide = r.kind == CodeKind::kX86_64Fields;
+        const std::uint64_t end = r.offset + r.size;
+        for (std::uint64_t at = r.offset; at < end;) {
+            code_detail::X86Instruction ins;
+            if (!(wide ? code_detail::x86_instruction<true>(data.data() + at, end - at, ins)
+                       : code_detail::x86_instruction<false>(data.data() + at, end - at, ins)))
+                break;
+            const std::uint64_t next = at + ins.length;
+            if (ins.head != ins.length) {
+                rest.insert(rest.end(), data.begin() + static_cast<std::ptrdiff_t>(done), data.begin() + static_cast<std::ptrdiff_t>(at + ins.head));
+                if (ins.displacement != 0)
+                    take(at + ins.head, ins.displacement, code_detail::displacement_field(ins), next);
+                if (ins.immediate != 0)
+                    take(at + ins.head + ins.displacement, ins.immediate, code_detail::immediate_field(ins), next);
+                done = next;
+            }
+            at = next;
+        }
+    }
+    rest.insert(rest.end(), data.begin() + static_cast<std::ptrdiff_t>(done), data.end());
+    return rest;
+}
+
+// Undoes split_fields: `data` holds the bytes left in its last `rest_size`
+// bytes, and gets the fields in `streams` back in their places, in place.
+// False when the streams do not fit the code: not used up exactly, or too
+// short.
+inline bool join_fields(std::span<std::uint8_t> data, std::size_t rest_size, const std::vector<CodeRegion>& regions,
+                        const std::array<std::span<const std::uint8_t>, kFieldStreams>& streams)
+{
+    // As in join_branches, the output grows at `w` from the bytes left, read
+    // at `r`, and `w` stays at or before `r`.
+    std::uint8_t* const d = data.data();
+    const std::size_t size = data.size();
+    std::size_t w = 0, r = size - rest_size;
+    std::array<std::size_t, kFieldStreams> used{};
+    const auto copy = [&](std::uint64_t n) {
+        if (n > size - r)
+            return false;
+        std::memmove(d + w, d + r, static_cast<std::size_t>(n));
+        w += static_cast<std::size_t>(n);
+        r += static_cast<std::size_t>(n);
+        return true;
+    };
+    const auto put = [&](std::uint64_t n, Field f, std::uint64_t next) {
+        const auto k = static_cast<std::size_t>(f);
+        if (streams[k].size() - used[k] < n)
+            return false;
+        if (code_detail::numbered(f)) {
+            std::uint32_t v = code_detail::load_be(streams[k].data() + used[k]);
+            if (f != Field::kJumps)
+                v -= static_cast<std::uint32_t>(next);
+            code_detail::store_le(d + w, v);
+        } else {
+            std::memcpy(d + w, streams[k].data() + used[k], static_cast<std::size_t>(n));
+        }
+        used[k] += static_cast<std::size_t>(n);
+        w += static_cast<std::size_t>(n);
+        return true;
+    };
+    for (const CodeRegion& region : regions) {
+        if (!has_fields(region.kind))
+            continue;
+        const bool wide = region.kind == CodeKind::kX86_64Fields;
+        if (!copy(region.offset - w))
+            return false;
+        const std::uint64_t end = region.offset + region.size;
+        while (w < end) {
+            // Near the end the instruction is read from a zero-padded copy;
+            // in a valid stream the decoder never reads past the bytes left.
+            std::array<std::uint8_t, 32> padded{};
+            static_assert(padded.size() >= code_detail::kMaxInstructionHead);
+            const std::uint8_t* p = d + r;
+            if (size - r < padded.size()) {
+                std::memcpy(padded.data(), d + r, size - r);
+                p = padded.data();
+            }
+            code_detail::X86Instruction ins;
+            if (!(wide ? code_detail::x86_instruction<true>(p, end - w, ins) : code_detail::x86_instruction<false>(p, end - w, ins)))
+                break;
+            const std::uint64_t next = w + ins.length;
+            if (!copy(ins.head))
+                return false;
+            if (ins.displacement != 0 && !put(ins.displacement, code_detail::displacement_field(ins), next))
+                return false;
+            if (ins.immediate != 0 && !put(ins.immediate, code_detail::immediate_field(ins), next))
+                return false;
+        }
+        if (!copy(end - w))
+            return false;
+    }
+    if (!copy(size - w))
+        return false;
+    for (std::size_t k = 0; k < kFieldStreams; ++k)
+        if (used[k] != streams[k].size())
+            return false;
+    return true;
+}
+
 // Numbers in region and stream tables: LEB128 varints.
 inline void write_varint(std::vector<std::uint8_t>& out, std::uint64_t v)
 {
@@ -897,7 +1091,7 @@ inline bool read_code_regions(std::span<const std::uint8_t> in, std::size_t& at,
             return false;
         const std::uint8_t kind = in[at++];
         std::uint64_t gap = 0, length = 0;
-        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kArmTable) ||
+        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kX86Fields) ||
             !read_varint(in, at, gap) || !read_varint(in, at, length) || length == 0 || gap > size - end ||
             length > size - end - gap)
             return false;

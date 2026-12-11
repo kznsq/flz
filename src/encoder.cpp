@@ -1011,6 +1011,15 @@ std::vector<std::uint8_t> emit_modelled(std::span<const std::uint8_t> input, std
 // (table_coding.hpp).
 constexpr std::int64_t kByteCodeBlock = std::int64_t{1} << 20;
 constexpr std::size_t kModelledSideStream = std::size_t{1} << 16;
+
+// x86 code of at least this many bytes is coded as field streams;
+// below it the tables of the streams outweigh what they save.
+constexpr std::uint64_t kMinFieldSplit = 2048;
+// With byte codes, field streams of up to this many bytes also try context
+// models (as branch streams do up to kModelledSideStream): there are eight of
+// them, and context models decode them several times as slowly.
+constexpr std::size_t kModelledFieldStream = 4096;
+
 // Inputs of kQuickSeedSize bytes or more get the quick search of level
 // kSeedLevel for the greedy parse that prices the first optimal pass, and
 // only their last optimal pass is coded (the earlier parses never code
@@ -3571,12 +3580,68 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
     // executable transformed (code_filter.hpp); classic streams stay readable
     // by FLZ 1.0.
     if (options.context_model || options.byte_codes) {
-        const std::vector<CodeRegion> regions = find_code_regions(input);
+        std::vector<CodeRegion> regions = find_code_regions(input);
+        // x86 code of kMinFieldSplit bytes or more has its displacements and
+        // immediates coded as field streams.
+        std::uint64_t x86 = 0;
+        for (const CodeRegion& r : regions)
+            if (r.kind == CodeKind::kX86_64 || r.kind == CodeKind::kX86Split)
+                x86 += r.size;
+        if (x86 >= kMinFieldSplit)
+            for (CodeRegion& r : regions) {
+                if (r.kind == CodeKind::kX86_64)
+                    r.kind = CodeKind::kX86_64Fields;
+                else if (r.kind == CodeKind::kX86Split)
+                    r.kind = CodeKind::kX86Fields;
+            }
         if (!regions.empty()) {
             std::vector<std::uint8_t> filtered(input.begin(), input.end());
             filter_code(filtered, regions, true);
             std::vector<std::uint8_t> table;
             write_code_regions(table, regions);
+            CompressOptions quiet = options;
+            quiet.progress = {};
+            // With byte codes, a side stream of up to kModelledSideStream
+            // bytes also tries context models, whose decoding costs little
+            // there while Huffman tables weigh on so few bytes; the smaller wins.
+            const auto code_side = [&](const std::vector<std::uint8_t>& data, std::size_t modelled_limit = kModelledSideStream) {
+                std::vector<std::uint8_t> packed = encode_unfiltered(data, quiet);
+                if (quiet.byte_codes && data.size() <= modelled_limit) {
+                    CompressOptions modelled = quiet;
+                    modelled.byte_codes = false;
+                    modelled.context_model = true;
+                    std::vector<std::uint8_t> other = encode_unfiltered(data, modelled);
+                    if (other.size() < packed.size())
+                        packed = std::move(other);
+                }
+                return packed;
+            };
+            if (has_field_regions(regions)) {
+                // Field streams (format.hpp), coded on one thread of their
+                // own while the bytes left are coded on this one.
+                FieldStreams fields;
+                const std::vector<std::uint8_t> rest = split_fields(filtered, regions, fields);
+                filtered = {};
+                auto side = std::async(std::launch::async, [&] {
+                    std::array<std::vector<std::uint8_t>, kFieldStreams> packed;
+                    for (std::size_t k = 0; k < kFieldStreams; ++k)
+                        if (!fields[k].empty())
+                            packed[k] = code_side(fields[k], kModelledFieldStream);
+                    return packed;
+                });
+                std::vector<std::uint8_t> packed = encode_unfiltered(rest, options);
+                const auto packed_fields = side.get();
+                for (std::size_t k = 0; k < kFieldStreams; ++k) {
+                    write_varint(table, fields[k].size());
+                    if (fields[k].empty())
+                        continue;
+                    write_varint(table, packed_fields[k].size());
+                    table.insert(table.end(), packed_fields[k].begin(), packed_fields[k].end());
+                }
+                packed[0] |= kCodeRegions;
+                packed.insert(packed.begin() + 1, table.begin(), table.end());
+                return packed;
+            }
             if (!has_split_regions(regions)) {
                 std::vector<std::uint8_t> packed = encode_unfiltered(filtered, options);
                 packed[0] |= kCodeRegions;
@@ -3593,23 +3658,6 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
             const std::vector<std::uint8_t> rest = split_branches(filtered, regions, streams);
             (void)split_branches(filtered, regions, relative_jumps);
             filtered = {};
-            CompressOptions quiet = options;
-            quiet.progress = {};
-            // With byte codes, a branch stream of up to kModelledSideStream
-            // bytes also tries context models, whose decoding costs little
-            // there while Huffman tables weigh on so few bytes; the smaller wins.
-            const auto code_side = [&](const std::vector<std::uint8_t>& data) {
-                std::vector<std::uint8_t> packed = encode_unfiltered(data, quiet);
-                if (quiet.byte_codes && data.size() <= kModelledSideStream) {
-                    CompressOptions modelled = quiet;
-                    modelled.byte_codes = false;
-                    modelled.context_model = true;
-                    std::vector<std::uint8_t> other = encode_unfiltered(data, modelled);
-                    if (other.size() < packed.size())
-                        packed = std::move(other);
-                }
-                return packed;
-            };
             auto side = std::async(std::launch::async, [&] {
                 std::array<std::vector<std::uint8_t>, kBranchStreams> packed;
                 for (std::size_t k = 0; k < kBranchStreams; ++k)

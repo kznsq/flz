@@ -1070,6 +1070,64 @@ void test_instruction_walk()
     }
 }
 
+// The field split must restore any bytes, also ones that are no code, in
+// regions that end inside instructions, in both modes; joining damaged
+// streams must fail or give some bytes, and stay inside the buffers (run
+// under the address sanitizer to check the latter).
+void test_field_streams()
+{
+    namespace d = flz::detail;
+    static constexpr std::uint8_t kCode[] = {0xE8, 0xE9, 0xEB, 0x74, 0x0F, 0x84, 0x8B, 0x89, 0x48, 0x4C, 0x66, 0x67, 0xF2, 0xF3,
+                                             0xC4, 0xC5, 0x62, 0x05, 0x44, 0x24, 0x45, 0x80, 0x81, 0x83, 0xC7, 0xB8, 0xA1, 0xC8,
+                                             0xF6, 0xF7, 0x9A, 0x0D, 0x15, 0x25, 0x3A, 0x38, 0xE3};
+    std::mt19937 rng(31);
+    for (int trial = 0; trial < 400; ++trial) {
+        const bool wide = trial % 2 == 0;
+        Bytes data(100 + rng() % 30000);
+        for (std::uint8_t& b : data)
+            b = static_cast<std::uint8_t>(rng() % 3 != 0 ? kCode[rng() % std::size(kCode)] : rng());
+        std::vector<d::CodeRegion> regions;
+        for (std::uint64_t at = rng() % 64; at < data.size();) {
+            const std::uint64_t size = std::min<std::uint64_t>(1 + rng() % 4000, data.size() - at);
+            regions.push_back({at, size, wide ? d::CodeKind::kX86_64Fields : d::CodeKind::kX86Fields});
+            at += size + rng() % 40;
+        }
+        d::FieldStreams fields;
+        const Bytes rest = d::split_fields(data, regions, fields);
+        std::size_t taken = 0;
+        for (const Bytes& f : fields)
+            taken += f.size();
+        CHECK(rest.size() + taken == data.size());
+        const auto join = [&](const Bytes& left, const d::FieldStreams& f, Bytes& out) {
+            out.assign(data.size(), 0);
+            std::copy(left.begin(), left.end(), out.end() - static_cast<std::ptrdiff_t>(left.size()));
+            std::array<std::span<const std::uint8_t>, d::kFieldStreams> spans;
+            for (std::size_t k = 0; k < d::kFieldStreams; ++k)
+                spans[k] = f[k];
+            return d::join_fields(out, left.size(), regions, spans);
+        };
+        Bytes out;
+        if (!join(rest, fields, out) || out != data) {
+            std::fprintf(stderr, "field streams do not restore %s code, trial %d\n", wide ? "64-bit" : "32-bit", trial);
+            ++g_failures;
+            break;
+        }
+        // Damaged: a byte moved from one stream to another, or bytes left
+        // changed; the sizes still add up.
+        d::FieldStreams moved = fields;
+        Bytes left = rest;
+        std::size_t from = rng() % d::kFieldStreams, to = rng() % d::kFieldStreams;
+        if (!moved[from].empty()) {
+            moved[to].push_back(moved[from].back());
+            moved[from].pop_back();
+        }
+        (void)join(left, moved, out);
+        for (int k = 0; k < 8 && !left.empty(); ++k)
+            left[rng() % left.size()] = static_cast<std::uint8_t>(rng());
+        (void)join(left, fields, out);
+    }
+}
+
 void test_compression_works()
 {
     const Bytes zeros(1 << 20, 0);
@@ -1119,8 +1177,8 @@ void test_golden(const fs::path& dir)
     // An archive of token cells.
     CHECK(flz::decompress(read_file(dir / "sample_txt_m4z.flz")) == read_file(dir / "sample.txt"));
     // Archives of generated executables, with code region tables; the 64-bit
-    // Arm one with word contexts, the last two with unwind and exception
-    // tables.
+    // Arm one with word contexts, x86 ones with branch streams and with field
+    // streams, the last two with unwind and exception tables.
     for (const auto& [name, data] : executables()) {
         if (name == "universal Mach-O") {
             CHECK(flz::decompress(read_file(dir / "exe_universal_m3x.flz")) == data);
@@ -1128,11 +1186,14 @@ void test_golden(const fs::path& dir)
         }
         if (name == "arm64 Mach-O")
             CHECK(flz::decompress(read_file(dir / "exe_arm64_m3x.flz")) == data);
-        if (name == "x86-64 ELF with data references")
+        if (name == "x86-64 ELF with data references") {
             CHECK(flz::decompress(read_file(dir / "exe_x86_64_m3x.flz")) == data);
+            CHECK(flz::decompress(read_file(dir / "exe_x86_64_fields_m3y.flz")) == data);
+        }
         if (name == "x86 ELF") {
             CHECK(flz::decompress(read_file(dir / "exe_x86_m3x.flz")) == data);
             CHECK(flz::decompress(read_file(dir / "exe_x86_m3y.flz")) == data);
+            CHECK(flz::decompress(read_file(dir / "exe_x86_fields_m3x.flz")) == data);
         }
         if (name == "x86-64 ELF with unwind tables")
             CHECK(flz::decompress(read_file(dir / "exe_unwind_x86_64_m3y.flz")) == data);
@@ -1171,7 +1232,7 @@ void test_corrupt_input(const fs::path& dir)
     std::mt19937 rng(1);
     std::size_t rejected = 0, decoded = 0;
     std::vector<Bytes> archives;
-    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz"})
+    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
     // with limits that are reached.
@@ -1257,6 +1318,7 @@ int main(int argc, char* argv[])
         {"empty command table", [](const fs::path&) { test_empty_command_table(); }},
         {"code filter", [](const fs::path&) { test_code_filter(); }},
         {"instruction walk", [](const fs::path&) { test_instruction_walk(); }},
+        {"field streams", [](const fs::path&) { test_field_streams(); }},
         {"unwind tables", [](const fs::path&) { test_unwind_tables(); }},
         {"arguments", [](const fs::path&) { test_arguments(); }},
         {"corrupt input", test_corrupt_input},

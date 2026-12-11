@@ -36,17 +36,19 @@ with `-y`.
 With `-x` and `-y`, the machine code of an executable (Mach-O, also universal,
 ELF or PE, for 64-bit Arm or x86) is transformed before compression and
 restored after decompression: a call stores the distance to the function it
-calls, so calls to the same function from different places are different
-bytes; the transform stores the target itself, which makes them alike, and
-does the same for the addresses of global data. In 32-bit x86 code the
-targets of calls and jumps move to streams of their own, as in the BCJ2 filter
-of 7-Zip. A 64-bit Arm application compresses about a third smaller this way,
-x86 libraries 15–20% smaller, and both decompress faster. The unwind and
-exception tables of ELF files, which describe every function for stack
-unwinding and C++ exceptions, are transformed as well: their pointers become
-distances from the pointer before, and the index of the functions is predicted
-from the functions themselves. Linux and Android libraries compress 2–9%
-smaller this way, the most where C++ exceptions are used.
+calls, so calls to the same function from different places are different bytes;
+the transform stores the target itself, which makes them alike, and does the
+same for the addresses of global data. x86 code is also taken apart instruction
+by instruction, as the "disfilter" of Fabian Giesen's kkrunchy packer does:
+displacements, immediates and branch targets move to eight streams of their
+own, one per kind of field, and the opcodes stay together in the main stream. A
+64-bit Arm application compresses about a third smaller this way, x86 libraries
+15–30% smaller, and both decompress faster. The unwind and exception tables of
+ELF files, which describe every function for stack unwinding and C++
+exceptions, are transformed as well: their pointers become distances from the
+pointer before, and the index of the functions is predicted from the functions
+themselves. Linux and Android libraries compress 2–9% smaller this way, the
+most where C++ exceptions are used.
 
 ## Build
 
@@ -125,7 +127,7 @@ The packed stream:
 |---|---|
 | 0 | header flags: 1 = literals go through an alphabet (with 8 or 16: a code region table follows), 2 = context 2 offsets are 24 bits wide (else 15; with 8: offsets are 31 bits wide, else 24), 4 = context 1 lengths are 7 bits wide (else 3), 8 = context model, 16 = byte codes, 32 = word contexts, 64 = text contexts, 128 = rich text contexts (8 and 16 together, with no other flag: token cells; otherwise 16 never together with another flag; 8 only with at most one of 32, 64 and 128, and with 2; 32, 64 and 128 only with 8) |
 | 1–4 | only with flag 1 without 8 and 16: offset of the alphabet, counted from byte 1, little-endian |
-| … | only with flag 1 and 8 or 16: the code region table, and the branch streams when a region has kind 4 (below) |
+| … | only with flag 1 and 8 or 16: the code region table, then the branch streams when a region has kind 4, or the field streams when a region has kind 10 or 11 (below) |
 | … | bit stream, most significant bit of each byte first; with flag 8, the modelled stream instead; with flag 16, the byte-coded stream instead |
 | … | only with flag 1: alphabet size minus 1 (one byte), then the alphabet |
 
@@ -398,7 +400,8 @@ decoding. Numbers in the table are LEB128 varints (7 bits per byte, least
 significant first, the top bit set on every byte but the last). It holds the
 number of regions, then for each region, in order and without overlaps: its
 kind (one byte: 1 = 64-bit Arm, 2 = 32-bit x86 by byte scan, 3 = 64-bit x86,
-4 = 32-bit x86 with branch streams, 5 to 9 = unwind and exception tables, below),
+4 = 32-bit x86 with branch streams, 5 to 9 = unwind and exception tables, 10 =
+64-bit x86 with field streams, 11 = 32-bit x86 with field streams, below),
 its distance from the end of the region before (from the start of the data for
 the first) and its size. 64-bit Arm regions start and end on multiples of 4.
 Positions below are offsets in the whole unpacked data.
@@ -443,6 +446,23 @@ Positions below are offsets in the whole unpacked data.
   + position of the end of the instruction, modulo 2^32), as the stream's entry
   in the branch stream table says. The walk ends as for 64-bit x86. The main
   stream codes the bytes left, in order.
+* x86 with field streams (kind 10 in 64-bit mode, kind 11 in 32-bit mode): the
+  region is decoded instruction by instruction as for kinds 3 and 4. Each
+  instruction is its head (prefixes, opcode, ModRM and SIB bytes), then a
+  displacement, then an immediate (branch displacements and the addresses of
+  A0–A3 count as immediates); both may be empty. The head stays in the data;
+  the displacement and the immediate leave it, each to the end of one of eight
+  field streams: (0) the displacement of a memory operand relative to the
+  instruction pointer, as the position of its target; (1) the displacement of
+  a CALL (E8), as the position of its target; (2) the displacement of a JMP
+  (E9) or conditional jump (0F 80–8F) with 32 bits, as it is; (3) the 8-bit
+  displacement of a jump (70–7F, E0–E3, EB); (4) other 1-byte displacements;
+  (5) other displacements; (6) other 1-byte immediates; (7) other immediates.
+  Positions are the displacement plus the position of the end of the
+  instruction, modulo 2^32; the entries of streams 0, 1 and 2 are four bytes,
+  most significant first, those of the others the bytes of the field as they
+  are. The walk ends as for 64-bit x86. The main stream codes the bytes left,
+  in order.
 
 **Unwind and exception tables (kinds 5 to 9).** These regions hold the tables
 of ELF files that describe every function: `.eh_frame` (5), `.eh_frame_hdr`
@@ -523,14 +543,25 @@ main stream follows; it unpacks to the unpacked size less four bytes per
 displacement. The encoder stores the targets of calls and the displacements
 of conditional jumps, and codes jumps both ways and keeps the smaller.
 
+**Field streams.** When a region has kind 10 or 11, the region table is
+followed by eight entries, for the field streams in order: a varint with the
+number of bytes of the stream; then, when it is not zero, a varint with the
+size of the packed stream and the packed stream itself: a header byte with
+flag 8 or 16 (never 1) and its stream. The main stream follows; it unpacks to
+the unpacked size less the bytes of the field streams. A table never holds
+kinds 4 and 10 or 11 together.
+
 The encoder takes the regions from the input's own headers: the sections that
 hold instructions in 64-bit Mach-O images (also inside universal binaries), the
 executable sections of ELF files and the code sections of PE files, for 64-bit
 Arm and for x86 (32 and 64 bits), and the unwind and exception tables of ELF
-files for any machine. A table region starts where its section starts (a table
-that overlaps the region before is left out); a kind 5 region ends after the
-last record the walk takes, a kind 8 region after its last whole entry; kinds 6
-and 7 come only with a kind 5 region, kind 9 only with a kind 8 region.
+files for any machine. x86 code gets field streams (kinds 10 and 11) when the
+input holds 2 KiB of it or more, else kinds 3 and 4; with byte codes, field
+streams of up to 4 KiB also try context models, the smaller kept. A table
+region starts where its section starts (a table that overlaps the region
+before is left out); a kind 5 region ends after the last record the walk
+takes, a kind 8 region after its last whole entry; kinds 6 and 7 come only
+with a kind 5 region, kind 9 only with a kind 8 region.
 Classic streams never carry the table, so FLZ 1.0 reads them as before. The
 transforms are defined by [src/code_filter.hpp](src/code_filter.hpp) and
 [src/unwind_filter.hpp](src/unwind_filter.hpp).

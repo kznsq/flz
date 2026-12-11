@@ -436,10 +436,29 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
         std::array<std::span<const std::uint8_t>, kBranchStreams> packed_branches;
         std::array<std::vector<std::uint8_t>, kBranchStreams> branches;
         std::array<bool, kBranchStreams> relative{};
+        std::array<std::span<const std::uint8_t>, kFieldStreams> packed_fields;
+        std::array<std::vector<std::uint8_t>, kFieldStreams> fields;
+        bool split_fields = false;
         if (header_flags & kCodeRegions) {
             if (!read_code_regions(packed, start, output.size(), regions))
                 corrupt("bad code region table");
             header_flags &= static_cast<std::uint8_t>(~kCodeRegions);
+            split_fields = has_field_regions(regions);
+            if (split_fields && has_split_regions(regions))
+                corrupt("branch streams and field streams together");
+            for (std::size_t k = 0; split_fields && k < kFieldStreams; ++k) {
+                std::uint64_t count = 0, size = 0;
+                if (!read_varint(packed, start, count))
+                    corrupt("bad field stream table");
+                if (count == 0)
+                    continue;
+                if (count > rest_size || !read_varint(packed, start, size) || size > packed.size() - start)
+                    corrupt("bad field stream table");
+                rest_size -= static_cast<std::size_t>(count);
+                fields[k].resize(static_cast<std::size_t>(count));
+                packed_fields[k] = packed.subspan(start, static_cast<std::size_t>(size));
+                start += static_cast<std::size_t>(size);
+            }
             if (has_split_regions(regions)) {
                 for (std::size_t k = 0; k < kBranchStreams; ++k) {
                     std::uint64_t entry = 0, size = 0;
@@ -458,25 +477,38 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                 }
             }
         }
-        // The branch streams are decoded on a thread of their own while the
-        // bytes left are decoded on this one, into the end of `output`.
+        // The branch or field streams are decoded on a thread of their own
+        // while the bytes left are decoded on this one, into the end of
+        // `output`.
+        const auto decode_side = [](std::span<const std::uint8_t> s, std::vector<std::uint8_t>& out) {
+            if (s.empty() || (s[0] & kCodeRegions) != 0 || (s[0] & (kByteCodes | kModelled)) == 0)
+                corrupt("bad side stream");
+            decode_coded(s[0], s.subspan(1), out);
+        };
         std::future<void> side;
         if (rest_size != output.size())
             side = std::async(std::launch::async, [&] {
-                for (std::size_t k = 0; k < kBranchStreams; ++k) {
-                    if (branches[k].empty())
-                        continue;
-                    const std::span<const std::uint8_t> s = packed_branches[k];
-                    if (s.empty() || (s[0] & kCodeRegions) != 0 || (s[0] & (kByteCodes | kModelled)) == 0)
-                        corrupt("bad branch stream");
-                    decode_coded(s[0], s.subspan(1), branches[k]);
-                }
+                for (std::size_t k = 0; k < kBranchStreams; ++k)
+                    if (!branches[k].empty())
+                        decode_side(packed_branches[k], branches[k]);
+                for (std::size_t k = 0; k < kFieldStreams; ++k)
+                    if (!fields[k].empty())
+                        decode_side(packed_fields[k], fields[k]);
             });
         decode_coded(header_flags, packed.subspan(start), output.last(rest_size));
         if (side.valid()) {
             side.get();
-            if (!join_branches(output, rest_size, regions, {branches[0], branches[1], branches[2]}, relative))
+            if (split_fields) {
+                std::array<std::span<const std::uint8_t>, kFieldStreams> f;
+                for (std::size_t k = 0; k < kFieldStreams; ++k)
+                    f[k] = fields[k];
+                if (!join_fields(output, rest_size, regions, f))
+                    corrupt("field streams do not fit the code");
+            } else if (!join_branches(output, rest_size, regions, {branches[0], branches[1], branches[2]}, relative)) {
                 corrupt("branch streams do not fit the code");
+            }
+        } else if (split_fields && !join_fields(output, rest_size, regions, {})) {
+            corrupt("field streams do not fit the code");
         }
         filter_code(output, regions, false);
         return;
