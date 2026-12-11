@@ -43,6 +43,7 @@
 #include <optional>
 
 #include "code_filter.hpp"
+#include "source_filter.hpp"
 #include "xml_filter.hpp"
 #include "flz/flz.hpp"
 #include "format.hpp"
@@ -1028,6 +1029,14 @@ constexpr std::size_t kModelledFieldStream = 4096;
 // markup around it).
 constexpr std::size_t kXmlOwnStream = 4096;
 constexpr std::size_t kXmlTryPlain = std::size_t{1} << 18;
+
+// Source text is coded with its indents transformed (source_filter.hpp) when
+// the transform takes away at least 1 / kSourceShare of its bytes; below that
+// it is prose, a log or a list, which the transform does not help. Texts of
+// fewer than kSourceTryPlain bytes, and every text at kMaxLevel, are also
+// coded as they are, the smaller kept.
+constexpr std::size_t kSourceShare = 32;
+constexpr std::size_t kSourceTryPlain = std::size_t{1} << 18;
 
 // Inputs of kQuickSeedSize bytes or more get the quick search of level
 // kSeedLevel for the greedy parse that prices the first optimal pass, and
@@ -3618,6 +3627,51 @@ std::vector<std::uint8_t> encode_xml(std::span<const std::uint8_t> input, const 
     return packed;
 }
 
+// The transformed text when `input` is source text the indent transform pays
+// for (kSourceShare), and nothing otherwise.
+std::vector<std::uint8_t> transform_source_if_paying(std::span<const std::uint8_t> input)
+{
+    if (input.empty() || !source_transformable(input) || !looks_like_text(input))
+        return {};
+    std::vector<std::uint8_t> transformed = transform_source(input);
+    if ((input.size() - std::min(input.size(), transformed.size())) * kSourceShare < input.size())
+        return {};
+    return transformed;
+}
+
+// Puts the table of a transformed source text after byte 0 of `packed` (a
+// stream that unpacks to the transformed text): the one region, of kind
+// kSource, then the size of the transformed text.
+void add_source_table(std::vector<std::uint8_t>& packed, std::size_t input_size, std::size_t transformed_size)
+{
+    std::vector<std::uint8_t> table;
+    write_code_regions(table, {CodeRegion{0, input_size, CodeKind::kSource}});
+    write_varint(table, transformed_size);
+    packed[0] |= kCodeRegions;
+    packed.insert(packed.begin() + 1, table.begin(), table.end());
+}
+
+// Source text coded with its indents transformed; small texts, and every text
+// at kMaxLevel, are also coded as they are on a thread of their own, the
+// smaller kept.
+std::vector<std::uint8_t> encode_source(std::span<const std::uint8_t> input, const std::vector<std::uint8_t>& transformed,
+                                        const CompressOptions& options)
+{
+    CompressOptions quiet = options;
+    quiet.progress = {};
+    std::future<std::vector<std::uint8_t>> plain;
+    if (input.size() < kSourceTryPlain || options.level == kMaxLevel)
+        plain = std::async(std::launch::async, [&] { return encode_unfiltered(input, quiet); });
+    std::vector<std::uint8_t> packed = encode_unfiltered(transformed, options);
+    add_source_table(packed, input.size(), transformed.size());
+    if (plain.valid()) {
+        std::vector<std::uint8_t> as_is = plain.get();
+        if (as_is.size() <= packed.size())
+            return as_is;
+    }
+    return packed;
+}
+
 }  // namespace
 
 std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, const CompressOptions& options)
@@ -3634,15 +3688,20 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
         other.byte_codes = true;
         const bool usable = options.level >= kMinLevel && options.level <= kMaxLevel && input.size() <= kMaxInputSize;
         if (usable && input.size() >= (options.level == kMaxLevel ? kMinComparedInput : kMinTokenInput) && looks_like_text(input)) {
-            const TokenLimits limits = token_limits(input.size(), options.level);
-            const Tokens tokens = tokenize(input, (std::uint32_t{1} << limits.vocabulary_bits) - 1);
-            if (tokens.new_bytes * 2 <= input.size()) {
+            // Source text is tokenized with its indents transformed.
+            const std::vector<std::uint8_t> transformed = transform_source_if_paying(input);
+            const std::span<const std::uint8_t> text = transformed.empty() ? input : std::span<const std::uint8_t>(transformed);
+            const TokenLimits limits = token_limits(text.size(), options.level);
+            const Tokens tokens = tokenize(text, (std::uint32_t{1} << limits.vocabulary_bits) - 1);
+            if (tokens.new_bytes * 2 <= text.size()) {
                 std::future<std::vector<std::uint8_t>> rival;
                 CompressOptions quiet = other;
                 quiet.progress = {};
                 if (options.level == kMaxLevel)
                     rival = std::async(std::launch::async, [&] { return encode_stream(input, quiet); });
-                std::vector<std::uint8_t> packed = code_tokens(input, tokens, options.level, limits, options.progress);
+                std::vector<std::uint8_t> packed = code_tokens(text, tokens, options.level, limits, options.progress);
+                if (!transformed.empty())
+                    add_source_table(packed, input.size(), transformed.size());
                 if (rival.valid()) {
                     std::vector<std::uint8_t> coded = rival.get();
                     if (coded.size() < packed.size())
@@ -3755,6 +3814,11 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
     }
     if ((options.context_model || options.byte_codes) && looks_like_xml(input))
         return encode_xml(input, options);
+    if (options.context_model || options.byte_codes) {
+        const std::vector<std::uint8_t> transformed = transform_source_if_paying(input);
+        if (!transformed.empty())
+            return encode_source(input, transformed, options);
+    }
     return encode_unfiltered(input, options);
 }
 

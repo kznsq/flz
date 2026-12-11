@@ -16,6 +16,7 @@
 
 #include "code_filter.hpp"
 #include "flz/flz.hpp"
+#include "source_filter.hpp"
 #include "xml_filter.hpp"
 #include "table_coding.hpp"
 #include "token_coding.hpp"
@@ -268,8 +269,10 @@ void test_token_cells(const fs::path& dir)
     }
     tokens.level = coded.level = flz::kMaxLevel;
     {
+        // sample.txt is C++ source: token cells of its transformed text.
         const Bytes packed = flz::compress(sample, tokens);
-        CHECK(packed.size() > 8 && packed[8] == flz::detail::kTokenCells);
+        CHECK(packed.size() > 10 && packed[8] == (flz::detail::kTokenCells | flz::detail::kCodeRegions) &&
+              packed[10] == static_cast<std::uint8_t>(flz::detail::CodeKind::kSource));
         CHECK(packed.size() < flz::compress(sample, coded).size());
         CHECK(flz::decompress(packed) == sample);
     }
@@ -1128,6 +1131,156 @@ Bytes generated_xml(std::size_t size, std::uint32_t seed)
     return Bytes(x.begin(), x.end());
 }
 
+// C++-like source text of about `size` bytes, indented by brace depth with
+// spaces or tabs: namespaces left unindented, classes with access labels,
+// functions whose arguments continue on aligned lines, switch with case
+// labels, block and line comments, brackets inside strings, character
+// literals, raw strings and comments, preprocessor lines with continuations,
+// blank lines with white space, lines ending in CR LF, and brackets left
+// unbalanced.
+Bytes generated_source(std::size_t size, std::uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    static const char* const kNames[] = {"value", "count", "buffer", "index", "result", "first", "last", "size"};
+    std::string x;
+    std::string unit = "    ";
+    int depth = 0;
+    const auto indent = [&](int extra = 0) {
+        std::string s;
+        for (int k = 0; k < depth + extra; ++k)
+            s += unit;
+        return s;
+    };
+    while (x.size() < size) {
+        // Every draw is a statement of its own, so the text does not depend
+        // on the order in which a compiler evaluates operands.
+        const std::uint32_t pick = rng() % 32;
+        std::array<std::string, 3> n;
+        for (std::string& name : n)
+            name = kNames[rng() % 8];
+        std::array<std::uint32_t, 3> r{};
+        for (std::uint32_t& v : r)
+            v = rng();
+        std::array<std::string, 4> e;
+        for (std::string& end : e)
+            end = rng() % 40 == 0 ? "\r\n" : "\n";
+        if (pick == 0 && depth == 0) {
+            unit = r[0] % 3 == 0 ? "\t" : r[0] % 2 == 0 ? "  " : "    ";
+            x += "namespace " + n[0] + " {" + e[0];
+        } else if (pick < 3) {
+            x += indent() + "class " + n[0] + "_type {" + e[0] + indent() + "public:" + e[1];
+            ++depth;
+            x += indent() + n[1] + "_type() = default;" + e[2];
+            x += indent(-1) + (r[0] % 2 ? "private:" : "  protected:") + e[3];
+        } else if (pick < 7) {
+            x += indent() + "int " + n[0] + "(int " + n[1] + "," + e[0];
+            x += indent() + std::string(5 + r[0] % 6, ' ') + "int " + n[2] + ") {" + e[1];
+            ++depth;
+        } else if (pick < 9) {
+            x += indent() + (r[0] % 2 ? "if (" : "for (int i = 0; i < ") + n[0] + ")" + (r[1] % 3 ? " {" : "") + e[0];
+            ++depth;
+        } else if (pick < 11) {
+            x += indent() + "switch (" + n[0] + ") {" + e[0] + indent() + "case 1:" + e[1] + indent(1) + n[1] + " = 0;" + e[2] +
+                 indent() + "default:\n" + indent(1) + "break;\n" + indent() + "}" + e[3];
+        } else if (pick < 16 && depth > 0) {
+            --depth;
+            x += indent() + (r[0] % 4 == 0 ? "};" : "}") + (r[1] % 6 == 0 ? "  // end" : "") + e[0];
+        } else if (pick == 16) {
+            x += indent() + "/* " + n[0] + " {" + e[0] + indent() + " * more ( words" + e[1] + indent() + " */" + e[2];
+        } else if (pick == 17) {
+            x += indent() + "const char* s = \"{ (\\\" [\"; char c = '{'; auto r = R\"x( } ) )x\";" + e[0];
+        } else if (pick == 18) {
+            x += "#define " + n[0] + "(a) \\" + e[0] + "    { (a) + \\" + e[1] + "      1; }" + e[2];
+        } else if (pick == 19) {
+            x += std::string(r[0] % 6, r[1] % 2 ? ' ' : '\t') + e[0];
+        } else if (pick == 20) {
+            x += indent() + "return " + n[0] + "(" + n[1] + ", [&] { return " + n[2] + "; }," + e[0] + indent() +
+                 std::string(7 + r[0] % 4, ' ') + n[1] + ");" + e[1];
+        } else if (pick == 21) {
+            x += indent() + std::string(r[0] % 2 ? "(" : "]") + n[0] + e[0];
+        } else if (pick == 22 && depth > 0) {
+            x += indent() + "template <typename T," + e[0] + indent() + "          typename U>" + e[1];
+        } else {
+            x += indent() + n[0] + " = " + n[1] + " + " + std::to_string(r[0] % 1000) + ";" + (r[1] % 8 == 0 ? "  // note: " + n[2] : "") +
+                 e[0];
+        }
+    }
+    return Bytes(x.begin(), x.end());
+}
+
+// The indent transform must restore any text without the bytes 01 to 07,
+// also damaged source; restoring a damaged stream must fail or give some
+// bytes, staying inside the buffer (run under the address sanitizer to check
+// the latter); source text packs smaller through it in every coding.
+void test_source()
+{
+    namespace d = flz::detail;
+    const Bytes source = generated_source(300000, 51);
+    CHECK(d::source_transformable(source));
+    std::mt19937 rng(53);
+    for (int trial = 0; trial < 600; ++trial) {
+        Bytes bad = source;
+        if (trial > 0) {
+            bad.resize(rng() % 3 == 0 ? rng() % 200 : 100 + rng() % bad.size());
+            for (std::uint32_t k = 0, n = rng() % 16; k < n && !bad.empty(); ++k) {
+                static constexpr char kSyntax[] = "{}()[]<>/*\"'R#\\;:, \t\r\n\n\nabc";
+                bad[rng() % bad.size()] = rng() % 2 != 0 ? static_cast<std::uint8_t>(kSyntax[rng() % (sizeof(kSyntax) - 1)])
+                                                         : static_cast<std::uint8_t>(rng() % 8 == 0 ? 0 : 8 + rng() % 248);
+            }
+        }
+        const Bytes coded = d::transform_source(bad);
+        Bytes out(bad.size(), 0xA5);
+        if (!d::restore_source(coded, out) || out != bad) {
+            std::fprintf(stderr, "indent transform does not restore the text, trial %d\n", trial);
+            ++g_failures;
+            break;
+        }
+        // Damaged: bytes of the stream changed (ranks and byte 07 among
+        // them), the stream cut short, the size wrong.
+        Bytes damaged = coded;
+        for (int k = 0; k < 6 && !damaged.empty(); ++k)
+            damaged[rng() % damaged.size()] = static_cast<std::uint8_t>(rng() % 3 == 0 ? rng() % 8 : rng() % 3 == 0 ? ' ' : rng());
+        (void)d::restore_source(damaged, out);
+        (void)d::restore_source(Bytes(coded.begin(), coded.begin() + static_cast<std::ptrdiff_t>(rng() % (coded.size() + 1))), out);
+        Bytes other(bad.size() + rng() % 64 - std::min<std::size_t>(bad.size(), 32), 0);
+        (void)d::restore_source(coded, other);
+        if (trial % 100 == 0)
+            for (int coding = 1; coding < 4; ++coding)
+                CHECK(round_trip(bad, flz::kDefaultLevel, coding) == bad);
+    }
+    // Through the coder: the text takes the transform and packs smaller than
+    // the same text with one byte that the transform does not take.
+    Bytes plain = source;
+    plain[plain.size() / 2] = d::kRawIndent;
+    for (int coding = 1; coding < 4; ++coding) {
+        flz::CompressOptions options;
+        options.context_model = coding == 1;
+        options.byte_codes = coding == 2;
+        options.token_cells = coding == 3;
+        const Bytes packed = flz::compress(source, options);
+        CHECK(flz::decompress(packed) == source);
+        if (coding == 3)
+            CHECK(packed.size() > 10 && packed[8] == (d::kTokenCells | d::kCodeRegions) &&
+                  packed[10] == static_cast<std::uint8_t>(d::CodeKind::kSource));
+        else
+            CHECK(packed.size() > 10 && (packed[8] & 1) != 0 && packed[10] == static_cast<std::uint8_t>(d::CodeKind::kSource));
+        if (packed.size() >= flz::compress(plain, options).size()) {
+            std::fprintf(stderr, "indent transform does not pay%s\n", kCodings[static_cast<std::size_t>(coding)]);
+            ++g_failures;
+        }
+        // At the highest level the text is also coded as it is, and the
+        // smaller kept.
+        options.level = flz::kMaxLevel;
+        CHECK(flz::decompress(flz::compress(source, options)) == source);
+    }
+    // Text that is not source keeps its plain coding.
+    const Bytes text = generated_text(300000, 57);
+    flz::CompressOptions options;
+    options.context_model = true;
+    const Bytes packed = flz::compress(text, options);
+    CHECK(packed.size() > 8 && (packed[8] & 1) == 0);
+}
+
 // The XML transform must restore any document, also damaged ones, and
 // joining damaged streams must fail or give some bytes, staying inside the
 // buffers (run under the address sanitizer to check the latter); documents
@@ -1310,6 +1463,11 @@ void test_golden(const fs::path& dir)
     const Bytes xml = generated_xml(300000, 41);
     CHECK(flz::decompress(read_file(dir / "xml_m3x.flz")) == xml);
     CHECK(flz::decompress(read_file(dir / "xml_m3y.flz")) == xml);
+    // Archives of generated source text, with indents transformed.
+    const Bytes source = generated_source(300000, 51);
+    CHECK(flz::decompress(read_file(dir / "source_m3x.flz")) == source);
+    CHECK(flz::decompress(read_file(dir / "source_m3y.flz")) == source);
+    CHECK(flz::decompress(read_file(dir / "source_m3z.flz")) == source);
     // Archives of generated executables, with code region tables; the 64-bit
     // Arm one with word contexts, x86 ones with branch streams and with field
     // streams, the last two with unwind and exception tables.
@@ -1366,7 +1524,7 @@ void test_corrupt_input(const fs::path& dir)
     std::mt19937 rng(1);
     std::size_t rejected = 0, decoded = 0;
     std::vector<Bytes> archives;
-    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz"})
+    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz", "source_m3x.flz", "source_m3y.flz", "source_m3z.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
     // with limits that are reached.
@@ -1454,6 +1612,7 @@ int main(int argc, char* argv[])
         {"instruction walk", [](const fs::path&) { test_instruction_walk(); }},
         {"field streams", [](const fs::path&) { test_field_streams(); }},
         {"xml", [](const fs::path&) { test_xml(); }},
+        {"source", [](const fs::path&) { test_source(); }},
         {"unwind tables", [](const fs::path&) { test_unwind_tables(); }},
         {"arguments", [](const fs::path&) { test_arguments(); }},
         {"corrupt input", test_corrupt_input},

@@ -59,6 +59,15 @@ of words in a property list 17% at level 4); at level 3 a few grow by up to
 0.3%, while level 4 keeps whichever of the document and its transform packs
 smaller. Text that `-z` codes as words is left as it is.
 
+Program source text (C, C++ and languages written like them) has its indents
+transformed: the white space at the start of each line is predicted from the
+brackets around it and from how the line starts, and a line indented as
+predicted keeps no white space at all. C, C++ and Swift sources compress 0.3–5.5%
+smaller this way, in every mode including `-z` (headers of flat declarations the
+least, deeply indented code the most); the encoder uses the transform only when
+it takes away at least 1/32 of the text, which prose, logs and lists never let
+it.
+
 ## Build
 
 ```bash
@@ -96,7 +105,8 @@ flz [options] <input> [output]
               executable are transformed first: calls to one function look
               alike, and table pointers become short distances; in XML
               documents, closing tags shrink and attribute values move to
-              streams of their own)
+              streams of their own; in source text, indents are predicted
+              from the brackets around each line, also with -z)
   -d          decompress (the default when <input> ends with .flz)
   -c          compress (the default otherwise)
   -t          test: decompress <input> and report, without writing a file
@@ -136,9 +146,9 @@ The packed stream:
 
 | bytes | content |
 |---|---|
-| 0 | header flags: 1 = literals go through an alphabet (with 8 or 16: a code region table follows), 2 = context 2 offsets are 24 bits wide (else 15; with 8: offsets are 31 bits wide, else 24), 4 = context 1 lengths are 7 bits wide (else 3), 8 = context model, 16 = byte codes, 32 = word contexts, 64 = text contexts, 128 = rich text contexts (8 and 16 together, with no other flag: token cells; otherwise 16 never together with another flag; 8 only with at most one of 32, 64 and 128, and with 2; 32, 64 and 128 only with 8) |
+| 0 | header flags: 1 = literals go through an alphabet (with 8 or 16: a code region table follows), 2 = context 2 offsets are 24 bits wide (else 15; with 8: offsets are 31 bits wide, else 24), 4 = context 1 lengths are 7 bits wide (else 3), 8 = context model, 16 = byte codes, 32 = word contexts, 64 = text contexts, 128 = rich text contexts (8 and 16 together, with no other flag or with 1 alone: token cells; otherwise 16 never together with another flag; 8 only with at most one of 32, 64 and 128, and with 2; 32, 64 and 128 only with 8) |
 | 1–4 | only with flag 1 without 8 and 16: offset of the alphabet, counted from byte 1, little-endian |
-| … | only with flag 1 and 8 or 16: the code region table, then the branch streams when a region has kind 4, the field streams when a region has kind 10 or 11, or the XML stream table when the region has kind 12 (below) |
+| … | only with flag 1 and 8 or 16: the code region table, then the branch streams when a region has kind 4, the field streams when a region has kind 10 or 11, the XML stream table when the region has kind 12, or the size of the transformed text when the region has kind 13 (below) |
 | … | bit stream, most significant bit of each byte first; with flag 8, the modelled stream instead; with flag 16, the byte-coded stream instead |
 | … | only with flag 1: alphabet size minus 1 (one byte), then the alphabet |
 
@@ -413,7 +423,7 @@ number of regions, then for each region, in order and without overlaps: its
 kind (one byte: 1 = 64-bit Arm, 2 = 32-bit x86 by byte scan, 3 = 64-bit x86,
 4 = 32-bit x86 with branch streams, 5 to 9 = unwind and exception tables, 10 =
 64-bit x86 with field streams, 11 = 32-bit x86 with field streams, 12 = an XML
-document, below),
+document, 13 = a source text, below),
 its distance from the end of the region before (from the start of the data for
 the first) and its size. 64-bit Arm regions start and end on multiples of 4.
 Positions below are offsets in the whole unpacked data.
@@ -598,6 +608,61 @@ and hold no byte 00, 01 or 02; containers of fewer than 4 KiB share the
 shared stream, and documents of fewer than 256 KiB, and every document at
 level 4, are also coded as they are, the smaller kept.
 
+**Source text (kind 13).** A region of kind 13 covers the whole unpacked data
+and is the only one. The region table is followed by a varint with the size
+of the transformed text, to which the stream unpacks; with token cells (header
+flags 8, 16 and 1, below) the table follows byte 0 the same way and the token
+cell stream follows it. The transformed text has as many lines (ended by 0A)
+as the text, and each line stands for one line of the text:
+
+* an empty line for an empty line;
+* 07 followed by a line for that line as it is;
+* a byte *r* from 01 to 03 followed by a line for the line with the indent of
+  rank *r* in front, and any other line for itself with the indent of rank 0
+  in front (such a line never starts with a space or a tab).
+
+The indent of a line is its leading spaces and tabs; a line with nothing else
+is blank. The decoder ranks four predictions of each indent, from the lines
+before and from the rest of the line, which it reads first:
+
+1. *from line*: the base is the indent of the line that opened the innermost
+   open bracket, or no indent when no bracket is open or the line starts with
+   "#"; none inside a block comment or a raw string;
+2. *from column*: the base is that indent followed by spaces up to the column
+   just after the innermost open bracket when it is "(" or "[";
+3. *previous*: the indent of the last line that is not blank;
+4. *none*: no indent.
+
+A base gives a prediction once a line of the same kind has had an indent that
+starts with the base followed by copies of one byte (the change is that many
+of that byte) or that the base starts with (the change is minus the
+difference); the prediction is the base changed likewise, cut at no indent.
+The kind of a line: inside a block comment, by whether it starts with "*";
+inside a raw string; starting with "#"; otherwise how it starts ("}", ")",
+"]", the word `case` or `default`, `public`, `private` or `protected` followed
+by ":", "//" or "/*", "{", one of `< > & | + - * / ? : . , =`, anything else),
+whether the last code byte before it that is not white space is other than
+";", "{", "}", ":" (and "#" after a preprocessor line) — not counted for a
+line that starts with a closing bracket — and, inside brackets, the innermost
+open bracket ("{", "(", "[") with the first word of the line that opened it
+(`namespace`, `class`, `struct`, `union`, `enum`, `switch`, `extern`,
+`template`, anything else). Rank 0 goes to the prediction that has been right
+most often for the kind, the first of the four in a tie; ranks 1 to 3 to the
+other three in order.
+
+After each line the decoder walks it: "//" ends the code of the line, "/*"
+starts a block comment up to "*/", a double quote a string up to the next
+unescaped one (a raw string up to its closing delimiter when the quote follows
+"R" and "(" comes within 17 bytes), a single quote not after a letter or digit
+a character literal; a line starting with "#" outside comments and strings is
+a preprocessor line, continued while a line ends with a backslash (before any
+carriage returns). Outside those, "{", "(" and "[" open a bracket (at most 256
+stay open, the outermost dropped) and a closing bracket closes the innermost
+one when it matches. The encoder transforms text that has no byte 01 to 07,
+is text (as for text contexts) and loses at least 1/32 of its bytes to the
+transform; texts of fewer than 256 KiB, and every text at level 4, are also
+coded as they are, the smaller kept.
+
 The encoder takes the regions from the input's own headers: the sections that
 hold instructions in 64-bit Mach-O images (also inside universal binaries), the
 executable sections of ELF files and the code sections of PE files, for 64-bit
@@ -611,8 +676,9 @@ takes, a kind 8 region after its last whole entry; kinds 6 and 7 come only
 with a kind 5 region, kind 9 only with a kind 8 region.
 Classic streams never carry the table, so FLZ 1.0 reads them as before. The
 transforms are defined by [src/code_filter.hpp](src/code_filter.hpp) and
-[src/unwind_filter.hpp](src/unwind_filter.hpp), and the XML transform by
-[src/xml_filter.hpp](src/xml_filter.hpp).
+[src/unwind_filter.hpp](src/unwind_filter.hpp), the XML transform by
+[src/xml_filter.hpp](src/xml_filter.hpp), and the source text transform by
+[src/source_filter.hpp](src/source_filter.hpp).
 
 ## Notes
 

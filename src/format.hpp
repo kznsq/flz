@@ -17,7 +17,8 @@
 //
 // When byte 0 is kTokenCells (kModelled and kByteCodes together, nothing
 // else), the rest is a token cell stream (token_coding.hpp) and nothing below
-// applies.
+// applies. With kCodeRegions added, the table of a source text (below) comes
+// first and the token cell stream unpacks to the transformed text.
 //
 // When kModelled is set, no other flag is except at most one of kWordContexts,
 // kTextContexts and kRichTextContexts and, optionally, kWideDistances, and
@@ -55,6 +56,9 @@
 // its stream table follows: the size of the main stream, the number of
 // containers, per container twice its size plus 1 when it shares the shared
 // stream, and the packed streams (own ones in order, the shared one last).
+// A region of kind kSource (a source text, source_filter.hpp) is the only
+// region; the size of the transformed text follows, and the stream unpacks
+// to it.
 #pragma once
 
 #include <array>

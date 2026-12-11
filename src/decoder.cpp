@@ -5,6 +5,7 @@
 #include <string>
 
 #include "code_filter.hpp"
+#include "source_filter.hpp"
 #include "xml_filter.hpp"
 #include "flz/flz.hpp"
 #include "format.hpp"
@@ -410,6 +411,28 @@ void decode_coded(std::uint8_t header_flags, std::span<const std::uint8_t> strea
         decode_modelled<LiteralContexts::kPlain>(stream, output, f);
 }
 
+// Whether the region table at `at` is that of a transformed source text:
+// one region, of kind kSource.
+bool is_source_table(std::span<const std::uint8_t> packed, std::size_t at)
+{
+    return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kSource);
+}
+
+// Reads the table of a transformed source text at `at` (its one region must
+// cover the whole output) and moves `at` past it; returns the size of the
+// transformed text, which holds at most one byte more per line than the
+// output.
+std::size_t source_text_size(std::span<const std::uint8_t> packed, std::size_t& at, std::size_t output_size)
+{
+    std::vector<CodeRegion> regions;
+    std::uint64_t size = 0;
+    if (!read_code_regions(packed, at, output_size, regions) || regions.size() != 1 || regions[0].kind != CodeKind::kSource ||
+        regions[0].offset != 0 || regions[0].size != output_size || !read_varint(packed, at, size) || size == 0 ||
+        size > 2 * static_cast<std::uint64_t>(output_size) + 1)
+        corrupt("bad source text table");
+    return static_cast<std::size_t>(size);
+}
+
 }  // namespace
 
 void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t> output)
@@ -423,6 +446,16 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
     if (header_flags & ~kKnownHeaderFlags)
         corrupt("unknown header flags");
     if ((header_flags & kTokenCells) == kTokenCells) {
+        if (header_flags == (kTokenCells | kCodeRegions)) {
+            // Source text with its indents transformed: the table, then the
+            // token cell stream of the transformed text.
+            std::size_t start = 1;
+            std::vector<std::uint8_t> text(source_text_size(packed, start, output.size()));
+            decode_token_cells(packed.subspan(start), text);
+            if (!restore_source(text, output))
+                corrupt("source text does not fit its size");
+            return;
+        }
         if (header_flags != kTokenCells)
             corrupt("token cell stream with other header flags");
         decode_token_cells(packed.subspan(1), output);
@@ -448,7 +481,15 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
         std::vector<std::span<const std::uint8_t>> packed_xml;
         std::vector<std::vector<std::uint8_t>> xml_streams;
         if (header_flags & kCodeRegions) {
-            if (!read_code_regions(packed, start, output.size(), regions))
+            if (is_source_table(packed, start)) {
+                std::vector<std::uint8_t> text(source_text_size(packed, start, output.size()));
+                decode_coded(static_cast<std::uint8_t>(header_flags & ~kCodeRegions), packed.subspan(start), text);
+                if (!restore_source(text, output))
+                    corrupt("source text does not fit its size");
+                return;
+            }
+            if (!read_code_regions(packed, start, output.size(), regions) ||
+                std::any_of(regions.begin(), regions.end(), [](const CodeRegion& r) { return r.kind == CodeKind::kSource; }))
                 corrupt("bad code region table");
             header_flags &= static_cast<std::uint8_t>(~kCodeRegions);
             split_fields = has_field_regions(regions);
