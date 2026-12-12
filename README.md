@@ -68,6 +68,28 @@ least, deeply indented code the most); the encoder uses the transform only when
 it takes away at least 1/32 of the text, which prose, logs and lists never let
 it.
 
+Raw photographs whose sensor data is stored uncompressed (Sony's uncompressed
+ARW, Fujifilm's uncompressed RAF with its X-Trans pattern, uncompressed DNG and
+NEF, and other TIFF-based raw files) have that data coded by a model of its
+own: each sample is predicted from the samples of its colour around it and the
+greens beside it, and the residual is coded in contexts of colour, brightness
+and how much the neighbours missed. The rest of the file, its directories,
+maker notes and preview, is coded as usual, and the file comes back byte for
+byte. 24-megapixel Sony files of 49 MB pack to 26–51% of their size, 7–12%
+smaller than `-x` packs them otherwise and 3–5% smaller than with the sensor
+data coded by JPEG XL's lossless mode; 16-megapixel Fujifilm X-T1 files of
+34 MB pack to 40–58%, 13–17% smaller than `-x` and 7–14% smaller than with
+JPEG XL. Either packs in 1–2 seconds and unpacks in about half a second on 12
+cores, where `-x` otherwise takes 22–47 seconds to pack and over 10 to unpack.
+Fujifilm's losslessly compressed RAF files have their sensor data decoded and
+coded by the same model, and unpacking encodes it into Fujifilm's compression
+again, byte for byte: files of 21–52 MB from the X-T2, X-E4, X-S10, GFX 50S
+and GFX 50R pack to 91–96% of their size, 3–8% smaller than `-x` packs them
+otherwise (98–101%) and 2–7% smaller than `-y`, in 1–8 seconds instead of
+25–62, and unpack in 0.6–3.3 seconds. Raw files whose camera compressed the
+sensor data in other ways (Canon CR2 and CR3, compressed NEF, Fujifilm's lossy
+compression) are coded as they are.
+
 ## Build
 
 ```bash
@@ -106,7 +128,9 @@ flz [options] <input> [output]
               alike, and table pointers become short distances; in XML
               documents, closing tags shrink and attribute values move to
               streams of their own; in source text, indents are predicted
-              from the brackets around each line, also with -z)
+              from the brackets around each line, also with -z; the sensor
+              data of raw photographs is coded by a model of its own, also
+              with -z)
   -d          decompress (the default when <input> ends with .flz)
   -c          compress (the default otherwise)
   -t          test: decompress <input> and report, without writing a file
@@ -148,7 +172,7 @@ The packed stream:
 |---|---|
 | 0 | header flags: 1 = literals go through an alphabet (with 8 or 16: a code region table follows), 2 = context 2 offsets are 24 bits wide (else 15; with 8: offsets are 31 bits wide, else 24), 4 = context 1 lengths are 7 bits wide (else 3), 8 = context model, 16 = byte codes, 32 = word contexts, 64 = text contexts, 128 = rich text contexts (8 and 16 together, with no other flag or with 1 alone: token cells; otherwise 16 never together with another flag; 8 only with at most one of 32, 64 and 128, and with 2; 32, 64 and 128 only with 8) |
 | 1–4 | only with flag 1 without 8 and 16: offset of the alphabet, counted from byte 1, little-endian |
-| … | only with flag 1 and 8 or 16: the code region table, then the branch streams when a region has kind 4, the field streams when a region has kind 10 or 11, the XML stream table when the region has kind 12, or the size of the transformed text when the region has kind 13 (below) |
+| … | only with flag 1 and 8 or 16: the code region table, then the branch streams when a region has kind 4, the field streams when a region has kind 10 or 11, the XML stream table when the region has kind 12, the size of the transformed text when the region has kind 13, or the layout and code of each region of kind 14 (below) |
 | … | bit stream, most significant bit of each byte first; with flag 8, the modelled stream instead; with flag 16, the byte-coded stream instead |
 | … | only with flag 1: alphabet size minus 1 (one byte), then the alphabet |
 
@@ -423,7 +447,7 @@ number of regions, then for each region, in order and without overlaps: its
 kind (one byte: 1 = 64-bit Arm, 2 = 32-bit x86 by byte scan, 3 = 64-bit x86,
 4 = 32-bit x86 with branch streams, 5 to 9 = unwind and exception tables, 10 =
 64-bit x86 with field streams, 11 = 32-bit x86 with field streams, 12 = an XML
-document, 13 = a source text, below),
+document, 13 = a source text, 14 = the sensor data of a raw photograph, below),
 its distance from the end of the region before (from the start of the data for
 the first) and its size. 64-bit Arm regions start and end on multiples of 4.
 Positions below are offsets in the whole unpacked data.
@@ -663,11 +687,99 @@ is text (as for text contexts) and loses at least 1/32 of its bytes to the
 transform; texts of fewer than 256 KiB, and every text at level 4, are also
 coded as they are, the smaller kept.
 
+**Sensor data (kind 14).** Regions of kind 14 hold the samples of a camera
+sensor: 16-bit numbers, two bytes each, behind a colour filter mosaic, either
+Bayer (2x2 cells, two green cells on a diagonal) or a pattern of red, green and
+blue that repeats every *n* samples both ways, 2 ≤ *n* ≤ 8 (X-Trans: 6); or
+Fujifilm's lossless compression of such samples. A table with a region of kind
+14 holds no other kind. After the table come, for each region in order, a
+varint with its width in samples (without bit 3 below, the region's size is a
+whole number of rows of twice that many bytes), a layout byte (bit 0 set: the
+samples are big-endian, else little-endian; bit 1 set, Bayer: the green cells
+are those whose row and column add up to an even number, else to an odd one;
+bit 2 set: a pattern, and bit 1 clear; bit 3 set: Fujifilm's compressed data,
+and bit 0 clear; the other bits 0), with bit 2 a byte *n* and *n*² bytes with
+the colours of the pattern row by row from the region's first sample (0 red,
+1 green, 2 blue), with bit 3 the 16 bytes of the compressed data's header and
+the colours that place its samples (36 for X-Trans, 6 rows of 6; 4 for Bayer),
+then a varint with the size of the region's code and the code. The main stream
+follows; it unpacks to the unpacked size less the regions' bytes, which are the
+bytes before, between and after the regions in order.
+
+With bit 3 the region's code holds the samples of the compressed data, the
+height its header gives, and the width either the image's (the samples past
+it, up to the width rounded up to whole blocks, are then zero) or the rounded
+width; the decoder encodes them into Fujifilm's data again:
+[src/fuji_coding.hpp](src/fuji_coding.hpp) is the definition. In short: the
+header, the size of each block's data, zeros up to a multiple of 16 bytes, and
+the blocks, vertical strips of the image coded on their own, each padded with
+zeros to a multiple of 16 bytes. A block is coded in groups of 6 rows, as 12
+lines of one colour each (red and blue a line per two rows, green a line per
+row), in 6 passes of two lines, with predictions from the lines above and
+adaptive Golomb-Rice codes in 41 contexts.
+
+A region's code is a varint with its number of bands, a varint per band with
+the size of the band's range code, then those range codes (the LZMA-style coder
+of the context model, without its leading zero byte). The bands are runs of
+whole rows from the top, *r* rows each and the last one shorter, where *r* is
+the height divided by *b* = ⌊*s* / 2^21⌋ for *s* samples (at least 1, at most
+64), rounded up to a multiple of the period (2 for Bayer, else *n*). Each band is coded on its own, from fresh
+models, so the decoder can work on all of them at once. Its samples are coded
+row by row, left to right, as residuals from a prediction made from samples
+already coded in the band; [src/sensor_coding.hpp](src/sensor_coding.hpp) is
+the definition. In short: ten sub-predictions of each sample (from the nearest
+greens for a green sample, and for the other colours from the nearest samples of
+the same colour, alone and corrected by the change of the greens beside them)
+are blended with weights of 2^40 / *e*², where *e* is 1 plus each
+sub-prediction's error at the samples of the same colour to the left and above
+plus half of those at the two diagonal ones above; a running bias per context
+is added. The residual's magnitude is coded through a value model (an exponent
+tree and four bits below the leading one, the rest at probability one half) and
+its sign through a counter keyed by the sign before; both are chosen by the
+context: the colour (green, other colour on even rows, on odd rows), the
+prediction in half octaves (the top 12 of 32) and a bucket of the residuals at
+those neighbours. Samples in the first two rows of a band, the first four
+columns or the last three are predicted by the nearest sample of the same
+colour to the left, else above, else 0, with a fixed bucket.
+
+A pattern is coded the same way with other sub-predictions, made per place in
+the pattern from the nearest samples of the same colour already coded (up to
+12 within 6 rows above and 6 columns either side, nearest first): the nearest,
+the second, the mean of the first 2, 4 and 8, least-squares planes through the
+first 4, 6 and 10 (weights with 12 fraction bits, computed with integers), the
+first plus the second minus their parallelogram's fourth corner when it is
+there, and for red and blue the nearest corrected by the change of the greens
+left, above left, above and above right of both; for green, the mean of the
+nearest and the 4-point plane. Errors are taken at the first four neighbours.
+The colour class of the context is red, blue, green with a green beside it, or
+another green. Samples within 7 rows of the top of a band or 7 columns of an
+edge, and places with fewer than 10 such neighbours, take the nearest sample
+of the same colour inside the band, or 0.
+
 The encoder takes the regions from the input's own headers: the sections that
 hold instructions in 64-bit Mach-O images (also inside universal binaries), the
 executable sections of ELF files and the code sections of PE files, for 64-bit
 Arm and for x86 (32 and 64 bits), and the unwind and exception tables of ELF
-files for any machine. x86 code gets field streams (kinds 10 and 11) when the
+files for any machine. Sensor regions come from TIFF-based raw files (Sony ARW,
+Nikon NEF, Pentax PEF, DNG and others, whose headers start II*\0 or MM\0*): a
+directory (the first, those chained after it, or their SubIFDs) that describes
+an uncompressed colour filter array image of 9 to 16 bits per sample, one
+sample per pixel, stored two bytes per sample in the file's byte order in
+strips that follow each other, 64 KiB or more, with a pattern of red, green and
+blue of 2 to 8 samples a side (or none given: Bayer); and from Fujifilm RAF
+files, through the container of the sensor data that the header points to,
+the X-Trans pattern taken from the Fuji tag 0x0131. Sensor data of a RAF file
+that starts with the header of Fujifilm's lossless compression is a region as
+far as its block sizes reach, its samples placed by the tag read backwards
+(Bayer: red, green, green, blue); the encoder leaves it in the main stream
+when its samples do not encode back into exactly its bytes, or when its code
+would not save a 128th of them, since the main stream's models hardly shrink
+such data. Files describe their
+patterns in more than one way, so the encoder chooses the layout from the data:
+of the pattern's shifts and its half turn (for Bayer, of the two diagonals),
+the one under which the samples differ least from their nearest neighbours of
+the same colour in every 16th row. A region whose code would not save a
+sixteenth of its bytes is left in the main stream. x86 code gets field streams (kinds 10 and 11) when the
 input holds 2 KiB of it or more, else kinds 3 and 4; with byte codes, field
 streams of up to 4 KiB also try context models, the smaller kept. A table
 region starts where its section starts (a table that overlaps the region
@@ -677,8 +789,11 @@ with a kind 5 region, kind 9 only with a kind 8 region.
 Classic streams never carry the table, so FLZ 1.0 reads them as before. The
 transforms are defined by [src/code_filter.hpp](src/code_filter.hpp) and
 [src/unwind_filter.hpp](src/unwind_filter.hpp), the XML transform by
-[src/xml_filter.hpp](src/xml_filter.hpp), and the source text transform by
-[src/source_filter.hpp](src/source_filter.hpp).
+[src/xml_filter.hpp](src/xml_filter.hpp), the source text transform by
+[src/source_filter.hpp](src/source_filter.hpp), and the sensor regions by
+[src/raw_filter.hpp](src/raw_filter.hpp),
+[src/sensor_coding.hpp](src/sensor_coding.hpp) and
+[src/fuji_coding.hpp](src/fuji_coding.hpp).
 
 ## Notes
 

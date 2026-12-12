@@ -58,7 +58,15 @@
 // stream, and the packed streams (own ones in order, the shared one last).
 // A region of kind kSource (a source text, source_filter.hpp) is the only
 // region; the size of the transformed text follows, and the stream unpacks
-// to it.
+// to it. Regions of kind kSensor (the sensor data of a raw photograph,
+// raw_filter.hpp) come only with each other; per region follow a varint of
+// its width in samples, a layout byte (kSensorBigEndian, kSensorGreenDiagonal,
+// kSensorPattern, kSensorFuji; with kSensorPattern the period n and n * n
+// colours follow; with kSensorFuji the 16 bytes of the header of Fujifilm's
+// compressed data and the 36 or 4 colours that place its samples,
+// fuji_coding.hpp) and a varint of the size of its code with the code
+// (sensor_coding.hpp); the main stream unpacks to the unpacked size less the
+// regions' bytes.
 #pragma once
 
 #include <array>

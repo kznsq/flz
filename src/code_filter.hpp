@@ -60,7 +60,8 @@ namespace flz::detail {
 
 // Machine code (kArm64 to kX86Split, kX86_64Fields, kX86Fields), tables
 // (unwind_filter.hpp): .eh_frame, .eh_frame_hdr, .gcc_except_table,
-// .ARM.exidx and .ARM.extab, XML documents and source text.
+// .ARM.exidx and .ARM.extab, XML documents, source text and the sensor data
+// of raw photographs.
 enum class CodeKind : std::uint8_t {
     kArm64 = 1,
     kX86 = 2,
@@ -75,6 +76,7 @@ enum class CodeKind : std::uint8_t {
     kX86Fields = 11,
     kXml = 12,     // a whole XML document (xml_filter.hpp), the only region
     kSource = 13,  // a whole source text (source_filter.hpp), the only region
+    kSensor = 14,  // sensor data of a raw photograph (raw_filter.hpp); only with other kSensor regions
 };
 
 inline constexpr bool has_fields(CodeKind k) { return k == CodeKind::kX86_64Fields || k == CodeKind::kX86Fields; }
@@ -1093,7 +1095,7 @@ inline bool read_code_regions(std::span<const std::uint8_t> in, std::size_t& at,
             return false;
         const std::uint8_t kind = in[at++];
         std::uint64_t gap = 0, length = 0;
-        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kSource) ||
+        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kSensor) ||
             !read_varint(in, at, gap) || !read_varint(in, at, length) || length == 0 || gap > size - end ||
             length > size - end - gap)
             return false;

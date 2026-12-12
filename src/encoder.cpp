@@ -43,6 +43,7 @@
 #include <optional>
 
 #include "code_filter.hpp"
+#include "raw_filter.hpp"
 #include "source_filter.hpp"
 #include "xml_filter.hpp"
 #include "flz/flz.hpp"
@@ -3672,6 +3673,68 @@ std::vector<std::uint8_t> encode_source(std::span<const std::uint8_t> input, con
     return packed;
 }
 
+// A raw photograph (raw_filter.hpp): the sensor data of each region is coded
+// by sensor_coding.hpp, the rest of the file as usual. A region whose code
+// would not save a sixteenth of its bytes stays in the rest; for Fujifilm's
+// compressed data, which the rest's coding hardly shrinks, a 128th. So does
+// compressed data whose samples do not encode back into exactly its bytes.
+std::vector<std::uint8_t> encode_raw(std::span<const std::uint8_t> input, const std::vector<SensorRegion>& found,
+                                     const CompressOptions& options)
+{
+    std::vector<SensorRegion> regions;
+    std::vector<std::vector<std::uint8_t>> codes;
+    for (SensorRegion r : found) {
+        const std::span<const std::uint8_t> data = input.subspan(static_cast<std::size_t>(r.offset), static_cast<std::size_t>(r.size));
+        std::vector<std::uint8_t> code;
+        if (r.fuji) {
+            std::vector<std::uint16_t> samples;
+            if (!fuji_samples(data, *r.fuji, samples, r.layout.width))
+                continue;
+            align_layout(samples, r.layout);
+            code = encode_samples(std::move(samples), r.layout);
+            if (code.size() >= r.size - r.size / 128)
+                continue;
+        } else {
+            align_layout(data, r.layout);
+            code = encode_sensor(data, r.layout);
+            if (code.size() >= r.size - r.size / 16)
+                continue;
+        }
+        regions.push_back(r);
+        codes.push_back(std::move(code));
+    }
+    if (regions.empty())
+        return {};
+    std::vector<std::uint8_t> packed = encode_unfiltered(split_sensor(input, regions), options);
+    std::vector<CodeRegion> table_regions;
+    for (const SensorRegion& r : regions)
+        table_regions.push_back({r.offset, r.size, CodeKind::kSensor});
+    std::vector<std::uint8_t> table;
+    write_code_regions(table, table_regions);
+    for (std::size_t i = 0; i < regions.size(); ++i) {
+        const SensorLayout& l = regions[i].layout;
+        const std::optional<FujiData>& fuji = regions[i].fuji;
+        write_varint(table, l.width);
+        table.push_back(static_cast<std::uint8_t>((l.big_endian ? kSensorBigEndian : 0) |
+                                                  (l.pattern ? kSensorPattern : l.green_diagonal ? kSensorGreenDiagonal : 0) |
+                                                  (fuji ? kSensorFuji : 0)));
+        if (l.pattern) {
+            table.push_back(static_cast<std::uint8_t>(l.period));
+            table.insert(table.end(), l.colours.begin(), l.colours.begin() + l.period * l.period);
+        }
+        if (fuji) {
+            const std::vector<std::uint8_t> header = fuji_header_bytes(fuji->header);
+            table.insert(table.end(), header.begin(), header.end());
+            table.insert(table.end(), fuji->colours.begin(), fuji->colours.begin() + static_cast<std::ptrdiff_t>(fuji->colour_count()));
+        }
+        write_varint(table, codes[i].size());
+        table.insert(table.end(), codes[i].begin(), codes[i].end());
+    }
+    packed[0] |= kCodeRegions;
+    packed.insert(packed.begin() + 1, table.begin(), table.end());
+    return packed;
+}
+
 }  // namespace
 
 std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, const CompressOptions& options)
@@ -3716,6 +3779,12 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
     // executable transformed (code_filter.hpp); classic streams stay readable
     // by FLZ 1.0.
     if (options.context_model || options.byte_codes) {
+        // Raw photographs: the sensor data coded by a model of its own.
+        if (const std::vector<SensorRegion> sensor = find_sensor_regions(input); !sensor.empty()) {
+            std::vector<std::uint8_t> packed = encode_raw(input, sensor, options);
+            if (!packed.empty())
+                return packed;
+        }
         std::vector<CodeRegion> regions = find_code_regions(input);
         // x86 code of kMinFieldSplit bytes or more has its displacements and
         // immediates coded as field streams.
