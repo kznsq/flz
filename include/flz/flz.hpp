@@ -52,8 +52,10 @@ struct CompressOptions {
     // byte_codes, the machine code of an executable is recognized at each of
     // these offsets (by its headers, as at the start of the input), so a
     // file of executables joined end to end gets each one's code transformed.
-    // Executables for 64-bit Arm need a start at a multiple of 4. Empty: the
-    // input is one file.
+    // Executables for 64-bit Arm need a start at a multiple of 4. Raw
+    // photographs are recognized the same way, each one's sensor data coded
+    // by its own model; a stream holding sensor data codes no machine code.
+    // Empty: the input is one file.
     std::vector<std::uint64_t> member_starts;
     // Called from the calling thread with the completed fraction in [0, 1].
     std::function<void(double)> progress;
@@ -66,6 +68,12 @@ bool is_executable(std::span<const std::uint8_t> input);
 // Whether at least three quarters of `input` are printable ASCII, tabs, line
 // ends or whole UTF-8 characters: what token cells code as text.
 bool is_text(std::span<const std::uint8_t> input);
+
+// Whether `input` is a raw photograph whose sensor data the context models and
+// byte codes code with a model of their own: uncompressed mosaic data in a
+// TIFF-based file (Sony ARW, uncompressed DNG and the like) or a Fujifilm RAF,
+// uncompressed or in Fujifilm's lossless compressed form.
+bool is_raw_photograph(std::span<const std::uint8_t> input);
 
 // Thrown for unusable arguments and for packed data that is truncated or corrupt.
 class Error : public std::runtime_error {

@@ -1,11 +1,15 @@
 // Archives of directory trees (.flza).
 //
-// The files of a directory are sorted into five kinds (machine code, text,
-// large binary data such as network weights, compressed media, and small
-// binary data) and the files of each kind are packed together as one stream,
-// with the coding that suits the kind; repeats between files of a kind are
-// found as within one file. The machine code of each executable is
-// transformed at its own start (CompressOptions::member_starts). A file of
+// The files of a directory are sorted into six kinds (machine code, text,
+// large binary data such as network weights, compressed media, raw
+// photographs, and small binary data) and the files of each kind are packed
+// together as one stream, with the coding that suits the kind; repeats
+// between files of a kind are found as within one file. The machine code of
+// each executable is transformed, and the sensor data of each raw photograph
+// coded by its own model, at the file's own start
+// (CompressOptions::member_starts). JPEG images among the compressed media
+// are coded through their coefficients. A raw photograph or a compressed file
+// starts a new piece when it would not fit whole in the current one. A file of
 // 32-bit network weights whose 16-bit twin is in the archive is rewritten so
 // that it repeats the twin (float_twins.hpp), and the twin is placed just
 // before it. Folders, symbolic links, permissions and modification times are
@@ -23,7 +27,9 @@
 // '/' between names, empty for the top directory), varint permission bits,
 // zigzag varint seconds and varint nanoseconds of the modification time, and
 // for a file its varint size, for a link its target (varint length, bytes).
-// Then a varint stream count and per stream: kind byte, coding byte (1
+// Then a varint stream count and per stream: kind byte (0 machine code, 1
+// text, 2 small binary data, 3 compressed media, 4 large binary data, 5 raw
+// photographs), coding byte (1
 // context models, 2 byte codes, 4 token cells), level byte, alignment byte
 // (files start at multiples of 2^alignment in the stream, zero bytes
 // between), varint file count and the varint entry index of each file in

@@ -46,9 +46,9 @@ constexpr std::uint8_t kContextModel = 1, kByteCodes = 2, kTokenCells = 4;
 constexpr std::uint8_t kCodeAlignment = 4;  // executables start at multiples of 16 in their stream
 
 enum class Type : std::uint8_t { kDirectory = 0, kFile = 1, kLink = 2 };
-enum class Kind : std::uint8_t { kCode = 0, kText = 1, kSmall = 2, kMedia = 3, kLarge = 4 };
-constexpr std::size_t kKinds = 5;
-constexpr const char* kKindNames[kKinds] = {"code", "text", "small binary", "compressed media", "large binary"};
+enum class Kind : std::uint8_t { kCode = 0, kText = 1, kSmall = 2, kMedia = 3, kLarge = 4, kRaw = 5 };
+constexpr std::size_t kKinds = 6;
+constexpr const char* kKindNames[kKinds] = {"code", "text", "small binary", "compressed media", "large binary", "raw photographs"};
 
 struct Entry {
     std::string path;  // relative, '/' between names; empty for the top directory
@@ -509,6 +509,8 @@ Kind kind_of(std::span<const std::uint8_t> d)
 {
     if (d.empty())
         return Kind::kSmall;
+    if (flz::is_raw_photograph(d))
+        return Kind::kRaw;
     if (is_media(d))
         return Kind::kMedia;
     if (flz::is_executable(d))
@@ -594,8 +596,10 @@ public:
         }
     }
 
-    // Ends the piece early, so that what follows (a group of twins) starts a
-    // piece of its own, when it would not fit in this one.
+    // Ends the piece early, so that what follows (a group of twins, a raw
+    // photograph, a JPEG image or other compressed file) starts a piece of its
+    // own when it would not fit in this one: the models for raw photographs
+    // and JPEG images take only whole files.
     void make_room(std::uint64_t bytes)
     {
         if (!buffer_.empty() && align_up(buffer_.size(), stream_.alignment) + bytes > limit_)
@@ -612,7 +616,7 @@ public:
         o.context_model = (stream_.coding & kContextModel) != 0;
         o.byte_codes = (stream_.coding & kByteCodes) != 0;
         o.token_cells = (stream_.coding & kTokenCells) != 0;
-        if (stream_.kind == Kind::kCode)
+        if (stream_.kind == Kind::kCode || stream_.kind == Kind::kRaw)
             o.member_starts = starts_;
         Bytes packed = flz::compress(buffer_, o);
         Piece p;
@@ -810,14 +814,14 @@ void pack_directory(const fs::path& dir, const fs::path& archive, const PackOpti
             case Kind::kCode: s.coding = options.smallest ? kContextModel : kByteCodes; s.alignment = kCodeAlignment; break;
             case Kind::kText: s.coding = options.smallest ? kContextModel : kTokenCells; break;
             case Kind::kSmall: s.coding = options.smallest ? kContextModel : kByteCodes; break;
-            case Kind::kMedia: case Kind::kLarge: s.coding = kByteCodes; break;
+            case Kind::kMedia: case Kind::kLarge: case Kind::kRaw: s.coding = kByteCodes; break;
         }
         PieceWriter pieces(s, out, options);
         for (const auto& group : list) {
             std::uint64_t bytes = 0;
             for (std::uint32_t e : group)
                 bytes += c.entries[e].size;
-            if (group.size() > 1)
+            if (group.size() > 1 || s.kind == Kind::kRaw || s.kind == Kind::kMedia)
                 pieces.make_room(bytes);
             for (std::uint32_t e : group) {
                 s.files.push_back(e);

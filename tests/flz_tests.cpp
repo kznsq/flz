@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -23,6 +24,10 @@
 #include "code_filter.hpp"
 #include "float_twins.hpp"
 #include "flz/flz.hpp"
+#include "fuji_coding.hpp"
+#include "jpeg_coding.hpp"
+#include "raw_filter.hpp"
+#include "sensor_coding.hpp"
 #include "source_filter.hpp"
 #include "xml_filter.hpp"
 #include "table_coding.hpp"
@@ -1461,6 +1466,1717 @@ void test_field_streams()
     }
 }
 
+// A raw photograph in the TIFF layout of most cameras: the first directory
+// describes a small RGB thumbnail and holds the camera's make, a SubIFDs entry
+// and a stand-in for maker notes; the SubIFD describes the sensor data, an
+// uncompressed 14-bit colour filter array in two strips; a stand-in for a
+// preview JPEG sits between them. The scene has flat areas, edges, a ramp and
+// texture, with noise that grows with the signal, above a black level of 512.
+// A baseline JPEG image: an APP1 segment of random bytes (with a thumbnail
+// JPEG in it, when asked), quantisation tables, the frame, JPEG's standard
+// Huffman tables, a restart interval when asked, and coefficients that look
+// like a photograph's: DC values that change slowly, AC values that thin out
+// and shrink with the frequency, busier in some areas than in others, some
+// blocks empty, some with the 63rd coefficient set, some values of full size.
+// The entropy-coded data is written by jpeg_coding.hpp's writer. Marked
+// progressive, or with a fill byte before the end of image marker, it is not
+// an image jpeg_coding.hpp takes.
+struct JpegSpec {
+    std::size_t width = 200, height = 120;
+    std::uint32_t seed = 81;
+    std::size_t components = 3;
+    std::uint8_t h = 2, v = 1;    // sampling of the first component; the others are 1x1
+    std::uint32_t restart = 0;    // MCUs per restart interval
+    bool trailer = false;         // a restart marker after the last MCU
+    std::size_t app_bytes = 300;  // random bytes of the APP1 segment
+    bool thumbnail = false;       // a thumbnail JPEG at the start of the APP1 segment
+    bool progressive = false;     // marked progressive (SOF2)
+    bool fill_byte = false;       // a fill byte FF before the end of image marker
+    int detail = 4;               // how busy the picture is
+};
+
+// JPEG's standard Huffman tables (DC and AC, luminance and chrominance) as a
+// DHT segment holds them.
+const std::uint8_t kStandardHuffmanTables[] = {
+    0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03,
+    0x05, 0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7D, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41,
+    0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08, 0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52,
+    0xD1, 0xF0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28, 0x29,
+    0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x53, 0x54, 0x55,
+    0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+    0x79, 0x7A, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A,
+    0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2,
+    0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2,
+    0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0x01,
+    0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02,
+    0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x11, 0x00, 0x02, 0x01, 0x02, 0x04, 0x04, 0x03, 0x04, 0x07,
+    0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77, 0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41,
+    0x51, 0x07, 0x61, 0x71, 0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xA1, 0xB1, 0xC1, 0x09, 0x23, 0x33, 0x52,
+    0xF0, 0x15, 0x62, 0x72, 0xD1, 0x0A, 0x16, 0x24, 0x34, 0xE1, 0x25, 0xF1, 0x17, 0x18, 0x19, 0x1A, 0x26, 0x27, 0x28,
+    0x29, 0x2A, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x53, 0x54, 0x55,
+    0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+    0x79, 0x7A, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99,
+    0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA,
+    0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE2,
+    0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA};
+
+Bytes generated_jpeg(const JpegSpec& spec)
+{
+    namespace j = flz::detail::jpeg_detail;
+    std::mt19937 rng(spec.seed);
+    Bytes b{0xFF, 0xD8};
+    const auto segment = [&](std::uint8_t marker, const Bytes& body) {
+        b.insert(b.end(), {0xFF, marker, static_cast<std::uint8_t>((body.size() + 2) >> 8), static_cast<std::uint8_t>(body.size() + 2)});
+        b.insert(b.end(), body.begin(), body.end());
+    };
+    if (spec.app_bytes != 0 || spec.thumbnail) {
+        Bytes app{'E', 'x', 'i', 'f', 0, 0};
+        if (spec.thumbnail) {
+            JpegSpec t;
+            t.width = 160;
+            t.height = 120;
+            t.seed = spec.seed + 1;
+            t.app_bytes = 0;
+            const Bytes thumb = generated_jpeg(t);
+            app.insert(app.end(), thumb.begin(), thumb.end());
+        }
+        for (std::size_t i = 0; i < spec.app_bytes; ++i)
+            app.push_back(static_cast<std::uint8_t>(rng()));
+        segment(0xE1, app);
+    }
+    const std::size_t tables_at = b.size();
+    Bytes dqt;
+    for (std::uint8_t t = 0; t < 2; ++t) {
+        dqt.push_back(t);
+        for (std::size_t k = 0; k < 64; ++k)
+            dqt.push_back(static_cast<std::uint8_t>(std::min<std::size_t>(255, (t + 1) * (2 + k * 3 / 4))));
+    }
+    segment(0xDB, dqt);
+    const std::size_t n = spec.components, sof_at = b.size();
+    Bytes sof{8, static_cast<std::uint8_t>(spec.height >> 8), static_cast<std::uint8_t>(spec.height), static_cast<std::uint8_t>(spec.width >> 8),
+              static_cast<std::uint8_t>(spec.width), static_cast<std::uint8_t>(n)};
+    for (std::size_t c = 0; c < n; ++c)
+        sof.insert(sof.end(), {static_cast<std::uint8_t>(c + 1), static_cast<std::uint8_t>(c == 0 ? spec.h << 4 | spec.v : 0x11),
+                               static_cast<std::uint8_t>(c == 0 ? 0 : 1)});
+    segment(0xC0, sof);
+    segment(0xC4, Bytes(std::begin(kStandardHuffmanTables), std::end(kStandardHuffmanTables)));
+    if (spec.restart != 0)
+        segment(0xDD, {static_cast<std::uint8_t>(spec.restart >> 8), static_cast<std::uint8_t>(spec.restart)});
+    Bytes sos{static_cast<std::uint8_t>(n)};
+    for (std::size_t c = 0; c < n; ++c)
+        sos.insert(sos.end(), {static_cast<std::uint8_t>(c + 1), static_cast<std::uint8_t>(c == 0 ? 0x00 : 0x11)});
+    sos.insert(sos.end(), {0, 63, 0});
+    segment(0xDA, sos);
+
+    j::Frame f;
+    if (!j::parse_frame(std::span(b).subspan(tables_at), f))
+        return {};
+    std::vector<std::int16_t> coefficients(static_cast<std::size_t>(f.blocks) * 64);
+    const auto wave = [](std::size_t t, std::size_t period) { return static_cast<int>(t % (2 * period) < period ? t % (2 * period) : 2 * period - t % (2 * period)); };
+    for (std::size_t c = 0; c < f.components.size(); ++c) {
+        const j::Component& comp = f.components[c];
+        for (std::size_t by = 0; by < comp.blocks_y; ++by)
+            for (std::size_t bx = 0; bx < comp.blocks_x; ++bx) {
+                std::int16_t* block = &coefficients[(comp.first + by * comp.blocks_x + bx) * 64];
+                const int scale = c == 0 ? 12 : 3;
+                block[0] = static_cast<std::int16_t>(std::clamp((wave(bx, 37) + wave(by, 23) - 30) * scale + static_cast<int>(rng() % 9) - 4, -1023, 1023));
+                const int busy = spec.detail * (1 + wave(bx + 2 * by, 13)) / (c == 0 ? 6 : 12);
+                const std::uint32_t kind = rng() % 101;
+                for (std::size_t k = 1; k < 64; ++k) {
+                    if (kind == 0 || static_cast<int>(rng() % 1000) >= busy * 300 / static_cast<int>(k + 3))
+                        continue;
+                    int magnitude = 1 + static_cast<int>(rng() % static_cast<std::uint32_t>(1 + busy * 24 / static_cast<int>(k + 1)));
+                    if (rng() % 3000 == 0)
+                        magnitude = 1023 - static_cast<int>(rng() % 100);
+                    block[k] = static_cast<std::int16_t>(rng() % 2 ? magnitude : -magnitude);
+                }
+                if (kind == 1)
+                    block[63] = static_cast<std::int16_t>(rng() % 2 ? 1 : -2);
+            }
+    }
+    f.trailer = spec.trailer ? 8 : 0;
+    j::ScanWriter writer(f, b);
+    (void)writer.write(j::whole_view(f, coefficients.data(), 0, f.mcus_y));
+    writer.finish();
+    if (spec.fill_byte)
+        b.insert(b.end() - 2, 0xFF);
+    if (spec.progressive)
+        b[sof_at + 1] = 0xC2;
+    return b;
+}
+
+struct RawSpec {
+    std::size_t width = 640, height = 480;
+    std::uint32_t seed = 61;
+    bool big_endian = false;
+    bool green_diagonal = false;  // pattern G R / B G instead of R G / G B
+    bool pattern = true;          // CFARepeatPatternDim and CFAPattern present
+    bool contiguous = true;       // the two strips follow each other
+    bool sensor_last = false;     // nothing after the sensor data
+    std::uint32_t photometric = 32803;
+    std::vector<std::uint8_t> colours;  // a pattern other than Bayer: n x n colours (0 red, 1 green, 2 blue)
+    std::size_t preview = 20000;        // bytes of the stand-in preview
+    // RAF only: Fujifilm's lossless compressed data of this many bits per
+    // sample instead of 14-bit samples (0), in blocks of fuji_block columns;
+    // with fuji_fill the samples past the width are not zero but continue the
+    // mosaic.
+    std::uint32_t fuji_bits = 0;
+    std::uint32_t fuji_block = 768;
+    bool fuji_fill = false;
+    std::optional<JpegSpec> jpeg;  // a generated JPEG for the preview instead of the stand-in
+};
+
+// The X-Trans pattern of Fujifilm cameras, as their RAF files store it: the
+// X-T1, and later cameras that also write compressed data (X-T2, X-E4).
+const std::vector<std::uint8_t> kXTrans{2, 1, 1, 0, 1, 1, 0, 1, 1, 2, 1, 1, 1, 2, 0, 1, 0, 2,
+                                        0, 1, 1, 2, 1, 1, 2, 1, 1, 0, 1, 1, 1, 0, 2, 1, 2, 0};
+const std::vector<std::uint8_t> kXTransLater{1, 0, 2, 1, 2, 0, 2, 1, 1, 0, 1, 1, 0, 1, 1, 2, 1, 1,
+                                             1, 2, 0, 1, 0, 2, 0, 1, 1, 2, 1, 1, 2, 1, 1, 0, 1, 1};
+
+std::size_t pattern_period(const std::vector<std::uint8_t>& colours)
+{
+    std::size_t n = 1;
+    while (n * n < colours.size())
+        ++n;
+    return n;
+}
+
+// The raw photograph of the golden files and the corrupt input test: the
+// smallest sensor data the detector takes.
+RawSpec small_raw()
+{
+    RawSpec spec;
+    spec.width = 256;
+    spec.height = 128;
+    spec.seed = 62;
+    spec.preview = 2000;
+    return spec;
+}
+
+struct TiffTag {
+    std::uint16_t tag, type;
+    std::vector<std::uint32_t> values;
+};
+
+// Samples of a colour filter mosaic, row by row: the scene per colour (0 red,
+// 1 green, 2 blue) has flat areas, edges, a ramp and texture, with noise that
+// grows with the signal, above a black level of 512, clipped at 16383.
+std::vector<std::uint16_t> generated_mosaic(const RawSpec& spec, std::mt19937& rng)
+{
+    const std::size_t w = spec.width, h = spec.height;
+    const auto scene = [&](std::size_t y, std::size_t x, int c) -> std::int64_t {
+        std::int64_t v = 600 + static_cast<std::int64_t>(x * 3000 / w) + static_cast<std::int64_t>(y * 1500 / h);
+        if (x > w / 3 && x < w / 2 && y > h / 4 && y < 3 * h / 4)
+            v += 4000;                               // a bright block with sharp edges
+        if (y > 2 * h / 3)
+            v = 900 + static_cast<std::int64_t>((x / 3 + y / 5) % 9) * 150;  // texture
+        if (x > 3 * w / 4 && y < h / 5)
+            v = 16383;                              // clipped highlight
+        return c == 1 || v == 16383 ? v : v * (c == 0 ? 7 : 5) / 10;
+    };
+    std::vector<std::uint16_t> samples(w * h);
+    for (std::size_t y = 0; y < h; ++y)
+        for (std::size_t x = 0; x < w; ++x) {
+            const bool green = ((x + y + (spec.green_diagonal ? 1 : 0)) & 1) == 1;
+            int c = green ? 1 : (((y & 1) == 0) == !spec.green_diagonal ? 0 : 2);
+            if (!spec.colours.empty()) {
+                const std::size_t n = pattern_period(spec.colours);
+                c = spec.colours[(y % n) * n + x % n];
+            }
+            std::int64_t v = scene(y, x, c);
+            if (v < 16383) {
+                // About normal noise with a variance of v / 5 + 9.
+                const std::int64_t u = static_cast<std::int64_t>(rng() % 1024 + rng() % 1024 + rng() % 1024 + rng() % 1024) - 2046;
+                std::int64_t sd = 3;
+                while (sd * sd < v / 5 + 9)
+                    ++sd;
+                v = std::clamp<std::int64_t>(512 + v + u * sd / 591, 0, 16383);
+            }
+            samples[y * w + x] = static_cast<std::uint16_t>(v);
+        }
+    return samples;
+}
+
+Bytes generated_raw(const RawSpec& spec)
+{
+    std::mt19937 rng(spec.seed);
+    const auto put16 = [&](Bytes& b, std::size_t at, std::uint32_t v) {
+        b[at + (spec.big_endian ? 0 : 1)] = static_cast<std::uint8_t>(v >> 8);
+        b[at + (spec.big_endian ? 1 : 0)] = static_cast<std::uint8_t>(v);
+    };
+    const auto put32 = [&](Bytes& b, std::size_t at, std::uint32_t v) {
+        put16(b, at + (spec.big_endian ? 0 : 2), v >> 16);
+        put16(b, at + (spec.big_endian ? 2 : 0), v & 0xFFFF);
+    };
+    const auto ifd_size = [](const std::vector<TiffTag>& tags) {
+        std::size_t n = 2 + 12 * tags.size() + 4;
+        for (const TiffTag& t : tags) {
+            const std::size_t bytes = t.values.size() * (t.type == 3 ? 2 : t.type == 4 ? 4 : 1);
+            if (bytes > 4)
+                n += bytes + (bytes & 1);
+        }
+        return n;
+    };
+    const auto write_ifd = [&](Bytes& b, std::size_t at, const std::vector<TiffTag>& tags, std::uint32_t next) {
+        put16(b, at, static_cast<std::uint32_t>(tags.size()));
+        std::size_t extra = at + 2 + 12 * tags.size() + 4;
+        for (std::size_t i = 0; i < tags.size(); ++i) {
+            const TiffTag& t = tags[i];
+            const std::size_t e = at + 2 + 12 * i, unit = t.type == 3 ? 2 : t.type == 4 ? 4 : 1;
+            put16(b, e, t.tag);
+            put16(b, e + 2, t.type);
+            put32(b, e + 4, static_cast<std::uint32_t>(t.values.size()));
+            std::size_t v = e + 8;
+            if (t.values.size() * unit > 4) {
+                put32(b, e + 8, static_cast<std::uint32_t>(extra));
+                v = extra;
+                extra += t.values.size() * unit + (t.values.size() * unit & 1);
+            }
+            for (std::size_t k = 0; k < t.values.size(); ++k) {
+                if (unit == 1)
+                    b[v + k] = static_cast<std::uint8_t>(t.values[k]);
+                else if (unit == 2)
+                    put16(b, v + 2 * k, t.values[k]);
+                else
+                    put32(b, v + 4 * k, t.values[k]);
+            }
+        }
+        put32(b, at + 2 + 12 * tags.size(), next);
+    };
+
+    const std::size_t w = spec.width, h = spec.height, sensor_bytes = w * h * 2;
+    const Bytes jpeg = spec.jpeg ? generated_jpeg(*spec.jpeg) : Bytes{};
+    const std::size_t thumb_w = 32, thumb_h = 24, thumb_bytes = thumb_w * thumb_h * 3, notes = 3000,
+                      preview = spec.jpeg ? jpeg.size() : spec.preview;
+    const std::string make = "Generic camera maker";
+    std::vector<TiffTag> first{{256, 4, {static_cast<std::uint32_t>(thumb_w)}},
+                               {257, 4, {static_cast<std::uint32_t>(thumb_h)}},
+                               {258, 3, {8, 8, 8}},
+                               {259, 3, {1}},
+                               {262, 3, {2}},
+                               {271, 2, {}},
+                               {273, 4, {0}},
+                               {277, 3, {3}},
+                               {279, 4, {static_cast<std::uint32_t>(thumb_bytes)}},
+                               {330, 4, {0}},
+                               {37500, 7, {}}};
+    for (char c : make)
+        first[5].values.push_back(static_cast<std::uint8_t>(c));
+    first[5].values.push_back(0);
+    first[10].values.assign(notes, 0);
+    for (std::uint32_t& v : first[10].values)
+        v = rng() % 7 != 0 ? static_cast<std::uint32_t>("MakerNote fields "[rng() % 17]) : rng() % 256;
+    std::vector<TiffTag> sub{{254, 4, {0}},
+                             {256, 4, {static_cast<std::uint32_t>(w)}},
+                             {257, 4, {static_cast<std::uint32_t>(h)}},
+                             {258, 3, {14}},
+                             {259, 3, {1}},
+                             {262, 3, {spec.photometric}},
+                             {273, 4, {0, 0}},
+                             {277, 3, {1}},
+                             {278, 4, {static_cast<std::uint32_t>(h / 2)}},
+                             {279, 4, {static_cast<std::uint32_t>(w * (h / 2) * 2), static_cast<std::uint32_t>(w * (h - h / 2) * 2)}}};
+    if (spec.pattern) {
+        const auto n = static_cast<std::uint32_t>(spec.colours.empty() ? 2 : pattern_period(spec.colours));
+        sub.push_back({33421, 3, {n, n}});
+        std::vector<std::uint32_t> colours(spec.colours.begin(), spec.colours.end());
+        if (spec.colours.empty())
+            colours = spec.green_diagonal ? std::vector<std::uint32_t>{1, 0, 2, 1} : std::vector<std::uint32_t>{0, 1, 1, 2};
+        sub.push_back({33422, 1, colours});
+    }
+    const std::size_t first_at = 8, sub_at = first_at + ifd_size(first), thumb_at = sub_at + ifd_size(sub);
+    const std::size_t preview_at = thumb_at + thumb_bytes, gap = spec.contiguous ? 0 : 16;
+    const std::size_t sensor_at = preview_at + preview, tail = spec.sensor_last ? 0 : 777;
+    first[6].values[0] = static_cast<std::uint32_t>(thumb_at);
+    first[9].values[0] = static_cast<std::uint32_t>(sub_at);
+    sub[6].values = {static_cast<std::uint32_t>(sensor_at), static_cast<std::uint32_t>(sensor_at + w * (h / 2) * 2 + gap)};
+
+    Bytes b(sensor_at + sensor_bytes + gap + tail);
+    b[0] = b[1] = spec.big_endian ? 'M' : 'I';
+    put16(b, 2, 42);
+    put32(b, 4, static_cast<std::uint32_t>(first_at));
+    write_ifd(b, first_at, first, 0);
+    write_ifd(b, sub_at, sub, 0);
+    for (std::size_t i = 0; i < thumb_bytes; ++i)
+        b[thumb_at + i] = static_cast<std::uint8_t>(64 + i % 96);
+    if (spec.jpeg) {
+        std::copy(jpeg.begin(), jpeg.end(), b.begin() + static_cast<std::ptrdiff_t>(preview_at));
+    } else {
+        b[preview_at] = 0xFF;
+        b[preview_at + 1] = 0xD8;
+        for (std::size_t i = 2; i < preview; ++i)
+            b[preview_at + i] = static_cast<std::uint8_t>(rng());
+    }
+
+    const std::vector<std::uint16_t> samples = generated_mosaic(spec, rng);
+    for (std::size_t y = 0; y < h; ++y)
+        for (std::size_t x = 0; x < w; ++x)
+            put16(b, sensor_at + 2 * (y * w + x) + (y >= h / 2 ? gap : 0), samples[y * w + x]);
+    for (std::size_t i = 0; i < gap; ++i)
+        b[sensor_at + w * (h / 2) * 2 + i] = 0xEE;
+    for (std::size_t i = 0; i < tail; ++i)
+        b[sensor_at + sensor_bytes + gap + i] = static_cast<std::uint8_t>("trailer"[i % 7]);
+    return b;
+}
+
+// Fujifilm's lossless compressed data of `samples` (spec.width x
+// spec.height, 14 bits, scaled to spec.fuji_bits) as the camera writes it:
+// blocks of spec.fuji_block columns, the samples placed by `colours`, past the
+// width zeros or, with spec.fuji_fill, the sample 6 columns to the left.
+Bytes fuji_compressed(const RawSpec& spec, const std::vector<std::uint16_t>& samples, const std::vector<std::uint8_t>& colours)
+{
+    namespace d = flz::detail;
+    d::FujiData fuji;
+    d::FujiHeader& h = fuji.header;
+    h.xtrans = colours.size() == 36;
+    h.bits = spec.fuji_bits;
+    h.height = static_cast<std::uint32_t>(spec.height);
+    h.width = static_cast<std::uint32_t>(spec.width);
+    h.block_width = spec.fuji_block;
+    h.blocks = (h.width + h.block_width - 1) / h.block_width;
+    h.rounded_width = h.blocks * h.block_width;
+    std::copy(colours.begin(), colours.end(), fuji.colours.begin());
+    const std::size_t w = spec.width, rw = h.rounded_width;
+    std::vector<std::uint16_t> image(rw * spec.height, 0);
+    for (std::size_t y = 0; y < spec.height; ++y)
+        for (std::size_t x = 0; x < rw; ++x) {
+            if (x >= w) {
+                image[y * rw + x] = spec.fuji_fill ? image[y * rw + x - 6] : 0;
+                continue;
+            }
+            const std::uint32_t v = samples[y * w + x];
+            image[y * rw + x] = static_cast<std::uint16_t>(spec.fuji_bits >= 14 ? v << (spec.fuji_bits - 14) : v >> (14 - spec.fuji_bits));
+        }
+    return d::fuji_detail::encode(image, fuji);
+}
+
+// A Fujifilm RAF file: the header with its big-endian pointers, a stand-in
+// preview, the Fuji tags (the raw size, the layout and, when `pattern_tag`,
+// the 36 colours of the pattern, turned half way round when `turned`), and
+// the container of the sensor data with its little-endian TIFF directory. The
+// sensor data is 14-bit samples of 2 bytes, or with spec.fuji_bits Fuji's
+// compressed data of a mosaic of the pattern the camera places samples by: the
+// tag read backwards.
+Bytes generated_raf(const RawSpec& spec, bool pattern_tag, bool turned)
+{
+    std::mt19937 rng(spec.seed);
+    const std::size_t w = spec.width, h = spec.height, jpeg_at = 160;
+    Bytes tags;
+    const auto be = [](Bytes& b, std::uint64_t v, int bytes) {
+        for (int i = bytes - 1; i >= 0; --i)
+            b.push_back(static_cast<std::uint8_t>(v >> (8 * i)));
+    };
+    be(tags, pattern_tag ? 3 : 2, 4);
+    be(tags, 0x0100, 2);
+    be(tags, 4, 2);
+    be(tags, h, 2);
+    be(tags, w, 2);
+    be(tags, 0x0130, 2);
+    be(tags, 4, 2);
+    be(tags, 0x0C0C0C0C, 4);
+    if (pattern_tag) {
+        be(tags, 0x0131, 2);
+        be(tags, 36, 2);
+        for (std::size_t i = 0; i < 36; ++i)
+            tags.push_back(spec.colours[turned ? 35 - i : i]);
+    }
+    Bytes preview(spec.preview);
+    if (spec.jpeg) {
+        preview = generated_jpeg(*spec.jpeg);
+    } else {
+        preview[0] = 0xFF;
+        preview[1] = 0xD8;
+        for (std::size_t i = 2; i < spec.preview; ++i)
+            preview[i] = static_cast<std::uint8_t>(rng());
+    }
+    RawSpec scene = spec;
+    if (spec.fuji_bits != 0 && !spec.colours.empty())
+        scene.colours.assign(spec.colours.rbegin(), spec.colours.rend());
+    const std::vector<std::uint16_t> samples = generated_mosaic(scene, rng);
+    Bytes data;
+    if (spec.fuji_bits == 0) {
+        for (const std::uint16_t v : samples) {
+            data.push_back(static_cast<std::uint8_t>(v));
+            data.push_back(static_cast<std::uint8_t>(v >> 8));
+        }
+    } else {
+        data = fuji_compressed(spec, samples, scene.colours.empty() ? std::vector<std::uint8_t>{0, 1, 1, 2} : scene.colours);
+    }
+    const std::size_t tags_at = jpeg_at + preview.size(), container_at = (tags_at + tags.size() + 15) / 16 * 16;
+    const std::size_t strip = 2048, size = data.size();
+    Bytes b(container_at + strip + size, 0);
+    std::copy_n("FUJIFILMCCD-RAW 0201FF129502X-T1", 32, b.begin());
+    std::copy_n("0540", 4, b.begin() + 60);
+    const auto put_be = [&](std::size_t at, std::uint64_t v) {
+        for (int i = 0; i < 4; ++i)
+            b[at + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(v >> (24 - 8 * i));
+    };
+    put_be(84, jpeg_at);
+    put_be(88, preview.size());
+    put_be(92, tags_at);
+    put_be(96, tags.size());
+    put_be(100, container_at);
+    put_be(104, strip + size);
+    std::copy(preview.begin(), preview.end(), b.begin() + static_cast<std::ptrdiff_t>(jpeg_at));
+    std::copy(tags.begin(), tags.end(), b.begin() + static_cast<std::ptrdiff_t>(tags_at));
+    // The container: "II*\0", the directory at 8 with the entry 0xF000 pointing
+    // to the directory at 26 with the size, bits and strip of the sensor data.
+    const auto le = [&](std::size_t at, std::uint64_t v, int bytes) {
+        for (int i = 0; i < bytes; ++i)
+            b[container_at + at + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(v >> (8 * i));
+    };
+    le(0, 0x002A4949, 4);
+    le(4, 8, 4);
+    le(8, 1, 2);
+    le(10, 0xF000, 2);
+    le(12, 13, 2);
+    le(14, 1, 4);
+    le(18, 26, 4);
+    le(22, 0, 4);
+    const std::uint32_t entries[][2] = {{0xF001, static_cast<std::uint32_t>(w)},
+                                        {0xF002, static_cast<std::uint32_t>(h)},
+                                        {0xF003, spec.fuji_bits != 0 ? spec.fuji_bits : 14},
+                                        {0xF007, static_cast<std::uint32_t>(strip)},
+                                        {0xF008, static_cast<std::uint32_t>(size)}};
+    le(26, std::size(entries), 2);
+    for (std::size_t i = 0; i < std::size(entries); ++i) {
+        le(28 + 12 * i, entries[i][0], 2);
+        le(30 + 12 * i, 4, 2);
+        le(32 + 12 * i, 1, 4);
+        le(36 + 12 * i, entries[i][1], 4);
+    }
+    std::copy(data.begin(), data.end(), b.begin() + static_cast<std::ptrdiff_t>(container_at + strip));
+    return b;
+}
+
+// The X-Trans RAF file of the golden files and the corrupt input test.
+RawSpec small_raf()
+{
+    RawSpec spec = small_raw();
+    spec.seed = 63;
+    spec.colours = kXTrans;
+    return spec;
+}
+
+// The RAF file with Fuji's compressed X-Trans data of the golden files and the
+// corrupt input test: about the least compressed data the detector takes.
+RawSpec small_fuji_raf()
+{
+    RawSpec spec = small_raw();
+    spec.width = 380;
+    spec.height = 246;
+    spec.seed = 64;
+    spec.colours = kXTransLater;
+    spec.fuji_bits = 14;
+    spec.fuji_block = 96;
+    return spec;
+}
+
+// The RAF file of the golden files and the corrupt input test with a JPEG
+// preview and Fuji's compressed data: a JPEG region and a sensor region.
+RawSpec small_jpeg_raf()
+{
+    RawSpec spec = small_fuji_raf();
+    spec.seed = 65;
+    spec.jpeg = JpegSpec{};
+    spec.jpeg->seed = 66;
+    spec.jpeg->restart = 4;
+    return spec;
+}
+
+// Writes TIFF structures for the generated raw files of the camera codecs.
+struct TiffWriter {
+    bool big = false;
+    Bytes b;
+
+    void put16(std::size_t at, std::uint32_t v)
+    {
+        b[at + (big ? 0 : 1)] = static_cast<std::uint8_t>(v >> 8);
+        b[at + (big ? 1 : 0)] = static_cast<std::uint8_t>(v);
+    }
+    void put32(std::size_t at, std::uint32_t v)
+    {
+        put16(at + (big ? 0 : 2), v >> 16);
+        put16(at + (big ? 2 : 0), v & 0xFFFF);
+    }
+    static std::size_t ifd_size(const std::vector<TiffTag>& tags)
+    {
+        std::size_t n = 2 + 12 * tags.size() + 4;
+        for (const TiffTag& t : tags) {
+            const std::size_t bytes = t.values.size() * (t.type == 3 ? 2 : t.type == 4 ? 4 : 1);
+            if (bytes > 4)
+                n += bytes + (bytes & 1);
+        }
+        return n;
+    }
+    void write_ifd(std::size_t at, const std::vector<TiffTag>& tags, std::uint32_t next)
+    {
+        put16(at, static_cast<std::uint32_t>(tags.size()));
+        std::size_t extra = at + 2 + 12 * tags.size() + 4;
+        for (std::size_t i = 0; i < tags.size(); ++i) {
+            const TiffTag& t = tags[i];
+            const std::size_t e = at + 2 + 12 * i, unit = t.type == 3 ? 2 : t.type == 4 ? 4 : 1;
+            put16(e, t.tag);
+            put16(e + 2, t.type);
+            put32(e + 4, static_cast<std::uint32_t>(t.values.size()));
+            std::size_t v = e + 8;
+            if (t.values.size() * unit > 4) {
+                put32(e + 8, static_cast<std::uint32_t>(extra));
+                v = extra;
+                extra += t.values.size() * unit + (t.values.size() * unit & 1);
+            }
+            for (std::size_t k = 0; k < t.values.size(); ++k) {
+                if (unit == 1)
+                    b[v + k] = static_cast<std::uint8_t>(t.values[k]);
+                else if (unit == 2)
+                    put16(v + 2 * k, t.values[k]);
+                else
+                    put32(v + 4 * k, t.values[k]);
+            }
+        }
+        put32(at + 2 + 12 * tags.size(), next);
+    }
+};
+
+// A Huffman table for lossless JPEG sizes 0 to 16, as a DHT segment's counts
+// and symbols; with `repeat`, size 0 also has a second, 9-bit code.
+std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>> lossless_table(bool repeat)
+{
+    std::vector<std::uint8_t> counts{0, 0, 6, 2, 2, 2, 2, 2, static_cast<std::uint8_t>(repeat ? 2 : 1), 0, 0, 0, 0, 0, 0, 0};
+    std::vector<std::uint8_t> symbols{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    if (repeat)
+        symbols.push_back(0);
+    return {counts, symbols};
+}
+
+// A lossless JPEG frame of `samples` (rows x columns x components, coding
+// order), its data padded with 1 bits or 0 bits, ending with an end of image
+// marker.
+Bytes lossless_frame(const std::vector<std::uint16_t>& samples, std::uint32_t bits, std::uint32_t rows, std::uint32_t columns,
+                     std::uint32_t components, std::uint32_t predictor, std::uint32_t transform, bool repeat, bool last_code,
+                     bool zero_padded)
+{
+    namespace d = flz::detail;
+    const auto [counts, symbols] = lossless_table(repeat);
+    Bytes h{0xFF, 0xD8, 0xFF, 0xC4};
+    const std::size_t dht = 2 + 1 + 16 + symbols.size();
+    h.push_back(static_cast<std::uint8_t>(dht >> 8));
+    h.push_back(static_cast<std::uint8_t>(dht));
+    h.push_back(0x00);
+    h.insert(h.end(), counts.begin(), counts.end());
+    h.insert(h.end(), symbols.begin(), symbols.end());
+    const std::size_t sof = 8 + 3 * components;
+    h.insert(h.end(), {0xFF, 0xC3, static_cast<std::uint8_t>(sof >> 8), static_cast<std::uint8_t>(sof), static_cast<std::uint8_t>(bits),
+                       static_cast<std::uint8_t>(rows >> 8), static_cast<std::uint8_t>(rows), static_cast<std::uint8_t>(columns >> 8),
+                       static_cast<std::uint8_t>(columns), static_cast<std::uint8_t>(components)});
+    for (std::uint32_t c = 0; c < components; ++c)
+        h.insert(h.end(), {static_cast<std::uint8_t>(c + 1), 0x11, 0});
+    const std::size_t sos = 6 + 2 * components;
+    h.insert(h.end(), {0xFF, 0xDA, static_cast<std::uint8_t>(sos >> 8), static_cast<std::uint8_t>(sos), static_cast<std::uint8_t>(components)});
+    for (std::uint32_t c = 0; c < components; ++c)
+        h.insert(h.end(), {static_cast<std::uint8_t>(c + 1), 0x00});
+    h.insert(h.end(), {static_cast<std::uint8_t>(predictor), 0, static_cast<std::uint8_t>(transform)});
+    d::LosslessFrame f;
+    if (!d::parse_lossless_frame(h, f, last_code) || !d::encode_lossless(f, samples.data(), h, zero_padded))
+        return {};
+    h.insert(h.end(), {0xFF, 0xD9});
+    return h;
+}
+
+// Generated raw files whose sensor data a camera codec holds.
+enum class CodecRaw {
+    kPacked12,        // DNG-like: 12-bit samples packed, the most significant bit first, two strips
+    kPadded14,        // Nikon-like: compression 34713 without a table, 14-bit samples, rows padded to 16 bytes
+    kJpegTiles,       // DNG-like: lossless JPEG tiles of two components, bytes between them
+    kJpegSonyTiles,   // Sony-like: tiles of four components two by two, column by column, samples shifted up 2
+    kCanonSlices,     // CR2-like: compression 6, no photometric interpretation, three slices
+    kNikonLossy,      // NEF-like: 12-bit lossy data with a split, the table in the maker notes
+    kNikonLossless,   // NEF-like: 14-bit lossless data
+    kOlympus,         // ORF-like
+    kSony,            // ARW-like: Sony's blocks, made as a camera might (rounded deltas, the first largest)
+    kPanasonic,       // RW2-like: raw format 4, with larger shifts and steps of 0 where the samples do not need them
+    kPhaseOne,        // IIQ-like: format 3, rows from both ends in turn, some groups with a longer length than needed
+};
+
+// Sony's blocks of `samples` (11 bits, width a multiple of 32), made as a
+// camera might: the largest and the smallest at their first places, the
+// deltas rounded to the nearest step.
+Bytes sony_blocks(const std::vector<std::uint16_t>& samples, std::size_t width, std::size_t height)
+{
+    Bytes out(width * height);
+    for (std::size_t y = 0; y < height; ++y)
+        for (std::size_t k = 0; k < width / 16; ++k) {
+            std::array<std::uint32_t, 16> v{};
+            for (std::size_t i = 0; i < 16; ++i)
+                v[i] = samples[y * width + flz::detail::sony_detail::column_of(k, i)];
+            std::uint32_t high = 0, low = 0;
+            for (std::uint32_t i = 1; i < 16; ++i) {
+                if (v[i] > v[high])
+                    high = i;
+                if (v[i] < v[low])
+                    low = i;
+            }
+            if (low == high)
+                low = high == 0 ? 1 : 0;
+            std::uint32_t shift = 0;
+            while (shift < 4 && (0x80u << shift) <= v[high] - v[low])
+                ++shift;
+            std::uint8_t* b = out.data() + y * width + k * 16;
+            const std::uint32_t head = v[high] | v[low] << 11 | high << 22 | low << 26;
+            for (std::size_t n = 0; n < 4; ++n)
+                b[n] = static_cast<std::uint8_t>(head >> (8 * n));
+            std::size_t bit = 30;
+            for (std::uint32_t i = 0; i < 16; ++i) {
+                if (i == high || i == low)
+                    continue;
+                const std::uint32_t delta = std::min<std::uint32_t>((v[i] - v[low] + (1u << shift >> 1)) >> shift, 0x7F);
+                for (std::uint32_t n = 0; n < 7; ++n, ++bit)
+                    if ((delta >> n & 1) != 0)
+                        b[bit >> 3] = static_cast<std::uint8_t>(b[bit >> 3] | 1u << (bit & 7));
+            }
+        }
+    return out;
+}
+
+struct CodecRawSpec {
+    CodecRaw kind = CodecRaw::kJpegTiles;
+    std::size_t width = 256, height = 128;
+    std::uint32_t seed = 91;
+    std::uint32_t compression_override = 0;  // when not 0, the raw directory's compression, to make a file the finder skips
+};
+
+// The samples a generated codec raw file holds, as its codec reads them.
+std::vector<std::uint16_t> codec_raw_samples(const CodecRawSpec& spec)
+{
+    RawSpec m;
+    m.width = spec.width;
+    m.height = spec.height;
+    m.seed = spec.seed;
+    std::mt19937 rng(spec.seed);
+    std::vector<std::uint16_t> s = generated_mosaic(m, rng);
+    for (std::uint16_t& v : s) {
+        switch (spec.kind) {
+            case CodecRaw::kPacked12: case CodecRaw::kNikonLossy: case CodecRaw::kOlympus: v = static_cast<std::uint16_t>(v >> 2); break;
+            case CodecRaw::kJpegSonyTiles: v = static_cast<std::uint16_t>((v >> 2) << 2); break;
+            default: break;
+        }
+    }
+    if (spec.kind == CodecRaw::kPanasonic) {
+        // Panasonic's steps reach 127 at the smallest shift: blocks of two
+        // levels with a little noise, and a flat band where larger shifts and
+        // steps of 0 fit too.
+        std::mt19937 noise(spec.seed + 2);
+        for (std::size_t y = 0; y < spec.height; ++y)
+            for (std::size_t x = 0; x < spec.width; ++x)
+                s[y * spec.width + x] = static_cast<std::uint16_t>(
+                    y >= spec.height / 3 && y < spec.height / 2 ? 1024 : 800 + 90 * ((x / 24 + y / 16) % 2) + noise() % 17);
+    }
+    if (spec.kind == CodecRaw::kSony) {
+        // 11 bits, as the blocks made of them give them back.
+        for (std::uint16_t& v : s)
+            v = static_cast<std::uint16_t>(v >> 3);
+        const Bytes blocks = sony_blocks(s, spec.width, spec.height);
+        for (std::size_t y = 0; y < spec.height; ++y)
+            for (std::size_t k = 0; k < spec.width / 16; ++k) {
+                const auto block = flz::detail::sony_detail::decode_block(blocks.data() + y * spec.width + k * 16);
+                for (std::size_t i = 0; i < 16; ++i)
+                    s[y * spec.width + flz::detail::sony_detail::column_of(k, i)] = block[i];
+            }
+    }
+    if (spec.kind == CodecRaw::kNikonLossy) {
+        // The curve's index; after the split row, a gentle ramp, which the
+        // second table codes (it codes larger differences only in steps).
+        for (std::uint16_t& v : s)
+            v = static_cast<std::uint16_t>(v / 6 + 3);
+        for (std::size_t k = (spec.height / 2) * spec.width; k < s.size(); ++k)
+            s[k] = static_cast<std::uint16_t>((k % spec.width) / 16 % 5);
+        // The first two columns, predicted from two rows up, stay small
+        // across the split.
+        for (std::size_t y = 0; y < spec.height; ++y)
+            s[y * spec.width] = s[y * spec.width + 1] = static_cast<std::uint16_t>(3 + y % 2);
+    }
+    return s;
+}
+
+Bytes generated_codec_raw(const CodecRawSpec& spec)
+{
+    namespace d = flz::detail;
+    const std::size_t w = spec.width, h = spec.height;
+    const std::vector<std::uint16_t> samples = codec_raw_samples(spec);
+    if (spec.kind == CodecRaw::kPhaseOne) {
+        // An IIQ file: a TIFF header, then Phase One's directory at byte 8
+        // (offsets from there) with the size, the format, the data and a table
+        // of row offsets; the rows come 0, h - 1, 1, h - 2, ...; every 97th
+        // group of a colour takes 13 bits.
+        std::vector<std::pair<std::uint64_t, std::uint8_t>> longer;
+        for (std::uint64_t n = 5; n < (w / 8 * 2) * h; n += 97)
+            longer.emplace_back(n, 9);
+        Bytes data;
+        std::vector<std::uint32_t> offsets(h);
+        for (std::size_t k = 0; k < h; ++k) {
+            const std::size_t y = k % 2 == 0 ? k / 2 : h - 1 - k / 2;
+            offsets[y] = static_cast<std::uint32_t>(data.size());
+            std::size_t next = static_cast<std::size_t>(
+                std::lower_bound(longer.begin(), longer.end(), std::pair<std::uint64_t, std::uint8_t>{y * (w / 8 * 2), 0}) - longer.begin());
+            (void)d::encode_phase_one_row(samples.data() + y * w, w, y * (w / 8 * 2), longer, next, data, true);
+            data.insert(data.end(), {0, 0, 0, 0});
+        }
+        TiffWriter t;
+        const std::size_t dir = 64, data_at = 256, table_at = data_at + data.size(), ifd_at = table_at + 4 * h;
+        const std::vector<TiffTag> ifd{{271, 2, {'M', 'a', 'k', 'e', 'r', 0}}};
+        t.b.assign(ifd_at + TiffWriter::ifd_size(ifd), 0);
+        t.b[0] = t.b[1] = 'I';
+        t.put16(2, 42);
+        t.put32(4, static_cast<std::uint32_t>(ifd_at));
+        t.write_ifd(ifd_at, ifd, 0);
+        const Bytes magic{'I', 'I', 'I', 'I', 0x43, 0x77, 0x61, 0x52};
+        std::copy(magic.begin(), magic.end(), t.b.begin() + 8);
+        t.put32(16, static_cast<std::uint32_t>(dir - 8));
+        const std::vector<std::array<std::uint32_t, 4>> entries{
+            {0x108, 4, 4, static_cast<std::uint32_t>(w)},
+            {0x109, 4, 4, static_cast<std::uint32_t>(h)},
+            {0x10E, 4, 4, spec.compression_override != 0 ? 5u : 3u},
+            {0x10F, 4, static_cast<std::uint32_t>(data.size()), static_cast<std::uint32_t>(data_at - 8)},
+            {0x21C, 4, static_cast<std::uint32_t>(4 * h), static_cast<std::uint32_t>(table_at - 8)}};
+        t.put32(dir, static_cast<std::uint32_t>(entries.size()));
+        for (std::size_t i = 0; i < entries.size(); ++i)
+            for (std::size_t k = 0; k < 4; ++k)
+                t.put32(dir + 8 + 16 * i + 4 * k, entries[i][k]);
+        std::copy(data.begin(), data.end(), t.b.begin() + static_cast<std::ptrdiff_t>(data_at));
+        for (std::size_t y = 0; y < h; ++y)
+            t.put32(table_at + 4 * y, offsets[y]);
+        return t.b;
+    }
+    if (spec.kind == CodecRaw::kPanasonic) {
+        // An RW2 file: its first directory gives the size (tags 2, 3), the raw
+        // format (0x2D) and the offset of the codes (0x118), which run to the end.
+        d::PanasonicData pd;
+        for (std::size_t y = h / 3; y < h / 2; ++y)
+            for (std::size_t g = 0; g < w / 14; g += 5)
+                pd.shifts.emplace_back((y * ((w + 13) / 14) + g) * 4 + 1, 2);
+        for (std::size_t k = (h / 3) * w + 2; k < (h / 2) * w; k += 97)
+            if (k % w % 14 >= 2)
+                pd.kept_by_zero.push_back(k);
+        Bytes codes;
+        (void)d::encode_panasonic(samples.data(), w, h, pd, codes, true);
+        TiffWriter t;
+        const std::vector<TiffTag> tags{{2, 3, {static_cast<std::uint32_t>(w)}},
+                                        {3, 3, {static_cast<std::uint32_t>(h)}},
+                                        {0x2D, 3, {spec.compression_override != 0 ? 5u : 4u}},
+                                        {0x118, 4, {2048}}};
+        t.b.assign(2048 + codes.size(), 0);
+        t.b[0] = t.b[1] = 'I';
+        t.put16(2, 0x55);
+        t.put32(4, 8);
+        t.write_ifd(8, tags, 0);
+        for (std::size_t k = 8 + TiffWriter::ifd_size(tags); k < 2048; ++k)
+            t.b[k] = static_cast<std::uint8_t>("Panasonic notes "[k % 16]);
+        std::copy(codes.begin(), codes.end(), t.b.begin() + 2048);
+        return t.b;
+    }
+    TiffWriter t;
+    // The sensor data, and the raw directory's tags for it.
+    Bytes data;
+    std::vector<std::pair<std::size_t, std::size_t>> pieces;  // offset in `data`, size
+    std::vector<TiffTag> raw{{254, 4, {0}}, {256, 4, {static_cast<std::uint32_t>(w)}}, {257, 4, {static_cast<std::uint32_t>(h)}}};
+    std::uint32_t compression = 1, photometric = 32803, bits = 14;
+    bool tiled = false;
+    std::size_t tile_w = 0, tile_h = 0;
+    std::vector<std::uint8_t> note_table;  // Nikon's linearisation table
+    const auto add_piece = [&](const Bytes& bytes, std::size_t gap) {
+        pieces.emplace_back(data.size(), bytes.size());
+        data.insert(data.end(), bytes.begin(), bytes.end());
+        for (std::size_t k = 0; k < gap; ++k)
+            data.push_back(k % 2 == 0 ? 0x00 : 0x5A);
+    };
+    switch (spec.kind) {
+        case CodecRaw::kPacked12: {
+            bits = 12;
+            for (std::size_t strip = 0; strip < 2; ++strip) {
+                d::CodecParams p;
+                p.bits = 12;
+                p.grid = {w, h, w, h / 2, 1, 2};
+                Bytes bytes;
+                (void)d::codec_detail::pack(samples.data() + strip * (h / 2) * w, w, p, h / 2, bytes);
+                add_piece(bytes, 0);
+            }
+            break;
+        }
+        case CodecRaw::kPadded14: {
+            compression = 34713;
+            d::CodecParams p;
+            p.bits = 14;
+            p.grid = {w, h, w, h, 1, 1};
+            p.row_bytes = (w * 14 / 8 + 15) / 16 * 16;
+            if (p.row_bytes == w * 14 / 8)
+                p.row_bytes += 16;
+            Bytes bytes;
+            (void)d::codec_detail::pack(samples.data(), w, p, h, bytes);
+            add_piece(bytes, 0);
+            break;
+        }
+        case CodecRaw::kJpegTiles: case CodecRaw::kJpegSonyTiles: {
+            compression = 7;
+            tiled = true;
+            tile_w = 64;
+            tile_h = 32;
+            const bool sony = spec.kind == CodecRaw::kJpegSonyTiles;
+            const std::size_t across = (w + tile_w - 1) / tile_w, down = (h + tile_h - 1) / tile_h;
+            std::vector<Bytes> tiles(across * down);
+            for (std::size_t ty = 0; ty < down; ++ty)
+                for (std::size_t tx = 0; tx < across; ++tx) {
+                    std::vector<std::uint16_t> frame;
+                    for (std::size_t y = 0; y < (sony ? tile_h / 2 : tile_h); ++y)
+                        for (std::size_t x = 0; x < (sony ? tile_w / 2 : tile_w); ++x)
+                            for (std::size_t c = 0; c < (sony ? 4u : 1u); ++c) {
+                                const std::size_t yy = ty * tile_h + (sony ? 2 * y + c / 2 : y), xx = tx * tile_w + (sony ? 2 * x + c % 2 : x);
+                                frame.push_back(yy < h && xx < w ? samples[yy * w + xx] : 0);
+                            }
+                    tiles[ty * across + tx] = sony ? lossless_frame(frame, 14, static_cast<std::uint32_t>(tile_h / 2),
+                                                                    static_cast<std::uint32_t>(tile_w / 2), 4, 1, 0, false, false, false)
+                                                   : lossless_frame(frame, 14, static_cast<std::uint32_t>(tile_h), static_cast<std::uint32_t>(tile_w / 2),
+                                                                    2, 1, 0, false, false, false);
+                }
+            // Sony's come column by column; the DNG-like ones have a few bytes after each.
+            for (std::size_t k = 0; k < tiles.size(); ++k) {
+                const std::size_t i = sony ? k % down * across + k / down : k;
+                pieces.resize(std::max(pieces.size(), i + 1));
+                const std::size_t at = data.size();
+                data.insert(data.end(), tiles[i].begin(), tiles[i].end());
+                pieces[i] = {at, tiles[i].size()};
+                for (std::size_t g = 0; g < (sony ? 0u : 3u); ++g)
+                    data.push_back(0);
+            }
+            break;
+        }
+        case CodecRaw::kCanonSlices: {
+            compression = 6;
+            photometric = 0;
+            // Three slices: two 96 wide, the last w - 192; the frame two components wide.
+            std::vector<std::uint16_t> frame;
+            for (std::size_t slice = 0; slice < 3; ++slice) {
+                const std::size_t x0 = slice * 96, sw = slice < 2 ? 96 : w - 192;
+                for (std::size_t y = 0; y < h; ++y)
+                    for (std::size_t x = 0; x < sw; ++x)
+                        frame.push_back(samples[y * w + x0 + x]);
+            }
+            add_piece(lossless_frame(frame, 14, static_cast<std::uint32_t>(h), static_cast<std::uint32_t>(w / 2), 2, 1, 0, true, true, false), 0);
+            raw.push_back({0xC640, 3, {2, 96, static_cast<std::uint32_t>(w - 192)}});
+            break;
+        }
+        case CodecRaw::kNikonLossy: case CodecRaw::kNikonLossless: {
+            compression = 34713;
+            const bool lossy = spec.kind == CodecRaw::kNikonLossy;
+            bits = lossy ? 12 : 14;
+            // The values are the samples less 3 for the lossy data, whose
+            // ramp after the split goes down to -3 (the codec adds 3 back).
+            std::vector<std::int32_t> values(samples.begin(), samples.end());
+            if (lossy)
+                for (std::int32_t& v : values)
+                    v -= 3;
+            d::NikonParams np;
+            np.table = lossy ? 0 : 5;
+            np.split = lossy ? h / 2 : 0;
+            np.start = {values[0], values[1], values[w], values[w + 1]};
+            Bytes bytes;
+            (void)d::encode_nikon(values.data(), w, h, np, bytes, true);
+            add_piece(bytes, 5);
+            note_table.assign(lossy ? 600 : 46, 0);
+            note_table[0] = lossy ? 0x44 : 0x46;
+            note_table[1] = lossy ? 0x20 : 0x30;
+            for (std::size_t k = 0; k < 4; ++k) {
+                note_table[2 + 2 * k] = static_cast<std::uint8_t>(np.start[k] >> 8);
+                note_table[3 + 2 * k] = static_cast<std::uint8_t>(np.start[k]);
+            }
+            note_table[10] = 0;
+            note_table[11] = lossy ? 2 : 0;
+            if (lossy) {
+                note_table[562] = static_cast<std::uint8_t>(np.split >> 8);
+                note_table[563] = static_cast<std::uint8_t>(np.split);
+            }
+            break;
+        }
+        case CodecRaw::kSony: {
+            // The blocks of the 11-bit values the samples were decoded from.
+            compression = 32767;
+            bits = 12;
+            RawSpec m;
+            m.width = w;
+            m.height = h;
+            m.seed = spec.seed;
+            std::mt19937 again(spec.seed);
+            std::vector<std::uint16_t> eleven = generated_mosaic(m, again);
+            for (std::uint16_t& v : eleven)
+                v = static_cast<std::uint16_t>(v >> 3);
+            add_piece(sony_blocks(eleven, w, h), 0);
+            break;
+        }
+        case CodecRaw::kPanasonic:
+        case CodecRaw::kPhaseOne:
+            break;  // made above, as files of their own kinds
+        case CodecRaw::kOlympus: {
+            photometric = 1;
+            bits = 16;
+            Bytes bytes{1, 2, 3, 4, 5, 6, 7};
+            (void)d::encode_olympus(samples.data(), w, h, 1, bytes, true);
+            add_piece(bytes, 3);
+            break;
+        }
+    }
+    if (spec.compression_override != 0)
+        compression = spec.compression_override;
+    raw.push_back({258, 3, {bits}});
+    raw.push_back({259, 3, {compression}});
+    if (photometric != 0)
+        raw.push_back({262, 3, {photometric}});
+    raw.push_back({277, 3, {1}});
+    if (tiled) {
+        raw.push_back({322, 4, {static_cast<std::uint32_t>(tile_w)}});
+        raw.push_back({323, 4, {static_cast<std::uint32_t>(tile_h)}});
+        raw.push_back({324, 4, std::vector<std::uint32_t>(pieces.size(), 0)});
+        raw.push_back({325, 4, {}});
+        for (const auto& pc : pieces)
+            raw.back().values.push_back(static_cast<std::uint32_t>(pc.second));
+    } else {
+        raw.push_back({273, 4, std::vector<std::uint32_t>(pieces.size(), 0)});
+        raw.push_back({278, 4, {static_cast<std::uint32_t>(pieces.size() == 2 ? h / 2 : h)}});
+        raw.push_back({279, 4, {}});
+        for (const auto& pc : pieces)
+            raw.back().values.push_back(static_cast<std::uint32_t>(pc.second));
+    }
+    if (photometric == 32803) {
+        raw.push_back({33421, 3, {2, 2}});
+        raw.push_back({33422, 1, {0, 1, 1, 2}});
+    }
+    std::sort(raw.begin(), raw.end(), [](const TiffTag& a, const TiffTag& b) { return a.tag < b.tag; });
+    // The first directory with a sub-directory for the raw data (Olympus: the
+    // raw data in the first), an EXIF directory with Nikon's maker notes.
+    Bytes note;
+    if (!note_table.empty()) {
+        TiffWriter n;
+        n.big = true;
+        const std::vector<TiffTag> tags{{0x0096, 7, std::vector<std::uint32_t>(note_table.begin(), note_table.end())}};
+        n.b.assign(8 + TiffWriter::ifd_size(tags), 0);
+        n.b[0] = n.b[1] = 'M';
+        n.put16(2, 42);
+        n.put32(4, 8);
+        n.write_ifd(8, tags, 0);
+        note = {'N', 'i', 'k', 'o', 'n', 0, 2, 0x10, 0, 0};
+        note.insert(note.end(), n.b.begin(), n.b.end());
+    }
+    const bool olympus = spec.kind == CodecRaw::kOlympus;
+    std::vector<TiffTag> first{{256, 4, {16}}, {257, 4, {8}}, {271, 2, {'M', 'a', 'k', 'e', 'r', 0}}};
+    if (!olympus)
+        first.push_back({330, 4, {0}});
+    if (!note.empty())
+        first.push_back({0x8769, 4, {0}});
+    std::vector<TiffTag> exif;
+    if (!note.empty())
+        exif.push_back({0x927C, 7, std::vector<std::uint32_t>(note.begin(), note.end())});
+    if (olympus)
+        first = raw;
+    const std::size_t first_at = 8, raw_at = first_at + TiffWriter::ifd_size(first), exif_at = raw_at + (olympus ? 0 : TiffWriter::ifd_size(raw));
+    const std::size_t data_at = (exif_at + (exif.empty() ? 0 : TiffWriter::ifd_size(exif)) + 1000 + 15) / 16 * 16;
+    for (TiffTag& tag : first) {
+        if (tag.tag == 330)
+            tag.values = {static_cast<std::uint32_t>(raw_at)};
+        if (tag.tag == 0x8769)
+            tag.values = {static_cast<std::uint32_t>(exif_at)};
+    }
+    for (TiffTag& tag : olympus ? first : raw)
+        if (tag.tag == 273 || tag.tag == 324)
+            for (std::size_t k = 0; k < pieces.size(); ++k)
+                tag.values[k] = static_cast<std::uint32_t>(data_at + pieces[k].first);
+    t.b.assign(data_at + data.size() + 300, 0);
+    t.b[0] = t.b[1] = 'I';
+    t.put16(2, olympus ? 0x4F52 : 42);
+    t.put32(4, static_cast<std::uint32_t>(first_at));
+    t.write_ifd(first_at, first, 0);
+    if (!olympus)
+        t.write_ifd(raw_at, raw, 0);
+    if (!exif.empty())
+        t.write_ifd(exif_at, exif, 0);
+    std::mt19937 rng(spec.seed + 1);
+    for (std::size_t k = exif_at + (exif.empty() ? 0 : TiffWriter::ifd_size(exif)); k < data_at; ++k)
+        t.b[k] = static_cast<std::uint8_t>("maker notes and more "[rng() % 21]);
+    std::copy(data.begin(), data.end(), t.b.begin() + static_cast<std::ptrdiff_t>(data_at));
+    for (std::size_t k = data_at + data.size(); k < t.b.size(); ++k)
+        t.b[k] = static_cast<std::uint8_t>(k * 7);
+    return t.b;
+}
+
+// The codec raw file of the golden files and the corrupt input test.
+CodecRawSpec small_codec_raw(CodecRaw kind)
+{
+    CodecRawSpec spec;
+    spec.kind = kind;
+    spec.width = kind == CodecRaw::kPanasonic ? 518 : 512;  // Panasonic's rows: whole groups of 14
+    spec.height = kind == CodecRaw::kPanasonic ? 384 : 192;  // its last block, coded with the rest, a small part
+    spec.seed = 93 + static_cast<std::uint32_t>(kind);
+    return spec;
+}
+
+// The sensor coder alone: exact for any samples and sizes, in both layouts and
+// byte orders, also over several bands; damaged codes are refused or give
+// some samples, inside the buffers.
+void test_sensor_coding()
+{
+    namespace d = flz::detail;
+    std::mt19937 rng(71);
+    const std::vector<std::pair<std::size_t, std::size_t>> sizes{{1, 1}, {2, 1}, {1, 2}, {3, 5}, {7, 2}, {8, 8}, {33, 17}, {130, 64}, {2049, 1100}};
+    for (std::size_t s = 0; s < sizes.size(); ++s)
+        for (int kind = 0; kind < 4; ++kind) {
+            const auto [w, h] = sizes[s];
+            Bytes data(w * h * 2);
+            for (std::size_t i = 0; i < w * h; ++i) {
+                std::uint32_t v = 0;
+                switch (kind) {
+                    case 0: v = 0; break;
+                    case 1: v = 65535; break;
+                    case 2: v = rng() & 0xFFFF; break;
+                    default: v = static_cast<std::uint32_t>(512 + (i % w) * 7 + (i / w) * 3 + rng() % 40 + ((i % w + i / w) % 2) * 900); break;
+                }
+                data[2 * i] = static_cast<std::uint8_t>(v);
+                data[2 * i + 1] = static_cast<std::uint8_t>(v >> 8);
+            }
+            // Bayer both ways, X-Trans, a 3x3 pattern and 2x2 with the greens in a row.
+            static const std::vector<std::vector<std::uint8_t>> kPatterns{
+                {}, {}, kXTrans, {1, 0, 1, 2, 1, 2, 1, 0, 1}, {1, 1, 0, 2}};
+            for (std::size_t lay = 0; lay < kPatterns.size(); ++lay) {
+                if (w * h > 1000000 && lay != 0 && lay != 2)
+                    continue;
+                d::SensorLayout layout{w, h, (s + static_cast<std::size_t>(kind) + lay) % 2 == 0, lay == 1};
+                if (!kPatterns[lay].empty()) {
+                    layout.pattern = true;
+                    layout.period = static_cast<std::uint32_t>(pattern_period(kPatterns[lay]));
+                    std::copy(kPatterns[lay].begin(), kPatterns[lay].end(), layout.colours.begin());
+                }
+                const Bytes code = d::encode_sensor(data, layout);
+                Bytes back(data.size(), 0xAB);
+                if (!d::decode_sensor(code, layout, back) || back != data) {
+                    std::fprintf(stderr, "sensor coder does not restore %zux%zu samples of kind %d, layout %zu\n", w, h, kind, lay);
+                    ++g_failures;
+                    continue;
+                }
+                if (kind == 3 && w * h > 1000000 && lay < 2)  // the data has a Bayer-like checkerboard
+                    CHECK(code.size() < data.size() / 2);
+                for (int trial = 0; trial < (w * h > 100000 ? 4 : 40); ++trial) {
+                    Bytes bad = code;
+                    if (trial % 2 == 0)
+                        bad.resize(rng() % bad.size());
+                    else
+                        for (int k = 0; k < 3; ++k)
+                            bad[rng() % bad.size()] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+                    (void)d::decode_sensor(bad, layout, back);
+                }
+            }
+        }
+}
+
+// Fujifilm's compressed data alone: samples encode into data that decodes into
+// them again, for X-Trans and Bayer, 12, 14 and 16 bits, small and large
+// blocks, the full range of values (which needs the escape code), and samples
+// past the width that are zero or not; fuji_samples and fuji_restore undo each
+// other. Headers of other shapes and patterns that do not place every sample
+// are refused; damaged data is refused or decodes into some samples, inside
+// the buffers.
+void test_fuji_coding()
+{
+    namespace d = flz::detail;
+    std::mt19937 rng(73);
+    const std::vector<std::uint8_t> xtrans(kXTransLater.rbegin(), kXTransLater.rend());
+    struct Case {
+        bool xtrans;
+        std::uint32_t bits, block, width, height;
+    };
+    const Case cases[] = {{true, 14, 768, 1000, 36}, {true, 12, 24, 50, 12}, {true, 16, 96, 96, 6},
+                          {false, 14, 24, 47, 18},   {false, 12, 768, 768, 12}, {false, 16, 48, 100, 30}};
+    for (const Case& c : cases)
+        for (int kind = 0; kind < 4; ++kind) {
+            d::FujiData fuji;
+            d::FujiHeader& h = fuji.header;
+            h.xtrans = c.xtrans;
+            h.bits = c.bits;
+            h.height = c.height;
+            h.width = c.width;
+            h.block_width = c.block;
+            h.blocks = (c.width + c.block - 1) / c.block;
+            h.rounded_width = h.blocks * c.block;
+            if (c.xtrans)
+                std::copy(xtrans.begin(), xtrans.end(), fuji.colours.begin());
+            else
+                fuji.colours = {0, 1, 1, 2};
+            const std::uint32_t max = (1u << c.bits) - 1, rw = h.rounded_width;
+            std::vector<std::uint16_t> image(std::size_t{rw} * c.height);
+            for (std::size_t y = 0; y < c.height; ++y)
+                for (std::size_t x = 0; x < rw; ++x) {
+                    std::uint32_t v = 0;
+                    switch (kind) {
+                        case 0: v = 0; break;
+                        case 1: v = max; break;
+                        case 2: v = rng() & max; break;
+                        default:
+                            v = std::min<std::uint32_t>(max, static_cast<std::uint32_t>(200 + x * 5 + y * 9 + rng() % 60 + (x + y) % 2 * 700));
+                            break;
+                    }
+                    image[y * rw + x] = static_cast<std::uint16_t>(x < c.width || kind == 2 ? v : 0);
+                }
+            const Bytes data = d::fuji_detail::encode(image, fuji);
+            std::vector<std::uint16_t> back;
+            if (data.empty() || d::fuji_data_size(data, h) != data.size() || !d::fuji_detail::decode(data, fuji, back) || back != image) {
+                std::fprintf(stderr, "Fuji coding does not restore %ux%u samples of %u bits, kind %d\n", c.width, c.height, c.bits, kind);
+                ++g_failures;
+                continue;
+            }
+            std::vector<std::uint16_t> samples;
+            std::uint64_t width = 0;
+            CHECK(d::fuji_samples(data, fuji, samples, width));
+            CHECK(width == (kind == 2 ? rw : c.width));
+            const std::vector<std::uint16_t> kept = samples;
+            Bytes out(data.size());
+            CHECK(d::fuji_restore(samples, width, fuji, out) && out == data);
+            samples = kept;
+            for (int trial = 0; trial < 20; ++trial) {
+                Bytes bad = data;
+                if (trial % 2 == 0)
+                    bad.resize(rng() % bad.size());
+                else
+                    for (int k = 0; k < 3; ++k)
+                        bad[rng() % bad.size()] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+                std::vector<std::uint16_t> some;
+                (void)d::fuji_detail::decode(bad, fuji, some);
+                std::uint64_t w = 0;
+                if (d::fuji_samples(bad, fuji, some, w)) {
+                    Bytes again(bad.size());
+                    CHECK(d::fuji_restore(some, w, fuji, again) && again == bad);
+                }
+            }
+            if (kind != 3)
+                continue;
+            // fuji_restore refuses samples above the maximum and widths or
+            // counts that do not fit.
+            if (c.bits < 16) {
+                std::vector<std::uint16_t> high = samples;
+                high[high.size() / 2] = static_cast<std::uint16_t>(max + 1);
+                CHECK(!d::fuji_restore(high, width, fuji, out));
+            }
+            std::vector<std::uint16_t> copy = samples;
+            CHECK(!d::fuji_restore(copy, width + 1, fuji, out));
+            copy.pop_back();
+            CHECK(!d::fuji_restore(copy, width, fuji, out));
+            Bytes longer(data.size() + 16);
+            copy = samples;
+            CHECK(!d::fuji_restore(copy, width, fuji, longer));
+        }
+    // Headers: one of each shape the coder takes, then changes it refuses.
+    d::FujiHeader h;
+    h.xtrans = true;
+    h.bits = 14;
+    h.height = 4038;
+    h.width = 6048;
+    h.block_width = 768;
+    h.blocks = 8;
+    h.rounded_width = 6144;
+    const Bytes good = d::fuji_header_bytes(h);
+    d::FujiHeader read;
+    CHECK(good.size() == 16 && d::read_fuji_header(good, read) && read.width == 6048 && read.rounded_width == 6144 && read.xtrans);
+    // The signature, lossy data, the type, the bits, a height that is no
+    // multiple of 6, the rounded width, the width past it or a block short of
+    // it, the block width, the number of blocks and of groups of rows.
+    const std::pair<std::size_t, std::uint8_t> changes[] = {{0, 'J'}, {2, 0}, {3, 1}, {4, 13}, {6, 0xC7}, {8, 0x01}, {9, 0x18},
+                                                            {9, 0x14}, {12, 0x01}, {13, 9}, {15, 0xA2}};
+    for (const auto& [at, v] : changes) {
+        Bytes bad = good;
+        bad[at] = v;
+        if (d::read_fuji_header(bad, read)) {
+            std::fprintf(stderr, "Fuji header with byte %zu changed to %u is taken\n", at, v);
+            ++g_failures;
+        }
+    }
+    CHECK(!d::read_fuji_header(std::span(good).first(15), read));
+    // Patterns that do not place every sample: the X-T1's tag read backwards
+    // (its rows lie otherwise), a colour other than red, green and blue, and a
+    // Bayer pattern with the greens in a row.
+    d::FujiData fuji;
+    fuji.header = h;
+    fuji.header.height = 6;
+    fuji.header.width = fuji.header.rounded_width = fuji.header.block_width = 768;
+    fuji.header.blocks = 1;
+    const std::vector<std::uint16_t> flat(768 * 6, 1000);
+    std::copy(kXTrans.rbegin(), kXTrans.rend(), fuji.colours.begin());
+    CHECK(d::fuji_detail::encode(flat, fuji).empty());
+    std::copy(xtrans.begin(), xtrans.end(), fuji.colours.begin());
+    CHECK(!d::fuji_detail::encode(flat, fuji).empty());
+    fuji.colours[7] = 3;
+    CHECK(d::fuji_detail::encode(flat, fuji).empty());
+    fuji.header.xtrans = false;
+    fuji.colours = {1, 1, 0, 2};
+    CHECK(d::fuji_detail::encode(flat, fuji).empty());
+}
+
+// Raw files through the coder: the sensor data is found and coded by its own
+// model, in every layout the detector accepts; files it does not accept still
+// round trip; damaged directories never break detection.
+// The kinds of the code regions of a stream `packed` of `size` bytes, or
+// nothing when it has no region table.
+std::vector<flz::detail::CodeKind> region_kinds(const Bytes& packed, std::size_t size)
+{
+    namespace d = flz::detail;
+    std::vector<d::CodeRegion> regions;
+    std::size_t at = 9;
+    if (packed.size() <= at || (packed[8] & 1) == 0 || !d::read_code_regions(packed, at, size, regions))
+        return {};
+    std::vector<d::CodeKind> kinds;
+    for (const d::CodeRegion& r : regions)
+        kinds.push_back(r.kind);
+    return kinds;
+}
+
+// The JPEG coder alone: images of every sampling, with and without restart
+// markers (and one after the last MCU), sizes that are no multiples of the
+// MCU, one component, several bands; the region starts after the
+// application segments and is found again inside them (a thumbnail); the
+// code is smaller and decodes into exactly the bytes. Images it does not take
+// are not found: progressive, a fill byte before the end; data that would not
+// be written again the same is refused by the encoder. Damaged codes are
+// refused or give some bytes, inside the buffer.
+void test_jpeg_coding()
+{
+    namespace d = flz::detail;
+    std::vector<JpegSpec> specs(7);
+    specs[1].width = 203;
+    specs[1].height = 117;
+    specs[1].h = specs[1].v = 2;
+    specs[1].restart = 7;
+    specs[2].h = 1;
+    specs[2].restart = 1;
+    specs[2].detail = 9;
+    specs[3].components = 1;
+    specs[3].width = 401;
+    specs[3].height = 297;
+    specs[3].restart = 5;
+    specs[3].trailer = true;
+    specs[4].restart = 4;
+    specs[4].trailer = true;
+    specs[4].thumbnail = true;
+    specs[5].width = 2600;  // two bands
+    specs[5].height = 1800;
+    specs[5].restart = 4;
+    specs[6].components = 1;
+    specs[6].h = 1;
+    specs[6].app_bytes = 0;
+    specs[6].detail = 1;
+    specs[6].width = 640;
+    specs[6].height = 480;
+    std::mt19937 rng(131);
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        specs[i].seed = 120 + static_cast<std::uint32_t>(i);
+        const Bytes jpeg = generated_jpeg(specs[i]);
+        const std::vector<d::JpegRegion> found = d::find_jpeg_regions(jpeg, {});
+        const std::size_t app = specs[i].app_bytes == 0 && !specs[i].thumbnail ? 0 : 4 + 6 + specs[i].app_bytes;
+        if (found.size() != (specs[i].thumbnail ? 2u : 1u) || found.back().offset + found.back().size != jpeg.size() ||
+            (!specs[i].thumbnail && found.back().offset != 2 + app)) {
+            std::fprintf(stderr, "JPEG image %zu not found\n", i);
+            ++g_failures;
+            continue;
+        }
+        if (specs[i].thumbnail)
+            CHECK(found[0].offset > 2 && found[0].offset + found[0].size < found[1].offset);
+        CHECK(d::find_jpeg_regions(jpeg, {{0, jpeg.size()}}).empty());
+        for (const d::JpegRegion& r : found) {
+            const std::span<const std::uint8_t> region = std::span(jpeg).subspan(r.offset, r.size);
+            const Bytes code = d::encode_jpeg(region);
+            Bytes back(region.size(), 0xAB);
+            if (code.empty() || !d::decode_jpeg(code, back) || !std::equal(back.begin(), back.end(), region.begin())) {
+                std::fprintf(stderr, "JPEG coder does not restore image %zu\n", i);
+                ++g_failures;
+                continue;
+            }
+            if (code.size() * 100 >= region.size() * 95) {
+                std::fprintf(stderr, "JPEG coding of image %zu does not pay: %zu of %zu\n", i, code.size(), region.size());
+                ++g_failures;
+            }
+            Bytes longer(region.size() + 1);
+            CHECK(!d::decode_jpeg(code, longer));
+            for (int trial = 0; trial < (region.size() > 1000000 ? 4 : 30); ++trial) {
+                Bytes bad = code;
+                if (trial % 2 == 0)
+                    bad.resize(rng() % bad.size());
+                else
+                    for (int k = 0; k < 3; ++k)
+                        bad[rng() % bad.size()] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+                (void)d::decode_jpeg(bad, back);
+            }
+        }
+    }
+    // Not taken.
+    JpegSpec spec;
+    spec.progressive = true;
+    CHECK(d::find_jpeg_regions(generated_jpeg(spec), {}).empty());
+    spec.progressive = false;
+    spec.fill_byte = true;
+    CHECK(d::find_jpeg_regions(generated_jpeg(spec), {}).empty());
+    // A restart interval padded with 0 bits: found, but the encoder refuses it.
+    spec.fill_byte = false;
+    spec.restart = 3;
+    Bytes padded = generated_jpeg(spec);
+    std::size_t marker = padded.size() - 2;
+    for (std::size_t p = 2; p + 1 < padded.size(); ++p)
+        if (padded[p] == 0xFF && padded[p + 1] == 0xD0) {
+            marker = p;
+            break;
+        }
+    std::size_t at = marker - 1;
+    while (padded[at] == 0xFF || (padded[at] & 1) == 0)
+        --at;
+    padded[at] &= 0xFE;
+    const std::vector<d::JpegRegion> r = d::find_jpeg_regions(padded, {});
+    if (!r.empty()) {
+        const std::span<const std::uint8_t> region = std::span(padded).subspan(r[0].offset, r[0].size);
+        const Bytes code = d::encode_jpeg(region);
+        Bytes back(region.size());
+        CHECK(code.empty() || (d::decode_jpeg(code, back) && std::equal(back.begin(), back.end(), region.begin())));
+    }
+    CHECK(round_trip(padded, flz::kDefaultLevel, 1) == padded);
+    // Damaged images: found or not, coded or not, they come back.
+    const Bytes good = generated_jpeg(specs[1]);
+    for (int trial = 0; trial < 40; ++trial) {
+        Bytes bad = good;
+        if (trial % 3 == 0)
+            bad.resize(rng() % bad.size());
+        for (int k = 0; k < 1 + trial % 4 && !bad.empty(); ++k)
+            bad[rng() % bad.size()] = static_cast<std::uint8_t>(rng());
+        for (const d::JpegRegion& g : d::find_jpeg_regions(bad, {})) {
+            const std::span<const std::uint8_t> region = std::span(bad).subspan(g.offset, g.size);
+            const Bytes code = d::encode_jpeg(region);
+            Bytes back(region.size());
+            CHECK(code.empty() || (d::decode_jpeg(code, back) && std::equal(back.begin(), back.end(), region.begin())));
+        }
+        if (trial % 8 == 0)
+            CHECK(round_trip(bad, flz::kDefaultLevel, 1 + trial % 2) == bad);
+    }
+}
+
+void test_raw()
+{
+    namespace d = flz::detail;
+    const Bytes base = generated_raw({});
+    const std::vector<d::SensorRegion> found = d::find_sensor_regions(base);
+    CHECK(found.size() == 1 && found[0].size == 640 * 480 * 2 && found[0].layout.width == 640 && found[0].layout.height == 480 &&
+          !found[0].layout.big_endian && !found[0].layout.green_diagonal);
+    RawSpec other;
+    other.photometric = 32804;  // not a colour filter array: no sensor region
+    const Bytes plain = generated_raw(other);
+    CHECK(d::find_sensor_regions(plain).empty());
+    for (int coding = 0; coding < 4; ++coding) {
+        flz::CompressOptions options;
+        options.context_model = coding == 1;
+        options.byte_codes = coding == 2;
+        options.token_cells = coding == 3;
+        const Bytes packed = flz::compress(base, options);
+        CHECK(flz::decompress(packed) == base);
+        if (coding == 0)
+            continue;
+        CHECK(packed.size() > 10 && (packed[8] & 1) != 0 && packed[10] == static_cast<std::uint8_t>(d::CodeKind::kSensor));
+        const std::size_t without = flz::compress(plain, options).size();
+        if (packed.size() * 100 >= without * 98) {
+            std::fprintf(stderr, "sensor coding does not pay%s: %zu vs %zu\n", kCodings[static_cast<std::size_t>(coding)], packed.size(), without);
+            ++g_failures;
+        }
+        options.level = flz::kMaxLevel;
+        CHECK(flz::decompress(flz::compress(base, options)) == base);
+    }
+    // Layouts: big-endian, greens on the main diagonal, no pattern given,
+    // sensor data at the end, X-Trans, a 3x3 pattern, 2x2 with the greens in a
+    // row, strips apart (as packed data, raw_codecs.hpp); and one not taken: a
+    // colour other than red, green and blue.
+    std::vector<std::pair<RawSpec, bool>> variants(9);
+    variants[0].first.big_endian = true;
+    variants[1].first.green_diagonal = true;
+    variants[2].first.pattern = false;
+    variants[3].first.sensor_last = true;
+    variants[4].first.colours = kXTrans;
+    variants[5].first.colours = {1, 0, 1, 2, 1, 2, 1, 0, 1};
+    variants[6].first.colours = {1, 1, 0, 2};
+    variants[7].first.contiguous = false;
+    variants[8].first.colours = {0, 1, 3, 2};
+    for (std::size_t i = 0; i < variants.size(); ++i) {
+        RawSpec& spec = variants[i].first;
+        spec.seed = 80 + static_cast<std::uint32_t>(i);
+        variants[i].second = i < 8;
+        const Bytes raw = generated_raw(spec);
+        const std::vector<d::SensorRegion> r = d::find_sensor_regions(raw);
+        CHECK(r.size() == (variants[i].second ? 1u : 0u));
+        // Strips apart: two-byte samples with the bytes between kept.
+        if (i == 7)
+            CHECK(r.size() == 1 && r[0].codec && r[0].codec->params.codec == d::SensorCodec::kPacked && r[0].codec->params.bits == 16);
+        if (!r.empty()) {
+            CHECK(r[0].layout.big_endian == spec.big_endian);
+            CHECK(r[0].layout.pattern == !spec.colours.empty());
+            if (spec.colours.empty())
+                CHECK(r[0].layout.green_diagonal == spec.green_diagonal);
+        }
+        for (int coding = 1; coding < 3; ++coding)
+            CHECK(round_trip(raw, flz::kDefaultLevel, coding) == raw);
+    }
+    // Fujifilm RAF: X-Trans with its pattern tag as stored, turned half way
+    // round (the alignment finds it either way), and Bayer without the tag; a
+    // width and height that are no multiples of the pattern.
+    {
+        RawSpec spec;
+        spec.width = 646;
+        spec.height = 484;
+        spec.seed = 95;
+        spec.colours = kXTrans;
+        const Bytes raf = generated_raf(spec, true, false);
+        const std::vector<d::SensorRegion> r = d::find_sensor_regions(raf);
+        CHECK(r.size() == 1 && r[0].layout.pattern && r[0].layout.period == 6 && r[0].size == 646 * 484 * 2 &&
+              !r[0].layout.big_endian);
+        Bytes plain = raf;
+        plain[0] = 'X';  // not a RAF file: no sensor region
+        CHECK(d::find_sensor_regions(plain).empty());
+        std::size_t sizes[2] = {};
+        for (int coding = 1; coding < 4; ++coding) {
+            flz::CompressOptions options;
+            options.context_model = coding == 1;
+            options.byte_codes = coding == 2;
+            options.token_cells = coding == 3;
+            const Bytes packed = flz::compress(raf, options);
+            CHECK(flz::decompress(packed) == raf);
+            CHECK(packed.size() > 10 && (packed[8] & 1) != 0 && packed[10] == static_cast<std::uint8_t>(d::CodeKind::kSensor));
+            if (coding == 1) {
+                sizes[0] = packed.size();
+                if (packed.size() * 100 >= flz::compress(plain, options).size() * 98) {
+                    std::fprintf(stderr, "sensor coding of X-Trans does not pay\n");
+                    ++g_failures;
+                }
+            }
+        }
+        const Bytes turned = generated_raf(spec, true, true);
+        flz::CompressOptions options;
+        options.context_model = true;
+        const Bytes packed = flz::compress(turned, options);
+        CHECK(flz::decompress(packed) == turned);
+        sizes[1] = packed.size();
+        if (sizes[1] * 1000 > sizes[0] * 1005) {
+            std::fprintf(stderr, "X-Trans pattern turned round is not found: %zu vs %zu\n", sizes[1], sizes[0]);
+            ++g_failures;
+        }
+        spec.colours.clear();
+        const Bytes bayer = generated_raf(spec, false, false);
+        const std::vector<d::SensorRegion> rb = d::find_sensor_regions(bayer);
+        CHECK(rb.size() == 1 && !rb[0].layout.pattern);
+        CHECK(round_trip(bayer, flz::kDefaultLevel, 1) == bayer);
+        // Damaged headers, tags and container directories.
+        std::mt19937 rng(97);
+        for (int trial = 0; trial < 300; ++trial) {
+            Bytes bad = raf;
+            if (trial % 3 == 0)
+                bad.resize(rng() % bad.size());
+            const std::size_t container = 160 + spec.preview;
+            for (int k = 0; k < 1 + trial % 5 && !bad.empty(); ++k) {
+                const std::size_t at = trial % 2 == 0 ? rng() % 112 : container + rng() % 200;
+                if (at < bad.size())
+                    bad[at] = static_cast<std::uint8_t>(rng());
+            }
+            (void)d::find_sensor_regions(bad);
+            if (trial % 50 == 0)
+                CHECK(round_trip(bad, flz::kDefaultLevel, 1) == bad);
+        }
+    }
+    // Fujifilm RAF with Fuji's lossless compressed data: X-Trans of 14 bits in
+    // blocks of 96 columns (the width no multiple of them), Bayer of 12 and 16
+    // bits, and samples past the width that are not zero. The samples are coded
+    // by their own model and the compressed data made again exactly. Data that
+    // would not be made again the same (a padding byte that is not zero) stays
+    // with the rest.
+    {
+        std::vector<RawSpec> specs(4);
+        for (std::size_t i = 0; i < specs.size(); ++i) {
+            RawSpec& spec = specs[i];
+            spec.width = 380;
+            spec.height = 246;
+            spec.seed = 100 + static_cast<std::uint32_t>(i);
+            spec.colours = kXTransLater;
+            spec.fuji_bits = 14;
+            spec.fuji_block = 96;
+        }
+        specs[1].colours.clear();
+        specs[1].fuji_bits = 12;
+        specs[1].width = 400;
+        specs[1].height = 300;
+        specs[2].colours.clear();
+        specs[2].fuji_bits = 16;
+        specs[2].fuji_block = 48;
+        specs[3].fuji_fill = true;
+        for (std::size_t i = 0; i < specs.size(); ++i) {
+            const RawSpec& spec = specs[i];
+            const Bytes raf = generated_raf(spec, !spec.colours.empty(), false);
+            const std::vector<d::SensorRegion> r = d::find_sensor_regions(raf);
+            CHECK(r.size() == 1 && r[0].fuji && r[0].fuji->header.xtrans == !spec.colours.empty() &&
+                  r[0].fuji->header.bits == spec.fuji_bits && r[0].layout.pattern == !spec.colours.empty() &&
+                  r[0].offset + r[0].size == raf.size());
+            Bytes plain = raf;
+            plain[0] = 'X';
+            for (int coding = 1; coding < 4; ++coding) {
+                flz::CompressOptions options;
+                options.context_model = coding == 1;
+                options.byte_codes = coding == 2;
+                options.token_cells = coding == 3;
+                const Bytes packed = flz::compress(raf, options);
+                CHECK(flz::decompress(packed) == raf);
+                CHECK(packed.size() > 10 && (packed[8] & 1) != 0 && packed[10] == static_cast<std::uint8_t>(d::CodeKind::kSensor));
+                if (coding == 1 && packed.size() * 100 >= flz::compress(plain, options).size() * 98) {
+                    std::fprintf(stderr, "sensor coding of Fuji's compressed data %zu does not pay\n", i);
+                    ++g_failures;
+                }
+            }
+            if (i != 0)
+                continue;
+            // A padding byte that is not zero: the data stays with the rest.
+            const Bytes data(raf.begin() + static_cast<std::ptrdiff_t>(r[0].offset), raf.end());
+            // The end of the first block: after the header, the sizes and its data.
+            const std::size_t first =
+                16 + 16 + (std::size_t{data[16]} << 24 | std::size_t{data[17]} << 16 | std::size_t{data[18]} << 8 | data[19]);
+            Bytes padded = raf;
+            std::size_t pad = r[0].offset + first - 1;
+            while (padded[pad] != 0)
+                --pad;
+            padded[pad] = 0x55;
+            std::vector<std::uint16_t> samples;
+            std::uint64_t width = 0;
+            CHECK(!d::fuji_samples(std::span(padded).subspan(r[0].offset), *r[0].fuji, samples, width));
+            CHECK(round_trip(padded, flz::kDefaultLevel, 1) == padded);
+            // Damaged headers, block sizes and blocks.
+            std::mt19937 rng(99);
+            for (int trial = 0; trial < 60; ++trial) {
+                Bytes bad = raf;
+                for (int k = 0; k < 1 + trial % 3; ++k) {
+                    const std::size_t at = r[0].offset + (trial % 2 == 0 ? rng() % 64 : rng() % data.size());
+                    bad[at] = static_cast<std::uint8_t>(rng());
+                }
+                (void)d::find_sensor_regions(bad);
+                if (trial % 10 == 0)
+                    CHECK(round_trip(bad, flz::kDefaultLevel, 1) == bad);
+            }
+        }
+    }
+    // JPEG previews: in a RAF file before Fuji's compressed data, in a TIFF
+    // raw file before the sensor data (with a thumbnail in it), and JPEG
+    // images without a raw file: alone, two between other bytes, and one
+    // that is not taken. Each is coded through its coefficients, also with -z.
+    {
+        RawSpec spec = small_fuji_raf();
+        spec.jpeg = JpegSpec{};
+        spec.jpeg->restart = 4;
+        Bytes tiff_jpeg;
+        {
+            RawSpec tiff = small_raw();
+            tiff.jpeg = JpegSpec{};
+            tiff.jpeg->thumbnail = true;
+            tiff.jpeg->seed = 141;
+            tiff_jpeg = generated_raw(tiff);
+        }
+        JpegSpec alone;
+        alone.seed = 142;
+        alone.width = 640;
+        alone.height = 480;
+        Bytes mixed(5000);
+        std::mt19937 bytes(143);
+        for (std::uint8_t& x : mixed)
+            x = static_cast<std::uint8_t>(bytes());
+        JpegSpec first, second;
+        first.seed = 144;
+        second.seed = 145;
+        second.components = 1;
+        const Bytes a = generated_jpeg(first), b2 = generated_jpeg(second);
+        mixed.insert(mixed.begin() + 1000, a.begin(), a.end());
+        mixed.insert(mixed.end() - 700, b2.begin(), b2.end());
+        JpegSpec progressive;
+        progressive.progressive = true;
+        const std::vector<std::pair<Bytes, std::vector<d::CodeKind>>> files{
+            {generated_raf(spec, true, false), {d::CodeKind::kJpeg, d::CodeKind::kSensor}},
+            {tiff_jpeg, {d::CodeKind::kJpeg, d::CodeKind::kJpeg, d::CodeKind::kSensor}},
+            {generated_jpeg(alone), {d::CodeKind::kJpeg}},
+            {mixed, {d::CodeKind::kJpeg, d::CodeKind::kJpeg}},
+            {generated_jpeg(progressive), {}}};
+        for (std::size_t i = 0; i < files.size(); ++i) {
+            const Bytes& file = files[i].first;
+            for (int coding = 1; coding < 4; ++coding) {
+                flz::CompressOptions options;
+                options.context_model = coding == 1;
+                options.byte_codes = coding == 2;
+                options.token_cells = coding == 3;
+                const Bytes packed = flz::compress(file, options);
+                CHECK(flz::decompress(packed) == file);
+                if (region_kinds(packed, file.size()) != files[i].second) {
+                    std::fprintf(stderr, "JPEG file %zu%s: regions not as expected\n", i, kCodings[static_cast<std::size_t>(coding)]);
+                    ++g_failures;
+                }
+            }
+        }
+    }
+    // Damaged directories and truncated files.
+    std::mt19937 rng(91);
+    for (int trial = 0; trial < 300; ++trial) {
+        Bytes bad = base;
+        if (trial % 3 == 0)
+            bad.resize(rng() % bad.size());
+        for (int k = 0; k < 1 + trial % 5 && !bad.empty(); ++k)
+            bad[rng() % std::min<std::size_t>(bad.size(), 400)] = static_cast<std::uint8_t>(rng());
+        (void)d::find_sensor_regions(bad);
+        if (trial % 30 == 0)
+            CHECK(round_trip(bad, flz::kDefaultLevel, 1 + trial % 2) == bad);
+    }
+    // A width whose double does not fit 64 bits is refused.
+    {
+        const Bytes small = generated_raw(small_raw());
+        flz::CompressOptions options;
+        options.context_model = true;
+        const Bytes packed = flz::compress(small, options);
+        const std::span<const std::uint8_t> stream(packed.data() + 8, packed.size() - 8);
+        std::size_t at = 1, width_end = 0;
+        std::uint64_t width = 0;
+        std::vector<d::CodeRegion> table;
+        CHECK(d::read_code_regions(stream, at, small.size(), table) && table.size() == 1);
+        width_end = at;
+        CHECK(d::read_varint(stream, width_end, width) && width == 256);
+        Bytes bad(packed.begin(), packed.begin() + 8 + static_cast<std::ptrdiff_t>(at));
+        d::write_varint(bad, std::uint64_t{1} << 63);
+        bad.insert(bad.end(), packed.begin() + 8 + static_cast<std::ptrdiff_t>(width_end), packed.end());
+        d::store_le32(bad.data() + 4, static_cast<std::uint32_t>(bad.size() - 8));
+        bool refused = false;
+        try {
+            (void)flz::decompress(bad);
+        } catch (const flz::Error&) {
+            refused = true;
+        }
+        CHECK(refused);
+    }
+    // The bytes outside the regions and the regions join back for any layout of regions.
+    for (int trial = 0; trial < 200; ++trial) {
+        Bytes data(1 + rng() % 5000);
+        for (std::uint8_t& x : data)
+            x = static_cast<std::uint8_t>(rng());
+        std::vector<d::CodeRegion> table;
+        std::vector<Bytes> parts;
+        for (std::size_t at = rng() % 50; at < data.size();) {
+            const std::size_t size = std::min<std::size_t>(1 + rng() % 900, data.size() - at);
+            table.push_back({at, size, rng() % 2 ? d::CodeKind::kSensor : d::CodeKind::kJpeg});
+            parts.emplace_back(data.begin() + static_cast<std::ptrdiff_t>(at), data.begin() + static_cast<std::ptrdiff_t>(at + size));
+            at += size + rng() % 3 * (rng() % 70);
+        }
+        const Bytes rest = d::split_regions(data, table);
+        Bytes out(data.size(), 0);
+        for (std::size_t i = 0; i < table.size(); ++i)
+            std::copy(parts[i].begin(), parts[i].end(), out.begin() + static_cast<std::ptrdiff_t>(table[i].offset));
+        CHECK(d::place_rest(out, rest, table) && out == data);
+        if (!rest.empty())
+            CHECK(!d::place_rest(out, std::span<const std::uint8_t>(rest).first(rest.size() - 1), table));
+    }
+}
+
 void test_compression_works()
 {
     const Bytes zeros(1 << 20, 0);
@@ -1483,6 +3199,262 @@ void test_deterministic()
     const auto inputs = generated_inputs(100000, 7);
     const Bytes& data = inputs.back().second;
     CHECK(flz::compress(data) == flz::compress(data));
+}
+
+// Lossless JPEG alone: frames of any bits, components, predictors and point
+// transforms come back as their samples and their data again; Huffman tables
+// that give a size two codes write either; damaged data is refused or gives
+// some samples.
+void test_lossless_jpeg()
+{
+    namespace d = flz::detail;
+    std::mt19937 rng(101);
+    int case_number = 0;
+    for (const std::uint32_t bits : {8u, 12u, 14u, 16u})
+        for (const std::uint32_t components : {1u, 2u, 4u})
+            for (std::uint32_t predictor = 1; predictor <= 7; ++predictor) {
+                ++case_number;
+                const std::uint32_t rows = 9 + rng() % 20, columns = 5 + rng() % 30, transform = case_number % 5 == 0 ? 1 : 0;
+                const bool repeat = case_number % 3 == 0, last = repeat && case_number % 2 == 0, zeros = case_number % 4 == 1;
+                std::vector<std::uint16_t> samples(std::size_t{rows} * columns * components);
+                const std::uint32_t top = (1u << (bits - transform)) - 1;
+                for (std::size_t i = 0; i < samples.size(); ++i)
+                    samples[i] = static_cast<std::uint16_t>(i % 11 == 0 ? rng() & top : (i * 37 / 5 + rng() % 9) & top);
+                const Bytes frame = lossless_frame(samples, bits, rows, columns, components, predictor, transform, repeat, last, zeros);
+                d::LosslessFrame f;
+                CHECK(!frame.empty() && d::parse_lossless_frame(frame, f, last) && f.repeats == repeat);
+                const std::span<const std::uint8_t> scan = std::span(frame).subspan(f.header_size);
+                const std::size_t size = d::lossless_scan_size(scan);
+                CHECK(size + 2 == scan.size());
+                std::vector<std::uint16_t> back(samples.size());
+                CHECK(d::decode_lossless(scan.first(size), f, back.data()) && back == samples);
+                Bytes again;
+                CHECK(d::encode_lossless(f, back.data(), again, zeros) && again.size() == size &&
+                      std::equal(again.begin(), again.end(), scan.begin()));
+                for (int trial = 0; trial < 20; ++trial) {
+                    Bytes bad(scan.begin(), scan.begin() + static_cast<std::ptrdiff_t>(size));
+                    if (trial % 2 == 0)
+                        bad.resize(rng() % (bad.size() + 1));
+                    else if (!bad.empty())
+                        bad[rng() % bad.size()] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+                    (void)d::decode_lossless(bad, f, back.data());
+                }
+            }
+    // Headers not taken: a DCT frame, sampling factors other than 1, a
+    // restart interval.
+    const Bytes frame = lossless_frame(std::vector<std::uint16_t>(64, 5), 12, 8, 8, 1, 1, 0, false, false, false);
+    std::size_t sof = 0;
+    while (sof + 1 < frame.size() && !(frame[sof] == 0xFF && frame[sof + 1] == 0xC3))
+        ++sof;
+    d::LosslessFrame f;
+    CHECK(d::parse_lossless_frame(frame, f));
+    Bytes bad = frame;
+    bad[sof + 1] = 0xC0;
+    CHECK(!d::parse_lossless_frame(bad, f));
+    bad = frame;
+    bad[sof + 11] = 0x21;
+    CHECK(!d::parse_lossless_frame(bad, f));
+    bad = frame;
+    const Bytes restart{0xFF, 0xDD, 0x00, 0x04, 0x00, 0x10};
+    bad.insert(bad.begin() + 2, restart.begin(), restart.end());
+    CHECK(!d::parse_lossless_frame(bad, f));
+}
+
+// The camera codecs (raw_codecs.hpp), through generated raw files: each is
+// found, its samples are those it was made of, its parameters are written
+// and read back, and the file comes back through FLZ, smaller than without
+// the codec; damaged parameters are refused or make other bytes, never more.
+void test_raw_codecs()
+{
+    namespace d = flz::detail;
+    std::mt19937 rng(102);
+    const std::vector<std::pair<CodecRaw, d::SensorCodec>> kinds{
+        {CodecRaw::kPacked12, d::SensorCodec::kPacked},         {CodecRaw::kPadded14, d::SensorCodec::kPacked},
+        {CodecRaw::kJpegTiles, d::SensorCodec::kLosslessJpeg},  {CodecRaw::kJpegSonyTiles, d::SensorCodec::kLosslessJpeg},
+        {CodecRaw::kCanonSlices, d::SensorCodec::kLosslessJpeg}, {CodecRaw::kNikonLossy, d::SensorCodec::kNikon},
+        {CodecRaw::kNikonLossless, d::SensorCodec::kNikon},      {CodecRaw::kOlympus, d::SensorCodec::kOlympus},
+        {CodecRaw::kSony, d::SensorCodec::kSony},                {CodecRaw::kPanasonic, d::SensorCodec::kPanasonic},
+        {CodecRaw::kPhaseOne, d::SensorCodec::kPhaseOne}};
+    for (const auto& [kind, codec] : kinds) {
+        const CodecRawSpec spec = small_codec_raw(kind);
+        const Bytes raw = generated_codec_raw(spec);
+        const std::vector<d::SensorRegion> found = d::find_sensor_regions(raw);
+        if (found.size() != 1 || !found[0].codec || found[0].codec->params.codec != codec) {
+            std::fprintf(stderr, "codec raw %d not found\n", static_cast<int>(kind));
+            ++g_failures;
+            continue;
+        }
+        d::CodecSource source = *found[0].codec;
+        const std::span<const std::uint8_t> region = std::span(raw).subspan(static_cast<std::size_t>(found[0].offset),
+                                                                             static_cast<std::size_t>(found[0].size));
+        std::vector<std::uint16_t> samples;
+        if (!d::codec_samples(region, source, samples)) {
+            std::fprintf(stderr, "codec raw %d: samples do not make its bytes\n", static_cast<int>(kind));
+            ++g_failures;
+            continue;
+        }
+        const std::vector<std::uint16_t> expected = codec_raw_samples(spec);
+        std::vector<std::uint16_t> unshifted = samples;
+        for (std::uint16_t& v : unshifted)
+            v = static_cast<std::uint16_t>(v << source.params.shift);
+        // The grid may hold padding past the image: compare the image.
+        bool same = source.params.grid.width >= spec.width && source.params.grid.height >= spec.height;
+        for (std::size_t y = 0; same && y < spec.height; ++y)
+            for (std::size_t x = 0; same && x < spec.width; ++x)
+                same = unshifted[y * source.params.grid.width + x] == expected[y * spec.width + x];
+        CHECK(same);
+        CHECK(source.params.shift == (kind == CodecRaw::kJpegSonyTiles ? 2u : 0u));
+        Bytes params;
+        d::write_codec_params(params, source.params);
+        d::CodecParams read;
+        CHECK(d::read_codec_params(params, codec, found[0].size, read));
+        Bytes again(region.size());
+        std::vector<std::uint16_t> copy = samples;
+        CHECK(d::codec_restore(copy, read, again) && std::equal(again.begin(), again.end(), region.begin()));
+        for (int trial = 0; trial < 200; ++trial) {
+            Bytes bad = params;
+            if (trial % 2 == 0)
+                bad.resize(rng() % bad.size());
+            else
+                bad[rng() % bad.size()] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+            if (!d::read_codec_params(bad, codec, found[0].size, read) || read.grid.width * read.grid.height != samples.size())
+                continue;
+            copy = samples;
+            (void)d::codec_restore(copy, read, again);
+        }
+        // Through FLZ, every coding; smaller than the same file whose raw directory names another compression.
+        CodecRawSpec other = spec;
+        other.compression_override = 99;
+        const Bytes plain = generated_codec_raw(other);
+        CHECK(d::find_sensor_regions(plain).empty());
+        for (int coding = 1; coding < 4; ++coding) {
+            flz::CompressOptions options;
+            options.context_model = coding == 1;
+            options.byte_codes = coding == 2;
+            options.token_cells = coding == 3;
+            const Bytes packed = flz::compress(raw, options);
+            CHECK(flz::decompress(packed) == raw);
+            CHECK(packed.size() > 10 && (packed[8] & 1) != 0 && packed[10] == static_cast<std::uint8_t>(d::CodeKind::kSensor));
+            // Panasonic's generated codes are about as regular as the
+            // models for bytes like: there it need only not lose.
+            const std::size_t without = flz::compress(plain, options).size();
+            if (packed.size() * 100 >= without * (kind == CodecRaw::kPanasonic ? 100 : 98) + (kind == CodecRaw::kPanasonic ? 1 : 0)) {
+                std::fprintf(stderr, "codec raw %d does not pay%s: %zu vs %zu\n", static_cast<int>(kind),
+                             kCodings[static_cast<std::size_t>(coding)], packed.size(), without);
+                ++g_failures;
+            }
+        }
+    }
+    // Pieces too short, a tile list that is neither row by row nor column by
+    // column, a Nikon file without its table that its strip does not fit as
+    // packed: not taken.
+    {
+        Bytes raw = generated_codec_raw(small_codec_raw(CodecRaw::kJpegSonyTiles));
+        const d::raw_detail::Tiff t(raw);
+        d::raw_detail::Directory dir;
+        CHECK(d::raw_detail::read_directory(t, t.u32(4), dir));
+        d::raw_detail::Directory sub;
+        CHECK(d::raw_detail::read_directory(t, d::raw_detail::value(t, dir.sub_ifds, 0), sub));
+        // Swap the first two tiles of the list.
+        const std::size_t at = static_cast<std::size_t>(sub.tile_offsets.at);
+        std::swap_ranges(raw.begin() + static_cast<std::ptrdiff_t>(at), raw.begin() + static_cast<std::ptrdiff_t>(at + 4),
+                         raw.begin() + static_cast<std::ptrdiff_t>(at + 4));
+        const std::size_t counts = static_cast<std::size_t>(sub.tile_counts.at);
+        std::swap_ranges(raw.begin() + static_cast<std::ptrdiff_t>(counts), raw.begin() + static_cast<std::ptrdiff_t>(counts + 4),
+                         raw.begin() + static_cast<std::ptrdiff_t>(counts + 4));
+        CHECK(d::find_sensor_regions(raw).empty());
+        flz::CompressOptions options;
+        options.context_model = true;
+        CHECK(flz::decompress(flz::compress(raw, options)) == raw);
+    }
+}
+
+// A TIFF raw file whose 1.3 MB of colour filter array data has a compression
+// FLZ does not know: random bytes, or bytes that shrink.
+Bytes opaque_raw(bool random)
+{
+    TiffWriter t;
+    const std::size_t size = 1300000, data_at = 4096;
+    const std::vector<TiffTag> tags{{256, 4, {1024}}, {257, 4, {1000}}, {258, 3, {14}}, {259, 3, {34892}},
+                                    {262, 3, {32803}}, {273, 4, {static_cast<std::uint32_t>(data_at)}},
+                                    {277, 3, {1}}, {279, 4, {static_cast<std::uint32_t>(size)}}};
+    t.b.assign(data_at + size + 100, 0);
+    t.b[0] = t.b[1] = 'I';
+    t.put16(2, 42);
+    t.put32(4, 8);
+    t.write_ifd(8, tags, 0);
+    std::mt19937 rng(111);
+    for (std::size_t k = 0; k < size; ++k)
+        t.b[data_at + k] = static_cast<std::uint8_t>(random ? rng() : (k * 7 / 3) % 19);
+    return t.b;
+}
+
+// Camera data no coder here takes: a TIFF raw image of a compression FLZ
+// does not know is kept as it is when it hardly shrinks (random bytes) and
+// coded as usual when it shrinks; a CR3 file's raw track is kept as it is
+// either way.
+void test_stored()
+{
+    namespace d = flz::detail;
+    const auto kind_of = [](const Bytes& packed) { return packed.size() > 10 && (packed[8] & 1) != 0 ? packed[10] : 0; };
+    flz::CompressOptions options;
+    options.context_model = true;
+    for (const bool random : {true, false}) {
+        const Bytes raw = opaque_raw(random);
+        const std::vector<d::SensorRegion> found = d::find_sensor_regions(raw);
+        CHECK(found.size() == 1 && found[0].stored == 1 && found[0].size == 1300000);
+        const Bytes packed = flz::compress(raw, options);
+        CHECK(flz::decompress(packed) == raw);
+        CHECK((kind_of(packed) == static_cast<std::uint8_t>(d::CodeKind::kStored)) == random);
+    }
+    // A CR3 file: ftyp "crx ", a moov box with a track whose sample
+    // description holds a CMP1 box, its sample size and chunk offset, then
+    // the data, compressible as it is.
+    Bytes cr3;
+    const auto box = [](const char* type, const Bytes& body) {
+        Bytes b(8);
+        const std::size_t size = 8 + body.size();
+        for (int k = 0; k < 4; ++k) {
+            b[static_cast<std::size_t>(k)] = static_cast<std::uint8_t>(size >> (24 - 8 * k));
+            b[static_cast<std::size_t>(4 + k)] = static_cast<std::uint8_t>(type[k]);
+        }
+        b.insert(b.end(), body.begin(), body.end());
+        return b;
+    };
+    const auto be32 = [](std::uint32_t v) { return Bytes{static_cast<std::uint8_t>(v >> 24), static_cast<std::uint8_t>(v >> 16),
+                                                          static_cast<std::uint8_t>(v >> 8), static_cast<std::uint8_t>(v)}; };
+    const std::uint32_t size = 1200000;
+    Bytes stsd = be32(0), stsz = be32(0), stco = be32(0);
+    for (const Bytes& part : {be32(1), be32(0)})  // the count and the offset, set below
+        stco.insert(stco.end(), part.begin(), part.end());
+    stsd.insert(stsd.end(), {'C', 'R', 'A', 'W', 'C', 'M', 'P', '1', 0, 0});
+    for (const Bytes& part : {be32(size), be32(1)})
+        stsz.insert(stsz.end(), part.begin(), part.end());
+    Bytes ftyp = box("ftyp", Bytes{'c', 'r', 'x', ' ', 0, 0, 0, 1});
+    // The chunk offset: after ftyp, moov and the mdat header.
+    for (int pass = 0; pass < 2; ++pass) {
+        Bytes stbl;
+        for (const Bytes& b : {box("stsd", stsd), box("stsz", stsz), box("stco", stco)})
+            stbl.insert(stbl.end(), b.begin(), b.end());
+        const Bytes moov = box("moov", box("trak", box("mdia", box("minf", box("stbl", stbl)))));
+        const std::uint32_t offset = static_cast<std::uint32_t>(ftyp.size() + moov.size() + 8);
+        stco = be32(0);
+        for (const Bytes& part : {be32(1), be32(offset)})
+            stco.insert(stco.end(), part.begin(), part.end());
+        if (pass == 1) {
+            Bytes data(size);
+            for (std::size_t k = 0; k < size; ++k)
+                data[k] = static_cast<std::uint8_t>(k * 7 / 3 % 19);
+            cr3 = ftyp;
+            cr3.insert(cr3.end(), moov.begin(), moov.end());
+            const Bytes mdat = box("mdat", data);
+            cr3.insert(cr3.end(), mdat.begin(), mdat.end());
+        }
+    }
+    const std::vector<d::SensorRegion> found = d::find_sensor_regions(cr3);
+    CHECK(found.size() == 1 && found[0].stored == 2 && found[0].size == size && found[0].offset + size == cr3.size());
+    const Bytes packed = flz::compress(cr3, options);
+    CHECK(flz::decompress(packed) == cr3 && kind_of(packed) == static_cast<std::uint8_t>(d::CodeKind::kStored));
 }
 
 void test_golden(const fs::path& dir)
@@ -1542,6 +3514,27 @@ void test_golden(const fs::path& dir)
         if (name == "Arm ELF with unwind tables")
             CHECK(flz::decompress(read_file(dir / "exe_unwind_arm_m3x.flz")) == data);
     }
+    // Archives of a generated raw photograph, its sensor data coded by its own model.
+    const Bytes raw = generated_raw(small_raw());
+    CHECK(flz::decompress(read_file(dir / "raw_m3x.flz")) == raw);
+    CHECK(flz::decompress(read_file(dir / "raw_m3y.flz")) == raw);
+    // And of generated X-Trans RAF files, with 14-bit samples and with Fuji's
+    // compressed data.
+    CHECK(flz::decompress(read_file(dir / "raw_xtrans_m3x.flz")) == generated_raf(small_raf(), true, false));
+    CHECK(flz::decompress(read_file(dir / "raw_fuji_m3x.flz")) == generated_raf(small_fuji_raf(), true, false));
+    // And of one with a JPEG preview, coded through its coefficients.
+    CHECK(flz::decompress(read_file(dir / "raw_jpeg_m3x.flz")) == generated_raf(small_jpeg_raf(), true, false));
+    // And of raw files whose sensor data a camera codec holds: lossless JPEG
+    // tiles two by two, column by column, with low bits 0; Nikon's lossy data
+    // with a split; packed data with padded rows; Olympus's data; Sony's
+    // blocks; Panasonic's codes; Phase One's rows from both ends.
+    CHECK(flz::decompress(read_file(dir / "raw_ljpeg_m3x.flz")) == generated_codec_raw(small_codec_raw(CodecRaw::kJpegSonyTiles)));
+    CHECK(flz::decompress(read_file(dir / "raw_nikon_m3x.flz")) == generated_codec_raw(small_codec_raw(CodecRaw::kNikonLossy)));
+    CHECK(flz::decompress(read_file(dir / "raw_packed_m3y.flz")) == generated_codec_raw(small_codec_raw(CodecRaw::kPadded14)));
+    CHECK(flz::decompress(read_file(dir / "raw_olympus_m3x.flz")) == generated_codec_raw(small_codec_raw(CodecRaw::kOlympus)));
+    CHECK(flz::decompress(read_file(dir / "raw_sony_m3x.flz")) == generated_codec_raw(small_codec_raw(CodecRaw::kSony)));
+    CHECK(flz::decompress(read_file(dir / "raw_panasonic_m3x.flz")) == generated_codec_raw(small_codec_raw(CodecRaw::kPanasonic)));
+    CHECK(flz::decompress(read_file(dir / "raw_phase_one_m3x.flz")) == generated_codec_raw(small_codec_raw(CodecRaw::kPhaseOne)));
 }
 
 void test_arguments()
@@ -1574,7 +3567,9 @@ void test_corrupt_input(const fs::path& dir)
     std::mt19937 rng(1);
     std::size_t rejected = 0, decoded = 0;
     std::vector<Bytes> archives;
-    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz", "source_m3x.flz", "source_m3y.flz", "source_m3z.flz"})
+    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz", "source_m3x.flz", "source_m3y.flz", "source_m3z.flz", "raw_m3x.flz", "raw_m3y.flz", "raw_xtrans_m3x.flz", "raw_fuji_m3x.flz", "raw_jpeg_m3x.flz", "raw_ljpeg_m3x.flz",
+                             "raw_nikon_m3x.flz", "raw_packed_m3y.flz", "raw_olympus_m3x.flz", "raw_sony_m3x.flz",
+                             "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
     // with limits that are reached.
@@ -1589,6 +3584,12 @@ void test_corrupt_input(const fs::path& dir)
             CHECK(flz::decompress(container) == text);
             archives.push_back(container);
         }
+    }
+    // An archive with camera data kept as it is.
+    {
+        flz::CompressOptions options;
+        options.context_model = true;
+        archives.push_back(flz::compress(opaque_raw(true), options));
     }
     // Archives with code region tables.
     for (const auto& [name, data] : executables()) {
@@ -1876,6 +3877,25 @@ void test_archive()
     write_bytes(src / "empty.dat", {});
     fs::create_symlink("docs/notes.txt", src / "notes link");
     fs::create_symlink("/nowhere/at/all", src / "dangling");
+    // Raw photographs: in small pieces they run on into the next piece and
+    // are coded as they are; in whole pieces each one's sensor data is found.
+    const Bytes raw_bayer = generated_raw(small_raw()), raw_xtrans = generated_raf(small_raf(), true, false),
+                raw_fuji = generated_raf(small_fuji_raf(), true, false);
+    write_bytes(src / "photos" / "a.arw", raw_bayer);
+    write_bytes(src / "photos" / "b.raf", raw_xtrans);
+    write_bytes(src / "photos" / "c.raf", raw_fuji);
+    // JPEG files, one with a thumbnail and restart markers.
+    JpegSpec picture;
+    picture.width = 640;
+    picture.height = 480;
+    picture.seed = 140;
+    const Bytes jpeg_a = generated_jpeg(picture);
+    picture.seed = 141;
+    picture.thumbnail = true;
+    picture.restart = 4;
+    const Bytes jpeg_b = generated_jpeg(picture);
+    write_bytes(src / "photos" / "d.jpg", jpeg_a);
+    write_bytes(src / "photos" / "e.jpg", jpeg_b);
     ::chmod((src / "docs" / "notes.txt").c_str(), 0640);
     ::chmod((src / "bin").c_str(), 0750);
     struct timespec times[2] = {{0, UTIME_OMIT}, {1500000000, 123456789}};
@@ -1929,6 +3949,31 @@ void test_archive()
     }();
     const std::uintmax_t apart = packed_alone(src / "models" / "net.w32") + packed_alone(src / "models" / "half" / "net.w16");
     CHECK(both * 10 < apart * 8);
+    // Raw photographs in one archive pack as small as each packed alone.
+    const std::uintmax_t photos = [&] {
+        const fs::path dir = base / "photos";
+        write_bytes(dir / "a.arw", raw_bayer);
+        write_bytes(dir / "b.raf", raw_xtrans);
+        write_bytes(dir / "c.raf", raw_fuji);
+        flz_archive::pack_directory(dir, dir.string() + ".flza", {});
+        flz_archive::unpack_archive(dir.string() + ".flza", base / "out_photos");
+        CHECK(same_tree(dir, base / "out_photos"));
+        return fs::file_size(dir.string() + ".flza");
+    }();
+    const std::uintmax_t photos_apart =
+        packed_alone(src / "photos" / "a.arw") + packed_alone(src / "photos" / "b.raf") + packed_alone(src / "photos" / "c.raf");
+    CHECK(photos * 100 < photos_apart * 101);
+    // JPEG files among the compressed media are coded through their coefficients.
+    const std::uintmax_t pictures = [&] {
+        const fs::path dir = base / "pictures";
+        write_bytes(dir / "d.jpg", jpeg_a);
+        write_bytes(dir / "e.jpg", jpeg_b);
+        flz_archive::pack_directory(dir, dir.string() + ".flza", {});
+        flz_archive::unpack_archive(dir.string() + ".flza", base / "out_pictures");
+        CHECK(same_tree(dir, base / "out_pictures"));
+        return fs::file_size(dir.string() + ".flza");
+    }();
+    CHECK(pictures * 100 < (jpeg_a.size() + jpeg_b.size()) * 95);
 
     // Damage anywhere is caught.
     const Bytes good = read_file(archive);
@@ -2001,6 +4046,34 @@ void test_member_starts()
         }
         CHECK(threw);
     }
+    // Raw photographs joined end to end: each one's sensor data is found at
+    // its own start, as small as each packed alone; when the last is cut
+    // short, the others still are.
+    RawSpec other = small_raw();
+    other.seed = 65;
+    other.green_diagonal = true;
+    Bytes photos;
+    std::vector<std::uint64_t> photo_starts;
+    std::size_t alone = 0;
+    flz::CompressOptions byte_codes;
+    byte_codes.byte_codes = true;
+    for (const Bytes& raw : {generated_raw(small_raw()), generated_raf(small_raf(), true, false),
+                             generated_raf(small_fuji_raf(), true, false), generated_raw(other)}) {
+        photo_starts.push_back(photos.size());
+        photos.insert(photos.end(), raw.begin(), raw.end());
+        alone += flz::compress(raw, byte_codes).size();
+    }
+    for (std::size_t cut : {std::size_t{0}, std::size_t{1000}}) {
+        const Bytes input(photos.begin(), photos.end() - static_cast<std::ptrdiff_t>(cut));
+        flz::CompressOptions options = byte_codes;
+        const Bytes plain = flz::compress(input, options);
+        options.member_starts = photo_starts;
+        const Bytes members = flz::compress(input, options);
+        CHECK(flz::decompress(members) == input);
+        CHECK(members.size() < plain.size());
+        if (cut == 0)
+            CHECK(members.size() * 100 < alone * 101);
+    }
 }
 
 }  // namespace
@@ -2034,6 +4107,13 @@ int main(int argc, char* argv[])
         {"xml", [](const fs::path&) { test_xml(); }},
         {"source", [](const fs::path&) { test_source(); }},
         {"unwind tables", [](const fs::path&) { test_unwind_tables(); }},
+        {"sensor coding", [](const fs::path&) { test_sensor_coding(); }},
+        {"fuji coding", [](const fs::path&) { test_fuji_coding(); }},
+        {"jpeg coding", [](const fs::path&) { test_jpeg_coding(); }},
+        {"raw", [](const fs::path&) { test_raw(); }},
+        {"lossless jpeg", [](const fs::path&) { test_lossless_jpeg(); }},
+        {"raw codecs", [](const fs::path&) { test_raw_codecs(); }},
+        {"stored", [](const fs::path&) { test_stored(); }},
         {"arguments", [](const fs::path&) { test_arguments(); }},
         {"corrupt input", test_corrupt_input},
         {"member starts", [](const fs::path&) { test_member_starts(); }},
