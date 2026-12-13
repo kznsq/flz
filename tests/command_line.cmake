@@ -1,0 +1,75 @@
+# Checks of the command-line tool: the coding it picks without options, the
+# options that pick one, unpacking, and the arguments it refuses. CTest runs
+# this script with FLZ (the tool), DATA (tests/data) and WORK (an empty
+# directory of its own) defined.
+
+file(REMOVE_RECURSE "${WORK}")
+file(MAKE_DIRECTORY "${WORK}")
+
+# Runs the tool and checks its exit code.
+function(run expected)
+  execute_process(COMMAND "${FLZ}" ${ARGN} RESULT_VARIABLE result OUTPUT_QUIET ERROR_QUIET)
+  if(NOT result EQUAL expected)
+    message(FATAL_ERROR "flz ${ARGN}: exit code ${result}, expected ${expected}")
+  endif()
+endfunction()
+
+# Checks the header byte of a .flz file (the first byte after the two sizes)
+# under a mask.
+function(check_coding file mask expected what)
+  file(READ "${WORK}/${file}" hex OFFSET 8 LIMIT 1 HEX)
+  math(EXPR masked "0x${hex} & ${mask}")
+  if(NOT masked EQUAL expected)
+    message(FATAL_ERROR "${file}: header byte 0x${hex}, expected ${what}")
+  endif()
+endfunction()
+
+# Checks that a .flz file unpacks to its original.
+function(check_unpacks file original)
+  run(0 -f -d "${WORK}/${file}" "${WORK}/unpacked")
+  execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${WORK}/unpacked" "${original}" RESULT_VARIABLE differ)
+  if(differ)
+    message(FATAL_ERROR "${file} does not unpack to ${original}")
+  endif()
+endfunction()
+
+# Text long enough for words: eight copies of sample.txt, about 400 KB.
+file(READ "${DATA}/sample.txt" sample)
+set(text "")
+foreach(copy RANGE 7)
+  string(APPEND text "${sample}")
+endforeach()
+file(WRITE "${WORK}/text.txt" "${text}")
+file(COPY "${DATA}/sample.bin" DESTINATION "${WORK}")
+
+# Header flags: 8 and 16 together are words (token cells), 16 alone byte
+# codes, neither the FLZ 1.0 format; flag 1 may join the first two.
+run(0 "${WORK}/text.txt")
+check_coding(text.txt.flz 254 24 "words")
+check_unpacks(text.txt.flz "${WORK}/text.txt")
+
+run(0 "${WORK}/sample.bin")
+check_coding(sample.bin.flz 24 16 "byte codes")
+check_unpacks(sample.bin.flz "${DATA}/sample.bin")
+
+run(0 -y "${WORK}/text.txt" "${WORK}/text_y.flz")
+check_coding(text_y.flz 24 16 "byte codes")
+check_unpacks(text_y.flz "${WORK}/text.txt")
+
+run(0 -1 "${WORK}/text.txt" "${WORK}/text_1.flz")
+check_coding(text_1.flz 24 0 "the FLZ 1.0 format")
+check_unpacks(text_1.flz "${WORK}/text.txt")
+
+# The last option that picks a coding counts.
+run(0 -1 -z "${WORK}/text.txt" "${WORK}/text_z.flz")
+check_coding(text_z.flz 254 24 "words")
+
+# Directories pack into archives, but not in the FLZ 1.0 format.
+file(MAKE_DIRECTORY "${WORK}/dir")
+file(COPY "${DATA}/sample.txt" "${DATA}/sample.bin" DESTINATION "${WORK}/dir")
+run(2 -1 "${WORK}/dir")
+run(0 "${WORK}/dir")
+run(0 -t "${WORK}/dir.flza")
+
+run(2 -q "${WORK}/sample.bin")
+run(1 "${WORK}/sample.bin")

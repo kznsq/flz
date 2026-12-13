@@ -8,25 +8,26 @@ photographs as sensor samples and JPEG images as their coefficients. Every
 file comes back byte for byte.
 
 On 32 real files (483 MB of text, XML, executables, neural network models and
-raw photographs), `flz -y` packs to 48.9% of the original size, where
-`xz -9e` packs to 53.7% and `zstd -22` to 57.3%. FLZ's output is 9% smaller
-than xz's, and FLZ unpacks it twice as fast as xz unpacks its own.
+raw photographs), `flz` with no option packs to 48.7% of the original size,
+where `xz -9e` packs to 53.7% and `zstd -22` to 57.3%. FLZ's output is 9%
+smaller than xz's, and FLZ packs and unpacks 1.3 times as fast as xz.
 
 ## What it can do
 
-**Four modes**, chosen with one option. They trade packing and unpacking
-speed against the size of the output. The next section explains each of them
-from the start.
+**An automatic choice, and three modes to ask for.** With no option, FLZ
+picks for each file the coding that gives the smallest output for the time
+it takes. An option asks for one coding instead. The next section explains
+each of them from the start.
 
 | option | in short | size and speed |
 |---|---|---|
-| `-y` | finds repeats and codes the rest with Huffman codes, which give frequent bytes short codes | the everyday choice: 9% smaller than xz over the 32 files, and unpacks twice as fast as xz (122 MB/s) |
-| `-z` | for text: codes whole words, each predicted from the words before it | text within 2% of the size `-x` reaches; packs 2.3 times and unpacks 1.5 times as fast as `-x` |
-| `-x` | finds repeats, then predicts every bit from what came before it and spends bits by how sure the prediction was | the smallest output, but slow to unpack (3 to 16 MB/s on text, executables and network models) |
-| none | the format of FLZ 1.0, the first version: repeats and bytes written in plain bit fields, with no statistics | the fastest of the four to unpack (234 MB/s), but the largest output; kept so that FLZ 1.0 can read it |
+| none | automatic: text as whole words, each predicted from the words before it; everything else with byte codes (below); XML documents both ways, keeping the smaller | the best size for the time: 9% smaller than xz over the 32 files, packed and unpacked 1.3 times as fast as xz |
+| `-y` | byte codes for everything: finds repeats and codes the rest with Huffman codes, which give frequent bytes short codes | unpacks text 7 to 16 times as fast as with no option, but text packs a tenth to a half larger; other files come out the same |
+| `-x` | finds repeats, then predicts every bit from what came before it and spends bits by how sure the prediction was | the smallest output, 1% smaller than with no option, but slow to unpack (3 to 16 MB/s on text, executables and network models) |
+| `-1` | the format of FLZ 1.0, the first version: repeats and bytes written in plain bit fields, with no statistics | the fastest to unpack (234 MB/s), but the largest output; for programs that read only FLZ 1.0 |
 
-`-z` codes input that is not text as `-y` does. Levels run from `-m0`
-(fastest) to `-m4` (smallest); the default is 3.
+`-z` means the same as no option. Levels run from `-m0` (fastest) to `-m4`
+(smallest); the default is 3.
 
 **Models for each kind of data**: executables, XML, program source, raw
 photographs and JPEG images, described [below](#models-for-each-kind-of-data).
@@ -38,10 +39,10 @@ photographs and JPEG images, described [below](#models-for-each-kind-of-data).
 ### The common start: repeats
 
 Most data repeats itself: a text uses the same words again and again, and a
-program calls the same functions from many places. Like zip, xz and most
-other compressors, FLZ (in every mode but `-z`) replaces a stretch of bytes
-that occurred before by a short reference to the earlier copy, such as "go
-back 1,250 bytes and copy 17". Such a reference is called a match, and the
+program calls the same functions from many places. Like zip, xz and most other
+compressors, FLZ (except where it codes text as words) replaces a stretch of
+bytes that occurred before by a short reference to the earlier copy, such as
+"go back 1,250 bytes and copy 17". Such a reference is called a match, and the
 bytes that are not part of any match are called literals. The method was
 published by Jacob Ziv and Abraham Lempel in 1977 and is known as LZ77.
 
@@ -53,7 +54,7 @@ The modes differ in two ways: how the encoder chooses among the many possible
 matches, and how it turns literals and matches into bits. The second makes
 most of the difference in size and speed.
 
-### No option: the FLZ 1.0 format
+### `-1`: the FLZ 1.0 format
 
 FLZ 1.0 writes every literal and every match in plain bit fields. It does not
 count how often anything occurs, and it predicts nothing:
@@ -73,9 +74,9 @@ count how often anything occurs, and it predicts nothing:
   them.
 - **Literals**: where it helps, the 256 byte values are sorted by how often
   they occur in the input, the most frequent first, and the sorted list is
-  stored with the output. A literal is written as its place in that list, in as few bits as a
-  stretch of the input needs: where a stretch uses only the 16 most frequent
-  values, each literal takes 4 bits instead of 8.
+  stored with the output. A literal is written as its place in that list, in as
+  few bits as a stretch of the input needs: where a stretch uses only the 16
+  most frequent values, each literal takes 4 bits instead of 8.
 - **Short cuts**: a byte repeated many times is written as one count, a match
   whose distance is close to that of the previous match gets a shorter code,
   and in a run of matches the flag bits are left out.
@@ -87,10 +88,10 @@ with few repeats can grow (the network models came to 110% of their size).
 Packing needs much memory, because the three contexts are worked through at
 once (1,750 MiB for one network model file of 83 MB).
 
-The three modes below write the same kinds of matches and literals, in formats
-that FLZ 1.0 cannot read.
+Byte codes and context models, below, write the same kinds of matches and
+literals, in formats that FLZ 1.0 cannot read.
 
-### `-y`: Huffman codes ("byte codes")
+### Byte codes (`-y`): Huffman codes
 
 A Huffman code, named after David Huffman, who found it in 1952, gives each
 symbol a string of bits whose length fits how often the symbol occurs: in
@@ -118,7 +119,7 @@ Brotli use Huffman codes too. What FLZ does with them:
 
 Blocks are coded on up to four threads.
 
-### `-x`: context models and a range coder
+### Context models (`-x`): predictions and a range coder
 
 `-x` replaces fixed codes by predictions. Before each bit it writes, a model
 estimates the probability that the bit is 1, from what came before it: the
@@ -142,43 +143,71 @@ unpacks at 3 to 16 MB/s, where `-y` unpacks at well over 100 MB/s. In
 return, text packs 11% smaller than with `-y` (18% smaller at level 4, which
 mixes more estimates for text).
 
-### `-z`: text as words ("token cells")
+### Words for text ("token cells")
 
-`-z` does not look for repeated bytes. It cuts text into tokens (words, and
-the runs of spaces and punctuation between them) and codes each token by how
-well the tokens before it predict it:
+This coding does not look for repeated bytes. It cuts text into tokens (words,
+and the runs of spaces and punctuation between them) and codes each token by
+how well the tokens before it predict it:
 
 - **Followers.** For each context (the one, two, three or four tokens before,
   and the words before with the punctuation between them skipped), FLZ
   remembers the last 14 tokens that came after it.
 - **Cells.** The coder divides 1,024 cells among those remembered followers,
   giving more cells to the contexts that guessed right in similar places
-  before, and keeps some for "none of these". The coder's state names one cell, and the token that owns it is the
-  next token. The more cells a token owns, the fewer bits it costs; a common
-  word after a common phrase costs a fraction of a byte. The coder is an
-  asymmetric numeral system, a fast relative of the range coder.
+  before, and keeps some for "none of these". The coder's state names one
+  cell, and the token that owns it is the next token. The more cells a token
+  owns, the fewer bits it costs; a common word after a common phrase costs a
+  fraction of a byte. The coder is an asymmetric numeral system, a fast
+  relative of the range coder.
 - **Tokens no context predicted** are looked up among the tokens used lately,
   then by their rank among all tokens seen, and only failing both are spelled
   out byte by byte.
 - **Repeats**: a run of tokens that stood in the same order earlier is copied
   as one repeat.
 
-On text the output is within 2% of `-x` in size, and `-z` packs 2.3 times and
-unpacks 1.5 times as fast as `-x`. Input that is not text, or is shorter than
-256 KiB, is coded as with `-y`.
+On text the output is within 2% of `-x` in size, packed 2.3 times and
+unpacked 1.5 times as fast as with `-x`. The tables of words need text of
+256 KiB or more to pay.
+
+### No option: the automatic choice
+
+Without `-y`, `-x` or `-1`, FLZ looks at each input and picks the coding that
+gives the smallest output for the time it takes:
+
+- **Text of 256 KiB or more whose words mostly repeat** is coded as words. On
+  the six such text files measured below, words pack 9–35% smaller than byte
+  codes, and 1.1 to 3.8 times as fast. They unpack 7 to 16 times more slowly,
+  at 17 to 34 MB/s, but packing and unpacking together take about half the time
+  or less on five of the six files. On the sixth, a system log, they take 6%
+  longer and pack it a third smaller.
+- **XML documents of that size** are coded both ways at once, on two threads,
+  and the smaller result is kept. Byte codes win on documents full of
+  attributes, whose values they move into streams of their own (24% smaller
+  on a theme file); words win on documents of text and numbers (21% smaller
+  on a scripting dictionary).
+- **Everything else**, such as executables, raw photographs, network models
+  and shorter text, is coded with byte codes, with the model for its kind of
+  data. For these files no option and `-y` give the same output.
+
+Context models are never chosen: over the 32 files they pack only 1% smaller
+than the automatic choice, but unpack 14 times more slowly. The FLZ 1.0
+format is never chosen either: byte codes pack smaller (49% of the input
+against 81%), faster and in less memory.
 
 ### Levels
 
 `-m0` to `-m4` set how many earlier positions the encoder examines for each
-match, and so how long packing takes. At level 4, `-x` and `-z` also use more
-contexts for text: smaller output, slower unpacking.
+match, and so how long packing takes. At level 4, context models and words
+also use more contexts for text (smaller output, slower unpacking), and the
+automatic choice codes all text of 4 KiB or more both ways, keeping the
+smaller.
 
 ## Models for each kind of data
 
 Before coding, FLZ looks at what the data is. For the kinds below it changes
 the data into a form the coders above pack better, or codes it with a model of
-its own, and undoes the change exactly when unpacking. This happens in `-x`,
-`-y` and `-z` with no further option; the FLZ 1.0 format has none of it.
+its own, and undoes the change exactly when unpacking. This happens in every
+mode but `-1`, with no further option.
 
 - **Executables**, that is programs and libraries for 64-bit Arm and x86 in
   the formats of macOS and iOS (Mach-O, also universal files holding several),
@@ -195,11 +224,12 @@ its own, and undoes the change exactly when unpacking. This happens in `-x`,
   an error, are predicted from the functions themselves. A 64-bit Arm
   application packs about a third smaller this way, x86 libraries 15–30%
   smaller.
-- **XML documents**, that is text that marks its parts with tags such as
-  `<name>` and `</name>`. A closing tag repeats the name of the tag it closes,
-  so FLZ writes it as one byte. Attribute values (as in `width="40"`) move to
-  streams of their own, one per attribute name, so that all widths sit
-  together and all colours together. Up to a quarter smaller.
+- **XML documents** coded with byte codes or context models (XML is text that
+  marks its parts with tags such as `<name>` and `</name>`). A closing tag
+  repeats the name of the tag it closes, so FLZ writes it as one byte.
+  Attribute values (as in `width="40"`) move to streams of their own, one per
+  attribute name, so that all widths sit together and all colours together. Up
+  to a quarter smaller.
 - **Program source** (C, C++, Swift and languages written like them). The
   spaces at the start of each line are predicted from the brackets open at
   that point and from how the line starts; a line indented as predicted keeps
@@ -261,9 +291,9 @@ result in each column is in bold.
 |---|--:|--:|--:|--:|--:|--:|
 | FLZ `-x -m4` | **12.1%** | **5.1%** | **16.9%** | **63.7%** | **58.5%** | **48.1%** |
 | FLZ `-x` | 13.1% | 5.3% | 17.0% | **63.7%** | **58.5%** | 48.2% |
-| FLZ `-z` | 13.3% | 6.0% | 18.2% | 64.2% | 58.6% | 48.7% |
+| FLZ, no option | 13.3% | 5.5% | 18.2% | 64.2% | 58.6% | 48.7% |
 | FLZ `-y` | 14.8% | 5.6% | 18.2% | 64.2% | 58.6% | 48.9% |
-| FLZ (1.0 format) | 19.1% | 7.9% | 34.5% | 109.5% | 90.8% | 80.7% |
+| FLZ `-1` (1.0 format) | 19.1% | 7.9% | 34.5% | 109.5% | 90.8% | 80.7% |
 | xz `-9e` | 14.6% | 5.8% | 20.6% | 67.1% | 70.7% | 53.7% |
 | 7-Zip `-mx9` (LZMA2) | 14.8% | 6.3% | 21.0% | 67.1% | 70.5% | 53.8% |
 | lzma `-9e` | 14.6% | 5.8% | 24.1% | 67.1% | 70.9% | 54.3% |
@@ -280,9 +310,9 @@ wall-clock times. Memory is the largest peak on any one file, in MiB.
 |---|--:|--:|--:|--:|--:|
 | FLZ `-x -m4` | 48.1% | 2.2 MB/s | 6.1 MB/s | 897 | 338 |
 | FLZ `-x` | 48.2% | 2.8 MB/s | 5.8 MB/s | 721 | 339 |
-| FLZ `-z` | 48.7% | 7.0 MB/s | 78 MB/s | 612 | 269 |
+| FLZ, no option | 48.7% | 6.8 MB/s | 80 MB/s | 612 | 269 |
 | FLZ `-y` | 48.9% | 6.2 MB/s | 122 MB/s | 612 | 269 |
-| FLZ (1.0 format) | 80.7% | 2.9 MB/s | 234 MB/s | 1,750 | 167 |
+| FLZ `-1` (1.0 format) | 80.7% | 2.9 MB/s | 234 MB/s | 1,750 | 167 |
 | xz `-9e` | 53.7% | 5.0 MB/s | 60 MB/s | 656 | 66 |
 | 7-Zip `-mx9` (LZMA2) | 53.8% | 4.9 MB/s | 87 MB/s | 840 | 108 |
 | lzma `-9e` | 54.3% | 5.0 MB/s | 55 MB/s | 654 | 66 |
@@ -292,12 +322,16 @@ wall-clock times. Memory is the largest peak on any one file, in MiB.
 
 ### What the tables show
 
+On executables, network models and raw photographs, no option and `-y` give
+the same output.
+
 - **Text**: `-x -m4` is 8% smaller than 7-Zip PPMd, the best of the others.
-  `-z` is 9% smaller than xz and unpacks at 24 MB/s, almost twice as fast as
-  PPMd. `-y` is 1.4% larger than xz on text but unpacks 1.6 times as fast
-  (248 MB/s against 151).
-- **XML**: `-x -m4` is 6% smaller than PPMd; `-y` is 3% smaller than xz and
-  unpacks 1.5 times as fast.
+  With no option FLZ codes text as words: 9% smaller than xz, packed 1.8
+  times as fast (6.6 MB/s against 3.6), and unpacked at 24 MB/s, almost twice
+  as fast as PPMd but a sixth of xz's speed. `-y` is 1.4% larger than xz on
+  text but unpacks 1.6 times as fast (248 MB/s against 151).
+- **XML**: `-x -m4` is 6% smaller than PPMd. No option is 5% smaller than xz;
+  `-y` is 3% smaller than xz and unpacks 1.5 times as fast.
 - **Executables**: `-y` is 11% smaller than xz and unpacks 1.7 times as fast
   (186 MB/s against 111), although xz was given its x86 or Arm filter for
   each file. `-x` is 17% smaller than xz.
@@ -308,10 +342,12 @@ wall-clock times. Memory is the largest peak on any one file, in MiB.
   Canon CR2, whose data the camera compressed, every other compressor keeps
   96% or more; FLZ packs it to 79.4%.
 - **What it costs**: FLZ needs more memory to unpack than the LZ77-family
-  tools: up to 269 MiB with `-y` (for the Canon CR2; 22 MiB on text), where
-  xz needs 66. The 1.0 format needs 1,750 MiB to pack the model files, as it
-  runs three parses at once. `-y` packs text more slowly than xz (2.8 MB/s
-  against 3.6) even with several threads, and `-x` unpacks at only a few
+  tools: up to 269 MiB with no option or `-y` (for the Canon CR2), where xz
+  needs 66; on text, 64 MiB with no option and 22 with `-y`, where xz needs
+  11. The 1.0 format needs 1,750 MiB to pack the model files, as it runs
+  three parses at once. With no option, text unpacks at a sixth of xz's
+  speed; `-y` unpacks text faster than xz but packs it more slowly (2.8 MB/s
+  against 3.6) even with several threads; and `-x` unpacks at only a few
   megabytes per second.
 
 ### Against tools made for photographs
@@ -353,6 +389,10 @@ Measured on other files (details in [DESIGN.md](DESIGN.md)):
   `-mx9 -m0=PPMd`; xz 5.8.5 `-9e`, with `--x86` or `--arm64` before
   `--lzma2=preset=9e` on executables; lzma is xz 5.8.5 `--format=lzma -9e`;
   Brotli 1.0.9 `-q 11 -w 24`; Zstandard 1.5.2 `--ultra -22`.
+- **No option**: on the 27 files that are not XML, the automatic choice runs
+  the same code as the word coder did before it became the default (`-z`),
+  so those timings are reused (the sizes match on the 24 of these files
+  still on disk); the five XML files were timed again.
 
 ## Build
 
@@ -375,7 +415,7 @@ still targets `arm64`.
 ## Command line
 
 ```bash
-flz -y file
+flz file
 ```
 
 ```bash
@@ -390,42 +430,61 @@ flz photos
 flz photos.flza
 ```
 
-`file` packs to `file.flz`, and `file.flz` unpacks to `file`. The directory
-`photos` packs to the archive `photos.flza`, which unpacks to a new directory
-`photos`; archives code with byte codes, or with context models under `-x`.
+`file` packs to `file.flz` with the automatic choice, and `file.flz` unpacks
+to `file`. The directory `photos` packs to the archive `photos.flza`, which
+unpacks to a new directory `photos`; archives choose by kind in the same way
+(byte codes, words for text), or use context models under `-x`.
 
 ```
-flz [options] <input> [output]
+Usage: flz [options] <input> [output]
+  Compresses <input> to <input>.flz, or decompresses <input>.flz to <input>.
+  Unless -y, -x or -1 asks for one coding, each input gets the coding that
+  packs it best for the time it takes: text of 256 KiB or more as whole
+  words, through tables of what followed the same words before; all else
+  with byte codes, whole bytes through Huffman tables; XML documents both
+  ways, keeping the smaller.
   A directory <input> is packed into the archive <input>.flza, and
-  <input>.flza unpacks to the directory <input>, which must not exist.
+  <input>.flza unpacks to the directory <input>, which must not exist:
+  its files are sorted into machine code, text, large and small binary
+  data, compressed media and raw photographs, and each kind is packed as
+  one stream (byte codes, words for text; with -x, context models for
+  code, text and small files; the sensor model for the sensor data of raw
+  photographs). 32-bit network weights whose 16-bit copy is in the
+  directory are packed against that copy. Folders, links, permissions
+  and times are kept.
+
+Options:
   -m0 .. -m4  compression level: 0 fastest .. 4 best (default 3)
-  -x          code every symbol through context models: smaller, slower,
-              much slower to decompress, unreadable by FLZ 1.0; with -m4,
-              text is smaller still and decompresses over twice as slowly
-  -y          code whole bytes through Huffman tables: fast to decompress,
-              slower to compress, unreadable by FLZ 1.0
-  -z          code text as whole words through tables of what followed the
-              same words before: close to -x in size, faster than -x to
-              decompress, quickest to compress; other input is coded as
-              with -y, and with -m4 so is text that -y makes smaller;
-              unreadable by FLZ 1.0
-              (with -x or -y, the machine code and the unwind tables of an
-              executable are transformed first: calls to one function look
-              alike, and table pointers become short distances; in XML
-              documents, closing tags shrink and attribute values move to
+  -y          byte codes for all input, text included: text decompresses
+              7 to 16 times as fast as in the automatic coding, but packs a
+              tenth to a half larger and up to four times as slowly
+  -x          code every symbol through context models: smallest, slower
+              to compress, much slower to decompress; with -m4, text is
+              smaller still and decompresses over twice as slowly
+  -1          write the FLZ 1.0 format, which FLZ 1.0 can read: fastest
+              to decompress, but far larger, slower to compress and in
+              much more memory; not for archives
+  -z          the automatic coding (the default)
+              (in every coding but -1, the machine code and the unwind
+              tables of an executable are transformed first: calls to one
+              function look alike, and table pointers become short
+              distances; in XML documents coded with byte codes or context
+              models, closing tags shrink and attribute values move to
               streams of their own; in source text, indents are predicted
-              from the brackets around each line, also with -z; the sensor
-              data of raw photographs, also when Fujifilm compressed it
-              losslessly, is coded by a model of its own, and JPEG images,
-              the previews of raw files among them, through their
-              coefficients, both also with -z)
+              from the brackets around each line; the sensor data of raw
+              photographs is coded by a model of its own, also when the
+              camera packed or compressed it (Canon CR2, DNG, Fujifilm,
+              Nikon, Olympus, Panasonic, Phase One, Sony), and camera data
+              no model takes that hardly shrinks (Canon CR3 among it) is
+              kept as it is; JPEG images, the previews of raw files among
+              them, are coded through their coefficients)
   -d          decompress (the default when <input> ends with .flz)
   -c          compress (the default otherwise)
   -t          test: decompress <input> and report, without writing a file
   -l          unpack or test an archive in less memory, one piece at a time:
               about half the memory and twice the time
   -f          overwrite an existing output file
-  -v          print sizes and timings (-debug is accepted too)
+  -v          print sizes and timings
 ```
 
 Archives keep folders, symbolic links, permissions and modification times (to
@@ -438,12 +497,16 @@ link and refuses paths that would leave the target directory.
 ```cpp
 #include <flz/flz.hpp>
 
-std::vector<std::uint8_t> packed = flz::compress(data, {.level = 3});
-std::vector<std::uint8_t> smaller = flz::compress(data, {.level = 3, .context_model = true});
-std::vector<std::uint8_t> quick = flz::compress(data, {.level = 3, .byte_codes = true});
-std::vector<std::uint8_t> text = flz::compress(data, {.level = 3, .token_cells = true});
+std::vector<std::uint8_t> packed = flz::compress(data, {.token_cells = true});  // the automatic choice
+std::vector<std::uint8_t> quick = flz::compress(data, {.byte_codes = true});
+std::vector<std::uint8_t> smaller = flz::compress(data, {.level = 4, .context_model = true});
+std::vector<std::uint8_t> classic = flz::compress(data);  // the FLZ 1.0 format
 std::vector<std::uint8_t> back = flz::decompress(packed);  // throws flz::Error on damaged input
 ```
+
+`.token_cells = true` gives the automatic choice of the command line. With no
+coding asked for, `compress` writes the FLZ 1.0 format, so that programs
+written for FLZ 1.0 keep getting output that FLZ 1.0 can read.
 
 `encode_stream` / `decode_stream` work on the bare packed stream when the
 unpacked size is stored elsewhere. For several files joined into one input,

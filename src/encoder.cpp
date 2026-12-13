@@ -4031,7 +4031,10 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
         // Token cells are for text that is long enough for its tokens to
         // come again, which the models need before they beat byte codes;
         // anything else is coded with byte codes. The highest level codes
-        // text of any length both ways at once and keeps the smaller.
+        // text of any length both ways at once and keeps the smaller. Lower
+        // levels do the same for XML documents: byte codes take them
+        // transformed (xml_filter.hpp), token cells as plain text, and which
+        // packs smaller depends on how much of the document is attributes.
         constexpr std::size_t kMinTokenInput = std::size_t{1} << 18, kMinComparedInput = std::size_t{1} << 12;
         CompressOptions other = options;
         other.token_cells = false;
@@ -4048,7 +4051,7 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
                 std::future<std::vector<std::uint8_t>> rival;
                 CompressOptions quiet = other;
                 quiet.progress = {};
-                if (options.level == kMaxLevel)
+                if (options.level == kMaxLevel || looks_like_xml(input))
                     rival = std::async(std::launch::async, [&] { return encode_stream(input, quiet); });
                 std::vector<std::uint8_t> packed = code_tokens(text, tokens, options.level, limits, options.progress);
                 if (!transformed.empty())

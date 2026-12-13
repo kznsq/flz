@@ -43,9 +43,10 @@ struct CompressOptions {
     // than either. Used for input of at least 256 KiB that looks like text
     // and whose tokens mostly repeat; other input is coded as with
     // byte_codes. Level 4 takes more contexts, and codes text of 4 KiB and
-    // more both ways and keeps the smaller. Takes precedence over
-    // context_model and byte_codes. FLZ 1.0 cannot read such streams (header
-    // flags 8 and 16 together).
+    // more both ways and keeps the smaller; lower levels code XML documents
+    // both ways. The command-line tool uses this coding when no other is
+    // asked for. Takes precedence over context_model and byte_codes. FLZ 1.0
+    // cannot read such streams (header flags 8 and 16 together).
     bool token_cells = false;
     // For an input made of several files joined together: the offset at which
     // each file starts, in increasing order. With context_model or

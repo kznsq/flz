@@ -1406,6 +1406,18 @@ void test_xml()
         options.level = flz::kMaxLevel;
         CHECK(flz::decompress(flz::compress(doc, options)) == doc);
     }
+    // Token cells code an XML document both ways at every level, as words
+    // and transformed with byte codes, and keep the smaller.
+    for (int level = flz::kMinLevel; level <= flz::kMaxLevel; ++level) {
+        flz::CompressOptions tokens, coded;
+        tokens.token_cells = true;
+        coded.byte_codes = true;
+        tokens.level = coded.level = level;
+        const Bytes packed = flz::compress(doc, tokens);
+        CHECK(flz::decompress(packed) == doc);
+        CHECK(packed.size() <= flz::compress(doc, coded).size());
+        CHECK(flz::compress(doc, tokens) == packed);
+    }
 }
 
 // The field split must restore any bytes, also ones that are no code, in

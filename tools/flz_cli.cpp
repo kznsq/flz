@@ -30,41 +30,46 @@ void usage()
         "\n"
         "Usage: flz [options] <input> [output]\n"
         "  Compresses <input> to <input>.flz, or decompresses <input>.flz to <input>.\n"
+        "  Unless -y, -x or -1 asks for one coding, each input gets the coding that\n"
+        "  packs it best for the time it takes: text of 256 KiB or more as whole\n"
+        "  words, through tables of what followed the same words before; all else\n"
+        "  with byte codes, whole bytes through Huffman tables; XML documents both\n"
+        "  ways, keeping the smaller.\n"
         "  A directory <input> is packed into the archive <input>.flza, and\n"
         "  <input>.flza unpacks to the directory <input>, which must not exist:\n"
         "  its files are sorted into machine code, text, large and small binary\n"
         "  data, compressed media and raw photographs, and each kind is packed as\n"
-        "  one stream (byte codes, token cells for text; with -x, context models\n"
-        "  for code, text and small files; the sensor model for the sensor data\n"
-        "  of raw photographs). 32-bit network weights whose 16-bit copy is in\n"
-        "  the directory are packed against that copy. Folders, links,\n"
-        "  permissions and times are kept.\n"
+        "  one stream (byte codes, words for text; with -x, context models for\n"
+        "  code, text and small files; the sensor model for the sensor data of raw\n"
+        "  photographs). 32-bit network weights whose 16-bit copy is in the\n"
+        "  directory are packed against that copy. Folders, links, permissions\n"
+        "  and times are kept.\n"
         "\n"
         "Options:\n"
         "  -m0 .. -m4  compression level: 0 fastest .. 4 best (default 3)\n"
-        "  -x          code every symbol through context models: smaller, slower,\n"
-        "              much slower to decompress, unreadable by FLZ 1.0; with -m4,\n"
-        "              text is smaller still and decompresses over twice as slowly\n"
-        "  -y          code whole bytes through Huffman tables: fast to decompress,\n"
-        "              slower to compress, unreadable by FLZ 1.0\n"
-        "  -z          code text as whole words through tables of what followed the\n"
-        "              same words before: close to -x in size, faster than -x to\n"
-        "              decompress, quickest to compress; other input is coded as\n"
-        "              with -y, and with -m4 so is text that -y makes smaller;\n"
-        "              unreadable by FLZ 1.0\n"
-        "              (with -x or -y, the machine code and the unwind tables of an\n"
-        "              executable are transformed first: calls to one function look\n"
-        "              alike, and table pointers become short distances; in XML\n"
-        "              documents, closing tags shrink and attribute values move to\n"
+        "  -y          byte codes for all input, text included: text decompresses\n"
+        "              7 to 16 times as fast as in the automatic coding, but packs a\n"
+        "              tenth to a half larger and up to four times as slowly\n"
+        "  -x          code every symbol through context models: smallest, slower\n"
+        "              to compress, much slower to decompress; with -m4, text is\n"
+        "              smaller still and decompresses over twice as slowly\n"
+        "  -1          write the FLZ 1.0 format, which FLZ 1.0 can read: fastest\n"
+        "              to decompress, but far larger, slower to compress and in\n"
+        "              much more memory; not for archives\n"
+        "  -z          the automatic coding (the default)\n"
+        "              (in every coding but -1, the machine code and the unwind\n"
+        "              tables of an executable are transformed first: calls to one\n"
+        "              function look alike, and table pointers become short\n"
+        "              distances; in XML documents coded with byte codes or context\n"
+        "              models, closing tags shrink and attribute values move to\n"
         "              streams of their own; in source text, indents are predicted\n"
-        "              from the brackets around each line, also with -z; the sensor\n"
-        "              data of raw photographs is coded by a model of its own, also\n"
-        "              when the camera packed or compressed it (Canon CR2, DNG,\n"
-        "              Fujifilm, Nikon, Olympus, Panasonic, Phase One, Sony), and\n"
-        "              camera data no model takes that hardly shrinks (Canon CR3\n"
-        "              among it) is kept as it is; JPEG images, the previews of raw\n"
-        "              files among them, are coded through their coefficients; all\n"
-        "              also with -z)\n"
+        "              from the brackets around each line; the sensor data of raw\n"
+        "              photographs is coded by a model of its own, also when the\n"
+        "              camera packed or compressed it (Canon CR2, DNG, Fujifilm,\n"
+        "              Nikon, Olympus, Panasonic, Phase One, Sony), and camera data\n"
+        "              no model takes that hardly shrinks (Canon CR3 among it) is\n"
+        "              kept as it is; JPEG images, the previews of raw files among\n"
+        "              them, are coded through their coefficients)\n"
         "  -d          decompress (the default when <input> ends with .flz)\n"
         "  -c          compress (the default otherwise)\n"
         "  -t          test: decompress <input> and report, without writing a file\n"
@@ -196,9 +201,10 @@ int main(int argc, char* argv[])
 {
     enum class Mode { Auto, Compress, Decompress, Test } mode = Mode::Auto;
     int level = flz::kDefaultLevel;
-    bool context_model = false;
-    bool byte_codes = false;
-    bool token_cells = false;
+    // How a file is compressed: automatically (words for long text, byte
+    // codes for everything else) unless an option asks for one coding; the
+    // last such option counts.
+    enum class Coding { Automatic, ContextModel, ByteCodes, Classic } coding = Coding::Automatic;
     bool force = false;
     bool verbose = false;
     bool low_memory = false;
@@ -209,11 +215,13 @@ int main(int argc, char* argv[])
         if (a.size() == 3 && a[0] == '-' && a[1] == 'm' && a[2] >= '0' && a[2] <= '4')
             level = a[2] - '0';
         else if (a == "-x")
-            context_model = true;
+            coding = Coding::ContextModel;
         else if (a == "-y")
-            byte_codes = true;
+            coding = Coding::ByteCodes;
         else if (a == "-z")
-            token_cells = true;
+            coding = Coding::Automatic;
+        else if (a == "-1")
+            coding = Coding::Classic;
         else if (a == "-d")
             mode = Mode::Decompress;
         else if (a == "-c")
@@ -256,13 +264,17 @@ int main(int argc, char* argv[])
                 std::fprintf(stderr, "flz: -l applies to unpacking or testing an archive\n");
                 return 2;
             }
+            if (coding == Coding::Classic && mode == Mode::Compress) {
+                std::fprintf(stderr, "flz: -1 applies to single files; FLZ 1.0 cannot read archives\n");
+                return 2;
+            }
             if ((mode == Mode::Compress) != directory) {
                 std::fprintf(stderr, "flz: %s\n", directory ? "a directory can only be compressed"
                                                             : "an archive can only be decompressed or tested");
                 return 2;
             }
             return run_archive(mode == Mode::Compress ? ArchiveTask::kPack : mode == Mode::Test ? ArchiveTask::kTest : ArchiveTask::kUnpack, *input, output, level,
-                               context_model, force, verbose, low_memory);
+                               coding == Coding::ContextModel, force, verbose, low_memory);
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "flz: %s\n", e.what());
@@ -283,9 +295,9 @@ int main(int argc, char* argv[])
         if (mode == Mode::Compress) {
             flz::CompressOptions options;
             options.level = level;
-            options.context_model = context_model;
-            options.byte_codes = byte_codes;
-            options.token_cells = token_cells;
+            options.context_model = coding == Coding::ContextModel;
+            options.byte_codes = coding == Coding::ByteCodes;
+            options.token_cells = coding == Coding::Automatic;
             if (isatty(STDERR_FILENO))
                 options.progress = [](double f) { std::fprintf(stderr, "\r%3d%%", static_cast<int>(f * 100)); };
             result = flz::compress(in, options);

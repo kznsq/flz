@@ -10,37 +10,42 @@ range coding) from the start.
 
 ## Modes and models
 
-Without an option (the FLZ 1.0 format), FLZ trades speed for density: it
-parses the input three times with different field widths ("contexts"), picks
-the cheapest context for each stretch of input, and codes literal bytes
-through a frequency-sorted alphabet in ranges of similar values. With `-x` it
-parses once instead and codes every symbol (flags,
-literal bytes, match offsets and lengths) through adaptive context models and a
-range coder: the output is 10–25% smaller, and decompression runs at a few
-megabytes per second instead of hundreds. With `-y` it codes whole bytes
-through Huffman tables chosen by their context, and each match together with
-the number of literals before it as one Huffman-coded command, found by a
-price-based optimal parse; in tables of records it codes literals as their
-differences from the bytes the most recent match distance points at. The
-output is 10–50% smaller than classic FLZ and, over a mix of text, source
-code and executables, slightly smaller than `xz -9e`, while decompression
-stays at well over a hundred megabytes per second; compression takes about a
-quarter longer than classic FLZ. With `-z` it codes text without looking for
-matching bytes at all: the text is cut into tokens (words and the runs of
-other characters between them), and each token is picked from a table of the
-tokens that followed the same tokens before, or the same words with the
-separators between them skipped; the state of the coder names a cell of the
-table, and the token in that cell is the output. A token the tables miss is
-found among the tokens used lately or by its rank among all tokens, or is
-spelled, and a run of tokens that stood earlier in the same order is copied
-as one repeat. On text of a megabyte or more the output is 9–14% smaller than
-with `-y` (a third smaller on a system log) and from 3.5% smaller than `-x` to
-3.6% larger. Decompression is far slower than with `-y` and faster than with
-`-x`: 2.5 times as fast on prose, 1.2 to 1.8 times on source code, manual
-pages and HTML. Compression usually takes a third to a sixth of the time of
-`-y`. Level 4 uses more contexts: about 1% smaller, a quarter slower to
-decompress. Input that is not text, or is shorter than 256 KiB, is coded as
-with `-y`.
+With `-1` (the FLZ 1.0 format, which the library writes when no coding is asked
+for), FLZ trades speed for density: it parses the input three times with
+different field widths ("contexts"), picks the cheapest context for each
+stretch of input, and codes literal bytes through a frequency-sorted alphabet
+in ranges of similar values. With `-x` it parses once instead and codes every
+symbol (flags, literal bytes, match offsets and lengths) through adaptive
+context models and a range coder: the output is 10–25% smaller, and
+decompression runs at a few megabytes per second instead of hundreds. With `-y`
+it codes whole bytes through Huffman tables chosen by their context, and each
+match together with the number of literals before it as one Huffman-coded
+command, found by a price-based optimal parse; in tables of records it codes
+literals as their differences from the bytes the most recent match distance
+points at. The output is 10–50% smaller than classic FLZ and, over a mix of
+text, source code and executables, slightly smaller than `xz -9e`, while
+decompression stays at well over a hundred megabytes per second; compression
+takes about a quarter longer than classic FLZ. With no option or `-z` (the
+library's `token_cells`) it codes text without looking for matching bytes at
+all: the text is cut into tokens (words and the runs of other characters
+between them), and each token is picked from a table of the tokens that
+followed the same tokens before, or the same words with the separators between
+them skipped; the state of the coder names a cell of the table, and the token
+in that cell is the output. A token the tables miss is found among the tokens
+used lately or by its rank among all tokens, or is spelled, and a run of tokens
+that stood earlier in the same order is copied as one repeat. On text of a
+megabyte or more the output is 9–14% smaller than with `-y` (a third smaller on
+a system log) and from 3.5% smaller than `-x` to 3.6% larger. Decompression is
+far slower than with `-y` and faster than with `-x`: 2.5 times as fast on
+prose, 1.2 to 1.8 times on source code, manual pages and HTML. Compression
+usually takes a third to a sixth of the time of `-y`. Level 4 uses more
+contexts: about 1% smaller, a quarter slower to decompress. Input that is not
+text, or is shorter than 256 KiB, is coded as with `-y`. XML documents are
+coded both ways at once, on two threads, and the smaller kept: byte codes,
+which take them through the XML transform below, win on documents rich in
+attributes (24% smaller on a theme file), token cells on documents of text and
+numbers (21% smaller on a scripting dictionary). Level 4 does the same for all
+text of 4 KiB or more.
 
 With `-x` and `-y`, the machine code of an executable (Mach-O, also universal,
 ELF or PE, for 64-bit Arm or x86) is transformed before compression and
@@ -66,13 +71,13 @@ that numbers, colours and identifiers sit with their kind. Documents rich in
 attributes compress up to a quarter smaller this way, others up to 6% (a list
 of words in a property list 17% at level 4); at level 3 a few grow by up to
 0.3%, while level 4 keeps whichever of the document and its transform packs
-smaller. Text that `-z` codes as words is left as it is.
+smaller. Text coded as words is left as it is.
 
 Program source text (C, C++ and languages written like them) has its indents
 transformed: the white space at the start of each line is predicted from the
 brackets around it and from how the line starts, and a line indented as
 predicted keeps no white space at all. C, C++ and Swift sources compress 0.3–5.5%
-smaller this way, in every mode including `-z` (headers of flat declarations the
+smaller this way, in every mode but `-1` (headers of flat declarations the
 least, deeply indented code the most); the encoder uses the transform only when
 it takes away at least 1/32 of the text, which prose, logs and lists never let
 it.
