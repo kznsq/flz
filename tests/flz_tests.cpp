@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -17,6 +18,7 @@
 #include "code_filter.hpp"
 #include "flz/flz.hpp"
 #include "fuji_coding.hpp"
+#include "jpeg_coding.hpp"
 #include "raw_filter.hpp"
 #include "sensor_coding.hpp"
 #include "source_filter.hpp"
@@ -1420,6 +1422,140 @@ void test_field_streams()
 // uncompressed 14-bit colour filter array in two strips; a stand-in for a
 // preview JPEG sits between them. The scene has flat areas, edges, a ramp and
 // texture, with noise that grows with the signal, above a black level of 512.
+// A baseline JPEG image: an APP1 segment of random bytes (with a thumbnail
+// JPEG in it, when asked), quantisation tables, the frame, JPEG's standard
+// Huffman tables, a restart interval when asked, and coefficients that look
+// like a photograph's: DC values that change slowly, AC values that thin out
+// and shrink with the frequency, busier in some areas than in others, some
+// blocks empty, some with the 63rd coefficient set, some values of full size.
+// The entropy-coded data is written by jpeg_coding.hpp's writer. Marked
+// progressive, or with a fill byte before the end of image marker, it is not
+// an image jpeg_coding.hpp takes.
+struct JpegSpec {
+    std::size_t width = 200, height = 120;
+    std::uint32_t seed = 81;
+    std::size_t components = 3;
+    std::uint8_t h = 2, v = 1;    // sampling of the first component; the others are 1x1
+    std::uint32_t restart = 0;    // MCUs per restart interval
+    bool trailer = false;         // a restart marker after the last MCU
+    std::size_t app_bytes = 300;  // random bytes of the APP1 segment
+    bool thumbnail = false;       // a thumbnail JPEG at the start of the APP1 segment
+    bool progressive = false;     // marked progressive (SOF2)
+    bool fill_byte = false;       // a fill byte FF before the end of image marker
+    int detail = 4;               // how busy the picture is
+};
+
+// JPEG's standard Huffman tables (DC and AC, luminance and chrominance) as a
+// DHT segment holds them.
+const std::uint8_t kStandardHuffmanTables[] = {
+    0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03,
+    0x05, 0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7D, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41,
+    0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08, 0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52,
+    0xD1, 0xF0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28, 0x29,
+    0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x53, 0x54, 0x55,
+    0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+    0x79, 0x7A, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A,
+    0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2,
+    0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2,
+    0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0x01,
+    0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02,
+    0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x11, 0x00, 0x02, 0x01, 0x02, 0x04, 0x04, 0x03, 0x04, 0x07,
+    0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77, 0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41,
+    0x51, 0x07, 0x61, 0x71, 0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xA1, 0xB1, 0xC1, 0x09, 0x23, 0x33, 0x52,
+    0xF0, 0x15, 0x62, 0x72, 0xD1, 0x0A, 0x16, 0x24, 0x34, 0xE1, 0x25, 0xF1, 0x17, 0x18, 0x19, 0x1A, 0x26, 0x27, 0x28,
+    0x29, 0x2A, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x53, 0x54, 0x55,
+    0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+    0x79, 0x7A, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99,
+    0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA,
+    0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE2,
+    0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA};
+
+Bytes generated_jpeg(const JpegSpec& spec)
+{
+    namespace j = flz::detail::jpeg_detail;
+    std::mt19937 rng(spec.seed);
+    Bytes b{0xFF, 0xD8};
+    const auto segment = [&](std::uint8_t marker, const Bytes& body) {
+        b.insert(b.end(), {0xFF, marker, static_cast<std::uint8_t>((body.size() + 2) >> 8), static_cast<std::uint8_t>(body.size() + 2)});
+        b.insert(b.end(), body.begin(), body.end());
+    };
+    if (spec.app_bytes != 0 || spec.thumbnail) {
+        Bytes app{'E', 'x', 'i', 'f', 0, 0};
+        if (spec.thumbnail) {
+            JpegSpec t;
+            t.width = 160;
+            t.height = 120;
+            t.seed = spec.seed + 1;
+            t.app_bytes = 0;
+            const Bytes thumb = generated_jpeg(t);
+            app.insert(app.end(), thumb.begin(), thumb.end());
+        }
+        for (std::size_t i = 0; i < spec.app_bytes; ++i)
+            app.push_back(static_cast<std::uint8_t>(rng()));
+        segment(0xE1, app);
+    }
+    const std::size_t tables_at = b.size();
+    Bytes dqt;
+    for (std::uint8_t t = 0; t < 2; ++t) {
+        dqt.push_back(t);
+        for (std::size_t k = 0; k < 64; ++k)
+            dqt.push_back(static_cast<std::uint8_t>(std::min<std::size_t>(255, (t + 1) * (2 + k * 3 / 4))));
+    }
+    segment(0xDB, dqt);
+    const std::size_t n = spec.components, sof_at = b.size();
+    Bytes sof{8, static_cast<std::uint8_t>(spec.height >> 8), static_cast<std::uint8_t>(spec.height), static_cast<std::uint8_t>(spec.width >> 8),
+              static_cast<std::uint8_t>(spec.width), static_cast<std::uint8_t>(n)};
+    for (std::size_t c = 0; c < n; ++c)
+        sof.insert(sof.end(), {static_cast<std::uint8_t>(c + 1), static_cast<std::uint8_t>(c == 0 ? spec.h << 4 | spec.v : 0x11),
+                               static_cast<std::uint8_t>(c == 0 ? 0 : 1)});
+    segment(0xC0, sof);
+    segment(0xC4, Bytes(std::begin(kStandardHuffmanTables), std::end(kStandardHuffmanTables)));
+    if (spec.restart != 0)
+        segment(0xDD, {static_cast<std::uint8_t>(spec.restart >> 8), static_cast<std::uint8_t>(spec.restart)});
+    Bytes sos{static_cast<std::uint8_t>(n)};
+    for (std::size_t c = 0; c < n; ++c)
+        sos.insert(sos.end(), {static_cast<std::uint8_t>(c + 1), static_cast<std::uint8_t>(c == 0 ? 0x00 : 0x11)});
+    sos.insert(sos.end(), {0, 63, 0});
+    segment(0xDA, sos);
+
+    j::Frame f;
+    if (!j::parse_frame(std::span(b).subspan(tables_at), f))
+        return {};
+    std::vector<std::int16_t> coefficients(static_cast<std::size_t>(f.blocks) * 64);
+    const auto wave = [](std::size_t t, std::size_t period) { return static_cast<int>(t % (2 * period) < period ? t % (2 * period) : 2 * period - t % (2 * period)); };
+    for (std::size_t c = 0; c < f.components.size(); ++c) {
+        const j::Component& comp = f.components[c];
+        for (std::size_t by = 0; by < comp.blocks_y; ++by)
+            for (std::size_t bx = 0; bx < comp.blocks_x; ++bx) {
+                std::int16_t* block = &coefficients[(comp.first + by * comp.blocks_x + bx) * 64];
+                const int scale = c == 0 ? 12 : 3;
+                block[0] = static_cast<std::int16_t>(std::clamp((wave(bx, 37) + wave(by, 23) - 30) * scale + static_cast<int>(rng() % 9) - 4, -1023, 1023));
+                const int busy = spec.detail * (1 + wave(bx + 2 * by, 13)) / (c == 0 ? 6 : 12);
+                const std::uint32_t kind = rng() % 101;
+                for (std::size_t k = 1; k < 64; ++k) {
+                    if (kind == 0 || static_cast<int>(rng() % 1000) >= busy * 300 / static_cast<int>(k + 3))
+                        continue;
+                    int magnitude = 1 + static_cast<int>(rng() % static_cast<std::uint32_t>(1 + busy * 24 / static_cast<int>(k + 1)));
+                    if (rng() % 3000 == 0)
+                        magnitude = 1023 - static_cast<int>(rng() % 100);
+                    block[k] = static_cast<std::int16_t>(rng() % 2 ? magnitude : -magnitude);
+                }
+                if (kind == 1)
+                    block[63] = static_cast<std::int16_t>(rng() % 2 ? 1 : -2);
+            }
+    }
+    f.trailer = spec.trailer ? 8 : 0;
+    j::ScanWriter writer(f, b);
+    (void)writer.write(j::whole_view(f, coefficients.data(), 0, f.mcus_y));
+    writer.finish();
+    if (spec.fill_byte)
+        b.insert(b.end() - 2, 0xFF);
+    if (spec.progressive)
+        b[sof_at + 1] = 0xC2;
+    return b;
+}
+
 struct RawSpec {
     std::size_t width = 640, height = 480;
     std::uint32_t seed = 61;
@@ -1438,6 +1574,7 @@ struct RawSpec {
     std::uint32_t fuji_bits = 0;
     std::uint32_t fuji_block = 768;
     bool fuji_fill = false;
+    std::optional<JpegSpec> jpeg;  // a generated JPEG for the preview instead of the stand-in
 };
 
 // The X-Trans pattern of Fujifilm cameras, as their RAF files store it: the
@@ -1559,7 +1696,9 @@ Bytes generated_raw(const RawSpec& spec)
     };
 
     const std::size_t w = spec.width, h = spec.height, sensor_bytes = w * h * 2;
-    const std::size_t thumb_w = 32, thumb_h = 24, thumb_bytes = thumb_w * thumb_h * 3, notes = 3000, preview = spec.preview;
+    const Bytes jpeg = spec.jpeg ? generated_jpeg(*spec.jpeg) : Bytes{};
+    const std::size_t thumb_w = 32, thumb_h = 24, thumb_bytes = thumb_w * thumb_h * 3, notes = 3000,
+                      preview = spec.jpeg ? jpeg.size() : spec.preview;
     const std::string make = "Generic camera maker";
     std::vector<TiffTag> first{{256, 4, {static_cast<std::uint32_t>(thumb_w)}},
                                {257, 4, {static_cast<std::uint32_t>(thumb_h)}},
@@ -1611,10 +1750,14 @@ Bytes generated_raw(const RawSpec& spec)
     write_ifd(b, sub_at, sub, 0);
     for (std::size_t i = 0; i < thumb_bytes; ++i)
         b[thumb_at + i] = static_cast<std::uint8_t>(64 + i % 96);
-    b[preview_at] = 0xFF;
-    b[preview_at + 1] = 0xD8;
-    for (std::size_t i = 2; i < preview; ++i)
-        b[preview_at + i] = static_cast<std::uint8_t>(rng());
+    if (spec.jpeg) {
+        std::copy(jpeg.begin(), jpeg.end(), b.begin() + static_cast<std::ptrdiff_t>(preview_at));
+    } else {
+        b[preview_at] = 0xFF;
+        b[preview_at + 1] = 0xD8;
+        for (std::size_t i = 2; i < preview; ++i)
+            b[preview_at + i] = static_cast<std::uint8_t>(rng());
+    }
 
     const std::vector<std::uint16_t> samples = generated_mosaic(spec, rng);
     for (std::size_t y = 0; y < h; ++y)
@@ -1689,10 +1832,14 @@ Bytes generated_raf(const RawSpec& spec, bool pattern_tag, bool turned)
             tags.push_back(spec.colours[turned ? 35 - i : i]);
     }
     Bytes preview(spec.preview);
-    preview[0] = 0xFF;
-    preview[1] = 0xD8;
-    for (std::size_t i = 2; i < spec.preview; ++i)
-        preview[i] = static_cast<std::uint8_t>(rng());
+    if (spec.jpeg) {
+        preview = generated_jpeg(*spec.jpeg);
+    } else {
+        preview[0] = 0xFF;
+        preview[1] = 0xD8;
+        for (std::size_t i = 2; i < spec.preview; ++i)
+            preview[i] = static_cast<std::uint8_t>(rng());
+    }
     RawSpec scene = spec;
     if (spec.fuji_bits != 0 && !spec.colours.empty())
         scene.colours.assign(spec.colours.rbegin(), spec.colours.rend());
@@ -1706,7 +1853,7 @@ Bytes generated_raf(const RawSpec& spec, bool pattern_tag, bool turned)
     } else {
         data = fuji_compressed(spec, samples, scene.colours.empty() ? std::vector<std::uint8_t>{0, 1, 1, 2} : scene.colours);
     }
-    const std::size_t tags_at = jpeg_at + spec.preview, container_at = (tags_at + tags.size() + 15) / 16 * 16;
+    const std::size_t tags_at = jpeg_at + preview.size(), container_at = (tags_at + tags.size() + 15) / 16 * 16;
     const std::size_t strip = 2048, size = data.size();
     Bytes b(container_at + strip + size, 0);
     std::copy_n("FUJIFILMCCD-RAW 0201FF129502X-T1", 32, b.begin());
@@ -1716,7 +1863,7 @@ Bytes generated_raf(const RawSpec& spec, bool pattern_tag, bool turned)
             b[at + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(v >> (24 - 8 * i));
     };
     put_be(84, jpeg_at);
-    put_be(88, spec.preview);
+    put_be(88, preview.size());
     put_be(92, tags_at);
     put_be(96, tags.size());
     put_be(100, container_at);
@@ -1773,6 +1920,18 @@ RawSpec small_fuji_raf()
     spec.colours = kXTransLater;
     spec.fuji_bits = 14;
     spec.fuji_block = 96;
+    return spec;
+}
+
+// The RAF file of the golden files and the corrupt input test with a JPEG
+// preview and Fuji's compressed data: a JPEG region and a sensor region.
+RawSpec small_jpeg_raf()
+{
+    RawSpec spec = small_fuji_raf();
+    spec.seed = 65;
+    spec.jpeg = JpegSpec{};
+    spec.jpeg->seed = 66;
+    spec.jpeg->restart = 4;
     return spec;
 }
 
@@ -1977,6 +2136,146 @@ void test_fuji_coding()
 // Raw files through the coder: the sensor data is found and coded by its own
 // model, in every layout the detector accepts; files it does not accept still
 // round trip; damaged directories never break detection.
+// The kinds of the code regions of a stream `packed` of `size` bytes, or
+// nothing when it has no region table.
+std::vector<flz::detail::CodeKind> region_kinds(const Bytes& packed, std::size_t size)
+{
+    namespace d = flz::detail;
+    std::vector<d::CodeRegion> regions;
+    std::size_t at = 9;
+    if (packed.size() <= at || (packed[8] & 1) == 0 || !d::read_code_regions(packed, at, size, regions))
+        return {};
+    std::vector<d::CodeKind> kinds;
+    for (const d::CodeRegion& r : regions)
+        kinds.push_back(r.kind);
+    return kinds;
+}
+
+// The JPEG coder alone: images of every sampling, with and without restart
+// markers (and one after the last MCU), sizes that are no multiples of the
+// MCU, one component, several bands; the region starts after the
+// application segments and is found again inside them (a thumbnail); the
+// code is smaller and decodes into exactly the bytes. Images it does not take
+// are not found: progressive, a fill byte before the end; data that would not
+// be written again the same is refused by the encoder. Damaged codes are
+// refused or give some bytes, inside the buffer.
+void test_jpeg_coding()
+{
+    namespace d = flz::detail;
+    std::vector<JpegSpec> specs(7);
+    specs[1].width = 203;
+    specs[1].height = 117;
+    specs[1].h = specs[1].v = 2;
+    specs[1].restart = 7;
+    specs[2].h = 1;
+    specs[2].restart = 1;
+    specs[2].detail = 9;
+    specs[3].components = 1;
+    specs[3].width = 401;
+    specs[3].height = 297;
+    specs[3].restart = 5;
+    specs[3].trailer = true;
+    specs[4].restart = 4;
+    specs[4].trailer = true;
+    specs[4].thumbnail = true;
+    specs[5].width = 2600;  // two bands
+    specs[5].height = 1800;
+    specs[5].restart = 4;
+    specs[6].components = 1;
+    specs[6].h = 1;
+    specs[6].app_bytes = 0;
+    specs[6].detail = 1;
+    specs[6].width = 640;
+    specs[6].height = 480;
+    std::mt19937 rng(131);
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        specs[i].seed = 120 + static_cast<std::uint32_t>(i);
+        const Bytes jpeg = generated_jpeg(specs[i]);
+        const std::vector<d::JpegRegion> found = d::find_jpeg_regions(jpeg, {});
+        const std::size_t app = specs[i].app_bytes == 0 && !specs[i].thumbnail ? 0 : 4 + 6 + specs[i].app_bytes;
+        if (found.size() != (specs[i].thumbnail ? 2u : 1u) || found.back().offset + found.back().size != jpeg.size() ||
+            (!specs[i].thumbnail && found.back().offset != 2 + app)) {
+            std::fprintf(stderr, "JPEG image %zu not found\n", i);
+            ++g_failures;
+            continue;
+        }
+        if (specs[i].thumbnail)
+            CHECK(found[0].offset > 2 && found[0].offset + found[0].size < found[1].offset);
+        CHECK(d::find_jpeg_regions(jpeg, {{0, jpeg.size()}}).empty());
+        for (const d::JpegRegion& r : found) {
+            const std::span<const std::uint8_t> region = std::span(jpeg).subspan(r.offset, r.size);
+            const Bytes code = d::encode_jpeg(region);
+            Bytes back(region.size(), 0xAB);
+            if (code.empty() || !d::decode_jpeg(code, back) || !std::equal(back.begin(), back.end(), region.begin())) {
+                std::fprintf(stderr, "JPEG coder does not restore image %zu\n", i);
+                ++g_failures;
+                continue;
+            }
+            if (code.size() * 100 >= region.size() * 95) {
+                std::fprintf(stderr, "JPEG coding of image %zu does not pay: %zu of %zu\n", i, code.size(), region.size());
+                ++g_failures;
+            }
+            Bytes longer(region.size() + 1);
+            CHECK(!d::decode_jpeg(code, longer));
+            for (int trial = 0; trial < (region.size() > 1000000 ? 4 : 30); ++trial) {
+                Bytes bad = code;
+                if (trial % 2 == 0)
+                    bad.resize(rng() % bad.size());
+                else
+                    for (int k = 0; k < 3; ++k)
+                        bad[rng() % bad.size()] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+                (void)d::decode_jpeg(bad, back);
+            }
+        }
+    }
+    // Not taken.
+    JpegSpec spec;
+    spec.progressive = true;
+    CHECK(d::find_jpeg_regions(generated_jpeg(spec), {}).empty());
+    spec.progressive = false;
+    spec.fill_byte = true;
+    CHECK(d::find_jpeg_regions(generated_jpeg(spec), {}).empty());
+    // A restart interval padded with 0 bits: found, but the encoder refuses it.
+    spec.fill_byte = false;
+    spec.restart = 3;
+    Bytes padded = generated_jpeg(spec);
+    std::size_t marker = padded.size() - 2;
+    for (std::size_t p = 2; p + 1 < padded.size(); ++p)
+        if (padded[p] == 0xFF && padded[p + 1] == 0xD0) {
+            marker = p;
+            break;
+        }
+    std::size_t at = marker - 1;
+    while (padded[at] == 0xFF || (padded[at] & 1) == 0)
+        --at;
+    padded[at] &= 0xFE;
+    const std::vector<d::JpegRegion> r = d::find_jpeg_regions(padded, {});
+    if (!r.empty()) {
+        const std::span<const std::uint8_t> region = std::span(padded).subspan(r[0].offset, r[0].size);
+        const Bytes code = d::encode_jpeg(region);
+        Bytes back(region.size());
+        CHECK(code.empty() || (d::decode_jpeg(code, back) && std::equal(back.begin(), back.end(), region.begin())));
+    }
+    CHECK(round_trip(padded, flz::kDefaultLevel, 1) == padded);
+    // Damaged images: found or not, coded or not, they come back.
+    const Bytes good = generated_jpeg(specs[1]);
+    for (int trial = 0; trial < 40; ++trial) {
+        Bytes bad = good;
+        if (trial % 3 == 0)
+            bad.resize(rng() % bad.size());
+        for (int k = 0; k < 1 + trial % 4 && !bad.empty(); ++k)
+            bad[rng() % bad.size()] = static_cast<std::uint8_t>(rng());
+        for (const d::JpegRegion& g : d::find_jpeg_regions(bad, {})) {
+            const std::span<const std::uint8_t> region = std::span(bad).subspan(g.offset, g.size);
+            const Bytes code = d::encode_jpeg(region);
+            Bytes back(region.size());
+            CHECK(code.empty() || (d::decode_jpeg(code, back) && std::equal(back.begin(), back.end(), region.begin())));
+        }
+        if (trial % 8 == 0)
+            CHECK(round_trip(bad, flz::kDefaultLevel, 1 + trial % 2) == bad);
+    }
+}
+
 void test_raw()
 {
     namespace d = flz::detail;
@@ -2177,6 +2476,61 @@ void test_raw()
             }
         }
     }
+    // JPEG previews: in a RAF file before Fuji's compressed data, in a TIFF
+    // raw file before the sensor data (with a thumbnail in it), and JPEG
+    // images without a raw file: alone, two between other bytes, and one
+    // that is not taken. Each is coded through its coefficients, also with -z.
+    {
+        RawSpec spec = small_fuji_raf();
+        spec.jpeg = JpegSpec{};
+        spec.jpeg->restart = 4;
+        Bytes tiff_jpeg;
+        {
+            RawSpec tiff = small_raw();
+            tiff.jpeg = JpegSpec{};
+            tiff.jpeg->thumbnail = true;
+            tiff.jpeg->seed = 141;
+            tiff_jpeg = generated_raw(tiff);
+        }
+        JpegSpec alone;
+        alone.seed = 142;
+        alone.width = 640;
+        alone.height = 480;
+        Bytes mixed(5000);
+        std::mt19937 bytes(143);
+        for (std::uint8_t& x : mixed)
+            x = static_cast<std::uint8_t>(bytes());
+        JpegSpec first, second;
+        first.seed = 144;
+        second.seed = 145;
+        second.components = 1;
+        const Bytes a = generated_jpeg(first), b2 = generated_jpeg(second);
+        mixed.insert(mixed.begin() + 1000, a.begin(), a.end());
+        mixed.insert(mixed.end() - 700, b2.begin(), b2.end());
+        JpegSpec progressive;
+        progressive.progressive = true;
+        const std::vector<std::pair<Bytes, std::vector<d::CodeKind>>> files{
+            {generated_raf(spec, true, false), {d::CodeKind::kJpeg, d::CodeKind::kSensor}},
+            {tiff_jpeg, {d::CodeKind::kJpeg, d::CodeKind::kJpeg, d::CodeKind::kSensor}},
+            {generated_jpeg(alone), {d::CodeKind::kJpeg}},
+            {mixed, {d::CodeKind::kJpeg, d::CodeKind::kJpeg}},
+            {generated_jpeg(progressive), {}}};
+        for (std::size_t i = 0; i < files.size(); ++i) {
+            const Bytes& file = files[i].first;
+            for (int coding = 1; coding < 4; ++coding) {
+                flz::CompressOptions options;
+                options.context_model = coding == 1;
+                options.byte_codes = coding == 2;
+                options.token_cells = coding == 3;
+                const Bytes packed = flz::compress(file, options);
+                CHECK(flz::decompress(packed) == file);
+                if (region_kinds(packed, file.size()) != files[i].second) {
+                    std::fprintf(stderr, "JPEG file %zu%s: regions not as expected\n", i, kCodings[static_cast<std::size_t>(coding)]);
+                    ++g_failures;
+                }
+            }
+        }
+    }
     // Damaged directories and truncated files.
     std::mt19937 rng(91);
     for (int trial = 0; trial < 300; ++trial) {
@@ -2219,20 +2573,18 @@ void test_raw()
         Bytes data(1 + rng() % 5000);
         for (std::uint8_t& x : data)
             x = static_cast<std::uint8_t>(rng());
-        std::vector<d::SensorRegion> regions;
         std::vector<d::CodeRegion> table;
         std::vector<Bytes> parts;
         for (std::size_t at = rng() % 50; at < data.size();) {
             const std::size_t size = std::min<std::size_t>(1 + rng() % 900, data.size() - at);
-            regions.push_back({at, size, {}});
-            table.push_back({at, size, d::CodeKind::kSensor});
+            table.push_back({at, size, rng() % 2 ? d::CodeKind::kSensor : d::CodeKind::kJpeg});
             parts.emplace_back(data.begin() + static_cast<std::ptrdiff_t>(at), data.begin() + static_cast<std::ptrdiff_t>(at + size));
             at += size + rng() % 3 * (rng() % 70);
         }
-        const Bytes rest = d::split_sensor(data, regions);
+        const Bytes rest = d::split_regions(data, table);
         Bytes out(data.size(), 0);
         std::copy(rest.begin(), rest.end(), out.end() - static_cast<std::ptrdiff_t>(rest.size()));
-        CHECK(d::join_sensor(out, rest.size(), table, parts) && out == data);
+        CHECK(d::join_regions(out, rest.size(), table, parts) && out == data);
     }
 }
 
@@ -2325,6 +2677,8 @@ void test_golden(const fs::path& dir)
     // compressed data.
     CHECK(flz::decompress(read_file(dir / "raw_xtrans_m3x.flz")) == generated_raf(small_raf(), true, false));
     CHECK(flz::decompress(read_file(dir / "raw_fuji_m3x.flz")) == generated_raf(small_fuji_raf(), true, false));
+    // And of one with a JPEG preview, coded through its coefficients.
+    CHECK(flz::decompress(read_file(dir / "raw_jpeg_m3x.flz")) == generated_raf(small_jpeg_raf(), true, false));
 }
 
 void test_arguments()
@@ -2357,7 +2711,7 @@ void test_corrupt_input(const fs::path& dir)
     std::mt19937 rng(1);
     std::size_t rejected = 0, decoded = 0;
     std::vector<Bytes> archives;
-    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz", "source_m3x.flz", "source_m3y.flz", "source_m3z.flz", "raw_m3x.flz", "raw_m3y.flz", "raw_xtrans_m3x.flz", "raw_fuji_m3x.flz"})
+    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz", "source_m3x.flz", "source_m3y.flz", "source_m3z.flz", "raw_m3x.flz", "raw_m3y.flz", "raw_xtrans_m3x.flz", "raw_fuji_m3x.flz", "raw_jpeg_m3x.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
     // with limits that are reached.
@@ -2449,6 +2803,7 @@ int main(int argc, char* argv[])
         {"unwind tables", [](const fs::path&) { test_unwind_tables(); }},
         {"sensor coding", [](const fs::path&) { test_sensor_coding(); }},
         {"fuji coding", [](const fs::path&) { test_fuji_coding(); }},
+        {"jpeg coding", [](const fs::path&) { test_jpeg_coding(); }},
         {"raw", [](const fs::path&) { test_raw(); }},
         {"arguments", [](const fs::path&) { test_arguments(); }},
         {"corrupt input", test_corrupt_input},

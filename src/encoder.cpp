@@ -43,6 +43,7 @@
 #include <optional>
 
 #include "code_filter.hpp"
+#include "jpeg_coding.hpp"
 #include "raw_filter.hpp"
 #include "source_filter.hpp"
 #include "xml_filter.hpp"
@@ -3673,47 +3674,87 @@ std::vector<std::uint8_t> encode_source(std::span<const std::uint8_t> input, con
     return packed;
 }
 
-// A raw photograph (raw_filter.hpp): the sensor data of each region is coded
-// by sensor_coding.hpp, the rest of the file as usual. A region whose code
-// would not save a sixteenth of its bytes stays in the rest; for Fujifilm's
-// compressed data, which the rest's coding hardly shrinks, a 128th. So does
-// compressed data whose samples do not encode back into exactly its bytes.
-std::vector<std::uint8_t> encode_raw(std::span<const std::uint8_t> input, const std::vector<SensorRegion>& found,
-                                     const CompressOptions& options)
+// A raw photograph (raw_filter.hpp) or another file with JPEG images in it:
+// the sensor data of each sensor region is coded by sensor_coding.hpp, each
+// JPEG image by jpeg_coding.hpp, the rest of the file as usual. A region whose
+// code would not save a sixteenth of its bytes stays in the rest; for
+// Fujifilm's compressed data, which the rest's coding hardly shrinks, a 128th.
+// So does compressed data whose samples do not encode back into exactly its
+// bytes, and a JPEG image whose coefficients do not.
+std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, const std::vector<SensorRegion>& found,
+                                       const std::vector<JpegRegion>& jpegs, const CompressOptions& options)
 {
-    std::vector<SensorRegion> regions;
-    std::vector<std::vector<std::uint8_t>> codes;
-    for (SensorRegion r : found) {
-        const std::span<const std::uint8_t> data = input.subspan(static_cast<std::size_t>(r.offset), static_cast<std::size_t>(r.size));
+    struct Coded {
+        CodeRegion region;
+        std::size_t sensor;  // index in `regions`, for a sensor region
         std::vector<std::uint8_t> code;
-        if (r.fuji) {
-            std::vector<std::uint16_t> samples;
-            if (!fuji_samples(data, *r.fuji, samples, r.layout.width))
-                continue;
-            align_layout(samples, r.layout);
-            code = encode_samples(std::move(samples), r.layout);
-            if (code.size() >= r.size - r.size / 128)
-                continue;
-        } else {
-            align_layout(data, r.layout);
-            code = encode_sensor(data, r.layout);
-            if (code.size() >= r.size - r.size / 16)
-                continue;
-        }
-        regions.push_back(r);
-        codes.push_back(std::move(code));
+    };
+    // The regions are coded side by side, the largest first: sensor regions
+    // first in `order` (index i), then JPEG regions (index found.size() + j).
+    std::vector<SensorRegion> regions(found.begin(), found.end());
+    std::vector<std::vector<std::uint8_t>> codes(found.size() + jpegs.size());
+    std::vector<std::size_t> order;
+    for (std::size_t i = 0; i < codes.size(); ++i)
+        order.push_back(i);
+    const auto size_of = [&](std::size_t i) { return i < found.size() ? found[i].size : jpegs[i - found.size()].size; };
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return size_of(a) > size_of(b); });
+    if (!order.empty())
+        sensor_detail::for_each_band(order.size(), [&](std::size_t n) {
+            const std::size_t i = order[n];
+            if (i >= found.size()) {
+                const JpegRegion& j = jpegs[i - found.size()];
+                std::vector<std::uint8_t> code =
+                    encode_jpeg(input.subspan(static_cast<std::size_t>(j.offset), static_cast<std::size_t>(j.size)));
+                if (!code.empty() && code.size() < j.size - j.size / 16)
+                    codes[i] = std::move(code);
+                return;
+            }
+            SensorRegion& r = regions[i];
+            const std::span<const std::uint8_t> data =
+                input.subspan(static_cast<std::size_t>(r.offset), static_cast<std::size_t>(r.size));
+            std::vector<std::uint8_t> code;
+            if (r.fuji) {
+                std::vector<std::uint16_t> samples;
+                if (!fuji_samples(data, *r.fuji, samples, r.layout.width))
+                    return;
+                align_layout(samples, r.layout);
+                code = encode_samples(std::move(samples), r.layout);
+                if (code.size() >= r.size - r.size / 128)
+                    return;
+            } else {
+                align_layout(data, r.layout);
+                code = encode_sensor(data, r.layout);
+                if (code.size() >= r.size - r.size / 16)
+                    return;
+            }
+            codes[i] = std::move(code);
+        });
+    std::vector<Coded> coded;
+    for (std::size_t i = 0; i < codes.size(); ++i) {
+        if (codes[i].empty())
+            continue;
+        if (i < found.size())
+            coded.push_back({{found[i].offset, found[i].size, CodeKind::kSensor}, i, std::move(codes[i])});
+        else
+            coded.push_back({{jpegs[i - found.size()].offset, jpegs[i - found.size()].size, CodeKind::kJpeg}, 0, std::move(codes[i])});
     }
-    if (regions.empty())
+    if (coded.empty())
         return {};
-    std::vector<std::uint8_t> packed = encode_unfiltered(split_sensor(input, regions), options);
+    std::sort(coded.begin(), coded.end(), [](const Coded& a, const Coded& b) { return a.region.offset < b.region.offset; });
     std::vector<CodeRegion> table_regions;
-    for (const SensorRegion& r : regions)
-        table_regions.push_back({r.offset, r.size, CodeKind::kSensor});
+    for (const Coded& c : coded)
+        table_regions.push_back(c.region);
+    std::vector<std::uint8_t> packed = encode_unfiltered(split_regions(input, table_regions), options);
     std::vector<std::uint8_t> table;
     write_code_regions(table, table_regions);
-    for (std::size_t i = 0; i < regions.size(); ++i) {
-        const SensorLayout& l = regions[i].layout;
-        const std::optional<FujiData>& fuji = regions[i].fuji;
+    for (const Coded& c : coded) {
+        if (c.region.kind == CodeKind::kJpeg) {
+            write_varint(table, c.code.size());
+            table.insert(table.end(), c.code.begin(), c.code.end());
+            continue;
+        }
+        const SensorLayout& l = regions[c.sensor].layout;
+        const std::optional<FujiData>& fuji = regions[c.sensor].fuji;
         write_varint(table, l.width);
         table.push_back(static_cast<std::uint8_t>((l.big_endian ? kSensorBigEndian : 0) |
                                                   (l.pattern ? kSensorPattern : l.green_diagonal ? kSensorGreenDiagonal : 0) |
@@ -3727,8 +3768,8 @@ std::vector<std::uint8_t> encode_raw(std::span<const std::uint8_t> input, const 
             table.insert(table.end(), header.begin(), header.end());
             table.insert(table.end(), fuji->colours.begin(), fuji->colours.begin() + static_cast<std::ptrdiff_t>(fuji->colour_count()));
         }
-        write_varint(table, codes[i].size());
-        table.insert(table.end(), codes[i].begin(), codes[i].end());
+        write_varint(table, c.code.size());
+        table.insert(table.end(), c.code.begin(), c.code.end());
     }
     packed[0] |= kCodeRegions;
     packed.insert(packed.begin() + 1, table.begin(), table.end());
@@ -3779,13 +3820,22 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
     // executable transformed (code_filter.hpp); classic streams stay readable
     // by FLZ 1.0.
     if (options.context_model || options.byte_codes) {
-        // Raw photographs: the sensor data coded by a model of its own.
-        if (const std::vector<SensorRegion> sensor = find_sensor_regions(input); !sensor.empty()) {
-            std::vector<std::uint8_t> packed = encode_raw(input, sensor, options);
-            if (!packed.empty())
-                return packed;
-        }
+        // Raw photographs and other files with JPEG images (their previews,
+        // say) in them: the sensor data and the images coded by models of
+        // their own. Executables keep their own coding, images or not.
         std::vector<CodeRegion> regions = find_code_regions(input);
+        {
+            const std::vector<SensorRegion> sensor = find_sensor_regions(input);
+            std::vector<JpegRegion> taken;
+            for (const SensorRegion& r : sensor)
+                taken.push_back({r.offset, r.size});
+            const std::vector<JpegRegion> jpegs = find_jpeg_regions(input, taken);
+            if (!sensor.empty() || (!jpegs.empty() && regions.empty())) {
+                std::vector<std::uint8_t> packed = encode_photo(input, sensor, jpegs, options);
+                if (!packed.empty())
+                    return packed;
+            }
+        }
         // x86 code of kMinFieldSplit bytes or more has its displacements and
         // immediates coded as field streams.
         std::uint64_t x86 = 0;

@@ -35,6 +35,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <future>
 #include <span>
 #include <thread>
@@ -499,20 +500,36 @@ inline std::vector<std::uint64_t> band_starts(std::uint64_t width, std::uint64_t
     return starts;
 }
 
-// Runs fn(i) for i in [0, n) on up to the machine's number of threads.
+// Runs fn(i) for i in [0, n) on up to the machine's number of threads. When
+// fn throws, the other threads stop taking new work, every thread is waited
+// for, and the first exception is thrown again.
 template <class F>
 void for_each_band(std::size_t n, F&& fn)
 {
-    const std::size_t threads = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, n);
-    std::vector<std::future<void>> workers;
+    const std::size_t threads = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, std::max<std::size_t>(n, 1));
     std::atomic<std::size_t> next{0};
+    std::vector<std::future<void>> workers;
     for (std::size_t t = 0; t < threads; ++t)
         workers.push_back(std::async(std::launch::async, [&] {
-            for (std::size_t i = next++; i < n; i = next++)
-                fn(i);
+            try {
+                for (std::size_t i = next++; i < n; i = next++)
+                    fn(i);
+            } catch (...) {
+                next = n;
+                throw;
+            }
         }));
-    for (std::future<void>& f : workers)
-        f.get();
+    std::exception_ptr error;
+    for (std::future<void>& f : workers) {
+        try {
+            f.get();
+        } catch (...) {
+            if (!error)
+                error = std::current_exception();
+        }
+    }
+    if (error)
+        std::rethrow_exception(error);
 }
 
 inline std::vector<std::uint16_t> read_samples(std::span<const std::uint8_t> data, bool big_endian)

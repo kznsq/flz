@@ -367,12 +367,13 @@ inline std::vector<SensorRegion> find_sensor_regions(std::span<const std::uint8_
     return kept;
 }
 
-// The bytes of `data` outside the regions, in order.
-inline std::vector<std::uint8_t> split_sensor(std::span<const std::uint8_t> data, const std::vector<SensorRegion>& regions)
+// The bytes of `data` outside the regions (in order), sensor data and JPEG
+// images coded on their own.
+inline std::vector<std::uint8_t> split_regions(std::span<const std::uint8_t> data, const std::vector<CodeRegion>& regions)
 {
     std::vector<std::uint8_t> rest;
     std::uint64_t done = 0;
-    for (const SensorRegion& r : regions) {
+    for (const CodeRegion& r : regions) {
         rest.insert(rest.end(), data.begin() + static_cast<std::ptrdiff_t>(done), data.begin() + static_cast<std::ptrdiff_t>(r.offset));
         done = r.offset + r.size;
     }
@@ -380,12 +381,12 @@ inline std::vector<std::uint8_t> split_sensor(std::span<const std::uint8_t> data
     return rest;
 }
 
-// Undoes split_sensor: `data` holds the bytes outside the regions in its last
-// `rest_size` bytes; each region's bytes are in `sensor`. Moves the bytes
+// Undoes split_regions: `data` holds the bytes outside the regions in its
+// last `rest_size` bytes; each region's bytes are in `sensor`. Moves the bytes
 // before each region forward and puts the region in place. The bytes after
 // the last region are where they belong already.
-inline bool join_sensor(std::span<std::uint8_t> data, std::size_t rest_size, const std::vector<CodeRegion>& regions,
-                        const std::vector<std::vector<std::uint8_t>>& sensor)
+inline bool join_regions(std::span<std::uint8_t> data, std::size_t rest_size, const std::vector<CodeRegion>& regions,
+                         const std::vector<std::vector<std::uint8_t>>& sensor)
 {
     std::uint64_t total = 0;
     for (std::size_t i = 0; i < regions.size(); ++i) {

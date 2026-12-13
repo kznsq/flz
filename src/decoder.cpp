@@ -6,6 +6,7 @@
 #include <string>
 
 #include "code_filter.hpp"
+#include "jpeg_coding.hpp"
 #include "raw_filter.hpp"
 #include "source_filter.hpp"
 #include "xml_filter.hpp"
@@ -482,8 +483,9 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
         std::vector<std::pair<std::uint64_t, bool>> xml_containers;
         std::vector<std::span<const std::uint8_t>> packed_xml;
         std::vector<std::vector<std::uint8_t>> xml_streams;
-        // A raw photograph: per sensor region its layout, the code of its
-        // samples and, for Fujifilm's compressed data, what encodes them.
+        // A raw photograph or a file with JPEG images: per sensor region its
+        // layout, the code of its samples and, for Fujifilm's compressed data,
+        // what encodes them; per JPEG region its code.
         bool raw = false;
         std::vector<SensorLayout> sensor_layouts;
         std::vector<std::optional<FujiData>> sensor_fuji;
@@ -504,12 +506,24 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
             split_fields = has_field_regions(regions);
             if (split_fields && has_split_regions(regions))
                 corrupt("branch streams and field streams together");
-            raw = std::any_of(regions.begin(), regions.end(), [](const CodeRegion& r) { return r.kind == CodeKind::kSensor; });
+            const auto photo = [](const CodeRegion& r) { return r.kind == CodeKind::kSensor || r.kind == CodeKind::kJpeg; };
+            raw = std::any_of(regions.begin(), regions.end(), photo);
             if (raw) {
-                if (!std::all_of(regions.begin(), regions.end(), [](const CodeRegion& r) { return r.kind == CodeKind::kSensor; }))
-                    corrupt("sensor data with other regions");
+                if (!std::all_of(regions.begin(), regions.end(), photo))
+                    corrupt("sensor data or JPEG images with other regions");
                 for (const CodeRegion& r : regions) {
                     std::uint64_t width = 0, size = 0;
+                    if (r.kind == CodeKind::kJpeg) {
+                        if (!read_varint(packed, start, size) || size > packed.size() - start)
+                            corrupt("bad JPEG region");
+                        sensor_fuji.emplace_back();
+                        sensor_layouts.emplace_back();
+                        sensor_codes.push_back(packed.subspan(start, static_cast<std::size_t>(size)));
+                        start += static_cast<std::size_t>(size);
+                        sensor.emplace_back(static_cast<std::size_t>(r.size));
+                        rest_size -= static_cast<std::size_t>(r.size);
+                        continue;
+                    }
                     if (!read_varint(packed, start, width) || width == 0 || start >= packed.size())
                         corrupt("bad sensor region");
                     const std::uint8_t bits = packed[start++];
@@ -646,21 +660,40 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                         decode_side(packed_fields[k], fields[k]);
                 for (std::size_t k = 0; k < xml_streams.size(); ++k)
                     decode_side(packed_xml[k], xml_streams[k]);
-                for (std::size_t k = 0; k < sensor.size(); ++k) {
-                    if (!sensor_fuji[k]) {
-                        if (!decode_sensor(sensor_codes[k], sensor_layouts[k], sensor[k]))
-                            corrupt("bad sensor data stream");
-                        continue;
-                    }
-                    // Room for the rounded width, so that fuji_restore widens the samples in place.
-                    const FujiHeader& h = sensor_fuji[k]->header;
-                    std::vector<std::uint16_t> samples;
-                    samples.reserve(static_cast<std::size_t>(h.rounded_width) * h.height);
-                    if (!decode_samples(sensor_codes[k], sensor_layouts[k], samples))
-                        corrupt("bad sensor data stream");
-                    if (!fuji_restore(samples, sensor_layouts[k].width, *sensor_fuji[k], sensor[k]))
-                        corrupt("sensor data does not fit its compressed form");
-                }
+                // The regions are decoded side by side, the largest first.
+                std::vector<std::size_t> order;
+                for (std::size_t k = 0; k < sensor.size(); ++k)
+                    order.push_back(k);
+                std::stable_sort(order.begin(), order.end(),
+                                 [&](std::size_t a, std::size_t b) { return regions[a].size > regions[b].size; });
+                // A region that does not decode notes why; the first such
+                // reason is reported once all are done.
+                std::vector<const char*> failed(sensor.size(), nullptr);
+                if (!order.empty())
+                    sensor_detail::for_each_band(order.size(), [&](std::size_t n) {
+                        const std::size_t k = order[n];
+                        if (regions[k].kind == CodeKind::kJpeg) {
+                            if (!decode_jpeg(sensor_codes[k], sensor[k]))
+                                failed[k] = "bad JPEG image stream";
+                            return;
+                        }
+                        if (!sensor_fuji[k]) {
+                            if (!decode_sensor(sensor_codes[k], sensor_layouts[k], sensor[k]))
+                                failed[k] = "bad sensor data stream";
+                            return;
+                        }
+                        // Room for the rounded width, so that fuji_restore widens the samples in place.
+                        const FujiHeader& h = sensor_fuji[k]->header;
+                        std::vector<std::uint16_t> samples;
+                        samples.reserve(static_cast<std::size_t>(h.rounded_width) * h.height);
+                        if (!decode_samples(sensor_codes[k], sensor_layouts[k], samples))
+                            failed[k] = "bad sensor data stream";
+                        else if (!fuji_restore(samples, sensor_layouts[k].width, *sensor_fuji[k], sensor[k]))
+                            failed[k] = "sensor data does not fit its compressed form";
+                    });
+                for (const char* why : failed)
+                    if (why != nullptr)
+                        corrupt(why);
             });
         decode_coded(header_flags, packed.subspan(start), output.last(rest_size));
         if (xml) {
@@ -684,8 +717,8 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
         } else if (side.valid()) {
             side.get();
             if (raw) {
-                if (!join_sensor(output, rest_size, regions, sensor))
-                    corrupt("sensor data does not fit the file");
+                if (!join_regions(output, rest_size, regions, sensor))
+                    corrupt("sensor data or JPEG images do not fit the file");
             } else if (split_fields) {
                 std::array<std::span<const std::uint8_t>, kFieldStreams> f;
                 for (std::size_t k = 0; k < kFieldStreams; ++k)

@@ -84,11 +84,34 @@ cores, where `-x` otherwise takes 22–47 seconds to pack and over 10 to unpack.
 Fujifilm's losslessly compressed RAF files have their sensor data decoded and
 coded by the same model, and unpacking encodes it into Fujifilm's compression
 again, byte for byte: files of 21–52 MB from the X-T2, X-E4, X-S10, GFX 50S
-and GFX 50R pack to 91–96% of their size, 3–8% smaller than `-x` packs them
-otherwise (98–101%) and 2–7% smaller than `-y`, in 1–8 seconds instead of
-25–62, and unpack in 0.6–3.3 seconds. Raw files whose camera compressed the
-sensor data in other ways (Canon CR2 and CR3, compressed NEF, Fujifilm's lossy
-compression) are coded as they are.
+and GFX 50R pack to 87–95% of their size (their previews coded as below),
+5–11% smaller than `-x` or `-y` packs them otherwise (98–101%), in 0.8–1.4
+seconds instead of 25–62, and unpack in 0.6–1.3 seconds. Raw files whose camera
+compressed the sensor data in other ways (Canon CR2 and CR3, compressed NEF,
+Panasonic RW2, Olympus ORF, DNG with lossless JPEG, Fujifilm's lossy
+compression) have it coded as it is.
+
+The JPEG previews of raw files (up to a fifth of the file), and JPEG images in
+any other input without machine code, a JPEG photograph itself among them, are
+decoded into their DCT coefficients, coded by a model of their own and written
+again byte for byte. 41 previews of 4 KB to 9.6 MB (39 MB in all) from Canon,
+Fujifilm, Hasselblad, Nikon, Olympus, Panasonic, Pentax and Sony raw files pack
+to 75.8% of their size, where JPEG XL's lossless JPEG recompression reaches
+79.9% (79.5% at effort 9). FLZ packs them at 16.6 MB/s and unpacks them at
+19.0 MB/s on 12 cores, where JPEG XL packs at 7.2 MB/s and unpacks at
+12.9 MB/s, and it needs at most 239 MB to pack and 234 MB to unpack, against
+JPEG XL's 1,133 and 244 MB. Raw files of every maker pack 0.4–4% smaller for it,
+and faster: a 60 MB Canon CR3 in 49 seconds instead of 77 with `-x`, 3% smaller;
+a 94 MB Nikon D850 NEF in 1.3 seconds instead of 11. With `-y`, which unpacks
+the rest of a file faster than this model unpacks a JPEG image, files unpack at
+most about 0.1 seconds slower than without it, and most of them faster.
+
+On 4,152 photographs of 35 GB, 2,729 JPEG files and 1,423 raw files in 21
+formats from about 40 makers, every file unpacked byte for byte. With `-x` the
+JPEG files pack to 76.7% of their size and the raw files to 73.7%. The JPEG
+model codes 2,714 of the JPEG files; the rest are progressive JPEG files (14)
+and one smaller than 4 KB. It codes the previews of 1,195 of the raw files; most
+of the others have no JPEG image inside.
 
 ## Build
 
@@ -129,8 +152,10 @@ flz [options] <input> [output]
               documents, closing tags shrink and attribute values move to
               streams of their own; in source text, indents are predicted
               from the brackets around each line, also with -z; the sensor
-              data of raw photographs is coded by a model of its own, also
-              with -z)
+              data of raw photographs, also when Fujifilm compressed it
+              losslessly, is coded by a model of its own, and JPEG images,
+              the previews of raw files among them, through their
+              coefficients, both also with -z)
   -d          decompress (the default when <input> ends with .flz)
   -c          compress (the default otherwise)
   -t          test: decompress <input> and report, without writing a file
@@ -172,7 +197,7 @@ The packed stream:
 |---|---|
 | 0 | header flags: 1 = literals go through an alphabet (with 8 or 16: a code region table follows), 2 = context 2 offsets are 24 bits wide (else 15; with 8: offsets are 31 bits wide, else 24), 4 = context 1 lengths are 7 bits wide (else 3), 8 = context model, 16 = byte codes, 32 = word contexts, 64 = text contexts, 128 = rich text contexts (8 and 16 together, with no other flag or with 1 alone: token cells; otherwise 16 never together with another flag; 8 only with at most one of 32, 64 and 128, and with 2; 32, 64 and 128 only with 8) |
 | 1–4 | only with flag 1 without 8 and 16: offset of the alphabet, counted from byte 1, little-endian |
-| … | only with flag 1 and 8 or 16: the code region table, then the branch streams when a region has kind 4, the field streams when a region has kind 10 or 11, the XML stream table when the region has kind 12, the size of the transformed text when the region has kind 13, or the layout and code of each region of kind 14 (below) |
+| … | only with flag 1 and 8 or 16: the code region table, then the branch streams when a region has kind 4, the field streams when a region has kind 10 or 11, the XML stream table when the region has kind 12, the size of the transformed text when the region has kind 13, or the layout and code of each region of kind 14 and the code of each region of kind 15 (below) |
 | … | bit stream, most significant bit of each byte first; with flag 8, the modelled stream instead; with flag 16, the byte-coded stream instead |
 | … | only with flag 1: alphabet size minus 1 (one byte), then the alphabet |
 
@@ -447,7 +472,8 @@ number of regions, then for each region, in order and without overlaps: its
 kind (one byte: 1 = 64-bit Arm, 2 = 32-bit x86 by byte scan, 3 = 64-bit x86,
 4 = 32-bit x86 with branch streams, 5 to 9 = unwind and exception tables, 10 =
 64-bit x86 with field streams, 11 = 32-bit x86 with field streams, 12 = an XML
-document, 13 = a source text, 14 = the sensor data of a raw photograph, below),
+document, 13 = a source text, 14 = the sensor data of a raw photograph, 15 = a
+JPEG image, below),
 its distance from the end of the region before (from the start of the data for
 the first) and its size. 64-bit Arm regions start and end on multiples of 4.
 Positions below are offsets in the whole unpacked data.
@@ -692,8 +718,9 @@ sensor: 16-bit numbers, two bytes each, behind a colour filter mosaic, either
 Bayer (2x2 cells, two green cells on a diagonal) or a pattern of red, green and
 blue that repeats every *n* samples both ways, 2 ≤ *n* ≤ 8 (X-Trans: 6); or
 Fujifilm's lossless compression of such samples. A table with a region of kind
-14 holds no other kind. After the table come, for each region in order, a
-varint with its width in samples (without bit 3 below, the region's size is a
+14 or 15 holds no other kinds than these two. After the table come, for each
+region in order, for kind 15 a varint with the size of its code and the code
+(below), for kind 14 a varint with its width in samples (without bit 3 below, the region's size is a
 whole number of rows of twice that many bytes), a layout byte (bit 0 set: the
 samples are big-endian, else little-endian; bit 1 set, Bayer: the green cells
 are those whose row and column add up to an even number, else to an odd one;
@@ -756,6 +783,45 @@ another green. Samples within 7 rows of the top of a band or 7 columns of an
 edge, and places with fewer than 10 such neighbours, take the nearest sample
 of the same colour inside the band, or 0.
 
+**JPEG images (kind 15).** A region of kind 15 is a JPEG image of the kind
+cameras, phones and the previews in raw files hold: sequential DCT with
+Huffman codes (markers C0 and C1), 8-bit samples, 1 to 4 components with
+sampling factors of 1 to 4 and at most 10 blocks per MCU, every component in
+one scan, with or without restart markers. The region runs from the first
+marker after the start of image marker and the application segments (APPn,
+COM) that follow it, up to and including the end of image marker; the start
+of image marker and the application segments stay in the main stream. The
+region's code is a varint with the size of its marker segments up to and
+including the start of scan, those segments as they are, a byte with the
+restart marker after the last MCU (0 for none, 1 to 8 for D0 to D7: some
+encoders write one), a varint with the number of bands, a varint per band
+with the size of its range code, then those range codes. The decoder writes
+the entropy-coded data from the coefficients the way the standard describes
+(a DC difference from the component's block before, reset at each restart;
+ZRL only before a non-zero coefficient; EOB after the last non-zero one unless
+it is the 63rd), each restart interval and the scan padded with 1 bits, the
+restart markers D0 to D7 in turn, then the end of image marker; the encoder
+takes only images whose data is exactly that.
+
+The bands are runs of whole MCU rows: *b* = ⌊*B* / 2^16⌋ bands for *B*
+blocks (at least 1, at most the number of MCU rows), band *i* starting at MCU
+row ⌊*R* · *i* / *b*⌋ of *R*. Each band is coded on its own, from fresh models,
+component after component in the order of the scan, each component's blocks
+row by row; [src/jpeg_coding.hpp](src/jpeg_coding.hpp) is the definition. In
+short: every decision is binary, its probability made by a mixer from two to
+three adaptive contexts. Per block come the count of its inner non-zero
+coefficients (neither frequency 0); its inner coefficients in zigzag order up
+to the last non-zero one (whether zero, the bit width in unary, the bits below
+the leading one, the sign), in contexts of the position, the non-zero ones
+still to come, the size of the same coefficient in the blocks above, to the
+left, above left and above right, and of the coefficients above and to the
+left of it in the block; its first row and first column, each coefficient in
+contexts of a prediction from the block above (left): the pixels at the
+boundary continue the neighbour's last two rows (columns) with their
+gradient, which, the inner coefficients known, gives the row's (column's)
+coefficients; and the DC coefficient as the difference from the mean of such
+estimates from every row and column at the boundaries, keyed by their spread.
+
 The encoder takes the regions from the input's own headers: the sections that
 hold instructions in 64-bit Mach-O images (also inside universal binaries), the
 executable sections of ELF files and the code sections of PE files, for 64-bit
@@ -779,7 +845,14 @@ patterns in more than one way, so the encoder chooses the layout from the data:
 of the pattern's shifts and its half turn (for Bayer, of the two diagonals),
 the one under which the samples differ least from their nearest neighbours of
 the same colour in every 16th row. A region whose code would not save a
-sixteenth of its bytes is left in the main stream. x86 code gets field streams (kinds 10 and 11) when the
+sixteenth of its bytes is left in the main stream. JPEG regions come from raw
+files and from any other input without code regions: each start of image
+marker (FF D8 FF) whose marker segments describe an image of the kind above
+and whose scan ends at an end of image marker, of 4 KiB or more, outside the
+sensor regions; the application segments of such an image are searched too
+(thumbnails sit there), the image's own data is not. The encoder leaves an
+image in the main stream when its coefficients do not encode back into exactly
+its bytes, or when its code would not save a sixteenth of them. x86 code gets field streams (kinds 10 and 11) when the
 input holds 2 KiB of it or more, else kinds 3 and 4; with byte codes, field
 streams of up to 4 KiB also try context models, the smaller kept. A table
 region starts where its section starts (a table that overlaps the region
@@ -793,7 +866,8 @@ transforms are defined by [src/code_filter.hpp](src/code_filter.hpp) and
 [src/source_filter.hpp](src/source_filter.hpp), and the sensor regions by
 [src/raw_filter.hpp](src/raw_filter.hpp),
 [src/sensor_coding.hpp](src/sensor_coding.hpp) and
-[src/fuji_coding.hpp](src/fuji_coding.hpp).
+[src/fuji_coding.hpp](src/fuji_coding.hpp), the JPEG regions by
+[src/jpeg_coding.hpp](src/jpeg_coding.hpp).
 
 ## Notes
 
