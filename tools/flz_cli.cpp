@@ -13,6 +13,7 @@
 #include <system_error>
 #include <vector>
 
+#include "archive.hpp"
 #include "flz/flz.hpp"
 
 namespace fs = std::filesystem;
@@ -20,6 +21,7 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr std::string_view kExtension = ".flz";
+constexpr std::string_view kArchiveExtension = ".flza";
 
 void usage()
 {
@@ -28,6 +30,14 @@ void usage()
         "\n"
         "Usage: flz [options] <input> [output]\n"
         "  Compresses <input> to <input>.flz, or decompresses <input>.flz to <input>.\n"
+        "  A directory <input> is packed into the archive <input>.flza, and\n"
+        "  <input>.flza unpacks to the directory <input>, which must not exist:\n"
+        "  its files are sorted into machine code, text, large and small binary\n"
+        "  data and compressed media, and each kind is packed as one stream\n"
+        "  (byte codes, token cells for text; with -x, context models for code,\n"
+        "  text and small files). 32-bit network weights whose 16-bit copy is in\n"
+        "  the directory are packed against that copy. Folders, links,\n"
+        "  permissions and times are kept.\n"
         "\n"
         "Options:\n"
         "  -m0 .. -m4  compression level: 0 fastest .. 4 best (default 3)\n"
@@ -50,6 +60,8 @@ void usage()
         "  -d          decompress (the default when <input> ends with .flz)\n"
         "  -c          compress (the default otherwise)\n"
         "  -t          test: decompress <input> and report, without writing a file\n"
+        "  -l          unpack or test an archive in less memory, one piece at a time:\n"
+        "              about half the memory and twice the time\n"
         "  -f          overwrite an existing output file\n"
         "  -v          print sizes and timings\n",
         stderr);
@@ -95,12 +107,79 @@ double seconds_since(std::chrono::steady_clock::time_point t)
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
 }
 
-bool has_flz_extension(const fs::path& p)
+bool has_extension(const fs::path& p, std::string_view wanted)
 {
     std::string ext = p.extension().string();
     for (char& c : ext)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return ext == kExtension;
+    return ext == wanted;
+}
+
+bool has_flz_extension(const fs::path& p) { return has_extension(p, kExtension); }
+
+// A directory path without the trailing separators that would make
+// "<input>.flza" land inside it.
+fs::path without_trailing_separator(fs::path p)
+{
+    std::string s = p.string();
+    while (s.size() > 1 && s.back() == '/')
+        s.pop_back();
+    return s;
+}
+
+enum class ArchiveTask { kPack, kTest, kUnpack };
+
+int run_archive(ArchiveTask task, const fs::path& input, std::optional<fs::path> output, int level, bool smallest,
+                bool force, bool verbose, bool low_memory)
+{
+    const auto start = std::chrono::steady_clock::now();
+    const auto report = [&](const std::string& line) {
+        if (verbose) {
+            std::printf("%s\n", line.c_str());
+            std::fflush(stdout);
+        }
+    };
+    if (task == ArchiveTask::kPack) {
+        const fs::path dir = without_trailing_separator(input);
+        if (!output) {
+            output = dir;
+            *output += kArchiveExtension;
+        }
+        if (!force && fs::exists(*output)) {
+            std::fprintf(stderr, "flz: %s exists; use -f to overwrite\n", output->string().c_str());
+            return 1;
+        }
+        flz_archive::PackOptions options;
+        options.level = level;
+        options.smallest = smallest;
+        options.report = report;
+        flz_archive::pack_directory(dir, *output, options);
+        if (verbose)
+            std::printf("%s -> %s: %llu bytes, %.1f s\n", dir.string().c_str(), output->string().c_str(),
+                        static_cast<unsigned long long>(fs::file_size(*output)), seconds_since(start));
+        return 0;
+    }
+    flz_archive::UnpackOptions unpacking;
+    unpacking.report = report;
+    if (low_memory)
+        unpacking.decode_ahead = 0;
+    if (task == ArchiveTask::kTest) {
+        flz_archive::unpack_archive(input, {}, unpacking);
+        std::printf("%s: OK, %.1f s\n", input.string().c_str(), seconds_since(start));
+        return 0;
+    }
+    if (!output) {
+        output = input;
+        output->replace_extension();
+    }
+    if (fs::exists(fs::symlink_status(*output))) {
+        std::fprintf(stderr, "flz: %s exists; an archive unpacks only into a new directory\n", output->string().c_str());
+        return 1;
+    }
+    flz_archive::unpack_archive(input, *output, unpacking);
+    if (verbose)
+        std::printf("%s -> %s, %.1f s\n", input.string().c_str(), output->string().c_str(), seconds_since(start));
+    return 0;
 }
 
 }  // namespace
@@ -114,6 +193,7 @@ int main(int argc, char* argv[])
     bool token_cells = false;
     bool force = false;
     bool verbose = false;
+    bool low_memory = false;
     std::optional<fs::path> input, output;
 
     for (int i = 1; i < argc; ++i) {
@@ -134,6 +214,8 @@ int main(int argc, char* argv[])
             mode = Mode::Test;
         else if (a == "-f")
             force = true;
+        else if (a == "-l")
+            low_memory = true;
         else if (a == "-v" || a == "-debug")
             verbose = true;
         else if (a == "-h" || a == "--help") {
@@ -153,6 +235,33 @@ int main(int argc, char* argv[])
     }
     if (!input) {
         usage();
+        return 2;
+    }
+    try {
+        const bool archive = has_extension(*input, kArchiveExtension);
+        std::error_code ec;
+        const bool directory = fs::is_directory(*input, ec);
+        if (archive || directory) {
+            if (mode == Mode::Auto)
+                mode = archive ? Mode::Decompress : Mode::Compress;
+            if (low_memory && mode == Mode::Compress) {
+                std::fprintf(stderr, "flz: -l applies to unpacking or testing an archive\n");
+                return 2;
+            }
+            if ((mode == Mode::Compress) != directory) {
+                std::fprintf(stderr, "flz: %s\n", directory ? "a directory can only be compressed"
+                                                            : "an archive can only be decompressed or tested");
+                return 2;
+            }
+            return run_archive(mode == Mode::Compress ? ArchiveTask::kPack : mode == Mode::Test ? ArchiveTask::kTest : ArchiveTask::kUnpack, *input, output, level,
+                               context_model, force, verbose, low_memory);
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "flz: %s\n", e.what());
+        return 1;
+    }
+    if (low_memory) {
+        std::fprintf(stderr, "flz: -l applies to unpacking or testing an archive\n");
         return 2;
     }
     if (mode == Mode::Auto)

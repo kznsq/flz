@@ -47,9 +47,25 @@ struct CompressOptions {
     // context_model and byte_codes. FLZ 1.0 cannot read such streams (header
     // flags 8 and 16 together).
     bool token_cells = false;
+    // For an input made of several files joined together: the offset at which
+    // each file starts, in increasing order. With context_model or
+    // byte_codes, the machine code of an executable is recognized at each of
+    // these offsets (by its headers, as at the start of the input), so a
+    // file of executables joined end to end gets each one's code transformed.
+    // Executables for 64-bit Arm need a start at a multiple of 4. Empty: the
+    // input is one file.
+    std::vector<std::uint64_t> member_starts;
     // Called from the calling thread with the completed fraction in [0, 1].
     std::function<void(double)> progress;
 };
+
+// Whether `input` is an executable whose machine code the context models and
+// byte codes transform (64-bit Mach-O, universal binaries, ELF and PE).
+bool is_executable(std::span<const std::uint8_t> input);
+
+// Whether at least three quarters of `input` are printable ASCII, tabs, line
+// ends or whole UTF-8 characters: what token cells code as text.
+bool is_text(std::span<const std::uint8_t> input);
 
 // Thrown for unusable arguments and for packed data that is truncated or corrupt.
 class Error : public std::runtime_error {

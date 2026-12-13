@@ -2,8 +2,13 @@
 //
 // The .flz files in tests/data are fixed reference archives of the samples
 // there; they must keep decoding, whatever the encoder produces today.
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,7 +19,9 @@
 #include <string>
 #include <vector>
 
+#include "archive.hpp"
 #include "code_filter.hpp"
+#include "float_twins.hpp"
 #include "flz/flz.hpp"
 #include "source_filter.hpp"
 #include "xml_filter.hpp"
@@ -363,6 +370,49 @@ void test_far_matches()
         }
     }
     CHECK(rejected > 0);
+}
+
+// Model weights in an input of 1 MiB or more, where short matches save next
+// to nothing, so the encoder looks for long repeats only: a repeat of the
+// weights within the match window still costs next to nothing, and text
+// after the weights is still searched for matches.
+void test_long_only()
+{
+    std::mt19937 rng(23);
+    // 16-bit floating point numbers, little-endian: random sign and
+    // mantissa, an exponent near 15 that halves in frequency at each step down.
+    Bytes weights;
+    for (int i = 0; i < 700000; ++i) {
+        const std::uint32_t r = rng();
+        std::uint32_t exponent = 15;
+        for (int bit = 0; bit < 7 && (r >> bit & 1) == 0; ++bit)
+            --exponent;
+        const std::uint32_t half = (r >> 31) << 15 | exponent << 10 | (rng() & 0x3FF);
+        weights.push_back(static_cast<std::uint8_t>(half));
+        weights.push_back(static_cast<std::uint8_t>(half >> 8));
+    }
+    constexpr std::size_t kRepeat = 300000;
+    Bytes repeated = weights;
+    repeated.insert(repeated.end(), weights.begin() + 100000, weights.begin() + 100000 + kRepeat);
+    const Bytes text = generated_text(std::size_t{1} << 20, 9);
+    Bytes mixed = weights;
+    mixed.insert(mixed.end(), text.begin(), text.end());
+    for (int coding = 1; coding <= 2; ++coding) {
+        flz::CompressOptions options;
+        options.level = coding == 1 ? 1 : 3;
+        options.context_model = coding == 1;
+        options.byte_codes = coding == 2;
+        const auto packed_size = [&](const Bytes& input) {
+            const Bytes packed = flz::compress(input, options);
+            CHECK(flz::decompress(packed) == input);
+            return packed.size();
+        };
+        const std::size_t alone = packed_size(weights);
+        CHECK(alone < weights.size() - weights.size() / 20);  // the exponents still pack
+        CHECK(packed_size(repeated) < alone + kRepeat / 50 + 1000);
+        // Without its matches, this text would take about half its size.
+        CHECK(packed_size(mixed) < alone + text.size() / 10);
+    }
 }
 
 // A byte-coded block that takes command tables by position modulo 4 and
@@ -1584,6 +1634,375 @@ void test_corrupt_input(const fs::path& dir)
     std::printf("  corrupt input: %zu rejected, %zu decoded to garbage\n", rejected, decoded);
 }
 
+
+// ---- Archives of directories (tools/archive.hpp) -------------------------
+
+void test_half_floats()
+{
+    using namespace flz_archive;
+    // Every 16-bit number comes back from its 32-bit value.
+    int wrong = 0;
+    for (std::uint32_t h = 0; h < 0x10000; ++h) {
+        if (((h >> 10) & 0x1F) == 31 && (h & 0x3FF) != 0)
+            continue;  // NaN payloads are not kept
+        wrong += half_of(single_of(static_cast<std::uint16_t>(h))) != h;
+    }
+    CHECK(wrong == 0);
+#if defined(__FLT16_MAX__)
+    // Rounding agrees with the compiler's own conversion (ties to even).
+    std::mt19937 rng(7);
+    std::vector<std::uint32_t> words = {0, 0x80000000u, 0x00000001u, 0x33000000u, 0x33000001u, 0x337FFFFFu, 0x33800000u,
+                                        0x387FFFFFu, 0x387FE000u, 0x387FF000u, 0x38800000u, 0x3F800000u, 0x3F801000u,
+                                        0x3F803000u, 0x477FE000u, 0x477FEFFFu, 0x477FF000u, 0x7F7FFFFFu, 0x7F800000u};
+    for (int i = 0; i < 2000000; ++i)
+        words.push_back(static_cast<std::uint32_t>(rng()));
+    for (std::uint32_t u = 0x33000000u; u < 0x39000000u; u += 0x1FFFu)
+        words.push_back(u);  // across the 16-bit subnormals
+    wrong = 0;
+    for (std::uint32_t u : words) {
+        const float f = std::bit_cast<float>(u);
+        if (f != f)
+            continue;
+        if (half_of(u) != std::bit_cast<std::uint16_t>(static_cast<_Float16>(f)) && wrong++ == 0)
+            std::fprintf(stderr, "half_of(0x%08X) = 0x%04X\n", u, half_of(u));
+    }
+    CHECK(wrong == 0);
+#endif
+}
+
+// Little-endian 32-bit floats around zero, like the weights of a network,
+// with zeros, values too small or too large for 16 bits, infinities and NaNs.
+Bytes network_weights(std::size_t count, std::uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> weight(0.0f, 0.05f);
+    Bytes out;
+    for (std::size_t i = 0; i < count; ++i) {
+        float w = weight(rng);
+        const std::uint32_t pick = static_cast<std::uint32_t>(rng() % 1000);
+        if (pick < 10)
+            w = 0.0f;
+        else if (pick < 15)
+            w *= 1e-4f;  // below the 16-bit normal range
+        else if (pick == 15)
+            w = 70000.0f;
+        else if (pick == 16)
+            w = std::bit_cast<float>(0x7F800000u);
+        else if (pick == 17)
+            w = std::bit_cast<float>(0x7FC12345u);
+        const std::uint32_t u = std::bit_cast<std::uint32_t>(w);
+        for (int k = 0; k < 4; ++k)
+            out.push_back(static_cast<std::uint8_t>(u >> (8 * k)));
+    }
+    return out;
+}
+
+void test_float_runs()
+{
+    using namespace flz_archive;
+    Bytes data(3001, 0xFF);  // all ones: not a number at any alignment
+    const Bytes weights = network_weights(5000, 3);
+    data.insert(data.end(), weights.begin(), weights.end());
+    data.insert(data.end(), 2000, 0xFF);
+    const std::vector<FloatRun> runs = find_float_runs(data);
+    CHECK(runs.size() == 1);
+    if (runs.size() == 1) {
+        CHECK(runs[0].offset % 4 == 3001 % 4);
+        CHECK(runs[0].offset >= 3001 && runs[0].offset <= 3001 + 64);
+        CHECK(runs[0].offset + 4 * runs[0].words >= 3001 + weights.size() - 256);
+        CHECK(runs[0].offset + 4 * runs[0].words <= 3001 + weights.size());
+    }
+    Bytes split = data;
+    const std::vector<FloatException> exceptions = split_runs(split, runs);
+    CHECK(split != data);
+    CHECK(!exceptions.empty() && exceptions.size() < 200);
+    Bytes back = split;
+    join_runs(back, runs, exceptions);
+    CHECK(back == data);
+    // The roundings are the 16-bit values, in order.
+    bool same = !runs.empty();
+    for (std::uint64_t i = 0; same && i < runs[0].words; ++i) {
+        const std::uint32_t u = load32(data.data() + runs[0].offset + 4 * i);
+        same = (split[runs[0].offset + 2 * i] | split[runs[0].offset + 2 * i + 1] << 8) == half_of(u);
+    }
+    CHECK(same);
+    // Damage is caught.
+    Bytes bad = split;
+    if (!runs.empty()) {
+        bad[runs[0].offset + 3 * runs[0].words + 5] = 0xFF;  // a remainder far out of range
+        bool threw = false;
+        try {
+            join_runs(bad, runs, exceptions);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    std::vector<FloatException> missing = exceptions;
+    missing.pop_back();
+    bool threw = false;
+    try {
+        Bytes again = split;
+        join_runs(again, runs, missing);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
+void test_anchors()
+{
+    using namespace flz_archive;
+    // The same bytes give the same anchors whatever came before them, 0xFF
+    // and zero bytes included.
+    std::mt19937 rng(5);
+    Bytes body(200000);
+    for (std::size_t i = 0; i < body.size(); ++i)
+        body[i] = i % 97 < 5 ? 0xFF : i % 89 < 5 ? 0 : static_cast<std::uint8_t>(rng());
+    const auto anchors_after = [&](const Bytes& before) {
+        std::vector<std::pair<std::size_t, std::uint64_t>> found;
+        AnchorHash hash;
+        for (std::uint8_t b : before)
+            hash.feed(b, [](std::uint64_t) {});
+        for (std::size_t i = 0; i < body.size(); ++i)
+            hash.feed(body[i], [&](std::uint64_t a) {
+                if (i >= kAnchorBytes)
+                    found.push_back({i, a});
+            });
+        return found;
+    };
+    const auto plain = anchors_after({});
+    CHECK(plain.size() > 10);
+    CHECK(anchors_after(Bytes(1000, 0xFF)) == plain);
+    CHECK(anchors_after(Bytes(777, 0x00)) == plain);
+    Bytes noise(5000);
+    for (auto& b : noise)
+        b = static_cast<std::uint8_t>(rng());
+    CHECK(anchors_after(noise) == plain);
+}
+
+void write_bytes(const fs::path& p, const Bytes& data)
+{
+    fs::create_directories(p.parent_path());
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+}
+
+// Whether two trees hold the same entries: types, bytes, link targets,
+// permissions and modification times.
+bool same_tree(const fs::path& a, const fs::path& b)
+{
+    std::vector<std::string> left, right;
+    for (const auto& e : fs::recursive_directory_iterator(a))
+        left.push_back(fs::relative(e.path(), a).string());
+    for (const auto& e : fs::recursive_directory_iterator(b))
+        right.push_back(fs::relative(e.path(), b).string());
+    std::sort(left.begin(), left.end());
+    std::sort(right.begin(), right.end());
+    if (left != right)
+        return false;
+    left.push_back("");
+    for (const std::string& rel : left) {
+        const fs::path pa = rel.empty() ? a : a / rel, pb = rel.empty() ? b : b / rel;
+        struct stat sa {}, sb {};
+        if (::lstat(pa.c_str(), &sa) != 0 || ::lstat(pb.c_str(), &sb) != 0)
+            return false;
+        if ((sa.st_mode & S_IFMT) != (sb.st_mode & S_IFMT))
+            return false;
+#if defined(__APPLE__)
+        const auto ta = sa.st_mtimespec, tb = sb.st_mtimespec;
+#else
+        const auto ta = sa.st_mtim, tb = sb.st_mtim;
+#endif
+        if (ta.tv_sec != tb.tv_sec || ta.tv_nsec != tb.tv_nsec)
+            return false;
+        if (S_ISLNK(sa.st_mode)) {
+            if (fs::read_symlink(pa) != fs::read_symlink(pb))
+                return false;
+            continue;
+        }
+        if ((sa.st_mode & 07777) != (sb.st_mode & 07777))
+            return false;
+        if (S_ISREG(sa.st_mode) && read_file(pa) != read_file(pb))
+            return false;
+    }
+    return true;
+}
+
+bool unpack_fails(const fs::path& archive)
+{
+    try {
+        flz_archive::unpack_archive(archive, {});
+    } catch (const flz::Error&) {
+        return true;
+    }
+    return false;
+}
+
+void test_archive()
+{
+    const fs::path base = fs::temp_directory_path() / ("flz_archive_test_" + std::to_string(::getpid()));
+    fs::remove_all(base);
+    const fs::path src = base / "src";
+    fs::create_directories(src / "empty folder");
+    write_bytes(src / "docs" / "notes.txt", generated_text(300000, 5));
+    write_bytes(src / "docs" / "page.xml", generated_xml(40000, 9));
+    for (const auto& [name, data] : executables()) {
+        std::string file = name;
+        std::replace(file.begin(), file.end(), ' ', '_');
+        write_bytes(src / "bin" / file, data);
+    }
+    // 32-bit weights and their 16-bit twin, each behind a header of its own.
+    const Bytes weights = network_weights(600000, 21);  // twin over 1 MiB: a large file
+    Bytes w32(97, 0x5A), w16(64, 0xA5);
+    w32.insert(w32.end(), weights.begin(), weights.end());
+    for (std::size_t i = 0; i + 4 <= weights.size(); i += 4) {
+        const std::uint16_t h = flz_archive::half_of(flz_archive::load32(weights.data() + i));
+        w16.push_back(static_cast<std::uint8_t>(h));
+        w16.push_back(static_cast<std::uint8_t>(h >> 8));
+    }
+    w32.insert(w32.end(), 50, 0x11);
+    write_bytes(src / "models" / "net.w32", w32);
+    write_bytes(src / "models" / "half" / "net.w16", w16);
+    Bytes photo{0xFF, 0xD8, 0xFF, 0xE0};
+    std::mt19937 rng(17);
+    for (int i = 0; i < 100000; ++i)
+        photo.push_back(static_cast<std::uint8_t>(rng()));
+    write_bytes(src / "photo.jpg", photo);
+    Bytes small(3000);
+    for (auto& b : small)
+        b = static_cast<std::uint8_t>(rng() % 7);
+    write_bytes(src / "small.bin", small);
+    write_bytes(src / "empty.dat", {});
+    fs::create_symlink("docs/notes.txt", src / "notes link");
+    fs::create_symlink("/nowhere/at/all", src / "dangling");
+    ::chmod((src / "docs" / "notes.txt").c_str(), 0640);
+    ::chmod((src / "bin").c_str(), 0750);
+    struct timespec times[2] = {{0, UTIME_OMIT}, {1500000000, 123456789}};
+    ::utimensat(AT_FDCWD, (src / "docs" / "notes.txt").c_str(), times, 0);
+    ::utimensat(AT_FDCWD, (src / "notes link").c_str(), times, AT_SYMLINK_NOFOLLOW);
+    ::utimensat(AT_FDCWD, (src / "empty folder").c_str(), times, 0);
+
+    // Small pieces: files span pieces and executables are aligned in them.
+    for (bool smallest : {false, true}) {
+        flz_archive::PackOptions options;
+        options.piece_size = 64 * 1024;
+        options.slow_piece_size = 16 * 1024;
+        options.smallest = smallest;
+        const fs::path archive = base / (smallest ? "small_x.flza" : "small.flza");
+        flz_archive::pack_directory(src, archive, options);
+        const fs::path out = base / (smallest ? "out_x" : "out");
+        flz_archive::unpack_archive(archive, out);
+        CHECK(same_tree(src, out));
+        CHECK(!unpack_fails(archive));
+        bool refused = false;  // only into a new directory
+        try {
+            flz_archive::unpack_archive(archive, out);
+        } catch (const flz::Error&) {
+            refused = true;
+        }
+        CHECK(refused);
+    }
+
+    // Whole pieces: the 32-bit weights are packed against their twin.
+    const fs::path archive = base / "whole.flza";
+    flz_archive::pack_directory(src, archive, {});
+    flz_archive::unpack_archive(archive, base / "out_whole");
+    CHECK(same_tree(src, base / "out_whole"));
+    // One piece at a time, the low-memory way, unpacks the same.
+    flz_archive::UnpackOptions one_at_a_time;
+    one_at_a_time.decode_ahead = 0;
+    flz_archive::unpack_archive(base / "small.flza", base / "out_low", one_at_a_time);
+    CHECK(same_tree(src, base / "out_low"));
+    const auto packed_alone = [&](const fs::path& file) {
+        const fs::path dir = base / ("alone_" + file.filename().string());
+        write_bytes(dir / file.filename(), read_file(file));
+        flz_archive::pack_directory(dir, dir.string() + ".flza", {});
+        return fs::file_size(dir.string() + ".flza");
+    };
+    const std::uintmax_t both = [&] {
+        const fs::path dir = base / "pair";
+        write_bytes(dir / "net.w32", w32);
+        write_bytes(dir / "net.w16", w16);
+        flz_archive::pack_directory(dir, dir.string() + ".flza", {});
+        return fs::file_size(dir.string() + ".flza");
+    }();
+    const std::uintmax_t apart = packed_alone(src / "models" / "net.w32") + packed_alone(src / "models" / "half" / "net.w16");
+    CHECK(both * 10 < apart * 8);
+
+    // Damage anywhere is caught.
+    const Bytes good = read_file(archive);
+    for (std::size_t at : {std::size_t{0}, std::size_t{100}, good.size() / 3, good.size() / 2, good.size() - 30, good.size() - 5}) {
+        Bytes bad = good;
+        bad[at] ^= 0x40;
+        write_bytes(base / "bad.flza", bad);
+        CHECK(unpack_fails(base / "bad.flza"));
+    }
+    write_bytes(base / "bad.flza", Bytes(good.begin(), good.end() - 1));
+    CHECK(unpack_fails(base / "bad.flza"));
+
+    // A catalog naming a path outside the directory is refused.
+    const auto archive_of = [](const Bytes& catalog) {
+        flz::CompressOptions o;
+        o.byte_codes = true;
+        const Bytes packed = flz::compress(catalog, o);
+        Bytes out{'F', 'L', 'Z', 'A', 1, 0, 0, 0};
+        out.insert(out.end(), packed.begin(), packed.end());
+        const std::uint64_t at = 8, check = flz_archive::checksum(packed);
+        for (int i = 0; i < 8; ++i)
+            out.push_back(static_cast<std::uint8_t>(at >> (8 * i)));
+        for (int i = 0; i < 8; ++i)
+            out.push_back(static_cast<std::uint8_t>(check >> (8 * i)));
+        out.insert(out.end(), {'F', 'L', 'Z', 'A'});
+        return out;
+    };
+    // version, 2 entries: the top directory, then an empty file; 1 stream of
+    // that file with no pieces; no rewritten files.
+    const auto catalog_with = [](const std::string& path) {
+        Bytes c{1, 2, 0, 0, 0xED, 0x03, 0, 0, 1, static_cast<std::uint8_t>(path.size())};
+        c.insert(c.end(), path.begin(), path.end());
+        c.insert(c.end(), {0xA4, 0x03, 0, 0, 0, 1, 2, 2, 3, 0, 1, 1, 0, 0});
+        return c;
+    };
+    write_bytes(base / "fine.flza", archive_of(catalog_with("fine")));
+    CHECK(!unpack_fails(base / "fine.flza"));
+    for (const char* evil : {"../evil", "/abs", "a/../../evil", "", "./x", "a//b"}) {
+        write_bytes(base / "evil.flza", archive_of(catalog_with(evil)));
+        CHECK(unpack_fails(base / "evil.flza"));
+    }
+    fs::remove_all(base);
+}
+
+void test_member_starts()
+{
+    // Executables joined end to end, each found at its own start.
+    Bytes joined;
+    std::vector<std::uint64_t> starts;
+    for (const auto& [name, data] : executables()) {
+        joined.resize((joined.size() + 15) & ~std::size_t{15}, 0);
+        starts.push_back(joined.size());
+        joined.insert(joined.end(), data.begin(), data.end());
+    }
+    for (int coding : {1, 2}) {
+        flz::CompressOptions options;
+        options.context_model = coding == 1;
+        options.byte_codes = coding == 2;
+        const Bytes plain = flz::compress(joined, options);
+        options.member_starts = starts;
+        const Bytes members = flz::compress(joined, options);
+        CHECK(flz::decompress(members) == joined);
+        CHECK(members.size() < plain.size());
+        options.member_starts = {0, joined.size() + 1};
+        bool threw = false;
+        try {
+            (void)flz::compress(joined, options);
+        } catch (const flz::Error&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[])
@@ -1607,6 +2026,7 @@ int main(int argc, char* argv[])
         {"byte codes", test_byte_codes},
         {"token cells", test_token_cells},
         {"far matches", [](const fs::path&) { test_far_matches(); }},
+        {"long repeats only", [](const fs::path&) { test_long_only(); }},
         {"empty command table", [](const fs::path&) { test_empty_command_table(); }},
         {"code filter", [](const fs::path&) { test_code_filter(); }},
         {"instruction walk", [](const fs::path&) { test_instruction_walk(); }},
@@ -1616,6 +2036,11 @@ int main(int argc, char* argv[])
         {"unwind tables", [](const fs::path&) { test_unwind_tables(); }},
         {"arguments", [](const fs::path&) { test_arguments(); }},
         {"corrupt input", test_corrupt_input},
+        {"member starts", [](const fs::path&) { test_member_starts(); }},
+        {"half floats", [](const fs::path&) { test_half_floats(); }},
+        {"float runs", [](const fs::path&) { test_float_runs(); }},
+        {"anchors", [](const fs::path&) { test_anchors(); }},
+        {"archives", [](const fs::path&) { test_archive(); }},
     };
     for (const auto& t : tests) {
         if (argc == 3 && std::string(argv[2]) != t.name)

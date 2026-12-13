@@ -1,8 +1,10 @@
 // Candidate positions for matches, grouped by their first three bytes.
 //
-// The first two bytes pick one of 65536 binary search trees; inside a tree the
-// third byte is the key. Every tree node keeps the positions sharing those
-// three bytes in a list, newest first.
+// A hash table with linear probing maps the three bytes to the positions that
+// share them, kept in a list newest first. Each slot is one 64-bit word: the
+// three bytes, the newest entry of the list and how many entries it holds. The
+// table holds only the keys in use, at most half full, so a lookup usually
+// reads one place of it, and the list starts right there.
 #pragma once
 
 #include <algorithm>
@@ -14,134 +16,184 @@ namespace flz::detail {
 
 class MatchFinder {
 public:
-    static constexpr std::uint32_t kNone = 0xFFFFFFFFu;
+    static constexpr std::size_t kNoSlot = ~std::size_t{0};
+    // Entries are numbered in 24 bits: at most this many positions between two clear() calls.
+    static constexpr std::size_t kMaxPositions = (std::size_t{1} << 24) - 1;
+    // Most positions a list may keep (insert()'s max_entries).
+    static constexpr int kMaxListLength = 0xFFFE;
+    // prefetch() steps, for insertions further and further ahead.
+    static constexpr int kPrefetchSteps = 2;
 
     MatchFinder() { clear(); }
 
     // Room for `positions` entries, so the position store does not grow by doubling.
     void reserve(std::size_t positions) { entries_.reserve(positions); }
 
-    // Forgets every node and position.
+    // Forgets every position. The table keeps its size: the next stretch of
+    // input most likely has about as many keys.
     void clear()
     {
-        roots_.assign(kRoots, kNone);
-        nodes_.clear();
-        free_node_ = kNone;
+        if (slots_.empty())
+            slots_.resize(kFirstSlots);
+        std::fill(slots_.begin(), slots_.end(), kEmpty);
+        mask_ = slots_.size() - 1;
+        used_ = 0;
         entries_.clear();
         free_entry_ = kNone;
     }
 
-    // Link slot (a root or a child pointer) holding the node for the three bytes
-    // at `s`, or nullptr when there is none.
-    std::uint32_t* find(const std::uint8_t* s)
+    // Slot holding the list for the three bytes at `s`, or kNoSlot when there
+    // is none. The slot stays valid until the next insert() or the removal of
+    // a list.
+    std::size_t find(const std::uint8_t* s) const
     {
-        std::uint32_t* slot = &roots_[root_index(s)];
-        while (*slot != kNone) {
-            Node& n = nodes_[*slot];
-            if (s[2] == n.key)
-                return slot;
-            slot = s[2] < n.key ? &n.left : &n.right;
+        const std::uint32_t key = key_of(s);
+        for (std::size_t i = home(key);; i = (i + 1) & mask_) {
+            if (slots_[i] == kEmpty)
+                return kNoSlot;
+            if (key_in(slots_[i]) == key)
+                return i;
         }
-        return nullptr;
+    }
+
+    // Asks for the memory that inserting the three bytes at `s` will touch: step
+    // 0 the slot, step 1 the newest entry it names, which only reads what step 0
+    // fetched.
+    void prefetch(const std::uint8_t* s, int step) const
+    {
+        if (step == 0) {
+            __builtin_prefetch(&slots_[home(key_of(s))], 1);
+            return;
+        }
+        if (const std::size_t slot = find(s); slot != kNoSlot)
+            __builtin_prefetch(&entries_[first_in(slots_[slot])], 1);
     }
 
     // Adds `position` (whose three bytes start at `s`) as the newest entry. When
     // the list already holds `max_entries`, its oldest entry is reused.
     void insert(const std::uint8_t* s, std::uint32_t position, int max_entries)
     {
-        // Link slots point into nodes_, so make sure creating a node below
-        // cannot reallocate it.
-        if (free_node_ == kNone && nodes_.size() == nodes_.capacity())
-            nodes_.reserve(std::max<std::size_t>(1024, nodes_.capacity() * 2));
-
-        std::uint32_t* slot = &roots_[root_index(s)];
-        while (*slot != kNone) {
-            Node& n = nodes_[*slot];
-            if (s[2] == n.key)
-                break;
-            slot = s[2] < n.key ? &n.left : &n.right;
+        assert(max_entries >= 1 && max_entries <= kMaxListLength);
+        const std::uint32_t key = key_of(s);
+        std::size_t i = home(key);
+        while (slots_[i] != kEmpty && key_in(slots_[i]) != key)
+            i = (i + 1) & mask_;
+        if (slots_[i] == kEmpty) {
+            if (2 * (used_ + 1) > slots_.size()) {
+                grow();
+                i = home(key);
+                while (slots_[i] != kEmpty)
+                    i = (i + 1) & mask_;
+            }
+            const std::uint32_t e = new_entry();
+            entries_[e] = Entry{position, e, kNone};
+            slots_[i] = pack(key, e, 1);
+            ++used_;
+            return;
         }
-        if (*slot == kNone)
-            *slot = new_node(s[2]);
 
-        Node& n = nodes_[*slot];
+        const std::uint32_t first = first_in(slots_[i]);
+        const int count = count_in(slots_[i]);
         std::uint32_t e;
-        if (n.count >= max_entries) {
-            e = n.last;
-            unlink(n, e);
+        if (count >= max_entries) {
+            // The oldest entry becomes the newest.
+            e = entries_[first].prev;
+            if (e != first) {
+                const std::uint32_t last = entries_[e].prev;
+                entries_[last].next = kNone;
+                entries_[e] = Entry{position, last, first};
+                entries_[first].prev = e;
+            } else {
+                entries_[e].position = position;
+            }
+            slots_[i] = pack(key, e, count);
         } else {
             e = new_entry();
+            entries_[e] = Entry{position, entries_[first].prev, first};
+            entries_[first].prev = e;
+            slots_[i] = pack(key, e, count + 1);
         }
-        entries_[e].position = position;
-        push_front(n, e);
     }
 
-    // Visits the node's positions newest first. `keep(position, visited_before)`
-    // runs for each; returning false drops the position. A node left empty is
-    // removed from its tree.
+    // Visits the list in `slot` newest first. `keep(position, visited_before)`
+    // runs for each; returning false drops the position. A list left empty is
+    // removed with its slot.
     template <class Visit>
-    void scan(std::uint32_t* slot, Visit&& keep)
+    void scan(std::size_t slot, Visit&& keep)
     {
-        Node& n = nodes_[*slot];
+        std::uint32_t first = first_in(slots_[slot]);
+        int count = count_in(slots_[slot]);
         int visited = 0;
-        for (std::uint32_t e = n.first; e != kNone;) {
+        for (std::uint32_t e = first; e != kNone;) {
             const std::uint32_t next = entries_[e].next;
             if (!keep(entries_[e].position, visited)) {
-                unlink(n, e);
+                unlink(first, e);
                 free_entry(e);
+                --count;
             }
             ++visited;
             e = next;
         }
-        if (n.count == 0)
-            erase(slot);
+        update(slot, first, count);
     }
 
-    // Drops every position below `min_position` from the node in `slot`,
-    // removing the node when it empties.
-    void prune(std::uint32_t* slot, std::int64_t min_position)
+    // Drops every position below `min_position` from the list in `slot`,
+    // removing the list when it empties.
+    void prune(std::size_t slot, std::int64_t min_position)
     {
-        Node& n = nodes_[*slot];
-        for (std::uint32_t e = n.last; e != kNone;) {
-            const std::uint32_t prev = entries_[e].prev;
-            if (entries_[e].position < min_position) {
-                unlink(n, e);
-                free_entry(e);
-            }
-            e = prev;
+        std::uint32_t first = first_in(slots_[slot]);
+        int count = count_in(slots_[slot]);
+        // Positions fall along the list, so the ones to drop are at its end.
+        while (count > 0) {
+            const std::uint32_t last = entries_[first].prev;
+            if (entries_[last].position >= min_position)
+                break;
+            unlink(first, last);
+            free_entry(last);
+            --count;
         }
-        if (n.count == 0)
-            erase(slot);
+        update(slot, first, count);
     }
 
 private:
-    static constexpr std::size_t kRoots = 1u << 16;
+    static constexpr std::size_t kFirstSlots = 1u << 12;
+    static constexpr std::uint32_t kNone = 0xFFFFFFu;     // no entry
+    static constexpr std::uint64_t kEmpty = ~std::uint64_t{0};  // a free slot: its count is above kMaxListLength
 
-    struct Node {
-        std::uint32_t left, right;
-        std::uint32_t first, last;  // newest and oldest entry
-        int count;
-        std::uint8_t key;
-    };
+    // An entry links to the next older one; prev links to the next newer one,
+    // and from the newest entry to the oldest, so a list is a ring that way.
     struct Entry {
         std::uint32_t position;
-        std::uint32_t prev, next;  // towards newer / older entries
+        std::uint32_t prev, next;
     };
 
-    static std::size_t root_index(const std::uint8_t* s) { return s[0] | std::size_t{s[1]} << 8; }
-
-    std::uint32_t new_node(std::uint8_t key)
+    // A slot: bits 0-23 the three bytes, 24-47 the newest entry, 48-63 the count.
+    static std::uint64_t pack(std::uint32_t key, std::uint32_t first, int count)
     {
-        std::uint32_t i;
-        if (free_node_ != kNone) {
-            i = free_node_;
-            free_node_ = nodes_[i].left;
-        } else {
-            i = static_cast<std::uint32_t>(nodes_.size());
-            nodes_.emplace_back();
+        return key | std::uint64_t{first} << 24 | std::uint64_t(count) << 48;
+    }
+    static std::uint32_t key_in(std::uint64_t slot) { return static_cast<std::uint32_t>(slot) & 0xFFFFFFu; }
+    static std::uint32_t first_in(std::uint64_t slot) { return static_cast<std::uint32_t>(slot >> 24) & 0xFFFFFFu; }
+    static int count_in(std::uint64_t slot) { return static_cast<int>(slot >> 48); }
+
+    static std::uint32_t key_of(const std::uint8_t* s) { return s[0] | std::uint32_t{s[1]} << 8 | std::uint32_t{s[2]} << 16; }
+
+    std::size_t home(std::uint32_t key) const { return static_cast<std::size_t>((key * 0x9E3779B97F4A7C15ull) >> 32) & mask_; }
+
+    // Twice as many slots, every key moved to its place in them.
+    void grow()
+    {
+        std::vector<std::uint64_t> old(slots_.size() * 2, kEmpty);
+        old.swap(slots_);
+        mask_ = slots_.size() - 1;
+        for (const std::uint64_t x : old) {
+            if (x == kEmpty)
+                continue;
+            std::size_t i = home(key_in(x));
+            while (slots_[i] != kEmpty)
+                i = (i + 1) & mask_;
+            slots_[i] = x;
         }
-        nodes_[i] = Node{kNone, kNone, kNone, kNone, 0, key};
-        return i;
     }
 
     std::uint32_t new_entry()
@@ -151,6 +203,7 @@ private:
             free_entry_ = entries_[i].next;
             return i;
         }
+        assert(entries_.size() < kMaxPositions);
         entries_.emplace_back();
         return static_cast<std::uint32_t>(entries_.size() - 1);
     }
@@ -161,55 +214,50 @@ private:
         free_entry_ = e;
     }
 
-    void push_front(Node& n, std::uint32_t e)
+    // Takes entry `e` out of the list whose newest entry is `first`.
+    void unlink(std::uint32_t& first, std::uint32_t e)
     {
-        entries_[e].prev = kNone;
-        entries_[e].next = n.first;
-        if (n.first != kNone)
-            entries_[n.first].prev = e;
-        else
-            n.last = e;
-        n.first = e;
-        ++n.count;
-    }
-
-    void unlink(Node& n, std::uint32_t e)
-    {
-        const Entry& x = entries_[e];
-        (x.prev != kNone ? entries_[x.prev].next : n.first) = x.next;
-        (x.next != kNone ? entries_[x.next].prev : n.last) = x.prev;
-        --n.count;
-    }
-
-    // Removes the (empty) node in `slot` from its search tree.
-    void erase(std::uint32_t* slot)
-    {
-        const std::uint32_t i = *slot;
-        Node& n = nodes_[i];
-        assert(n.count == 0);
-        std::uint32_t removed = i;
-        if (n.left != kNone && n.right != kNone) {
-            // Move the in-order predecessor's contents here and unlink it instead.
-            std::uint32_t* pred = &n.left;
-            while (nodes_[*pred].right != kNone)
-                pred = &nodes_[*pred].right;
-            removed = *pred;
-            const Node& p = nodes_[removed];
-            n.key = p.key;
-            n.first = p.first;
-            n.last = p.last;
-            n.count = p.count;
-            *pred = p.left;
+        const Entry x = entries_[e];
+        if (e == first) {
+            first = x.next;
+            if (first != kNone)
+                entries_[first].prev = x.prev;
         } else {
-            *slot = n.left != kNone ? n.left : n.right;
+            entries_[x.prev].next = x.next;
+            entries_[x.next != kNone ? x.next : first].prev = x.prev;
         }
-        nodes_[removed].left = free_node_;
-        free_node_ = removed;
     }
 
-    std::vector<std::uint32_t> roots_;
-    std::vector<Node> nodes_;
-    std::uint32_t free_node_ = kNone;
+    // Stores the list's new head and count, or removes the slot when it is empty.
+    void update(std::size_t slot, std::uint32_t first, int count)
+    {
+        if (count > 0)
+            slots_[slot] = pack(key_in(slots_[slot]), first, count);
+        else
+            erase(slot);
+    }
+
+    // Frees `slot`; the keys after it in its run move back, so that every key
+    // stays reachable from its home slot.
+    void erase(std::size_t slot)
+    {
+        std::size_t hole = slot;
+        for (std::size_t i = (hole + 1) & mask_; slots_[i] != kEmpty; i = (i + 1) & mask_) {
+            // A key may fill the hole when its home is not between the hole and
+            // its place, cyclically.
+            const std::size_t h = home(key_in(slots_[i]));
+            if (((i - h) & mask_) >= ((i - hole) & mask_)) {
+                slots_[hole] = slots_[i];
+                hole = i;
+            }
+        }
+        slots_[hole] = kEmpty;
+        --used_;
+    }
+
+    std::vector<std::uint64_t> slots_;
+    std::size_t mask_ = 0;
+    std::size_t used_ = 0;  // slots holding a key
     std::vector<Entry> entries_;
     std::uint32_t free_entry_ = kNone;
 };

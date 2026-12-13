@@ -90,6 +90,8 @@ still targets `arm64`.
 
 ```
 flz [options] <input> [output]
+  A directory <input> is packed into the archive <input>.flza, and
+  <input>.flza unpacks to the directory <input>, which must not exist.
   -m0 .. -m4  compression level: 0 fastest .. 4 best (default 3)
   -x          code every symbol through context models: smaller, slower,
               much slower to decompress, unreadable by FLZ 1.0; with -m4,
@@ -110,11 +112,57 @@ flz [options] <input> [output]
   -d          decompress (the default when <input> ends with .flz)
   -c          compress (the default otherwise)
   -t          test: decompress <input> and report, without writing a file
+  -l          unpack or test an archive in less memory, one piece at a time:
+              about half the memory and twice the time
   -f          overwrite an existing output file
   -v          print sizes and timings (-debug is accepted too)
 ```
 
 `file` compresses to `file.flz`; `file.flz` decompresses to `file`.
+
+### Archives of directories
+
+`flz dir` packs a whole directory into `dir.flza`; `flz dir.flza` unpacks it
+into a new directory `dir` (`flz -t dir.flza` checks it without writing).
+Every file is sorted into one of five kinds: machine code (the executables FLZ
+transforms), text, compressed media (JPEG, PNG, GIF, ZIP, gzip, MP4 and the
+like), large binary data (1 MiB and more, such as network weights) and small
+binary data. The files of each kind are packed together as one stream, in
+order of extension and path, so repeats between files are found as within one
+file. A stream is cut into pieces of at most 512 MiB, which FLZ codes one
+after another; a file may run on into the next piece, but a 16-bit twin (below)
+and the files rewritten against it start a new piece together when they would
+not fit in the current one. Executables keep their transforms: each is recognized at its own start
+in the stream (`member_starts` below). Byte codes code every kind, except text,
+which takes token cells; with `-x`, context models code machine code, text and
+small binary data, at the cost of slow unpacking.
+
+A network is often shipped twice, with 32-bit weights and with the same
+weights rounded to 16 bits. The archive finds such twins by content (anchors
+of 32 bytes chosen by their hash, taken from the 16-bit roundings of the
+32-bit file and looked up in the other large files) and rewrites each run of
+32-bit floats in the twin as its 16-bit roundings followed by what the
+rounding dropped, the twin's copy placed just before it. The roundings then
+repeat the twin byte for byte, and only the dropped bits are coded: about 13
+bits per weight instead of about 27. Weights that do not round to a normal
+16-bit number are listed apart. The rewriting works on integers only, and
+without a twin a file is left as it is, since the split alone does not pay.
+
+Unpacking decodes several pieces at once on threads of their own, up to
+1 GiB of them ahead of the piece whose files are being written. Each piece is
+decoded into memory mapped from the system and given back as soon as its files
+are written, the packed pieces are read through a mapping of the archive, and
+a rewritten weight file is rebuilt and written one run of floats at a time, so
+memory stays near the pieces in flight: about twice the piece size plus the
+pieces decoded ahead. With `-l` unpacking decodes one piece at a time: about
+half the memory (a little over twice the piece size) and twice the time.
+
+Folders, symbolic links, permissions and modification times (to the
+nanosecond) are kept; owners, hard links and extended attributes are not.
+Every piece and the catalog carry a 64-bit checksum. Unpacking refuses paths
+that would leave the target directory, writes no file through a link (links
+are made last) and never writes into an existing directory. The layout is
+described in [tools/archive.hpp](tools/archive.hpp).
 
 ## Library
 
@@ -129,7 +177,11 @@ std::vector<std::uint8_t> back = flz::decompress(packed);  // throws flz::Error 
 ```
 
 `encode_stream` / `decode_stream` work on the bare packed stream when the
-unpacked size is stored elsewhere. All functions are reentrant and can be called
+unpacked size is stored elsewhere. For several files joined into one input,
+`CompressOptions::member_starts` lists where each starts, so that the machine
+code of every executable among them is transformed (64-bit Arm executables
+need a start at a multiple of 4). `flz::is_executable` and `flz::is_text` say
+how the coder would see an input. All functions are reentrant and can be called
 from several threads at once.
 
 ## File format
@@ -697,6 +749,23 @@ transforms are defined by [src/code_filter.hpp](src/code_filter.hpp) and
   which is then checked and extended both ways. The parse takes such a repeat
   at once, and the tree skips its positions. `-y` reaches back up to 4 GiB,
   `-x` up to 2 GiB.
+* Before those parses, on inputs of 1 MiB or more, a quick pass estimates
+  what short matches would save in each 64 KiB of the input: it looks up
+  the four bytes at each position in a table of the latest position with
+  the same hash and prices a match there at the bit count of its distance
+  plus 12 bits. Where the savings come to less than 1/128 of what the bytes
+  cost as literals, as in the weights of neural network models and in
+  compressed data, no match finder looks at those positions: the parse
+  takes repeats found as above, now at any distance, plus runs and the
+  recent distances. Text, machine code and tables of records save far more
+  and are searched as before. On model files `-y` compresses about nine
+  times as fast so, and `-x` about twice as fast, within 0.2% of the size.
+* The greedy parse that prices the candidate parses of `-x` searches as
+  level 1 does on inputs of 1 MiB or more, and never deeper than level 3 on
+  shorter ones. A deeper search moves the output by a few bytes, but on short
+  inputs whose three-byte keys keep repeating, such as tables of numbers, it
+  walks thousands of earlier positions at every byte: at `-x -m4` a 0.9 MB
+  colour lookup table took 61 s that way and takes 5 s now.
 * Token cells need about 25 MB of tables for inputs of 512 KiB and more
   (37 MB at level 4; less below), 4 bytes for each of the last 4 million tokens and about 25
   bytes per distinct token, in both directions. The encoder holds a second

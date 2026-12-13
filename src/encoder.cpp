@@ -61,6 +61,13 @@ constexpr std::int64_t kTreeResetInterval = std::int64_t{8} << 20;  // the match
 constexpr std::int64_t kInsertAhead = 48;     // positions indexed ahead of the parse point, for the lookahead
 constexpr int kMaxEntriesPerKey = 16 * 1024;  // positions kept per three-byte key
 constexpr int kPruneInterval = 1024;          // insertions between removals of out-of-reach positions
+constexpr std::int64_t kPrefetchDistance = 4; // insertions between the steps of the finder's prefetch
+constexpr int kMaxLengthBits = 15;            // widest length field of any context
+// One step of the parse moves at most 2^kMaxLengthBits + a few bytes, so between two restarts the finder indexes
+// at most this many positions, which its entry numbers must hold.
+static_assert(kTreeResetInterval + (std::int64_t{1} << kMaxLengthBits) + 2 * kInsertAhead <=
+              static_cast<std::int64_t>(MatchFinder::kMaxPositions));
+static_assert(kMaxEntriesPerKey <= MatchFinder::kMaxListLength);
 constexpr std::size_t kRecentLiterals = 48;   // literals used to estimate the cost of one literal
 constexpr std::size_t kRecentLengths = 256;   // match lengths averaged into the lookahead distance
 constexpr int kInitialLookahead = 256;
@@ -74,6 +81,19 @@ constexpr int kTrialWindow = 8 * 1024;
 // always beats literals, so shorter ones only are compared with the literals
 // they replace. A repeated distance is priced at two bits plus its length.
 constexpr int kCostScale = 16;
+
+// Segments of 2^kLongOnlyBits bytes in which matches save less than
+// 1/kShortMatchShare of what their bytes cost as literals look for long
+// repeats only (long_only_segments); a match there is estimated at the bit
+// count of its distance plus kProbeMatchBits, and found by a hash of
+// kProbeBytes bytes, extended to at most kProbeLength. Inputs under
+// kLongOnlyMinSize bytes, quick to compress anyway, are searched everywhere.
+constexpr int kLongOnlyBits = 16;
+constexpr std::int64_t kLongOnlyMinSize = std::int64_t{1} << 20;
+constexpr std::int64_t kShortMatchShare = 128;
+constexpr std::int64_t kProbeMatchBits = 12;
+constexpr std::int64_t kProbeBytes = 4;
+constexpr std::int64_t kProbeLength = 64;
 
 // Bit costs that steer the encoder are integers in units of 2^-kCostBits
 // bits (kBit is one bit): no choice depends on floating point, so the output
@@ -146,6 +166,9 @@ struct Settings {
     const std::uint8_t* literal_cost = nullptr;
     // With literal_cost: code through Huffman tables (byte codes) instead of the context model.
     bool byte_codes = false;
+    // With literal_cost, or null: per segment of 2^kLongOnlyBits bytes, 1
+    // where the parse looks for no match of its own (long_only_segments).
+    const std::uint8_t* long_only = nullptr;
 
     bool context_model() const { return literal_cost != nullptr; }
 
@@ -157,15 +180,15 @@ struct Settings {
     }
 };
 
-// Estimated cost of each byte as a literal of the context model, from its
-// information under the input's static order 1 statistics: 0.7 times that, less one bit,
+// Estimated cost of a byte as a literal of the context model, for each byte
+// before it (times 256) and byte, from its information under the input's
+// static order 1 statistics: 0.7 times that, less one bit,
 // clamped to 0.25..15.9 bits (the factor in tenths, the offset in half bits). The adaptive model of orders up to 4 codes most
 // literals far below their order 1 information; the factor and offset are the
 // ones that gave the smallest output on text, source code and executables.
 // (Pricing each byte by the adaptive model itself, run over the whole input,
 // did worse: trained on every byte, it finds the bytes of repeats nearly free.)
-std::vector<std::uint8_t> estimate_literal_costs(std::span<const std::uint8_t> input, int factor_tenths = 7,
-                                                 int offset_halves = -2)
+std::vector<std::uint8_t> literal_pair_costs(std::span<const std::uint8_t> input, int factor_tenths, int offset_halves)
 {
     std::vector<std::uint32_t> count(std::size_t{1} << 16, 0);
     std::array<std::uint64_t, 256> total{};
@@ -184,6 +207,15 @@ std::vector<std::uint8_t> estimate_literal_costs(std::span<const std::uint8_t> i
         const std::int64_t cost = information * factor_tenths / 10 + offset_halves * kBit / 2;
         pair_cost[i] = static_cast<std::uint8_t>(std::clamp<std::int64_t>(to_price(cost), kCostScale / 4, 255));
     }
+    return pair_cost;
+}
+
+// The estimate of literal_pair_costs for each byte of `input`, keyed by the
+// byte and the one before it (0 at the start).
+std::vector<std::uint8_t> estimate_literal_costs(std::span<const std::uint8_t> input, int factor_tenths = 7,
+                                                 int offset_halves = -2)
+{
+    const std::vector<std::uint8_t> pair_cost = literal_pair_costs(input, factor_tenths, offset_halves);
     std::vector<std::uint8_t> cost(input.size());
     for (std::size_t i = 0; i < input.size(); ++i)
         cost[i] = pair_cost[std::size_t{i ? input[i - 1] : std::uint8_t{0}} << 8 | input[i]];
@@ -278,14 +310,15 @@ private:
 class Parser {
 public:
     Parser(const std::uint8_t* data, std::int64_t end, int context, ContextFields fields, int level,
-           const std::uint8_t* literal_cost)
-        : in_(data), literal_cost_(literal_cost), end_(end), fields_(fields),
+           const std::uint8_t* literal_cost, const std::uint8_t* long_only)
+        : in_(data), literal_cost_(literal_cost), long_only_(long_only), end_(end), fields_(fields),
           max_distance_((std::int64_t{1} << fields.offset_bits) - 1 + kMinMatchLength - kFirstOffset),
           max_length_((std::int64_t{1} << fields.length_bits) - 1 + kMinMatchLength),
           max_run_((std::int64_t{1} << fields.length_bits) - 1 + kMinRunLength),
           max_candidates_(max_candidates(level, context, fields.length_bits, end)),
           retry_lookahead_(level != 0)
     {
+        assert(fields.length_bits <= kMaxLengthBits);
     }
 
     Parse run(std::int64_t start, std::atomic<std::int64_t>& done)
@@ -456,6 +489,10 @@ private:
         return bits < static_cast<int>((prefix_[static_cast<std::size_t>(length)] + kCostScale / 2) / kCostScale);
     }
 
+    // Whether `pos` lies in a segment where the parse looks for no matches
+    // (and indexes no positions); runs and repeated distances still count.
+    bool long_only(std::int64_t pos) const { return long_only_ && long_only_[pos >> kLongOnlyBits]; }
+
     // Estimated bits of a match of `length` bytes at the most recent match distance (context model).
     int repeat_bits(std::int64_t length) const
     {
@@ -471,10 +508,18 @@ private:
             count += kInsertAhead;
         for (std::int64_t i = 0; i < count; ++i) {
             const std::int64_t position = indexed_ + i;
+            if (long_only(position))
+                continue;
+            // The memory each insertion touches is fetched a few insertions ahead.
+            for (int step = 0; step < MatchFinder::kPrefetchSteps; ++step) {
+                const std::int64_t ahead = position + kPrefetchDistance * (MatchFinder::kPrefetchSteps - step);
+                if (ahead <= end_ - kMinMatchLength)
+                    finder_.prefetch(in_ + ahead, step);
+            }
             finder_.insert(in_ + position, static_cast<std::uint32_t>(position), kMaxEntriesPerKey);
             // Now and then drop positions that fell out of reach.
             if (position - max_distance_ >= 0 && prune_counter_++ >= kPruneInterval) {
-                if (std::uint32_t* slot = finder_.find(in_ + position - max_distance_))
+                if (const std::size_t slot = finder_.find(in_ + position - max_distance_); slot != MatchFinder::kNoSlot)
                     finder_.prune(slot, cur_ - max_distance_);
                 prune_counter_ = 0;
             }
@@ -489,8 +534,10 @@ private:
     {
         match_len_ = 0;
         match_pos_ = 0;
-        std::uint32_t* slot = finder_.find(in_ + pos);
-        if (!slot)
+        if (long_only(pos))
+            return 0;
+        const std::size_t slot = finder_.find(in_ + pos);
+        if (slot == MatchFinder::kNoSlot)
             return 0;
 
         int best_bits = 0, best_gain = 0;
@@ -531,6 +578,7 @@ private:
 
     const std::uint8_t* in_;
     const std::uint8_t* literal_cost_;  // null for the classic literal coding
+    const std::uint8_t* long_only_;     // Settings::long_only
     std::int64_t end_;
     ContextFields fields_;
     std::int64_t max_distance_;  // exclusive
@@ -566,7 +614,7 @@ std::array<Parse, kNumContexts> parse_all(std::span<const std::uint8_t> input, c
             continue;
         ++enabled;
         jobs[c] = std::async(std::launch::async, [&, c] {
-            Parser parser(input.data(), end, static_cast<int>(c + 1), s.fields[c], s.level, s.literal_cost);
+            Parser parser(input.data(), end, static_cast<int>(c + 1), s.fields[c], s.level, s.literal_cost, s.long_only);
             return parser.run(start, done[c]);
         });
     }
@@ -2246,18 +2294,19 @@ constexpr std::int64_t kFarMinLength = 128;   // shortest far match kept: kNiceL
 constexpr int kFarAnchorBits = 5;             // about one position in 2^kFarAnchorBits is looked up and remembered
 
 // Repeats in `data` from `start` to `end` of at least kFarMinLength bytes
-// whose earlier copy stands at least `near` and at most `far` bytes back:
-// sorted, not overlapping. A rolling hash of the kFarHashBytes bytes at each
+// whose earlier copy stands at least `near` (any distance when either copy
+// is found in a segment `long_only` marks, when not null) and at most `far`
+// bytes back: sorted, not overlapping. A rolling hash of the kFarHashBytes bytes at each
 // position picks anchors by the hash alone, so the two copies of a repeat
 // pick the same places; each anchor is looked up in a table of the latest
 // anchor with that hash and then takes its place. A hit is checked byte by
 // byte and extended both ways. Positions inside a repeat found are skipped:
 // a later repeat of them finds the earlier copy.
 std::vector<FarMatch> find_far_matches(const std::uint8_t* data, std::int64_t start, std::int64_t end, std::int64_t near,
-                                       std::int64_t far)
+                                       std::int64_t far, const std::uint8_t* long_only)
 {
     std::vector<FarMatch> out;
-    if (end - near < kFarMinLength || end < kFarHashBytes)
+    if ((!long_only && end - near < kFarMinLength) || end < kFarHashBytes)
         return out;
     constexpr std::uint64_t kMultiplier = 0x9E3779B97F4A7C15ull;
     std::uint64_t outgoing = 1;  // kMultiplier^kFarHashBytes: the weight of the byte that leaves the window
@@ -2282,7 +2331,9 @@ std::vector<FarMatch> find_far_matches(const std::uint8_t* data, std::int64_t st
             const std::uint32_t q = table[slot];
             table[slot] = static_cast<std::uint32_t>(p);
             const std::int64_t d = p - static_cast<std::int64_t>(q);
-            if (q != kEmpty && p >= taken && d >= near && d <= far &&
+            const bool unsearched = long_only && (long_only[p >> kLongOnlyBits] || (q != kEmpty && long_only[q >> kLongOnlyBits]));
+            const std::int64_t nearest = unsearched ? 1 : near;
+            if (q != kEmpty && p >= taken && d >= nearest && d <= far &&
                 extend_match(data + q, data + p, 0, kFarHashBytes) == kFarHashBytes) {
                 std::int64_t first = p;
                 while (first > taken && first - d > 0 && data[first - 1] == data[first - 1 - d])
@@ -2305,6 +2356,68 @@ std::vector<FarMatch> find_far_matches(const std::uint8_t* data, std::int64_t st
         ++p;
     }
     return out;
+}
+
+// Which segments of `input`, of 2^kLongOnlyBits bytes each, look for long
+// repeats only (1) rather than for every match (0): those in which matches
+// save less than 1/kShortMatchShare of what the segment's bytes cost as
+// literals, priced as byte codes price them before their first parse (1.2
+// times their order 1 information, less half a bit), whatever the coding.
+// The lower prices of the context model would find the matches in tables of
+// short words worth nothing, which they are not. A quick greedy pass looks up the four
+// bytes at each position it visits in a table of the latest position with
+// the same hash, at most `window` bytes back, and counts what a match there
+// would save over its bytes as literals; it moves past the matches that save.
+// Model weights and compressed data look for long repeats only; text,
+// machine code and tables of records do not. Empty when no segment does,
+// and for inputs under kLongOnlyMinSize bytes.
+std::vector<std::uint8_t> long_only_segments(std::span<const std::uint8_t> input, std::int64_t window)
+{
+    const auto size = static_cast<std::int64_t>(input.size());
+    if (size < kLongOnlyMinSize)
+        return {};
+    const auto segments = static_cast<std::size_t>((size + (std::int64_t{1} << kLongOnlyBits) - 1) >> kLongOnlyBits);
+    const std::vector<std::uint8_t> pair_cost = literal_pair_costs(input, 12, -1);
+    const std::uint8_t* in = input.data();
+    const auto literal_cost = [&](std::int64_t p) -> std::int64_t {
+        return pair_cost[std::size_t{p ? in[p - 1] : std::uint8_t{0}} << 8 | in[p]];
+    };
+    std::vector<std::int64_t> saved(segments, 0), cost(segments, 0);
+    for (std::int64_t p = 0; p < size; ++p)
+        cost[static_cast<std::size_t>(p >> kLongOnlyBits)] += literal_cost(p);
+    const int table_bits = std::clamp(static_cast<int>(std::bit_width(static_cast<std::uint64_t>(size))) - 2, 12, 20);
+    constexpr std::uint32_t kEmpty = 0xFFFFFFFFu;
+    std::vector<std::uint32_t> latest(std::size_t{1} << table_bits, kEmpty);
+    for (std::int64_t p = 0; p + kProbeBytes <= size;) {
+        std::uint32_t bytes;
+        std::memcpy(&bytes, in + p, sizeof bytes);
+        const std::size_t h = (bytes * 0x9E3779B1u) >> (32 - table_bits);
+        const std::uint32_t q = latest[h];
+        latest[h] = static_cast<std::uint32_t>(p);
+        const std::int64_t d = p - static_cast<std::int64_t>(q);
+        if (q != kEmpty && d <= window) {
+            const std::int64_t length = extend_match(in + q, in + p, 0, std::min(size - p, kProbeLength));
+            if (length >= kProbeBytes) {
+                std::int64_t literals = 0;
+                for (std::int64_t k = 0; k < length; ++k)
+                    literals += literal_cost(p + k);
+                const std::int64_t match = (static_cast<std::int64_t>(std::bit_width(static_cast<std::uint64_t>(d))) + kProbeMatchBits) * kCostScale;
+                if (literals > match) {
+                    saved[static_cast<std::size_t>(p >> kLongOnlyBits)] += literals - match;
+                    p += length;
+                    continue;
+                }
+            }
+        }
+        ++p;
+    }
+    std::vector<std::uint8_t> long_only(segments);
+    bool any = false;
+    for (std::size_t k = 0; k < segments; ++k) {
+        long_only[k] = saved[k] * kShortMatchShare < cost[k];
+        any = any || long_only[k];
+    }
+    return any ? long_only : std::vector<std::uint8_t>{};
 }
 
 // Price-based parse. The input is parsed in windows of kOptimalWindow
@@ -2337,13 +2450,16 @@ constexpr std::int64_t kMaxMatchLength = std::int64_t{1} << 24;
 // With `far` above the window, the repeats of find_far_matches that lie
 // beyond the window and at most `far` bytes back are listed too: at every
 // position of such a repeat with kFarMinLength bytes of it left, as its
-// longest match. The tree skips the positions inside them.
+// longest match. The tree skips the positions inside them. In the segments
+// `long_only` marks (when not null), those repeats are the only matches, and
+// the tree skips every position; repeats of those segments are listed at
+// any distance up to `far`.
 class MatchStream {
 public:
     MatchStream(const std::uint8_t* data, std::int64_t start, std::int64_t end, int depth, std::int64_t window, std::int64_t far,
-                std::size_t readers)
+                const std::uint8_t* long_only, std::size_t readers)
         : end_(end), readers_(readers),
-          worker_([this, data, start, depth, window, far] { produce(data, start, depth, window, far); })
+          worker_([this, data, start, depth, window, far, long_only] { produce(data, start, depth, window, far, long_only); })
     {
     }
 
@@ -2400,12 +2516,14 @@ private:
         std::size_t taken = 0;  // chunks taken so far
     };
 
-    void produce(const std::uint8_t* data, std::int64_t start, int depth, std::int64_t window, std::int64_t far)
+    void produce(const std::uint8_t* data, std::int64_t start, int depth, std::int64_t window, std::int64_t far,
+                 const std::uint8_t* long_only)
     {
         // A window as long as the input finds every repeat, and far matches
-        // reach beyond the window only.
-        const std::vector<FarMatch> far_matches =
-            far > window && end_ > window ? find_far_matches(data, start, end_, window, far) : std::vector<FarMatch>{};
+        // reach beyond the window only, except in long-only segments.
+        const std::vector<FarMatch> far_matches = (far > window && end_ > window) || long_only
+                                                      ? find_far_matches(data, start, end_, window, far, long_only)
+                                                      : std::vector<FarMatch>{};
         std::size_t next_far = 0;
         TreeFinder finder(data, end_, depth, window);
         std::vector<TreeFinder::Match> found;
@@ -2420,12 +2538,14 @@ private:
                     ++next_far;
                 const FarMatch* repeat = next_far < far_matches.size() && far_matches[next_far].start <= p ? &far_matches[next_far] : nullptr;
                 if (repeat == nullptr) {
-                    if (p + 2 <= last)
-                        finder.prefetch(p + 2, false);
-                    if (p + 1 <= last)
-                        finder.prefetch(p + 1, true);
-                    finder.insert(p, std::min(end_ - p, kNiceLength), &found);
-                    chunk->list.insert(chunk->list.end(), found.begin(), found.end());
+                    if (!long_only || !long_only[p >> kLongOnlyBits]) {
+                        if (p + 2 <= last)
+                            finder.prefetch(p + 2, false);
+                        if (p + 1 <= last)
+                            finder.prefetch(p + 1, true);
+                        finder.insert(p, std::min(end_ - p, kNiceLength), &found);
+                        chunk->list.insert(chunk->list.end(), found.begin(), found.end());
+                    }
                 } else {
                     chunk->list.push_back({repeat->start + repeat->length - p, repeat->distance, true});
                 }
@@ -2917,11 +3037,12 @@ ModelPricing model_pricing(const Parse& parse, const std::uint8_t* literal_cost)
 // of their own, reporting progress from this one.
 template <class Pricing>
 std::vector<Parse> optimal_passes(std::span<const std::uint8_t> input, int level, const std::vector<Pricing>& prices,
-                                  const std::function<void(double)>& progress, double from, double to)
+                                  const std::uint8_t* long_only, const std::function<void(double)>& progress, double from, double to)
 {
     // One finder lists the matches for all the parses, which run side by side.
     const auto size = static_cast<std::int64_t>(input.size());
-    MatchStream stream(input.data(), 0, size, tree_depth(level), tree_window(level), prices.front().max_far_distance(), prices.size());
+    MatchStream stream(input.data(), 0, size, tree_depth(level), tree_window(level), prices.front().max_far_distance(), long_only,
+                       prices.size());
     std::vector<std::atomic<std::int64_t>> done(prices.size());
     std::vector<std::future<Parse>> jobs;
     for (std::size_t k = 0; k < prices.size(); ++k)
@@ -2944,10 +3065,10 @@ std::vector<Parse> optimal_passes(std::span<const std::uint8_t> input, int level
 }
 
 template <class Pricing>
-Parse optimal_pass(std::span<const std::uint8_t> input, int level, const Pricing& prices,
+Parse optimal_pass(std::span<const std::uint8_t> input, int level, const Pricing& prices, const std::uint8_t* long_only,
                    const std::function<void(double)>& progress, double from, double to)
 {
-    return std::move(optimal_passes(input, level, std::vector<Pricing>{prices}, progress, from, to).front());
+    return std::move(optimal_passes(input, level, std::vector<Pricing>{prices}, long_only, progress, from, to).front());
 }
 
 std::vector<std::uint8_t> encode_range(std::span<const std::uint8_t> input, const Settings& s, std::int64_t start,
@@ -3365,11 +3486,17 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
         constexpr std::int64_t kGreedyCandidateSize = std::int64_t{1} << 20;
         std::vector<std::uint8_t> literal_cost = estimate_literal_costs(input);
         s.literal_cost = literal_cost.data();
+        const std::vector<std::uint8_t> long_only = long_only_segments(input, tree_window(s.level));
+        s.long_only = long_only.empty() ? nullptr : long_only.data();
         s.fields[kNumContexts - 1] = kModelledFields;
         s.enabled = {false, false, true};
+        // The greedy parse searches at most as deep as level 3: level 4's deeper
+        // search moves the output by a few bytes, yet on short inputs whose
+        // three-byte keys keep repeating (tables of numbers) it walks lists of
+        // thousands of positions at every byte (61 s against 5 s on a 0.9 MB
+        // colour lookup table).
         Settings seed = s;
-        if (size >= kGreedyCandidateSize)
-            seed.level = std::min(s.level, 1);
+        seed.level = std::min(s.level, size >= kGreedyCandidateSize ? 1 : 3);
         const auto progress = options.progress;
         const bool text = looks_like_text(input);
         // Literal prices of the candidate parses: the order 1 estimate with
@@ -3450,7 +3577,7 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
             pricings.push_back(pricing);
             pricings.back().literal_cost = literal_prices_of_set.data();
         }
-        std::vector<Parse> parses = optimal_passes(input, s.level, pricings, progress, 1.0 / 8, 7.0 / 8);
+        std::vector<Parse> parses = optimal_passes(input, s.level, pricings, s.long_only, progress, 1.0 / 8, 7.0 / 8);
         pricings.clear();
         literal_price_sets.clear();
         for (Parse& parse : parses) {
@@ -3470,6 +3597,8 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
         std::vector<std::uint8_t> literal_cost =
             options.byte_codes ? estimate_literal_costs(input, 12, -1) : estimate_literal_costs(input);
         s.literal_cost = literal_cost.data();
+        const std::vector<std::uint8_t> long_only = long_only_segments(input, tree_window(s.level));
+        s.long_only = long_only.empty() ? nullptr : long_only.data();
         s.fields[kNumContexts - 1] = kModelledFields;
         s.enabled = {false, false, true};
         if (options.byte_codes) {
@@ -3490,7 +3619,8 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
             for (int pass = 0; pass < passes; ++pass) {
                 const Prices prices = prices_from(input, 0, size, make_sequences(parse, 0));
                 parse = Parse{};
-                parse = optimal_pass(input, s.level, BytePricing(input, prices, s.level >= 4), progress, (1.0 + 2.0 * pass / passes) / 3,
+                parse = optimal_pass(input, s.level, BytePricing(input, prices, s.level >= 4), s.long_only, progress,
+                                     (1.0 + 2.0 * pass / passes) / 3,
                                      (1.0 + 2.0 * (pass + 1) / passes) / 3);
                 // Large inputs code the last parse only; block lengths are
                 // chosen for the last parse only, which is almost always the
@@ -3672,6 +3802,31 @@ std::vector<std::uint8_t> encode_source(std::span<const std::uint8_t> input, con
     return packed;
 }
 
+// The code regions of `input`, found at its start or, for joined files, at
+// the start of each one (CompressOptions::member_starts). A 64-bit Arm
+// executable that starts off a multiple of 4 is left as it is: its
+// instructions do not sit on the words the transform takes.
+std::vector<CodeRegion> regions_of(std::span<const std::uint8_t> input, const std::vector<std::uint64_t>& starts)
+{
+    if (starts.empty())
+        return find_code_regions(input);
+    std::vector<CodeRegion> regions;
+    for (std::size_t k = 0; k < starts.size(); ++k) {
+        const std::uint64_t begin = starts[k], end = k + 1 < starts.size() ? starts[k + 1] : input.size();
+        if (begin > end || end > input.size())
+            throw Error("member starts must increase and lie inside the input");
+        if (begin == end)
+            continue;
+        for (CodeRegion r : find_code_regions(input.subspan(begin, end - begin))) {
+            if (r.kind == CodeKind::kArm64 && begin % 4 != 0)
+                continue;
+            r.offset += begin;
+            regions.push_back(r);
+        }
+    }
+    return regions;
+}
+
 }  // namespace
 
 std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, const CompressOptions& options)
@@ -3716,7 +3871,7 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
     // executable transformed (code_filter.hpp); classic streams stay readable
     // by FLZ 1.0.
     if (options.context_model || options.byte_codes) {
-        std::vector<CodeRegion> regions = find_code_regions(input);
+        std::vector<CodeRegion> regions = regions_of(input, options.member_starts);
         // x86 code of kMinFieldSplit bytes or more has its displacements and
         // immediates coded as field streams.
         std::uint64_t x86 = 0;
@@ -3820,6 +3975,16 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
             return encode_source(input, transformed, options);
     }
     return encode_unfiltered(input, options);
+}
+
+bool is_executable(std::span<const std::uint8_t> input)
+{
+    return !find_code_regions(input).empty();
+}
+
+bool is_text(std::span<const std::uint8_t> input)
+{
+    return looks_like_text(input);
 }
 
 }  // namespace flz
