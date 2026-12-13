@@ -1491,8 +1491,8 @@ void test_field_streams()
 // and shrink with the frequency, busier in some areas than in others, some
 // blocks empty, some with the 63rd coefficient set, some values of full size.
 // The entropy-coded data is written by jpeg_coding.hpp's writer. Marked
-// progressive, or with a fill byte before the end of image marker, it is not
-// an image jpeg_coding.hpp takes.
+// progressive with its scan still sequential, or with a fill byte before the
+// end of image marker, it is not an image jpeg_coding.hpp takes.
 struct JpegSpec {
     std::size_t width = 200, height = 120;
     std::uint32_t seed = 81;
@@ -1502,7 +1502,7 @@ struct JpegSpec {
     bool trailer = false;         // a restart marker after the last MCU
     std::size_t app_bytes = 300;  // random bytes of the APP1 segment
     bool thumbnail = false;       // a thumbnail JPEG at the start of the APP1 segment
-    bool progressive = false;     // marked progressive (SOF2)
+    bool progressive = false;     // marked progressive (SOF2), the scan sequential
     bool fill_byte = false;       // a fill byte FF before the end of image marker
     int detail = 4;               // how busy the picture is
 };
@@ -2750,9 +2750,10 @@ std::vector<flz::detail::CodeKind> region_kinds(const Bytes& packed, std::size_t
 // MCU, one component, several bands; the region starts after the
 // application segments and is found again inside them (a thumbnail); the
 // code is smaller and decodes into exactly the bytes. Images it does not take
-// are not found: progressive, a fill byte before the end; data that would not
-// be written again the same is refused by the encoder. Damaged codes are
-// refused or give some bytes, inside the buffer.
+// are not found: marked progressive with a sequential scan, a fill byte
+// before the end; data that would not be written again the same is refused
+// by the encoder. Damaged codes are refused or give some bytes, inside the
+// buffer.
 void test_jpeg_coding()
 {
     namespace d = flz::detail;
@@ -2868,6 +2869,125 @@ void test_jpeg_coding()
         if (trial % 8 == 0)
             CHECK(round_trip(bad, flz::kDefaultLevel, 1 + trial % 2) == bad);
     }
+}
+
+// The progressive JPEG images of tests/data, written by other encoders from a
+// drawn picture: libjpeg's cjpeg with its standard scans and optimised
+// tables; with a scan script of interleaved DC scans of some components,
+// successive approximation, 4:2:2 sampling and restarts, at a size of partial
+// MCUs; grayscale; Apple's ImageIO. Each is found whole, its code is smaller
+// and decodes into exactly its bytes. Written again with end-of-band runs
+// that end where no encoder of these ends them (a low limit of waiting
+// correction bits and ends after arbitrary blocks), an image still comes
+// back. Damaged images come back too, coded or not; damaged codes are
+// refused or give some bytes, inside the buffer.
+void test_progressive_jpeg(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    namespace j = flz::detail::jpeg_detail;
+    std::mt19937 rng(171);
+    // The size of the image's code, 0 when it is not restored.
+    const auto restores = [&](const Bytes& jpeg, const char* name, bool damage) -> std::size_t {
+        const std::vector<d::JpegRegion> found = d::find_jpeg_regions(jpeg, {});
+        if (found.size() != 1 || found[0].offset + found[0].size != jpeg.size()) {
+            std::fprintf(stderr, "progressive JPEG image %s not found\n", name);
+            ++g_failures;
+            return 0;
+        }
+        const std::span<const std::uint8_t> region = std::span(jpeg).subspan(found[0].offset, found[0].size);
+        const Bytes code = d::encode_jpeg(region);
+        Bytes back(region.size(), 0xAB);
+        if (code.empty() || !d::decode_jpeg(code, back) || !std::equal(back.begin(), back.end(), region.begin())) {
+            std::fprintf(stderr, "JPEG coder does not restore progressive image %s\n", name);
+            ++g_failures;
+            return 0;
+        }
+        if (code.size() * 100 >= region.size() * 95) {
+            std::fprintf(stderr, "JPEG coding of progressive image %s does not pay: %zu of %zu\n", name, code.size(), region.size());
+            ++g_failures;
+        }
+        Bytes longer(region.size() + 1);
+        CHECK(!d::decode_jpeg(code, longer));
+        for (int trial = 0; damage && trial < 60; ++trial) {
+            Bytes bad = code;
+            if (trial % 2 == 0)
+                bad.resize(rng() % bad.size());
+            else
+                for (int k = 0; k < 3; ++k)
+                    bad[rng() % bad.size()] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+            (void)d::decode_jpeg(bad, back);
+        }
+        CHECK(round_trip(jpeg, flz::kDefaultLevel, 1) == jpeg);
+        return code.size();
+    };
+    for (const char* name : {"progressive_libjpeg.jpg", "progressive_scans.jpg", "progressive_gray.jpg", "progressive_imageio.jpg"}) {
+        const Bytes good = read_file(dir / name);
+        restores(good, name, true);
+        // Damaged images: found or not, coded or not, they come back.
+        for (int trial = 0; trial < 40; ++trial) {
+            Bytes bad = good;
+            if (trial % 3 == 0)
+                bad.resize(rng() % bad.size());
+            for (int k = 0; k < 1 + trial % 4 && !bad.empty(); ++k)
+                bad[rng() % bad.size()] = static_cast<std::uint8_t>(rng());
+            for (const d::JpegRegion& g : d::find_jpeg_regions(bad, {})) {
+                const std::span<const std::uint8_t> region = std::span(bad).subspan(g.offset, g.size);
+                const Bytes code = d::encode_jpeg(region);
+                Bytes back(region.size());
+                CHECK(code.empty() || (d::decode_jpeg(code, back) && std::equal(back.begin(), back.end(), region.begin())));
+            }
+            if (trial % 8 == 0)
+                CHECK(round_trip(bad, flz::kDefaultLevel, 1 + trial % 2) == bad);
+        }
+    }
+
+    // Runs that end against the rule: the scans written again from the
+    // image's coefficients, refinement scans with a limit of 20 waiting
+    // bits, every scan of AC coefficients with exceptions after arbitrary
+    // blocks.
+    const Bytes jpeg = read_file(dir / "progressive_libjpeg.jpg");
+    const std::size_t start = d::find_jpeg_regions(jpeg, {}).at(0).offset;
+    const std::span<const std::uint8_t> region = std::span(jpeg).subspan(start);
+    j::ProgressiveImage im;
+    std::vector<std::int16_t> coefficients;
+    std::vector<Bytes> segments;  // before each scan's data, and before the end of image marker
+    std::size_t p = 0;
+    for (;;) {
+        const std::size_t from = p;
+        const j::Segments s = j::parse_progressive(region, p, im);
+        segments.emplace_back(region.begin() + static_cast<std::ptrdiff_t>(from), region.begin() + static_cast<std::ptrdiff_t>(p));
+        if (s != j::Segments::kScan)
+            break;
+        if (coefficients.empty())
+            coefficients.assign(static_cast<std::size_t>(im.f.blocks) * 64, 0);
+        std::vector<std::uint32_t> ends;
+        const std::size_t size = j::decode_progressive_scan(region.subspan(p), im, im.scans.back(), coefficients.data(), ends);
+        CHECK(size > 0);
+        if (size == 0)
+            return;
+        p += size;
+    }
+    CHECK(im.scans.size() > 4 && region.size() - p == 2);
+    Bytes rewritten(jpeg.begin(), jpeg.begin() + static_cast<std::ptrdiff_t>(start));
+    std::size_t refinements = 0;
+    for (std::size_t i = 0; i < im.scans.size(); ++i) {
+        j::Scan& s = im.scans[i];
+        if (s.ss > 0) {
+            for (std::uint32_t b = rng() % 5; b < j::scan_mcus(im.f, s); b += 1 + rng() % 9)
+                s.exceptions.push_back(b);
+            if (s.ah > 0) {
+                s.waiting = 20;
+                ++refinements;
+            }
+        }
+        rewritten.insert(rewritten.end(), segments[i].begin(), segments[i].end());
+        CHECK(j::write_progressive_scan(im, s, coefficients.data(), rewritten, nullptr));
+    }
+    rewritten.insert(rewritten.end(), segments.back().begin(), segments.back().end());
+    rewritten.insert(rewritten.end(), {0xFF, 0xD9});
+    CHECK(refinements > 0 && rewritten != jpeg);
+    // The same coefficients, with the limit and the exceptions kept too.
+    CHECK(restores(rewritten, "with invented runs", false) > restores(jpeg, "progressive_libjpeg.jpg", false) + 50);
 }
 
 void test_raw()
@@ -3077,7 +3197,8 @@ void test_raw()
     // JPEG previews: in a RAF file before Fuji's compressed data, in a TIFF
     // raw file before the sensor data (with a thumbnail in it), and JPEG
     // images without a raw file: alone, two between other bytes, and one
-    // that is not taken. Each is coded through its coefficients, also with -z.
+    // that is not taken (marked progressive, its scan sequential). Each is
+    // coded through its coefficients, also with -z.
     {
         RawSpec spec = small_fuji_raf();
         spec.jpeg = JpegSpec{};
@@ -3536,6 +3657,8 @@ void test_golden(const fs::path& dir)
     CHECK(flz::decompress(read_file(dir / "raw_fuji_m3x.flz")) == generated_raf(small_fuji_raf(), true, false));
     // And of one with a JPEG preview, coded through its coefficients.
     CHECK(flz::decompress(read_file(dir / "raw_jpeg_m3x.flz")) == generated_raf(small_jpeg_raf(), true, false));
+    // And of a progressive JPEG image.
+    CHECK(flz::decompress(read_file(dir / "jpeg_progressive_m3x.flz")) == read_file(dir / "progressive_imageio.jpg"));
     // And of raw files whose sensor data a camera codec holds: lossless JPEG
     // tiles two by two, column by column, with low bits 0; Nikon's lossy data
     // with a split; packed data with padded rows; Olympus's data; Sony's
@@ -3581,7 +3704,7 @@ void test_corrupt_input(const fs::path& dir)
     std::vector<Bytes> archives;
     for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz", "source_m3x.flz", "source_m3y.flz", "source_m3z.flz", "raw_m3x.flz", "raw_m3y.flz", "raw_xtrans_m3x.flz", "raw_fuji_m3x.flz", "raw_jpeg_m3x.flz", "raw_ljpeg_m3x.flz",
                              "raw_nikon_m3x.flz", "raw_packed_m3y.flz", "raw_olympus_m3x.flz", "raw_sony_m3x.flz",
-                             "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz"})
+                             "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz", "jpeg_progressive_m3x.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
     // with limits that are reached.
@@ -4122,6 +4245,7 @@ int main(int argc, char* argv[])
         {"sensor coding", [](const fs::path&) { test_sensor_coding(); }},
         {"fuji coding", [](const fs::path&) { test_fuji_coding(); }},
         {"jpeg coding", [](const fs::path&) { test_jpeg_coding(); }},
+        {"progressive jpeg", test_progressive_jpeg},
         {"raw", [](const fs::path&) { test_raw(); }},
         {"lossless jpeg", [](const fs::path&) { test_lossless_jpeg(); }},
         {"raw codecs", [](const fs::path&) { test_raw_codecs(); }},

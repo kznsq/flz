@@ -255,6 +255,9 @@ mode but `-1`, with no further option.
   predicts each one from the same coefficient in the neighbouring blocks and
   expects the edge of a block to continue the blocks above it and to its left.
   When unpacking, it packs them with JPEG's Huffman codes again, byte for byte.
+  Progressive JPEG images, which store the picture in several passes from
+  coarse to fine, are taken too: FLZ codes their final coefficients and writes
+  every pass again when unpacking.
 
 ## Archives of directories
 
@@ -362,7 +365,10 @@ Measured on other files (details in [DESIGN.md](DESIGN.md)):
   them more than twice as fast (16.6 MB/s against 7.2) and unpacks them half
   again as fast (19.0 MB/s against 12.9).
 - On 4,152 photographs (35 GB of JPEG files and raw files in 21 formats from
-  about 40 makers), every file unpacked byte for byte.
+  about 40 makers), every file unpacked byte for byte. Its 2,729 JPEG files
+  pack to 76.7% of their size, where JPEG XL's lossless JPEG recompression
+  reaches 81.2%; the 14 progressive ones among them pack to 85.0%, where JPEG
+  XL reaches 89.1%.
 
 ### How it was measured
 
@@ -476,8 +482,9 @@ Options:
               camera packed or compressed it (Canon CR2, DNG, Fujifilm,
               Nikon, Olympus, Panasonic, Phase One, Sony), and camera data
               no model takes that hardly shrinks (Canon CR3 among it) is
-              kept as it is; JPEG images, the previews of raw files among
-              them, are coded through their coefficients)
+              kept as it is; JPEG images, sequential and progressive, the
+              previews of raw files among them, are coded through their
+              coefficients)
   -d          decompress (the default when <input> ends with .flz)
   -c          compress (the default otherwise)
   -t          test: decompress <input> and report, without writing a file

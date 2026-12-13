@@ -7,7 +7,8 @@
 // markers C0 and C1), 8-bit samples, 1 to 4 components with sampling factors
 // of 1 to 4 and at most 10 blocks per MCU, every component in one scan, with
 // or without restart markers. Previews in raw files and the photographs of
-// cameras and phones are of this kind; progressive, arithmetic coded, lossless
+// cameras and phones are of this kind. Progressive images (marker C2) are
+// taken too, as described below with their coder; arithmetic coded, lossless
 // and 12-bit images are not.
 //
 // A region of this coder runs from the first marker after the start of image
@@ -52,7 +53,9 @@
 // Code: a varint with the size of the kept marker segments, those segments,
 // a byte with the restart marker after the last MCU (0 for none, 1 to 8 for
 // D0 to D7), a varint with the number of bands, a varint per band with the
-// size of its range code, then the range codes in band order.
+// size of its range code, then the range codes in band order. A progressive
+// image's code (see encode_progressive) keeps the marker segments of all its
+// scans and has the bands of the same model.
 #pragma once
 
 #include <algorithm>
@@ -65,6 +68,7 @@
 #include <cstring>
 #include <future>
 #include <mutex>
+#include <new>
 #include <span>
 #include <thread>
 #include <vector>
@@ -144,6 +148,7 @@ inline bool build_table(HuffmanTable& t, const std::uint8_t* counts, const std::
 struct Component {
     std::uint8_t id = 0, h = 1, v = 1, quant = 0, dc_table = 0, ac_table = 0;
     std::uint32_t blocks_x = 0, blocks_y = 0;  // the block grid of the scan
+    std::uint32_t scan_x = 0, scan_y = 0;      // progressive: the blocks of a scan of this component alone
     std::size_t first = 0;                     // index of its first block
 };
 
@@ -331,6 +336,18 @@ public:
         at_marker_ = false;
         buffer_ = 0;
         count_ = 0;
+        return true;
+    }
+
+    // At the end of a scan: true when only the bits of the last byte read are
+    // left and a marker comes next, which `next` is then set to.
+    bool end(const std::uint8_t*& next)
+    {
+        if (count_ < 16)
+            fill();
+        if (!at_marker_ || count_ >= 8)
+            return false;
+        next = p_;
         return true;
     }
 
@@ -1163,6 +1180,883 @@ bool code_band(Coder& coder, const Frame& f, const BandView& band)
     return true;
 }
 
+// The marker of the frame header among the marker segments at the start of
+// `data`, or -1 when a start of scan, an end of image or anything else comes
+// first.
+inline int frame_marker(std::span<const std::uint8_t> data)
+{
+    for (std::size_t p = 0; data.size() - p >= 4 && data[p] == 0xFF;) {
+        const std::uint8_t m = data[p + 1];
+        if (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC)
+            return m;
+        if (m == 0xDA || m == kEndOfImage)
+            return -1;
+        const std::size_t length = be16(&data[p + 2]);
+        if (length < 2 || length > data.size() - p - 2)
+            return -1;
+        p += 2 + length;
+    }
+    return -1;
+}
+
+// Progressive images (marker C2): the same images in several scans, each of
+// some of the coefficients (a spectral band) and some of their bits
+// (successive approximation). Taken: 8-bit samples, 1 to 4 components as for
+// sequential images, every scan as the standard allows it (each coefficient
+// first coded once, then refined a bit at a time), every component with a
+// first DC scan, quantisation tables defined before the first scan, and
+// between the scans Huffman tables, restart intervals, comments and
+// application segments.
+//
+// All but the order of the end-of-band runs follows from the coefficients
+// and the scans: a run of blocks with nothing more to code in the band is
+// written as one code, and an encoder may end a run early. A run ends before
+// a block with codes of its own, at a restart and at the end of the scan, as
+// it must; otherwise this coder ends it at 0x7FFF blocks and, in a
+// refinement scan, when more correction bits wait to be written with it than
+// the scan's limit: 937 as JPEG's reference encoder has it, or the limit that
+// fits the image's runs best (some encoders let any number wait). The blocks
+// after which an image's runs end against that rule, or go on against it,
+// are kept with each scan.
+
+inline constexpr std::size_t kMaxScans = 1024;
+inline constexpr std::uint32_t kMaxRun = 0x7FFF;      // blocks in one end-of-band run
+inline constexpr std::size_t kMaxWaitingBits = 937;  // correction bits waiting with a run, at most, by the rule
+inline constexpr int kMaxAc = 1023;                  // largest AC coefficient taken
+
+struct Scan {
+    std::uint8_t count = 0;                               // components
+    std::array<std::uint8_t, kMaxComponents> components{};  // their indices in the frame
+    std::array<std::uint16_t, kMaxComponents> tables{};     // their Huffman tables in ProgressiveImage::tables
+    std::uint8_t ss = 0, se = 0, ah = 0, al = 0;          // spectral band, successive approximation
+    std::uint32_t restart = 0;                            // MCUs per restart interval, 0 for none
+    std::size_t header_end = 0;                           // in the kept segments: just after the scan's start of scan
+    std::uint8_t trailer = 0;                             // the restart marker after the last MCU: 0 for none, 1 to 8 for D0 to D7
+    std::uint32_t waiting = kMaxWaitingBits;              // refinement: correction bits a run may keep waiting by the rule
+    std::vector<std::uint32_t> exceptions;                // blocks after which a run ends against the rule, or goes on
+};
+
+struct ProgressiveImage {
+    Frame f;  // the components in the order of the frame
+    bool frame = false;
+    std::array<const std::uint8_t*, 4> dc{}, ac{};  // the Huffman tables in force: their 16 counts, then their symbols
+    std::uint32_t restart = 0;
+    std::vector<HuffmanTable> tables;          // those the scans use
+    std::vector<const std::uint8_t*> sources;  // where each of them is defined
+    std::vector<Scan> scans;
+    std::vector<std::array<std::int8_t, 64>> precision;  // per component, the lowest bit of each coefficient coded so far; -1 for none
+};
+
+// Reads a progressive frame header into `f`, its quantisation tables kept.
+inline bool read_progressive_frame(const std::uint8_t* s, std::size_t n, Frame& f)
+{
+    if (n < 6 || s[0] != 8)
+        return false;
+    f.height = be16(s + 1);
+    f.width = be16(s + 3);
+    const std::size_t count = s[5];
+    if (f.height == 0 || f.width == 0 || count == 0 || count > kMaxComponents || n != 6 + 3 * count)
+        return false;
+    std::uint32_t hmax = 1, vmax = 1, per_mcu = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        Component c;
+        c.id = s[6 + 3 * i];
+        c.h = static_cast<std::uint8_t>(s[7 + 3 * i] >> 4);
+        c.v = static_cast<std::uint8_t>(s[7 + 3 * i] & 15);
+        c.quant = s[8 + 3 * i];
+        if (c.h < 1 || c.h > 4 || c.v < 1 || c.v > 4 || c.quant > 3)
+            return false;
+        for (const Component& o : f.components)
+            if (o.id == c.id)
+                return false;
+        hmax = std::max<std::uint32_t>(hmax, c.h);
+        vmax = std::max<std::uint32_t>(vmax, c.v);
+        per_mcu += std::uint32_t{c.h} * c.v;
+        f.components.push_back(c);
+    }
+    if (count == 1) {
+        Component& c = f.components[0];
+        c.h = c.v = 1;
+        c.blocks_x = c.scan_x = f.mcus_x = (f.width + 7) / 8;
+        c.blocks_y = c.scan_y = f.mcus_y = (f.height + 7) / 8;
+    } else {
+        if (per_mcu > kMaxBlocksPerMcu)
+            return false;
+        f.mcus_x = (f.width + 8 * hmax - 1) / (8 * hmax);
+        f.mcus_y = (f.height + 8 * vmax - 1) / (8 * vmax);
+        for (Component& c : f.components) {
+            c.blocks_x = f.mcus_x * c.h;
+            c.blocks_y = f.mcus_y * c.v;
+            c.scan_x = ((f.width * c.h + hmax - 1) / hmax + 7) / 8;
+            c.scan_y = ((f.height * c.v + vmax - 1) / vmax + 7) / 8;
+        }
+    }
+    for (Component& c : f.components) {
+        c.first = static_cast<std::size_t>(f.blocks);
+        f.blocks += std::uint64_t{c.blocks_x} * c.blocks_y;
+    }
+    return true;
+}
+
+// Reads a progressive start of scan segment into a new scan of `im`; false
+// for a scan that does not follow the ones before it as the standard has it.
+inline bool read_progressive_scan(const std::uint8_t* s, std::size_t n, ProgressiveImage& im)
+{
+    if (!im.frame || n < 1 || im.scans.size() >= kMaxScans)
+        return false;
+    Scan scan;
+    const std::size_t count = s[0];
+    if (count == 0 || count > im.f.components.size() || n != 1 + 2 * count + 3)
+        return false;
+    scan.count = static_cast<std::uint8_t>(count);
+    scan.ss = s[1 + 2 * count];
+    scan.se = s[2 + 2 * count];
+    scan.ah = static_cast<std::uint8_t>(s[3 + 2 * count] >> 4);
+    scan.al = static_cast<std::uint8_t>(s[3 + 2 * count] & 15);
+    scan.restart = im.restart;
+    if ((scan.ss == 0 ? scan.se != 0 : (count != 1 || scan.se < scan.ss || scan.se > 63)) || scan.al > 13 ||
+        (scan.ah != 0 && scan.al + 1 != scan.ah))
+        return false;
+    std::uint32_t per_mcu = 0;
+    unsigned seen = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        std::size_t index = 0;
+        while (index < im.f.components.size() && im.f.components[index].id != s[1 + 2 * i])
+            ++index;
+        if (index == im.f.components.size() || (seen >> index & 1) != 0)
+            return false;
+        seen |= 1u << index;
+        scan.components[i] = static_cast<std::uint8_t>(index);
+        const Component& c = im.f.components[index];
+        per_mcu += std::uint32_t{c.h} * c.v;
+        std::array<std::int8_t, 64>& precision = im.precision[index];
+        if (scan.ss > 0 && precision[0] < 0)
+            return false;
+        for (std::size_t k = scan.ss; k <= scan.se; ++k) {
+            if (scan.ah == 0 ? precision[k] >= 0 : precision[k] != scan.ah)
+                return false;
+            precision[k] = static_cast<std::int8_t>(scan.al);
+        }
+        if (scan.ss == 0 && scan.ah != 0)
+            continue;  // a DC refinement scan writes plain bits
+        const std::uint8_t table = scan.ss == 0 ? s[2 + 2 * i] >> 4 : s[2 + 2 * i] & 15;
+        if (table > 3)
+            return false;
+        const std::uint8_t* source = (scan.ss == 0 ? im.dc : im.ac)[table];
+        if (source == nullptr)
+            return false;
+        const auto known = static_cast<std::size_t>(std::find(im.sources.begin(), im.sources.end(), source) - im.sources.begin());
+        if (known == im.sources.size()) {
+            HuffmanTable t;
+            if (!build_table(t, source, source + 16))
+                return false;
+            im.tables.push_back(t);
+            im.sources.push_back(source);
+        }
+        scan.tables[i] = static_cast<std::uint16_t>(known);
+    }
+    if (count > 1 && per_mcu > kMaxBlocksPerMcu)
+        return false;
+    im.scans.push_back(std::move(scan));
+    return true;
+}
+
+enum class Segments { kBad, kScan, kEnd };
+
+// Parses the marker segments of a progressive image from data[p] on, up to
+// and including a start of scan (kScan, the scan added to `im` and p after
+// it), or up to an end of image marker or the end of `data` (kEnd, p there);
+// kBad for anything this coder does not take.
+inline Segments parse_progressive(std::span<const std::uint8_t> data, std::size_t& p, ProgressiveImage& im)
+{
+    for (;;) {
+        if (p == data.size())
+            return Segments::kEnd;
+        if (data.size() - p < 2 || data[p] != 0xFF)
+            return Segments::kBad;
+        const std::uint8_t marker = data[p + 1];
+        if (marker == kEndOfImage)
+            return Segments::kEnd;
+        if (data.size() - p < 4)
+            return Segments::kBad;
+        const std::size_t length = be16(&data[p + 2]);
+        if (length < 2 || length > data.size() - p - 2)
+            return Segments::kBad;
+        const std::uint8_t* s = &data[p + 4];
+        const std::size_t n = length - 2;
+        if (marker == 0xC2) {
+            if (im.frame || !read_progressive_frame(s, n, im.f))
+                return Segments::kBad;
+            im.frame = true;
+            std::array<std::int8_t, 64> none;
+            none.fill(-1);
+            im.precision.assign(im.f.components.size(), none);
+        } else if (marker == 0xC4) {
+            for (std::size_t at = 0; at < n;) {
+                if (n - at < 17)
+                    return Segments::kBad;
+                const std::uint8_t kind = s[at] >> 4, index = s[at] & 15;
+                if (kind > 1 || index > 3)
+                    return Segments::kBad;
+                std::size_t total = 0;
+                for (std::size_t i = 0; i < 16; ++i)
+                    total += s[at + 1 + i];
+                if (total > 256 || n - at - 17 < total)
+                    return Segments::kBad;
+                (kind == 0 ? im.dc : im.ac)[index] = s + at + 1;
+                at += 17 + total;
+            }
+        } else if (marker == 0xDB) {
+            if (!im.scans.empty())
+                return Segments::kBad;
+            for (std::size_t at = 0; at < n;) {
+                const std::uint8_t precision = s[at] >> 4, index = s[at] & 15;
+                const std::size_t size = precision == 0 ? 64 : 128;
+                if (precision > 1 || index > 3 || n - at - 1 < size)
+                    return Segments::kBad;
+                for (std::size_t k = 0; k < 64; ++k)
+                    im.f.quant[index][k] = static_cast<std::uint16_t>(precision == 0 ? s[at + 1 + k] : be16(s + at + 1 + 2 * k));
+                at += 1 + size;
+            }
+        } else if (marker == 0xDD) {
+            if (n != 2)
+                return Segments::kBad;
+            im.restart = be16(s);
+        } else if (marker == 0xDA) {
+            p += 2 + length;
+            return read_progressive_scan(s, n, im) ? Segments::kScan : Segments::kBad;
+        } else if (!((marker >= 0xE0 && marker <= 0xEF) || marker == 0xFE)) {
+            return Segments::kBad;
+        }
+        p += 2 + length;
+    }
+}
+
+// The MCUs of a scan: blocks of the component alone, or the image's MCUs.
+inline std::uint64_t scan_mcus(const Frame& f, const Scan& s)
+{
+    if (s.count > 1)
+        return std::uint64_t{f.mcus_x} * f.mcus_y;
+    const Component& c = f.components[s.components[0]];
+    return std::uint64_t{c.scan_x} * c.scan_y;
+}
+
+// Calls block(slot in the scan, the block's coefficients, MCU) for every
+// block of scan `s` in its order, and restart(interval) before each restart
+// interval but the first; stops at the first false.
+template <class T, class Block, class Restart>
+bool for_each_scan_block(const Frame& f, const Scan& s, T* coefficients, Block&& block, Restart&& restart)
+{
+    const auto restarts = [&](std::uint64_t m) { return s.restart == 0 || m == 0 || m % s.restart != 0 || restart(m / s.restart - 1); };
+    if (s.count == 1) {
+        const Component& c = f.components[s.components[0]];
+        std::uint64_t m = 0;
+        for (std::uint32_t y = 0; y < c.scan_y; ++y)
+            for (std::uint32_t x = 0; x < c.scan_x; ++x, ++m)
+                if (!restarts(m) || !block(std::size_t{0}, coefficients + (c.first + std::size_t{y} * c.blocks_x + x) * 64, m))
+                    return false;
+        return true;
+    }
+    std::uint64_t m = 0;
+    for (std::uint32_t my = 0; my < f.mcus_y; ++my)
+        for (std::uint32_t mx = 0; mx < f.mcus_x; ++mx, ++m) {
+            if (!restarts(m))
+                return false;
+            for (std::size_t i = 0; i < s.count; ++i) {
+                const Component& c = f.components[s.components[i]];
+                for (std::uint32_t y = 0; y < c.v; ++y)
+                    for (std::uint32_t x = 0; x < c.h; ++x)
+                        if (!block(i, coefficients + (c.first + (std::size_t{my} * c.v + y) * c.blocks_x + std::size_t{mx} * c.h + x) * 64,
+                                   m))
+                            return false;
+            }
+        }
+    return true;
+}
+
+// Decodes the entropy-coded data of scan `s` at the start of `data` into
+// `coefficients`, sets s.trailer and adds to `ends` the blocks after which
+// its end-of-band runs end; the size of the data with its trailing restart
+// marker, or 0 when it is not data this coder takes.
+inline std::size_t decode_progressive_scan(std::span<const std::uint8_t> data, const ProgressiveImage& im, Scan& s,
+                                           std::int16_t* coefficients, std::vector<std::uint32_t>& ends)
+{
+    EntropyReader r(data.data(), data.data() + data.size());
+    std::array<int, kMaxComponents> predictors{};
+    std::uint32_t run = 0;  // blocks of the end-of-band run still to come, this one included
+    const int one = 1 << s.al;
+    const auto restart = [&](std::uint64_t interval) {
+        predictors = {};
+        return run == 0 && r.marker(static_cast<std::uint8_t>(kRestart0 + (interval & 7)));
+    };
+    const auto start_run = [&](int bits, std::uint64_t m) {
+        run = (std::uint32_t{1} << bits) + r.bits(bits);
+        ends.push_back(static_cast<std::uint32_t>(m + run - 1));
+    };
+    const auto refine = [&](std::int16_t& c) {
+        if (r.bits(1) != 0 && (std::abs(c) & one) == 0)
+            c = static_cast<std::int16_t>(c + (c > 0 ? one : -one));
+    };
+    bool ok = false;
+    if (s.ss == 0 && s.ah == 0) {
+        ok = for_each_scan_block(im.f, s, coefficients, [&](std::size_t slot, std::int16_t* b, std::uint64_t) {
+            const int size = decode_symbol(r, im.tables[s.tables[slot]]);
+            if (size < 0 || size > 11)
+                return false;
+            const int value = predictors[slot] + extend(r.bits(size), size);
+            if (value < -(kMaxDc >> s.al) || value > kMaxDc >> s.al)
+                return false;
+            predictors[slot] = value;
+            b[0] = static_cast<std::int16_t>(value * one);
+            return true;
+        }, restart);
+    } else if (s.ss == 0) {
+        ok = for_each_scan_block(im.f, s, coefficients, [&](std::size_t, std::int16_t* b, std::uint64_t) {
+            if (r.bits(1) != 0)
+                b[0] = static_cast<std::int16_t>(b[0] | one);
+            return true;
+        }, restart);
+    } else if (s.ah == 0) {
+        const HuffmanTable& table = im.tables[s.tables[0]];
+        ok = for_each_scan_block(im.f, s, coefficients, [&](std::size_t, std::int16_t* b, std::uint64_t m) {
+            if (run > 0) {
+                --run;
+                return true;
+            }
+            for (int k = s.ss; k <= s.se; ++k) {
+                const int rs = decode_symbol(r, table);
+                if (rs < 0)
+                    return false;
+                const int zeros = rs >> 4, size = rs & 15;
+                if (size == 0) {
+                    if (zeros == 15) {
+                        k += 15;
+                        if (k > s.se)
+                            return false;
+                        continue;
+                    }
+                    start_run(zeros, m);
+                    --run;
+                    return true;
+                }
+                k += zeros;
+                if (k > s.se || size + s.al > 10)
+                    return false;
+                b[k] = static_cast<std::int16_t>(extend(r.bits(size), size) * one);
+            }
+            return true;
+        }, restart);
+    } else {
+        const HuffmanTable& table = im.tables[s.tables[0]];
+        ok = for_each_scan_block(im.f, s, coefficients, [&](std::size_t, std::int16_t* b, std::uint64_t m) {
+            int k = s.ss;
+            if (run == 0) {
+                for (; k <= s.se; ++k) {
+                    const int rs = decode_symbol(r, table);
+                    if (rs < 0)
+                        return false;
+                    int zeros = rs >> 4;
+                    const int size = rs & 15;
+                    int value = 0;
+                    if (size != 0) {
+                        if (size != 1 || one > kMaxAc)
+                            return false;
+                        value = r.bits(1) != 0 ? one : -one;
+                    } else if (zeros != 15) {
+                        start_run(zeros, m);
+                        break;
+                    }
+                    // Past the coefficients already non-zero, refining them,
+                    // and `zeros` zero ones, to the next zero one.
+                    for (;; ++k) {
+                        if (k > s.se)
+                            return false;
+                        if (b[k] != 0)
+                            refine(b[k]);
+                        else if (zeros-- == 0)
+                            break;
+                    }
+                    if (value != 0)
+                        b[k] = static_cast<std::int16_t>(value);
+                }
+            }
+            if (run > 0) {
+                for (; k <= s.se; ++k)
+                    if (b[k] != 0)
+                        refine(b[k]);
+                --run;
+            }
+            return true;
+        }, restart);
+    }
+    if (!ok || run != 0 || r.overrun())
+        return 0;
+    s.trailer = 0;
+    for (std::uint8_t m = 0; m < 8 && s.trailer == 0; ++m)
+        if (r.marker(static_cast<std::uint8_t>(kRestart0 + m)))
+            s.trailer = static_cast<std::uint8_t>(m + 1);
+    const std::uint8_t* next = nullptr;
+    if (!r.end(next))
+        return 0;
+    return static_cast<std::size_t>(next - data.data());
+}
+
+// A block after which an end-of-band run of an image's scan could end: the
+// correction bits waiting, whether the run ends there and whether it must
+// (a block with codes of its own comes next, a restart or the end of the
+// scan), and whether the run is as long as it may be.
+struct RunPoint {
+    std::uint32_t block, waiting;
+    bool end, forced, full;
+};
+
+// Sets s.waiting to the limit of waiting correction bits with which the rule
+// ends the runs of `points` where they end most often (937 unless another
+// does better), and s.exceptions to the points where it does not.
+inline void choose_rule(Scan& s, const std::vector<RunPoint>& points)
+{
+    std::vector<std::uint32_t> on, ended;  // bits waiting where runs go on, where they end with no need to
+    for (const RunPoint& p : points)
+        if (!p.full && !(p.end && p.forced))
+            (p.end ? ended : on).push_back(p.waiting);
+    std::sort(on.begin(), on.end());
+    std::sort(ended.begin(), ended.end());
+    const auto misses = [&](std::uint32_t limit) {
+        return static_cast<std::size_t>(on.end() - std::upper_bound(on.begin(), on.end(), limit)) +
+               static_cast<std::size_t>(std::upper_bound(ended.begin(), ended.end(), limit) - ended.begin());
+    };
+    std::uint32_t best = kMaxWaitingBits;
+    std::size_t fewest = misses(best);
+    const auto consider = [&](std::uint32_t limit) {
+        const std::size_t m = misses(limit);
+        if (m < fewest || (m == fewest && best != kMaxWaitingBits && limit < best)) {
+            fewest = m;
+            best = limit;
+        }
+    };
+    for (const std::uint32_t w : on)
+        consider(w);
+    for (const std::uint32_t w : ended)
+        if (w > 0)
+            consider(w - 1);
+    s.waiting = best;
+    s.exceptions.clear();
+    for (const RunPoint& p : points)
+        if (!(p.end && p.forced) && p.end != (p.full || p.waiting > best))
+            s.exceptions.push_back(p.block);
+}
+
+// Writes the entropy-coded data of scan `s` from the image's coefficients,
+// with its restart markers and its trailing restart marker, after the bytes
+// in `out`; false when the coefficients do not fit the scan or its tables.
+// The end-of-band runs end as described above, by s.waiting and
+// s.exceptions. With `ends` (the blocks after which the runs of the image's
+// own scan end, in order), the runs end there instead, and s.waiting and
+// s.exceptions are set to the limit that fits them best and where they
+// differ from the rule with it.
+inline bool write_progressive_scan(const ProgressiveImage& im, Scan& s, const std::int16_t* coefficients, std::vector<std::uint8_t>& out,
+                                   const std::vector<std::uint32_t>* ends)
+{
+    EntropyWriter w(out);
+    std::array<int, kMaxComponents> predictors{};
+    std::uint32_t run = 0;
+    std::vector<std::uint8_t> waiting, own;  // correction bits: of the blocks in the run, of the block
+    std::size_t next_exception = 0, next_end = 0;
+    // With `ends`: after each block the run takes in, the bits waiting,
+    // whether the image's run ends there and whether it must (a block with
+    // codes of its own comes next, a restart or the end of the scan), and
+    // whether the run is as long as it may be.
+    std::vector<RunPoint> points;
+    const auto forced = [&] {
+        if (!points.empty() && points.back().end)
+            points.back().forced = true;
+    };
+    const HuffmanTable* table = s.ss > 0 ? &im.tables[s.tables[0]] : nullptr;
+    const auto put_symbol = [&](const HuffmanTable& t, int symbol) {
+        const auto u = static_cast<std::size_t>(symbol);
+        if (t.length[u] == 0)
+            return false;
+        w.put(t.code[u], t.length[u]);
+        return true;
+    };
+    const auto put_bits = [&](const std::vector<std::uint8_t>& bits) {
+        for (const std::uint8_t bit : bits)
+            w.put(bit, 1);
+    };
+    const auto end_run = [&] {
+        if (run == 0)
+            return true;
+        const int bits = std::bit_width(run) - 1;
+        if (bits > 14 || !put_symbol(*table, bits << 4))
+            return false;
+        if (bits > 0)
+            w.put(run & ((std::uint32_t{1} << bits) - 1), bits);
+        put_bits(waiting);
+        waiting.clear();
+        run = 0;
+        return true;
+    };
+    // A block with codes of its own: the run before it ends here anyway.
+    const auto codes = [&] {
+        forced();
+        return end_run();
+    };
+    // After block m, which the run takes in.
+    const auto in_run = [&](std::uint64_t m) {
+        ++run;
+        const bool full = run == kMaxRun;
+        bool end = full || waiting.size() > s.waiting;
+        if (ends != nullptr) {
+            while (next_end < ends->size() && (*ends)[next_end] < m)
+                ++next_end;
+            end = next_end < ends->size() && (*ends)[next_end] == m;
+            points.push_back({static_cast<std::uint32_t>(m), static_cast<std::uint32_t>(std::min<std::size_t>(waiting.size(), UINT32_MAX)), end,
+                              false, full});
+        } else {
+            while (next_exception < s.exceptions.size() && s.exceptions[next_exception] < m)
+                ++next_exception;
+            if (next_exception < s.exceptions.size() && s.exceptions[next_exception] == m) {
+                end = !end;
+                ++next_exception;
+            }
+        }
+        return !end || end_run();
+    };
+    const auto restart = [&](std::uint64_t interval) {
+        forced();
+        if (!end_run())
+            return false;
+        predictors = {};
+        w.mark(static_cast<std::uint8_t>(kRestart0 + (interval & 7)));
+        return true;
+    };
+    bool ok = false;
+    if (s.ss == 0 && s.ah == 0) {
+        ok = for_each_scan_block(im.f, s, coefficients, [&](std::size_t slot, const std::int16_t* b, std::uint64_t) {
+            const int value = b[0] >> s.al;
+            const int diff = value - predictors[slot];
+            predictors[slot] = value;
+            const int size = std::bit_width(static_cast<unsigned>(std::abs(diff)));
+            if (size > 11 || !put_symbol(im.tables[s.tables[slot]], size))
+                return false;
+            if (size > 0)
+                w.put(static_cast<std::uint32_t>(diff >= 0 ? diff : diff + (1 << size) - 1), size);
+            return true;
+        }, restart);
+    } else if (s.ss == 0) {
+        ok = for_each_scan_block(im.f, s, coefficients, [&](std::size_t, const std::int16_t* b, std::uint64_t) {
+            w.put(static_cast<std::uint32_t>(b[0] >> s.al) & 1, 1);
+            return true;
+        }, restart);
+    } else if (s.ah == 0) {
+        ok = for_each_scan_block(im.f, s, coefficients, [&](std::size_t, const std::int16_t* b, std::uint64_t m) {
+            int zeros = 0;
+            bool coded = false;
+            for (int k = s.ss; k <= s.se; ++k) {
+                const int magnitude = std::abs(b[k]) >> s.al;
+                if (magnitude == 0) {
+                    ++zeros;
+                    continue;
+                }
+                if (!coded) {
+                    coded = true;
+                    if (!codes())
+                        return false;
+                }
+                for (; zeros > 15; zeros -= 16)
+                    if (!put_symbol(*table, 0xF0))
+                        return false;
+                const int size = std::bit_width(static_cast<unsigned>(magnitude));
+                if (size > 10 || !put_symbol(*table, zeros << 4 | size))
+                    return false;
+                w.put(static_cast<std::uint32_t>(b[k] < 0 ? ~magnitude & ((1 << size) - 1) : magnitude), size);
+                zeros = 0;
+            }
+            return zeros == 0 || in_run(m);
+        }, restart);
+    } else {
+        ok = for_each_scan_block(im.f, s, coefficients, [&](std::size_t, const std::int16_t* b, std::uint64_t m) {
+            int last = -1;  // the last coefficient that becomes non-zero
+            for (int k = s.ss; k <= s.se; ++k)
+                if (std::abs(b[k]) >> s.al == 1)
+                    last = k;
+            int zeros = 0;
+            own.clear();
+            for (int k = s.ss; k <= s.se; ++k) {
+                const int magnitude = std::abs(b[k]) >> s.al;
+                if (magnitude == 0) {
+                    ++zeros;
+                    continue;
+                }
+                for (; zeros > 15 && k <= last; zeros -= 16) {
+                    if (!codes() || !put_symbol(*table, 0xF0))
+                        return false;
+                    put_bits(own);
+                    own.clear();
+                }
+                if (magnitude > 1) {
+                    own.push_back(static_cast<std::uint8_t>(magnitude & 1));
+                    continue;
+                }
+                if (!codes() || !put_symbol(*table, zeros << 4 | 1))
+                    return false;
+                w.put(b[k] < 0 ? 0 : 1, 1);
+                put_bits(own);
+                own.clear();
+                zeros = 0;
+            }
+            if (zeros == 0 && own.empty())
+                return true;
+            waiting.insert(waiting.end(), own.begin(), own.end());
+            return in_run(m);
+        }, restart);
+    }
+    if (!ok || !codes())
+        return false;
+    if (ends != nullptr)
+        choose_rule(s, points);
+    if (s.trailer != 0)
+        w.mark(static_cast<std::uint8_t>(kRestart0 + s.trailer - 1));
+    else
+        w.flush();
+    w.finish();
+    return true;
+}
+
+// Whether every coefficient is one the model takes.
+inline bool coefficients_fit(const std::vector<std::int16_t>& coefficients)
+{
+    for (std::size_t i = 0; i < coefficients.size(); i += 64) {
+        if (coefficients[i] < -kMaxDc || coefficients[i] > kMaxDc)
+            return false;
+        for (std::size_t k = 1; k < 64; ++k)
+            if (coefficients[i + k] < -kMaxAc || coefficients[i + k] > kMaxAc)
+                return false;
+    }
+    return true;
+}
+
+// The code of a progressive image region `data`: a varint with the size of
+// its marker segments, those segments (without the entropy-coded data
+// between them), per scan a byte with its trailing restart marker (as for
+// sequential images), for a refinement scan of AC coefficients a varint with
+// its limit of waiting correction bits, a varint with the number of its
+// exceptions and a varint per exception, the first its block and each other
+// the blocks after the one before; then the bands as for sequential images. Nothing when it
+// is not an image this coder takes or does not encode back into its bytes.
+inline std::vector<std::uint8_t> encode_progressive(std::span<const std::uint8_t> data)
+{
+    ProgressiveImage im;
+    std::vector<std::uint8_t> kept;
+    std::vector<std::span<const std::uint8_t>> scans;  // the entropy-coded data of each, its trailer included
+    std::vector<std::vector<std::uint32_t>> ends;
+    std::vector<std::int16_t> coefficients;
+    std::size_t p = 0;
+    for (;;) {
+        const std::size_t start = p;
+        const Segments segments = parse_progressive(data, p, im);
+        if (segments == Segments::kBad)
+            return {};
+        kept.insert(kept.end(), data.begin() + static_cast<std::ptrdiff_t>(start), data.begin() + static_cast<std::ptrdiff_t>(p));
+        if (segments == Segments::kEnd)
+            break;
+        Scan& s = im.scans.back();
+        s.header_end = kept.size();
+        // A first DC scan takes at least a bit per block.
+        if (im.scans.size() == 1) {
+            if (im.f.blocks > 8 * static_cast<std::uint64_t>(data.size()))
+                return {};
+            coefficients.assign(static_cast<std::size_t>(im.f.blocks) * 64, 0);
+        }
+        ends.emplace_back();
+        const std::size_t size = decode_progressive_scan(data.subspan(p), im, s, coefficients.data(), ends.back());
+        if (size == 0)
+            return {};
+        scans.push_back(data.subspan(p, size));
+        p += size;
+    }
+    if (im.scans.empty() || data.size() - p != 2 || data[p] != 0xFF || data[p + 1] != kEndOfImage || !coefficients_fit(coefficients))
+        return {};
+    for (const std::array<std::int8_t, 64>& precision : im.precision)
+        if (precision[0] < 0)
+            return {};
+    // The scans written again, on threads of their own while the bands are
+    // coded: by the rule first, and when that does not give the image's own
+    // data, with the limit and the exceptions that its runs need.
+    auto same = std::async(std::launch::async, [&] {
+        std::atomic<bool> good{true};
+        sensor_detail::for_each_band(im.scans.size(), [&](std::size_t i) {
+            Scan& s = im.scans[i];
+            std::vector<std::uint8_t> again;
+            again.reserve(scans[i].size());
+            const auto written = [&] {
+                return again.size() == scans[i].size() && std::equal(again.begin(), again.end(), scans[i].begin());
+            };
+            if (!good || (write_progressive_scan(im, s, coefficients.data(), again, nullptr) && written()))
+                return;
+            again.clear();
+            if (s.ss == 0 || !write_progressive_scan(im, s, coefficients.data(), again, &ends[i]))
+                good = false;
+            again.clear();
+            if (!good || !write_progressive_scan(im, s, coefficients.data(), again, nullptr) || !written())
+                good = false;
+        });
+        return good.load();
+    });
+    const std::vector<std::uint32_t> starts = band_starts(im.f);
+    std::vector<std::vector<std::uint8_t>> bands(starts.size());
+    sensor_detail::for_each_band(starts.size(), [&](std::size_t i) {
+        const std::uint32_t end = i + 1 < starts.size() ? starts[i + 1] : im.f.mcus_y;
+        RangeEncoder coder;
+        (void)code_band(coder, im.f, whole_view(im.f, coefficients.data(), starts[i], end));
+        bands[i] = coder.finish();
+    });
+    if (!same.get())
+        return {};
+    std::vector<std::uint8_t> out;
+    write_varint(out, kept.size());
+    out.insert(out.end(), kept.begin(), kept.end());
+    for (const Scan& s : im.scans) {
+        out.push_back(s.trailer);
+        if (s.ss > 0 && s.ah > 0)
+            write_varint(out, s.waiting);
+        write_varint(out, s.exceptions.size());
+        for (std::size_t i = 0; i < s.exceptions.size(); ++i)
+            write_varint(out, i == 0 ? s.exceptions[0] : s.exceptions[i] - s.exceptions[i - 1] - 1);
+    }
+    write_varint(out, bands.size());
+    for (const std::vector<std::uint8_t>& b : bands)
+        write_varint(out, b.size());
+    for (const std::vector<std::uint8_t>& b : bands)
+        out.insert(out.end(), b.begin(), b.end());
+    return out;
+}
+
+// Decodes a code of encode_progressive into `out`, the region it was made
+// from; false when the code does not make exactly `out.size()` bytes.
+inline bool decode_progressive(std::span<const std::uint8_t> code, std::span<std::uint8_t> out)
+{
+    std::size_t at = 0;
+    std::uint64_t size = 0, count = 0;
+    if (!read_varint(code, at, size) || size > code.size() - at || size > out.size())
+        return false;
+    const std::span<const std::uint8_t> kept = code.subspan(at, static_cast<std::size_t>(size));
+    at += static_cast<std::size_t>(size);
+    ProgressiveImage im;
+    for (std::size_t p = 0;;) {
+        const Segments segments = parse_progressive(kept, p, im);
+        if (segments == Segments::kBad || (segments == Segments::kEnd && p != kept.size()))
+            return false;
+        if (segments == Segments::kEnd)
+            break;
+        im.scans.back().header_end = p;
+    }
+    // A first DC scan takes at least a bit per block.
+    if (im.scans.empty() || im.f.blocks > 8 * static_cast<std::uint64_t>(out.size()))
+        return false;
+    for (const std::array<std::int8_t, 64>& precision : im.precision)
+        if (precision[0] < 0)
+            return false;
+    for (Scan& s : im.scans) {
+        if (at >= code.size() || code[at] > 8)
+            return false;
+        s.trailer = code[at++];
+        std::uint64_t waiting = kMaxWaitingBits;
+        if (s.ss > 0 && s.ah > 0 && (!read_varint(code, at, waiting) || waiting > UINT32_MAX))
+            return false;
+        s.waiting = static_cast<std::uint32_t>(waiting);
+        const std::uint64_t blocks = scan_mcus(im.f, s);
+        if (!read_varint(code, at, count) || count > (s.ss > 0 ? blocks : 0))
+            return false;
+        std::uint64_t block = 0;
+        for (std::uint64_t i = 0; i < count; ++i) {
+            std::uint64_t step = 0;
+            if (!read_varint(code, at, step) || step >= blocks - block)
+                return false;
+            block += step;
+            s.exceptions.push_back(static_cast<std::uint32_t>(block++));
+        }
+    }
+    const std::vector<std::uint32_t> starts = band_starts(im.f);
+    if (!read_varint(code, at, count) || count != starts.size())
+        return false;
+    std::vector<std::uint64_t> sizes(starts.size());
+    for (std::uint64_t& s : sizes)
+        if (!read_varint(code, at, s) || s > code.size())
+            return false;
+    std::vector<std::span<const std::uint8_t>> codes;
+    for (const std::uint64_t s : sizes) {
+        if (s > code.size() - at)
+            return false;
+        codes.push_back(code.subspan(at, static_cast<std::size_t>(s)));
+        at += static_cast<std::size_t>(s);
+    }
+    if (at != code.size())
+        return false;
+    try {
+        std::vector<std::int16_t> coefficients(static_cast<std::size_t>(im.f.blocks) * 64);
+        std::atomic<bool> fits{true};
+        sensor_detail::for_each_band(starts.size(), [&](std::size_t i) {
+            const std::uint32_t end = i + 1 < starts.size() ? starts[i + 1] : im.f.mcus_y;
+            RangeDecoder coder(codes[i]);
+            if (!code_band(coder, im.f, whole_view(im.f, coefficients.data(), starts[i], end)) || coder.overrun() != 0)
+                fits = false;
+        });
+        if (!fits)
+            return false;
+        std::vector<std::vector<std::uint8_t>> written(im.scans.size());
+        std::atomic<bool> good{true};
+        sensor_detail::for_each_band(im.scans.size(), [&](std::size_t i) {
+            if (good && !write_progressive_scan(im, im.scans[i], coefficients.data(), written[i], nullptr))
+                good = false;
+        });
+        std::uint64_t total = kept.size() + 2;
+        for (const std::vector<std::uint8_t>& w : written)
+            total += w.size();
+        if (!good || total != out.size())
+            return false;
+        auto o = out.begin();
+        std::size_t from = 0;
+        for (std::size_t i = 0; i < im.scans.size(); ++i) {
+            o = std::copy(kept.begin() + static_cast<std::ptrdiff_t>(from),
+                          kept.begin() + static_cast<std::ptrdiff_t>(im.scans[i].header_end), o);
+            o = std::copy(written[i].begin(), written[i].end(), o);
+            from = im.scans[i].header_end;
+        }
+        o = std::copy(kept.begin() + static_cast<std::ptrdiff_t>(from), kept.end(), o);
+        *o++ = 0xFF;
+        *o = kEndOfImage;
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
+// The size of the progressive image region at the start of `data`, its
+// segments and scans up to and including the end of image marker, or 0 when
+// it does not look like one this coder takes.
+inline std::size_t progressive_region_size(std::span<const std::uint8_t> data)
+{
+    ProgressiveImage im;
+    for (std::size_t p = 0;;) {
+        const Segments segments = parse_progressive(data, p, im);
+        if (segments == Segments::kBad || p == data.size())
+            return 0;
+        if (segments == Segments::kEnd)
+            return im.scans.empty() ? 0 : p + 2;
+        // The scan ends at the first marker other than a restart.
+        for (;;) {
+            const auto* q = static_cast<const std::uint8_t*>(std::memchr(data.data() + p, 0xFF, data.size() - p));
+            if (q == nullptr || data.data() + data.size() - q < 2)
+                return 0;
+            p = static_cast<std::size_t>(q - data.data());
+            if (q[1] != 0 && (q[1] < kRestart0 || q[1] >= kRestart0 + 8))
+                break;
+            p += 2;
+        }
+    }
+}
+
 }  // namespace jpeg_detail
 
 // Where the JPEG image region (see the top of this file) of a start of image
@@ -1178,8 +2072,16 @@ inline bool jpeg_region_at(std::span<const std::uint8_t> data, std::size_t soi, 
             return false;
         p += 2 + length;
     }
+    if (p >= data.size())
+        return false;
+    if (frame_marker(data.subspan(p)) == 0xC2) {
+        const std::size_t n = progressive_region_size(data.subspan(p));
+        offset = p;
+        size = n;
+        return n != 0;
+    }
     Frame f;
-    if (p >= data.size() || !parse_frame(data.subspan(p), f))
+    if (!parse_frame(data.subspan(p), f))
         return false;
     // The scan ends at the first marker other than a restart.
     const std::uint8_t* q = data.data() + p + f.header_size;
@@ -1266,6 +2168,8 @@ inline std::vector<JpegRegion> find_jpeg_regions(std::span<const std::uint8_t> d
 inline std::vector<std::uint8_t> encode_jpeg(std::span<const std::uint8_t> data)
 {
     using namespace jpeg_detail;
+    if (frame_marker(data) == 0xC2)
+        return encode_progressive(data);
     Frame f;
     // Every block takes at least two bits of the scan.
     if (!parse_frame(data, f) || f.blocks > 4 * static_cast<std::uint64_t>(data.size()))
@@ -1317,6 +2221,8 @@ inline bool decode_jpeg(std::span<const std::uint8_t> code, std::span<std::uint8
         return false;
     const std::span<const std::uint8_t> segments = code.subspan(at, static_cast<std::size_t>(header));
     at += static_cast<std::size_t>(header);
+    if (frame_marker(segments) == 0xC2)
+        return decode_progressive(code, out);
     Frame f;
     // Every block takes at least two bits of the scan.
     if (!parse_frame(segments, f) || f.header_size != header || f.blocks > 4 * static_cast<std::uint64_t>(out.size()) ||

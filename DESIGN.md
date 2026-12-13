@@ -122,27 +122,30 @@ keep 97 of every 100 bytes) is not coded at all, so a file of it packs in
 seconds instead of minutes, a point or two larger.
 
 The JPEG previews of raw files (up to a fifth of the file), and JPEG images in
-any other input without machine code, a JPEG photograph itself among them, are
-decoded into their DCT coefficients, coded by a model of their own and written
-again byte for byte. 41 previews of 4 KB to 9.6 MB (39 MB in all) from Canon,
-Fujifilm, Hasselblad, Nikon, Olympus, Panasonic, Pentax and Sony raw files pack
-to 75.8% of their size, where JPEG XL's lossless JPEG recompression reaches
-79.9% (79.5% at effort 9). FLZ packs them at 16.6 MB/s and unpacks them at
-19.0 MB/s on 12 cores, where JPEG XL packs at 7.2 MB/s and unpacks at
-12.9 MB/s, and it needs at most 239 MB to pack and 234 MB to unpack, against
-JPEG XL's 1,133 and 244 MB. Raw files of every maker pack 0.4–4% smaller for it,
-and faster: a 60 MB Canon CR3 in 49 seconds instead of 77 with `-x`, 3% smaller;
-a 94 MB Nikon D850 NEF in 1.3 seconds instead of 11. With `-y`, which unpacks
-the rest of a file faster than this model unpacks a JPEG image, files unpack at
-most about 0.1 seconds slower than without it, and most of them faster.
+any other input without machine code, a JPEG photograph itself among them,
+sequential or progressive, are decoded into their DCT coefficients, coded by a
+model of their own and written again byte for byte. 41 previews of 4 KB to 9.6
+MB (39 MB in all) from Canon, Fujifilm, Hasselblad, Nikon, Olympus, Panasonic,
+Pentax and Sony raw files pack to 75.8% of their size, where JPEG XL's lossless
+JPEG recompression reaches 79.9% (79.5% at effort 9). FLZ packs them at 16.6
+MB/s and unpacks them at 19.0 MB/s on 12 cores, where JPEG XL packs at 7.2 MB/s
+and unpacks at 12.9 MB/s, and it needs at most 239 MB to pack and 234 MB to
+unpack, against JPEG XL's 1,133 and 244 MB. Raw files of every maker pack 0.4–4%
+smaller for it, and faster: a 60 MB Canon CR3 in 49 seconds instead of 77 with
+`-x`, 3% smaller; a 94 MB Nikon D850 NEF in 1.3 seconds instead of 11. With
+`-y`, which unpacks the rest of a file faster than this model unpacks a JPEG
+image, files unpack at most about 0.1 seconds slower than without it, and most
+of them faster.
 
 On 4,152 photographs of 35 GB, 2,729 JPEG files and 1,423 raw files in 21
 formats from about 40 makers, every file unpacked byte for byte. With `-x` the
 JPEG files pack to 76.7% of their size and the raw files to 68.7% (73.7% without
-the camera codecs above, in 4.6 times as long), all of them to 69.2%. The JPEG
-model codes 2,714 of the JPEG files; the rest are progressive JPEG files (14)
-and one smaller than 4 KB. It codes the previews of 1,195 of the raw files; most
-of the others have no JPEG image inside.
+the camera codecs above, in 4.6 times as long), all of them to 69.2%. JPEG XL's
+lossless JPEG recompression (effort 7) packs the JPEG files to 81.2%, and FLZ
+packs 2,684 of the 2,729 smaller. The JPEG model codes all of the JPEG files but
+one smaller than 4 KB; the 14 progressive ones among them pack to 85.0% (98.1%
+before the model took them, 89.1% with JPEG XL). It codes the previews of 1,195
+of the raw files; most of the others have no JPEG image inside.
 
 ## Archives of directories
 
@@ -841,6 +844,58 @@ ZRL only before a non-zero coefficient; EOB after the last non-zero one unless
 it is the 63rd), each restart interval and the scan padded with 1 bits, the
 restart markers D0 to D7 in turn, then the end of image marker; the encoder
 takes only images whose data is exactly that.
+
+A region of kind 15 may also hold a progressive JPEG image (marker C2) with
+8-bit samples and components as above, its coefficients written in several
+scans, each of a band of frequencies and some of their bits. The scans must
+follow each other as the standard allows (each coefficient first coded once,
+then refined a bit at a time; each component's first DC scan before its AC
+scans), the quantisation tables must come before the first scan, and between
+scans only Huffman tables, restart intervals, comments and application
+segments may come. The code is a varint with the size of the marker segments,
+those segments as they are without the entropy-coded data between them (up to
+and including each scan's start of scan, then those after the last scan);
+per scan a byte with the restart marker after its last MCU, for a refinement
+scan of AC coefficients a varint with its limit of waiting correction bits
+(below), a varint with the number of its exceptions and a varint per
+exception (the first its block, each other the blocks after the one before);
+then the bands of the image's final coefficients, as above. The decoder
+writes each scan from the coefficients as the standard describes. The one
+choice left to an encoder is where an end-of-band run ends, a run of blocks
+with nothing more to code in the band, written as one code: a run ends before
+a block with codes of its own, at a restart and at the end of the scan;
+otherwise the decoder ends it when it reaches 32,767 blocks and, in a
+refinement scan, when more correction bits wait to be written with it than the
+scan's limit (937 as libjpeg has it; the encoder chooses the limit that fits
+the image best), except after the blocks listed as exceptions, where it does
+the opposite. Unpacking a progressive image holds all its coefficients, 128
+bytes per block, where a sequential one is written band by band.
+
+A region of kind 15 may also hold a progressive JPEG image (marker C2) with
+8-bit samples and components as above, its coefficients written in several
+scans, each of a band of frequencies and some of their bits. The scans must
+follow each other as the standard allows (each coefficient first coded once,
+then refined a bit at a time; each component's first DC scan before its AC
+scans), the quantisation tables must come before the first scan, and between
+scans only Huffman tables, restart intervals, comments and application
+segments may come. The code is a varint with the size of the marker segments,
+those segments as they are without the entropy-coded data between them (up to
+and including each scan's start of scan, then those after the last scan);
+per scan a byte with the restart marker after its last MCU, for a refinement
+scan of AC coefficients a varint with its limit of waiting correction bits
+(below), a varint with the number of its exceptions and a varint per
+exception (the first its block, each other the blocks after the one before);
+then the bands of the image's final coefficients, as above. The decoder
+writes each scan from the coefficients as the standard describes. The one
+choice left to an encoder is where an end-of-band run ends, a run of blocks
+with nothing more to code in the band, written as one code: a run ends before
+a block with codes of its own, at a restart and at the end of the scan;
+otherwise the decoder ends it when it reaches 32,767 blocks and, in a
+refinement scan, when more correction bits wait to be written with it than the
+scan's limit (937 as libjpeg has it; the encoder chooses the limit that fits
+the image best), except after the blocks listed as exceptions, where it does
+the opposite. Unpacking a progressive image holds all its coefficients, 128
+bytes per block, where a sequential one is written band by band.
 
 The bands are runs of whole MCU rows: *b* = ⌊*B* / 2^16⌋ bands for *B*
 blocks (at least 1, at most the number of MCU rows), band *i* starting at MCU
