@@ -484,11 +484,13 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
         std::vector<std::span<const std::uint8_t>> packed_xml;
         std::vector<std::vector<std::uint8_t>> xml_streams;
         // A raw photograph or a file with JPEG images: per sensor region its
-        // layout, the code of its samples and, for Fujifilm's compressed data,
-        // what encodes them; per JPEG region its code.
+        // layout, the code of its samples and, for Fujifilm's compressed data
+        // and data packed or compressed otherwise, what encodes them; per JPEG
+        // region its code; per stored region its bytes.
         bool raw = false;
         std::vector<SensorLayout> sensor_layouts;
         std::vector<std::optional<FujiData>> sensor_fuji;
+        std::vector<std::optional<CodecParams>> sensor_codecs;
         std::vector<std::span<const std::uint8_t>> sensor_codes;
         std::vector<std::vector<std::uint8_t>> sensor;
         if (header_flags & kCodeRegions) {
@@ -506,17 +508,21 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
             split_fields = has_field_regions(regions);
             if (split_fields && has_split_regions(regions))
                 corrupt("branch streams and field streams together");
-            const auto photo = [](const CodeRegion& r) { return r.kind == CodeKind::kSensor || r.kind == CodeKind::kJpeg; };
+            const auto photo = [](const CodeRegion& r) {
+                return r.kind == CodeKind::kSensor || r.kind == CodeKind::kJpeg || r.kind == CodeKind::kStored;
+            };
             raw = std::any_of(regions.begin(), regions.end(), photo);
             if (raw) {
                 if (!std::all_of(regions.begin(), regions.end(), photo))
                     corrupt("sensor data or JPEG images with other regions");
                 for (const CodeRegion& r : regions) {
                     std::uint64_t width = 0, size = 0;
-                    if (r.kind == CodeKind::kJpeg) {
-                        if (!read_varint(packed, start, size) || size > packed.size() - start)
-                            corrupt("bad JPEG region");
+                    if (r.kind == CodeKind::kJpeg || r.kind == CodeKind::kStored) {
+                        if (!read_varint(packed, start, size) || size > packed.size() - start ||
+                            (r.kind == CodeKind::kStored && size != r.size))
+                            corrupt(r.kind == CodeKind::kJpeg ? "bad JPEG region" : "bad stored region");
                         sensor_fuji.emplace_back();
+                        sensor_codecs.emplace_back();
                         sensor_layouts.emplace_back();
                         sensor_codes.push_back(packed.subspan(start, static_cast<std::size_t>(size)));
                         start += static_cast<std::size_t>(size);
@@ -527,12 +533,14 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                     if (!read_varint(packed, start, width) || width == 0 || start >= packed.size())
                         corrupt("bad sensor region");
                     const std::uint8_t bits = packed[start++];
-                    const bool fuji = (bits & kSensorFuji) != 0;
-                    if ((bits & ~(kSensorBigEndian | kSensorGreenDiagonal | kSensorPattern | kSensorFuji)) != 0 ||
+                    const bool fuji = (bits & kSensorFuji) != 0, codec = (bits & kSensorCodec) != 0;
+                    const bool plain = !fuji && !codec;
+                    if ((bits & ~(kSensorBigEndian | kSensorGreenDiagonal | kSensorPattern | kSensorFuji | kSensorCodec)) != 0 ||
                         (bits & (kSensorGreenDiagonal | kSensorPattern)) == (kSensorGreenDiagonal | kSensorPattern) ||
-                        (fuji && (bits & kSensorBigEndian) != 0) || (!fuji && (width > r.size / 2 || r.size % (2 * width) != 0)))
+                        (fuji && codec) || (!plain && (bits & kSensorBigEndian) != 0) ||
+                        (plain && (width > r.size / 2 || r.size % (2 * width) != 0)))
                         corrupt("bad sensor region");
-                    SensorLayout layout{width, fuji ? 0 : r.size / 2 / width, (bits & kSensorBigEndian) != 0,
+                    SensorLayout layout{width, plain ? r.size / 2 / width : 0, (bits & kSensorBigEndian) != 0,
                                         (bits & kSensorGreenDiagonal) != 0};
                     if ((bits & kSensorPattern) != 0) {
                         layout.pattern = true;
@@ -568,9 +576,25 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                         layout.height = h.height;
                         fuji_data = d;
                     }
+                    std::optional<CodecParams> codec_params;
+                    if (codec) {
+                        std::uint64_t params_size = 0;
+                        if (start >= packed.size())
+                            corrupt("bad sensor region");
+                        const auto kind = static_cast<SensorCodec>(packed[start++]);
+                        CodecParams p;
+                        if (!read_varint(packed, start, params_size) || params_size > packed.size() - start ||
+                            !read_codec_params(packed.subspan(start, static_cast<std::size_t>(params_size)), kind, r.size, p) ||
+                            p.grid.width != width)
+                            corrupt("bad sensor region");
+                        start += static_cast<std::size_t>(params_size);
+                        layout.height = p.grid.height;
+                        codec_params = std::move(p);
+                    }
                     if (!read_varint(packed, start, size) || size > packed.size() - start)
                         corrupt("bad sensor region");
                     sensor_fuji.push_back(fuji_data);
+                    sensor_codecs.push_back(std::move(codec_params));
                     sensor_layouts.push_back(layout);
                     sensor_codes.push_back(packed.subspan(start, static_cast<std::size_t>(size)));
                     start += static_cast<std::size_t>(size);
@@ -675,6 +699,18 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                         if (regions[k].kind == CodeKind::kJpeg) {
                             if (!decode_jpeg(sensor_codes[k], sensor[k]))
                                 failed[k] = "bad JPEG image stream";
+                            return;
+                        }
+                        if (regions[k].kind == CodeKind::kStored) {
+                            std::copy(sensor_codes[k].begin(), sensor_codes[k].end(), sensor[k].begin());
+                            return;
+                        }
+                        if (sensor_codecs[k]) {
+                            std::vector<std::uint16_t> samples;
+                            if (!decode_samples(sensor_codes[k], sensor_layouts[k], samples))
+                                failed[k] = "bad sensor data stream";
+                            else if (!codec_restore(samples, *sensor_codecs[k], sensor[k]))
+                                failed[k] = "sensor data does not fit its packed or compressed form";
                             return;
                         }
                         if (!sensor_fuji[k]) {

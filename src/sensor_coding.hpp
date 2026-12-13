@@ -50,11 +50,14 @@ namespace flz::detail {
 // stream. With kSensorPattern, kSensorGreenDiagonal is clear and the period
 // and the colours of the pattern follow. With kSensorFuji the region holds
 // Fujifilm's lossless compressed data (fuji_coding.hpp) and kSensorBigEndian is
-// clear; its header and placing pattern follow.
+// clear; its header and placing pattern follow. With kSensorCodec the region
+// holds data packed or compressed otherwise (raw_codecs.hpp), kSensorBigEndian
+// and kSensorFuji are clear, and the codec's byte and its parameters follow.
 inline constexpr std::uint8_t kSensorBigEndian = 1;
 inline constexpr std::uint8_t kSensorGreenDiagonal = 2;
 inline constexpr std::uint8_t kSensorPattern = 4;
 inline constexpr std::uint8_t kSensorFuji = 8;
+inline constexpr std::uint8_t kSensorCodec = 16;
 inline constexpr std::uint32_t kMinPeriod = 2, kMaxPeriod = 8;
 
 struct SensorLayout {

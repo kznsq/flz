@@ -86,10 +86,26 @@ coded by the same model, and unpacking encodes it into Fujifilm's compression
 again, byte for byte: files of 21–52 MB from the X-T2, X-E4, X-S10, GFX 50S
 and GFX 50R pack to 87–95% of their size (their previews coded as below),
 5–11% smaller than `-x` or `-y` packs them otherwise (98–101%), in 0.8–1.4
-seconds instead of 25–62, and unpack in 0.6–1.3 seconds. Raw files whose camera
-compressed the sensor data in other ways (Canon CR2 and CR3, compressed NEF,
-Panasonic RW2, Olympus ORF, DNG with lossless JPEG, Fujifilm's lossy
-compression) have it coded as it is.
+seconds instead of 25–62, and unpack in 0.6–1.3 seconds.
+
+Sensor data a camera packed or compressed in other ways is decoded too, coded by
+the same model, and written again byte for byte when unpacking: lossless JPEG
+(Canon CR2, most compressed DNG files, Sony's lossless ARW), samples packed in
+fewer than 16 bits (DNG, NEF, NRW and others, rows padded or not), and the
+compressions of Nikon (NEF, lossless and lossy), Olympus (ORF), Sony (ARW),
+Panasonic (RW2 and RWL of raw format 4) and Phase One (IIQ L). Where the samples
+do not settle what the camera wrote, a short list in the stream does. In the
+corpus below, the compressed kinds pack to 70–87% of their size where `-x` packs
+them to 79–99% otherwise (CR2 81.3% from 92.5%, compressed NEF 78.6% from 89.8%,
+Sony's ARW 73.4% from 80.3%, Panasonic's RW2 70.0% from 79.0%, DNG with lossless
+JPEG 82.5% from 93.5%, ORF 80.6% from 92.6%, IIQ 86.5% from 99.2%) and packed
+samples to 43–53% from 52–63% (but Olympus's 12-bit packed ORF files to 52.7%
+from 51.9%), 10 to 30 times as fast. Camera data no model here takes and that
+hardly shrinks (Canon's CR3, which is kept so whatever, Phase One's IIQ L16,
+Panasonic's raw format 8, Hasselblad's 3FR and others: a quick test codes 32
+slices of it with byte codes at the lowest level and keeps it as it is when they
+keep 97 of every 100 bytes) is not coded at all, so a file of it packs in
+seconds instead of minutes, a point or two larger.
 
 The JPEG previews of raw files (up to a fifth of the file), and JPEG images in
 any other input without machine code, a JPEG photograph itself among them, are
@@ -108,7 +124,8 @@ most about 0.1 seconds slower than without it, and most of them faster.
 
 On 4,152 photographs of 35 GB, 2,729 JPEG files and 1,423 raw files in 21
 formats from about 40 makers, every file unpacked byte for byte. With `-x` the
-JPEG files pack to 76.7% of their size and the raw files to 73.7%. The JPEG
+JPEG files pack to 76.7% of their size and the raw files to 68.7% (73.7% without
+the camera codecs above, in 4.6 times as long), all of them to 69.2%. The JPEG
 model codes 2,714 of the JPEG files; the rest are progressive JPEG files (14)
 and one smaller than 4 KB. It codes the previews of 1,195 of the raw files; most
 of the others have no JPEG image inside.
@@ -473,7 +490,7 @@ kind (one byte: 1 = 64-bit Arm, 2 = 32-bit x86 by byte scan, 3 = 64-bit x86,
 4 = 32-bit x86 with branch streams, 5 to 9 = unwind and exception tables, 10 =
 64-bit x86 with field streams, 11 = 32-bit x86 with field streams, 12 = an XML
 document, 13 = a source text, 14 = the sensor data of a raw photograph, 15 = a
-JPEG image, below),
+JPEG image, 16 = camera data kept as it is, below),
 its distance from the end of the region before (from the start of the data for
 the first) and its size. 64-bit Arm regions start and end on multiples of 4.
 Positions below are offsets in the whole unpacked data.
@@ -717,21 +734,49 @@ coded as they are, the smaller kept.
 sensor: 16-bit numbers, two bytes each, behind a colour filter mosaic, either
 Bayer (2x2 cells, two green cells on a diagonal) or a pattern of red, green and
 blue that repeats every *n* samples both ways, 2 ≤ *n* ≤ 8 (X-Trans: 6); or
-Fujifilm's lossless compression of such samples. A table with a region of kind
-14 or 15 holds no other kinds than these two. After the table come, for each
-region in order, for kind 15 a varint with the size of its code and the code
-(below), for kind 14 a varint with its width in samples (without bit 3 below, the region's size is a
-whole number of rows of twice that many bytes), a layout byte (bit 0 set: the
-samples are big-endian, else little-endian; bit 1 set, Bayer: the green cells
-are those whose row and column add up to an even number, else to an odd one;
-bit 2 set: a pattern, and bit 1 clear; bit 3 set: Fujifilm's compressed data,
-and bit 0 clear; the other bits 0), with bit 2 a byte *n* and *n*² bytes with
-the colours of the pattern row by row from the region's first sample (0 red,
-1 green, 2 blue), with bit 3 the 16 bytes of the compressed data's header and
-the colours that place its samples (36 for X-Trans, 6 rows of 6; 4 for Bayer),
-then a varint with the size of the region's code and the code. The main stream
-follows; it unpacks to the unpacked size less the regions' bytes, which are the
-bytes before, between and after the regions in order.
+Fujifilm's lossless compression of such samples, or other cameras' packed or
+compressed forms of them. A table with a region of kind 14, 15 or 16 holds no
+other kinds than these three. After the table come, for each region in order,
+for kind 15 a varint with the size of its code and the code (below), for kind 16
+a varint with its size and its bytes as they are, for kind 14 a varint with its
+width in samples (without bits 3 and 4 below, the region's size is a whole
+number of rows of twice that many bytes), a layout byte (bit 0 set: the samples
+are big-endian, else little-endian; bit 1 set, Bayer: the green cells are those
+whose row and column add up to an even number, else to an odd one; bit 2 set: a
+pattern, and bit 1 clear; bit 3 set: Fujifilm's compressed data, and bit 0
+clear; bit 4 set: data a camera packed or compressed otherwise, below, and bits
+0 and 3 clear; the other bits 0), with bit 2 a byte *n* and *n*² bytes with the
+colours of the pattern row by row from the region's first sample (0 red, 1
+green, 2 blue), with bit 3 the 16 bytes of the compressed data's header and the
+colours that place its samples (36 for X-Trans, 6 rows of 6; 4 for Bayer), with
+bit 4 a byte naming the coding (1 packed, 2 lossless JPEG, 3 Nikon's, 4
+Olympus's, 5 Sony's, 6 Panasonic's, 7 Phase One's) and a varint with the size of
+its parameters and the parameters, then a varint with the size of the region's
+code and the code. The main stream follows; it unpacks to the unpacked size less
+the regions' bytes, which are the bytes before, between and after the regions in
+order.
+
+With bit 4 the region's code holds the samples of a grid that the camera's data
+fills, and the decoder writes that data again from them:
+[src/raw_codecs.hpp](src/raw_codecs.hpp) is the definition, with
+[lossless_jpeg.hpp](src/lossless_jpeg.hpp),
+[nikon_coding.hpp](src/nikon_coding.hpp),
+[olympus_coding.hpp](src/olympus_coding.hpp),
+[sony_coding.hpp](src/sony_coding.hpp),
+[panasonic_coding.hpp](src/panasonic_coding.hpp) and
+[phase_one_coding.hpp](src/phase_one_coding.hpp). In short: the data is pieces
+(strips, tiles or rows) on a grid, in the file's order row by row, column by
+column or as listed, each with the bytes before its data (a lossless JPEG
+frame's markers) and after it up to the next piece kept as they are; the samples
+leave out the low bits that are 0 in all of them. Packed data holds each row in
+a given number of bits per sample, in one of four bit orders, its rows padded or
+not. Lossless JPEG frames fill their tile row by row, or two by two for four
+components; Canon's fill vertical slices. Nikon's data is coded with one of its
+six tables from given starting predictions; Olympus's, Sony's, Panasonic's and
+Phase One's with their own codes. Where the samples do not settle what the
+camera wrote (which place of two holds a block's largest value, a larger shift
+or bit length than needed, a step of 0 that keeps a value), the parameters list
+the exceptions. The data written again must be exactly the region's.
 
 With bit 3 the region's code holds the samples of the compressed data, the
 height its header gives, and the width either the image's (the samples past

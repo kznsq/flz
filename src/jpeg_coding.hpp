@@ -100,9 +100,15 @@ struct HuffmanTable {
     std::array<std::uint8_t, 256> symbols{};
 };
 
+// What build_table does with a symbol that has more than one code: refuses
+// the table, or writes the symbol with its first (shortest) or last code.
+enum class Repeats { kRefused, kFirstCode, kLastCode };
+
 // The canonical codes of 16 counts of codes by length and their symbols;
-// false when they do not fit their lengths or a symbol repeats.
-inline bool build_table(HuffmanTable& t, const std::uint8_t* counts, const std::uint8_t* symbols)
+// false when they do not fit their lengths, or when a symbol repeats and
+// `repeats` refuses that.
+inline bool build_table(HuffmanTable& t, const std::uint8_t* counts, const std::uint8_t* symbols,
+                        Repeats repeats = Repeats::kRefused)
 {
     t = HuffmanTable{};
     std::int32_t code = 0;
@@ -115,10 +121,12 @@ inline bool build_table(HuffmanTable& t, const std::uint8_t* counts, const std::
             if (code >= (std::int32_t{1} << len))
                 return false;
             const std::uint8_t s = symbols[k];
-            if (t.length[s] != 0)
+            if (t.length[s] != 0 && repeats == Repeats::kRefused)
                 return false;
-            t.code[s] = static_cast<std::uint16_t>(code);
-            t.length[s] = static_cast<std::uint8_t>(len);
+            if (t.length[s] == 0 || repeats == Repeats::kLastCode) {
+                t.code[s] = static_cast<std::uint16_t>(code);
+                t.length[s] = static_cast<std::uint8_t>(len);
+            }
             t.symbols[k] = s;
             t.max_code[static_cast<std::size_t>(len)] = code;
             if (len <= kLookupBits) {
@@ -428,16 +436,24 @@ public:
             flush_word();
     }
 
-    // Pads the last byte with 1 bits and writes the marker FF `m`.
-    void mark(std::uint8_t m)
+    // Pads the last byte with 1 bits (0 bits when `zeros`) and writes out
+    // every bit put.
+    void flush(bool zeros = false)
     {
         if (count_ % 8 != 0)
-            put((std::uint32_t{1} << (8 - count_ % 8)) - 1, 8 - count_ % 8);
-        room(2 * 4 + 2);
+            put(zeros ? 0 : (std::uint32_t{1} << (8 - count_ % 8)) - 1, 8 - count_ % 8);
+        room(2 * 4);
         while (count_ > 0) {
             count_ -= 8;
             byte(static_cast<std::uint8_t>(buffer_ >> count_));
         }
+    }
+
+    // Pads the last byte with 1 bits and writes the marker FF `m`.
+    void mark(std::uint8_t m)
+    {
+        flush();
+        room(2);
         out_[size_++] = 0xFF;
         out_[size_++] = m;
     }
