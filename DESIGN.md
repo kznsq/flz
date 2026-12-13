@@ -3,14 +3,18 @@
 This document describes the coding modes of FLZ, the models and transforms it
 applies to each kind of data, the layout of its archives and the exact layout
 of a `.flz` file. The [README](README.md) has an overview, measurements against
-other compressors and the usage.
+other compressors and the usage; its section
+[How the modes work](README.md#how-the-modes-work) explains the ideas this
+document builds on (matches and literals, Huffman codes, context models and
+range coding) from the start.
 
 ## Modes and models
 
-FLZ trades speed for density: it parses the input three times with different
-field widths ("contexts"), picks the cheapest context for each stretch of input,
-and codes literal bytes through a frequency-sorted alphabet in ranges of
-similar values. With `-x` it parses once instead and codes every symbol (flags,
+Without an option (the FLZ 1.0 format), FLZ trades speed for density: it
+parses the input three times with different field widths ("contexts"), picks
+the cheapest context for each stretch of input, and codes literal bytes
+through a frequency-sorted alphabet in ranges of similar values. With `-x` it
+parses once instead and codes every symbol (flags,
 literal bytes, match offsets and lengths) through adaptive context models and a
 range coder: the output is 10–25% smaller, and decompression runs at a few
 megabytes per second instead of hundreds. With `-y` it codes whole bytes

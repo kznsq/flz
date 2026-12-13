@@ -14,67 +14,240 @@ than xz's, and FLZ unpacks it twice as fast as xz unpacks its own.
 
 ## What it can do
 
-**Four ways to code**, chosen with one option:
+**Four modes**, chosen with one option. They trade packing and unpacking
+speed against the size of the output. The next section explains each of them
+from the start.
 
-| option | how it codes | best for |
+| option | in short | size and speed |
 |---|---|---|
-| `-y` | whole bytes through Huffman tables chosen by context, with matches found by an optimal parse | everyday use: 9% smaller than xz over the 32 files, and unpacks twice as fast |
-| `-z` | text cut into words, each word picked from a table of the words that followed the same words before | text: within 2% of `-x` in size, packs 2.3 times and unpacks 1.5 times as fast as `-x` |
-| `-x` | every bit through adaptive context models and a range coder | the smallest output, when unpacking speed matters little (3 to 16 MB/s on text, executables and network models) |
-| none | the FLZ 1.0 format: three parses with different field widths, the cheapest kept for each stretch | files that FLZ 1.0 must read |
+| `-y` | finds repeats and codes the rest with Huffman codes, which give frequent bytes short codes | the everyday choice: 9% smaller than xz over the 32 files, and unpacks twice as fast as xz (122 MB/s) |
+| `-z` | for text: codes whole words, each predicted from the words before it | text within 2% of the size `-x` reaches; packs 2.3 times and unpacks 1.5 times as fast as `-x` |
+| `-x` | finds repeats, then predicts every bit from what came before it and spends bits by how sure the prediction was | the smallest output, but slow to unpack (3 to 16 MB/s on text, executables and network models) |
+| none | the format of FLZ 1.0, the first version: repeats and bytes written in plain bit fields, with no statistics | the fastest of the four to unpack (234 MB/s), but the largest output; kept so that FLZ 1.0 can read it |
 
 `-z` codes input that is not text as `-y` does. Levels run from `-m0`
 (fastest) to `-m4` (smallest); the default is 3.
 
-**Models for each kind of data.** These run in `-x`, `-y` and `-z`, with no
-option, wherever FLZ recognizes the data:
+**Models for each kind of data**: executables, XML, program source, raw
+photographs and JPEG images, described [below](#models-for-each-kind-of-data).
 
-- **Executables** (Mach-O, also universal, ELF and PE, for 64-bit Arm and
-  x86): calls and data addresses store their targets instead of distances, so
-  calls to one function become the same bytes. x86 code is taken apart
-  instruction by instruction into streams of opcodes, displacements,
-  constants and branch targets, as in the "disfilter" of Fabian Giesen's
-  kkrunchy packer. The unwind and exception tables of Linux and Android
-  libraries are predicted from the functions they describe. A 64-bit Arm
+**Archives of directories**: `flz dir` packs a whole directory into one file.
+
+## How the modes work
+
+### The common start: repeats
+
+Most data repeats itself: a text uses the same words again and again, and a
+program calls the same functions from many places. Like zip, xz and most
+other compressors, FLZ (in every mode but `-z`) replaces a stretch of bytes
+that occurred before by a short reference to the earlier copy, such as "go
+back 1,250 bytes and copy 17". Such a reference is called a match, and the
+bytes that are not part of any match are called literals. The method was
+published by Jacob Ziv and Abraham Lempel in 1977 and is known as LZ77.
+
+For example, `the cat and the hat` becomes the literals `the cat and `, the
+match "go back 12 bytes, copy 4" (for the second `the `), and the literals
+`hat`.
+
+The modes differ in two ways: how the encoder chooses among the many possible
+matches, and how it turns literals and matches into bits. The second makes
+most of the difference in size and speed.
+
+### No option: the FLZ 1.0 format
+
+FLZ 1.0 writes every literal and every match in plain bit fields. It does not
+count how often anything occurs, and it predicts nothing:
+
+- **A flag bit** before each item says whether a literal or a match follows.
+- **A match** is its distance and its length. Each number is written as its
+  bit count, then its bits, so that small numbers take few bits. The bit count
+  itself takes a field of fixed width: a field for numbers of up to 7 bits
+  needs 3 bits to say how many bits follow, one for numbers of up to 24 bits
+  needs 5.
+- **Three "contexts"** set those limits: context 1 for short matches nearby
+  (distances up to 15 bits, lengths up to 3 or 7 bits), context 2 for matches
+  further back, and context 3 for long matches far back (distances up to 24
+  bits, lengths up to 15 bits). Smaller limits mean shorter fields. The encoder
+  works through the whole input once in each context and, stretch by stretch,
+  keeps whichever costs the fewest bits, with a short code to switch between
+  them.
+- **Literals**: where it helps, the 256 byte values are sorted by how often
+  they occur in the input, the most frequent first, and the sorted list is
+  stored with the output. A literal is written as its place in that list, in as few bits as a
+  stretch of the input needs: where a stretch uses only the 16 most frequent
+  values, each literal takes 4 bits instead of 8.
+- **Short cuts**: a byte repeated many times is written as one count, a match
+  whose distance is close to that of the previous match gets a shorter code,
+  and in a run of matches the flag bits are left out.
+
+Unpacking only reads fields and copies bytes, so it is fast: 234 MB/s over
+the 32 files. But fields of fixed shape cost more than codes fitted to the
+data: the 32 files pack to 81% of their size, where `-y` reaches 49%, and data
+with few repeats can grow (the network models came to 110% of their size).
+Packing needs much memory, because the three contexts are worked through at
+once (1,750 MiB for one network model file of 83 MB).
+
+The three modes below write the same kinds of matches and literals, in formats
+that FLZ 1.0 cannot read.
+
+### `-y`: Huffman codes ("byte codes")
+
+A Huffman code, named after David Huffman, who found it in 1952, gives each
+symbol a string of bits whose length fits how often the symbol occurs: in
+English text the letter `e` may get 3 bits and the letter `q` 11. FLZ counts
+how often each symbol occurs in a block of the input, builds the codes from
+those counts and stores them at the start of the block. Unpacking reads a few
+bits at a time and looks each symbol up in a table, which is fast. zip and
+Brotli use Huffman codes too. What FLZ does with them:
+
+- **Several code tables for literals**, chosen by what comes before. After
+  `q`, the letter `u` is almost certain, so the table used after `q` gives `u`
+  a very short code. A block may have up to 256 tables.
+- **A match and the literals before it as one code.** The number of literals
+  before a match and the length of the match go together often enough to be
+  coded as one symbol. Distances have tables of their own, chosen by the length
+  of the match.
+- **The cheapest choice of matches.** The encoder does not simply take the
+  longest match at each point. It prices every way of covering the input with
+  literals and matches, using the codes it will actually write, and takes the
+  sequence that costs the fewest bits in all (an "optimal parse").
+- **Tables of numbers.** In tables of records, where each record differs a
+  little from the one before, literals are coded as their differences from the
+  bytes at the distance of the latest match, which in such tables is usually
+  one record back.
+
+Blocks are coded on up to four threads.
+
+### `-x`: context models and a range coder
+
+`-x` replaces fixed codes by predictions. Before each bit it writes, a model
+estimates the probability that the bit is 1, from what came before it: the
+previous bytes, the byte that the latest match points at, the place within a
+4-byte machine instruction, or the letters of the word being written. For the
+bits of literals, several such estimates, each from a different context, are
+mixed into one. A range
+coder, a form of arithmetic coding, then spends about −log₂ *p* bits on a bit
+that had probability *p*: a bit predicted with 99% certainty costs 0.015 bits,
+so a byte whose 8 bits are all well predicted costs a small part of one bit.
+Every flag, literal, distance and length is coded bit by bit in this way.
+
+The models learn as they go: after each bit, the probabilities move towards
+what actually came. The decoder makes the same predictions and learns the same
+way from the bytes it has already unpacked, so no statistics are stored. xz
+works in the same way, but with one estimate for each bit of a literal where
+FLZ mixes several.
+
+The cost is speed: the decoder must run the models for every bit, so `-x`
+unpacks at 3 to 16 MB/s, where `-y` unpacks at well over 100 MB/s. In
+return, text packs 11% smaller than with `-y` (18% smaller at level 4, which
+mixes more estimates for text).
+
+### `-z`: text as words ("token cells")
+
+`-z` does not look for repeated bytes. It cuts text into tokens (words, and
+the runs of spaces and punctuation between them) and codes each token by how
+well the tokens before it predict it:
+
+- **Followers.** For each context (the one, two, three or four tokens before,
+  and the words before with the punctuation between them skipped), FLZ
+  remembers the last 14 tokens that came after it.
+- **Cells.** The coder divides 1,024 cells among those remembered followers,
+  giving more cells to the contexts that guessed right in similar places
+  before, and keeps some for "none of these". The coder's state names one cell, and the token that owns it is the
+  next token. The more cells a token owns, the fewer bits it costs; a common
+  word after a common phrase costs a fraction of a byte. The coder is an
+  asymmetric numeral system, a fast relative of the range coder.
+- **Tokens no context predicted** are looked up among the tokens used lately,
+  then by their rank among all tokens seen, and only failing both are spelled
+  out byte by byte.
+- **Repeats**: a run of tokens that stood in the same order earlier is copied
+  as one repeat.
+
+On text the output is within 2% of `-x` in size, and `-z` packs 2.3 times and
+unpacks 1.5 times as fast as `-x`. Input that is not text, or is shorter than
+256 KiB, is coded as with `-y`.
+
+### Levels
+
+`-m0` to `-m4` set how many earlier positions the encoder examines for each
+match, and so how long packing takes. At level 4, `-x` and `-z` also use more
+contexts for text: smaller output, slower unpacking.
+
+## Models for each kind of data
+
+Before coding, FLZ looks at what the data is. For the kinds below it changes
+the data into a form the coders above pack better, or codes it with a model of
+its own, and undoes the change exactly when unpacking. This happens in `-x`,
+`-y` and `-z` with no further option; the FLZ 1.0 format has none of it.
+
+- **Executables**, that is programs and libraries for 64-bit Arm and x86 in
+  the formats of macOS and iOS (Mach-O, also universal files holding several),
+  Linux and Android (ELF) and Windows (PE). An instruction that calls a
+  function stores the distance from itself to the function, so ten calls to
+  one function from ten places are ten different strings of bytes. FLZ
+  replaces each distance by the address of the function, so the ten calls
+  become alike and form repeats; addresses of global data are treated the same
+  way. x86 code is also taken apart instruction by instruction into separate
+  streams of operation codes, memory offsets, constants and branch targets, so
+  that numbers of one kind sit together, as the "disfilter" of Fabian Giesen's
+  kkrunchy packer does. The unwind and exception tables of Linux and Android
+  libraries, which describe every function so that a program can recover from
+  an error, are predicted from the functions themselves. A 64-bit Arm
   application packs about a third smaller this way, x86 libraries 15–30%
   smaller.
-- **XML documents**: a closing tag shrinks to one byte, and attribute values
-  move to streams of their own, one per attribute name. Up to a quarter
-  smaller.
-- **Program source** (C, C++, Swift and languages written like them): each
-  line's indent is predicted from the brackets around it, and an indent that
-  matches the prediction costs nothing. 0.3–5.5% smaller.
-- **Raw photographs**: the sensor data of TIFF-based raw files (Sony ARW,
-  Nikon NEF, Canon CR2, DNG and others) and of Fujifilm RAF files is coded by
-  a model that predicts each sample from its neighbours of the same colour and
-  the greens beside it. Where the camera compressed the data, FLZ decodes it
-  and, when unpacking, compresses it again exactly as the camera did:
-  Fujifilm's lossless compression, lossless JPEG (Canon CR2, most compressed
-  DNG files, Sony's lossless ARW), the compressions of Nikon, Sony, Olympus,
-  Panasonic and Phase One, and samples packed in fewer than 16 bits. Data no
-  model takes (Canon CR3, for example) is stored as it is, so such a file
-  still packs in seconds.
-- **JPEG images**, the previews inside raw files among them: decoded into
-  their DCT (discrete cosine transform) coefficients, coded by a model of
-  their own and written again byte for byte.
+- **XML documents**, that is text that marks its parts with tags such as
+  `<name>` and `</name>`. A closing tag repeats the name of the tag it closes,
+  so FLZ writes it as one byte. Attribute values (as in `width="40"`) move to
+  streams of their own, one per attribute name, so that all widths sit
+  together and all colours together. Up to a quarter smaller.
+- **Program source** (C, C++, Swift and languages written like them). The
+  spaces at the start of each line are predicted from the brackets open at
+  that point and from how the line starts; a line indented as predicted keeps
+  no spaces at all. 0.3–5.5% smaller.
+- **Raw photographs.** A camera sensor records one colour at each pixel (red,
+  green or blue, in a fixed pattern), and a raw file keeps these readings, the
+  samples, before any processing. FLZ predicts each sample from the samples of
+  the same colour around it and the greens beside it, and codes only how far
+  the prediction missed. It reads TIFF-based raw files (Sony ARW, Nikon NEF,
+  Canon CR2, DNG and others) and Fujifilm RAF files. Many cameras compress the
+  samples themselves; FLZ undoes that compression, codes the samples with its
+  model, and when unpacking compresses them again exactly as the camera did,
+  so the file comes back byte for byte. This covers Fujifilm's lossless
+  compression, lossless JPEG (Canon CR2, most compressed DNG files, Sony's
+  lossless ARW), the compressions of Nikon, Sony, Olympus, Panasonic and Phase
+  One, and samples packed in fewer than 16 bits. Data that no model takes
+  (Canon CR3, for example) is stored as it is, so such a file still packs in
+  seconds.
+- **JPEG images**, the previews inside raw files among them. JPEG describes
+  each block of 8×8 pixels by 64 numbers, its DCT (discrete cosine transform)
+  coefficients, and then packs those numbers with Huffman codes. FLZ undoes
+  that last step and codes the coefficients with a model of its own, which
+  predicts each one from the same coefficient in the neighbouring blocks and
+  expects the edge of a block to continue the blocks above it and to its left.
+  When unpacking, it packs them with JPEG's Huffman codes again, byte for byte.
 
-**Archives of directories.** `flz dir` packs a whole directory into
-`dir.flza`. Files are sorted by kind (machine code, text, compressed media,
-raw photographs, large and small binary data), and each kind is packed as one
-stream, so repeats between files are found as within one file, while every
-executable, raw photograph and JPEG image keeps its own model. Neural network
-weights shipped twice, with 32-bit floats and rounded to 16 bits, are found by
-content, and only the bits the rounding dropped are coded for the 32-bit copy.
-Unpacking decodes several pieces at once and writes each file as soon as its
-piece is decoded; `-l` unpacks in half the memory.
+## Archives of directories
 
-**Safe and predictable.** The decoder checks every read and copy, and damaged
-input raises an error instead of reading or writing out of bounds. Archives
-refuse paths that would leave the target directory and carry a 64-bit
-checksum for every piece. Only integer arithmetic decides the packed bytes,
-and work is divided the same way whatever the number of threads.
+`flz dir` packs a whole directory into `dir.flza`. Files are sorted by kind
+(machine code, text, compressed media, raw photographs, large and small binary
+data), and each kind is packed as one stream, so a repeat between two files is
+found as easily as a repeat within one file, while every executable, raw
+photograph and JPEG image still gets its own model. Neural network weights
+shipped twice, once as 32-bit numbers and once rounded to 16 bits, are found by
+their content, and for the 32-bit copy only the bits that the rounding dropped
+are coded. Unpacking decodes several pieces at once and writes each file as
+soon as its piece is decoded; `-l` unpacks in half the memory.
 
-**No dependencies**: a C++20 compiler and CMake build the library, the
+## Safe and predictable
+
+The decoder checks every read and copy, and damaged input raises an error
+instead of reading or writing out of bounds. Archives refuse paths that would
+leave the target directory and carry a 64-bit checksum for every piece. Only
+integer arithmetic decides the packed bytes, and work is divided the same way
+whatever the number of threads, so the same input with the same options
+always packs to the same bytes.
+
+There are no dependencies: a C++20 compiler and CMake build the library, the
 command-line tool and the tests.
 
 ## How it compares
