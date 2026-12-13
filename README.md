@@ -1,134 +1,185 @@
 # FLZ
 
-A lossless compressor from the LZ77 family, by Andrii Frolov aka kznsq.
+A lossless compressor and C++20 library by Andrii Frolov aka kznsq.
 
-FLZ trades speed for density: it parses the input three times with different
-field widths ("contexts"), picks the cheapest context for each stretch of input,
-and codes literal bytes through a frequency-sorted alphabet in ranges of
-similar values. With `-x` it parses once instead and codes every symbol (flags,
-literal bytes, match offsets and lengths) through adaptive context models and a
-range coder: the output is 10–25% smaller, and decompression runs at a few
-megabytes per second instead of hundreds. With `-y` it codes whole bytes
-through Huffman tables chosen by their context, and each match together with
-the number of literals before it as one Huffman-coded command, found by a
-price-based optimal parse; in tables of records it codes literals as their
-differences from the bytes the most recent match distance points at. The
-output is 10–50% smaller than classic FLZ and, over a mix of text, source
-code and executables, slightly smaller than `xz -9e`, while decompression
-stays at well over a hundred megabytes per second; compression takes about a
-quarter longer than classic FLZ. With `-z` it codes text without looking for
-matching bytes at all: the text is cut into tokens (words and the runs of
-other characters between them), and each token is picked from a table of the
-tokens that followed the same tokens before, or the same words with the
-separators between them skipped; the state of the coder names a cell of the
-table, and the token in that cell is the output. A token the tables miss is
-found among the tokens used lately or by its rank among all tokens, or is
-spelled, and a run of tokens that stood earlier in the same order is copied
-as one repeat. On text of a megabyte or more the output is 9–14% smaller than
-with `-y` (a third smaller on a system log) and from 3.5% smaller than `-x` to
-3.6% larger. Decompression is far slower than with `-y` and faster than with
-`-x`: 2.5 times as fast on prose, 1.2 to 1.8 times on source code, manual
-pages and HTML. Compression usually takes a third to a sixth of the time of
-`-y`. Level 4 uses more contexts: about 1% smaller, a quarter slower to
-decompress. Input that is not text, or is shorter than 256 KiB, is coded as
-with `-y`.
+FLZ looks at what it is packing and codes each kind of data with a model made
+for it: text as words, executables as instructions, XML as markup, raw
+photographs as sensor samples and JPEG images as their coefficients. Every
+file comes back byte for byte.
 
-With `-x` and `-y`, the machine code of an executable (Mach-O, also universal,
-ELF or PE, for 64-bit Arm or x86) is transformed before compression and
-restored after decompression: a call stores the distance to the function it
-calls, so calls to the same function from different places are different bytes;
-the transform stores the target itself, which makes them alike, and does the
-same for the addresses of global data. x86 code is also taken apart instruction
-by instruction, as the "disfilter" of Fabian Giesen's kkrunchy packer does:
-displacements, immediates and branch targets move to eight streams of their
-own, one per kind of field, and the opcodes stay together in the main stream. A
-64-bit Arm application compresses about a third smaller this way, x86 libraries
-15–30% smaller, and both decompress faster. The unwind and exception tables of
-ELF files, which describe every function for stack unwinding and C++
-exceptions, are transformed as well: their pointers become distances from the
-pointer before, and the index of the functions is predicted from the functions
-themselves. Linux and Android libraries compress 2–9% smaller this way, the
-most where C++ exceptions are used.
+On 32 real files (483 MB of text, XML, executables, neural network models and
+raw photographs), `flz -y` packs to 48.9% of the original size, where
+`xz -9e` packs to 53.7% and `zstd -22` to 57.3%. FLZ's output is 9% smaller
+than xz's, and FLZ unpacks it twice as fast as xz unpacks its own.
 
-XML documents (those that start with an XML declaration) are transformed
-too: a closing tag that closes the innermost open element becomes one byte,
-and attribute values move to streams of their own, one per attribute name, so
-that numbers, colours and identifiers sit with their kind. Documents rich in
-attributes compress up to a quarter smaller this way, others up to 6% (a list
-of words in a property list 17% at level 4); at level 3 a few grow by up to
-0.3%, while level 4 keeps whichever of the document and its transform packs
-smaller. Text that `-z` codes as words is left as it is.
+## What it can do
 
-Program source text (C, C++ and languages written like them) has its indents
-transformed: the white space at the start of each line is predicted from the
-brackets around it and from how the line starts, and a line indented as
-predicted keeps no white space at all. C, C++ and Swift sources compress 0.3–5.5%
-smaller this way, in every mode including `-z` (headers of flat declarations the
-least, deeply indented code the most); the encoder uses the transform only when
-it takes away at least 1/32 of the text, which prose, logs and lists never let
-it.
+**Four ways to code**, chosen with one option:
 
-Raw photographs whose sensor data is stored uncompressed (Sony's uncompressed
-ARW, Fujifilm's uncompressed RAF with its X-Trans pattern, uncompressed DNG and
-NEF, and other TIFF-based raw files) have that data coded by a model of its
-own: each sample is predicted from the samples of its colour around it and the
-greens beside it, and the residual is coded in contexts of colour, brightness
-and how much the neighbours missed. The rest of the file, its directories,
-maker notes and preview, is coded as usual, and the file comes back byte for
-byte. 24-megapixel Sony files of 49 MB pack to 26–51% of their size, 7–12%
-smaller than `-x` packs them otherwise and 3–5% smaller than with the sensor
-data coded by JPEG XL's lossless mode; 16-megapixel Fujifilm X-T1 files of
-34 MB pack to 40–58%, 13–17% smaller than `-x` and 7–14% smaller than with
-JPEG XL. Either packs in 1–2 seconds and unpacks in about half a second on 12
-cores, where `-x` otherwise takes 22–47 seconds to pack and over 10 to unpack.
-Fujifilm's losslessly compressed RAF files have their sensor data decoded and
-coded by the same model, and unpacking encodes it into Fujifilm's compression
-again, byte for byte: files of 21–52 MB from the X-T2, X-E4, X-S10, GFX 50S
-and GFX 50R pack to 87–95% of their size (their previews coded as below),
-5–11% smaller than `-x` or `-y` packs them otherwise (98–101%), in 0.8–1.4
-seconds instead of 25–62, and unpack in 0.6–1.3 seconds.
+| option | how it codes | best for |
+|---|---|---|
+| `-y` | whole bytes through Huffman tables chosen by context, with matches found by an optimal parse | everyday use: 9% smaller than xz over the 32 files, and unpacks twice as fast |
+| `-z` | text cut into words, each word picked from a table of the words that followed the same words before | text: within 2% of `-x` in size, packs 2.3 times and unpacks 1.5 times as fast as `-x` |
+| `-x` | every bit through adaptive context models and a range coder | the smallest output, when unpacking speed matters little (3 to 16 MB/s on text, executables and network models) |
+| none | the FLZ 1.0 format: three parses with different field widths, the cheapest kept for each stretch | files that FLZ 1.0 must read |
 
-Sensor data a camera packed or compressed in other ways is decoded too, coded by
-the same model, and written again byte for byte when unpacking: lossless JPEG
-(Canon CR2, most compressed DNG files, Sony's lossless ARW), samples packed in
-fewer than 16 bits (DNG, NEF, NRW and others, rows padded or not), and the
-compressions of Nikon (NEF, lossless and lossy), Olympus (ORF), Sony (ARW),
-Panasonic (RW2 and RWL of raw format 4) and Phase One (IIQ L). Where the samples
-do not settle what the camera wrote, a short list in the stream does. In the
-corpus below, the compressed kinds pack to 70–87% of their size where `-x` packs
-them to 79–99% otherwise (CR2 81.3% from 92.5%, compressed NEF 78.6% from 89.8%,
-Sony's ARW 73.4% from 80.3%, Panasonic's RW2 70.0% from 79.0%, DNG with lossless
-JPEG 82.5% from 93.5%, ORF 80.6% from 92.6%, IIQ 86.5% from 99.2%) and packed
-samples to 43–53% from 52–63% (but Olympus's 12-bit packed ORF files to 52.7%
-from 51.9%), 10 to 30 times as fast. Camera data no model here takes and that
-hardly shrinks (Canon's CR3, which is kept so whatever, Phase One's IIQ L16,
-Panasonic's raw format 8, Hasselblad's 3FR and others: a quick test codes 32
-slices of it with byte codes at the lowest level and keeps it as it is when they
-keep 97 of every 100 bytes) is not coded at all, so a file of it packs in
-seconds instead of minutes, a point or two larger.
+`-z` codes input that is not text as `-y` does. Levels run from `-m0`
+(fastest) to `-m4` (smallest); the default is 3.
 
-The JPEG previews of raw files (up to a fifth of the file), and JPEG images in
-any other input without machine code, a JPEG photograph itself among them, are
-decoded into their DCT coefficients, coded by a model of their own and written
-again byte for byte. 41 previews of 4 KB to 9.6 MB (39 MB in all) from Canon,
-Fujifilm, Hasselblad, Nikon, Olympus, Panasonic, Pentax and Sony raw files pack
-to 75.8% of their size, where JPEG XL's lossless JPEG recompression reaches
-79.9% (79.5% at effort 9). FLZ packs them at 16.6 MB/s and unpacks them at
-19.0 MB/s on 12 cores, where JPEG XL packs at 7.2 MB/s and unpacks at
-12.9 MB/s, and it needs at most 239 MB to pack and 234 MB to unpack, against
-JPEG XL's 1,133 and 244 MB. Raw files of every maker pack 0.4–4% smaller for it,
-and faster: a 60 MB Canon CR3 in 49 seconds instead of 77 with `-x`, 3% smaller;
-a 94 MB Nikon D850 NEF in 1.3 seconds instead of 11. With `-y`, which unpacks
-the rest of a file faster than this model unpacks a JPEG image, files unpack at
-most about 0.1 seconds slower than without it, and most of them faster.
+**Models for each kind of data.** These run in `-x`, `-y` and `-z`, with no
+option, wherever FLZ recognizes the data:
 
-On 4,152 photographs of 35 GB, 2,729 JPEG files and 1,423 raw files in 21
-formats from about 40 makers, every file unpacked byte for byte. With `-x` the
-JPEG files pack to 76.7% of their size and the raw files to 68.7% (73.7% without
-the camera codecs above, in 4.6 times as long), all of them to 69.2%. The JPEG
-model codes 2,714 of the JPEG files; the rest are progressive JPEG files (14)
-and one smaller than 4 KB. It codes the previews of 1,195 of the raw files; most
-of the others have no JPEG image inside.
+- **Executables** (Mach-O, also universal, ELF and PE, for 64-bit Arm and
+  x86): calls and data addresses store their targets instead of distances, so
+  calls to one function become the same bytes. x86 code is taken apart
+  instruction by instruction into streams of opcodes, displacements,
+  constants and branch targets, as in the "disfilter" of Fabian Giesen's
+  kkrunchy packer. The unwind and exception tables of Linux and Android
+  libraries are predicted from the functions they describe. A 64-bit Arm
+  application packs about a third smaller this way, x86 libraries 15–30%
+  smaller.
+- **XML documents**: a closing tag shrinks to one byte, and attribute values
+  move to streams of their own, one per attribute name. Up to a quarter
+  smaller.
+- **Program source** (C, C++, Swift and languages written like them): each
+  line's indent is predicted from the brackets around it, and an indent that
+  matches the prediction costs nothing. 0.3–5.5% smaller.
+- **Raw photographs**: the sensor data of TIFF-based raw files (Sony ARW,
+  Nikon NEF, Canon CR2, DNG and others) and of Fujifilm RAF files is coded by
+  a model that predicts each sample from its neighbours of the same colour and
+  the greens beside it. Where the camera compressed the data, FLZ decodes it
+  and, when unpacking, compresses it again exactly as the camera did:
+  Fujifilm's lossless compression, lossless JPEG (Canon CR2, most compressed
+  DNG files, Sony's lossless ARW), the compressions of Nikon, Sony, Olympus,
+  Panasonic and Phase One, and samples packed in fewer than 16 bits. Data no
+  model takes (Canon CR3, for example) is stored as it is, so such a file
+  still packs in seconds.
+- **JPEG images**, the previews inside raw files among them: decoded into
+  their DCT (discrete cosine transform) coefficients, coded by a model of
+  their own and written again byte for byte.
+
+**Archives of directories.** `flz dir` packs a whole directory into
+`dir.flza`. Files are sorted by kind (machine code, text, compressed media,
+raw photographs, large and small binary data), and each kind is packed as one
+stream, so repeats between files are found as within one file, while every
+executable, raw photograph and JPEG image keeps its own model. Neural network
+weights shipped twice, with 32-bit floats and rounded to 16 bits, are found by
+content, and only the bits the rounding dropped are coded for the 32-bit copy.
+Unpacking decodes several pieces at once and writes each file as soon as its
+piece is decoded; `-l` unpacks in half the memory.
+
+**Safe and predictable.** The decoder checks every read and copy, and damaged
+input raises an error instead of reading or writing out of bounds. Archives
+refuse paths that would leave the target directory and carry a 64-bit
+checksum for every piece. Only integer arithmetic decides the packed bytes,
+and work is divided the same way whatever the number of threads.
+
+**No dependencies**: a C++20 compiler and CMake build the library, the
+command-line tool and the tests.
+
+## How it compares
+
+### Size, by kind of data
+
+The packed size as a share of the original; lower is better. The smallest
+result in each column is in bold.
+
+| compressor | text<br>54.1 MB | XML<br>9.3 MB | executables<br>75.5 MB | network models<br>215.7 MB | raw photographs<br>128.8 MB | all 32 files<br>483.3 MB |
+|---|--:|--:|--:|--:|--:|--:|
+| FLZ `-x -m4` | **12.1%** | **5.1%** | **16.9%** | **63.7%** | **58.5%** | **48.1%** |
+| FLZ `-x` | 13.1% | 5.3% | 17.0% | **63.7%** | **58.5%** | 48.2% |
+| FLZ `-z` | 13.3% | 6.0% | 18.2% | 64.2% | 58.6% | 48.7% |
+| FLZ `-y` | 14.8% | 5.6% | 18.2% | 64.2% | 58.6% | 48.9% |
+| FLZ (1.0 format) | 19.1% | 7.9% | 34.5% | 109.5% | 90.8% | 80.7% |
+| xz `-9e` | 14.6% | 5.8% | 20.6% | 67.1% | 70.7% | 53.7% |
+| 7-Zip `-mx9` (LZMA2) | 14.8% | 6.3% | 21.0% | 67.1% | 70.5% | 53.8% |
+| lzma `-9e` | 14.6% | 5.8% | 24.1% | 67.1% | 70.9% | 54.3% |
+| Zstandard `-22` | 15.0% | 6.1% | 27.1% | 68.0% | 78.6% | 57.3% |
+| 7-Zip PPMd | 13.1% | 5.4% | 23.9% | 90.5% | 71.5% | 64.7% |
+| Brotli `-q11` | 14.6% | 5.7% | 24.8% | 89.3% | 73.4% | 65.0% |
+
+### Speed and memory, all 32 files
+
+Speeds are millions of bytes of original per second, over the summed
+wall-clock times. Memory is the largest peak on any one file, in MiB.
+
+| compressor | size | packs | unpacks | memory to pack | memory to unpack |
+|---|--:|--:|--:|--:|--:|
+| FLZ `-x -m4` | 48.1% | 2.2 MB/s | 6.1 MB/s | 897 | 338 |
+| FLZ `-x` | 48.2% | 2.8 MB/s | 5.8 MB/s | 721 | 339 |
+| FLZ `-z` | 48.7% | 7.0 MB/s | 78 MB/s | 612 | 269 |
+| FLZ `-y` | 48.9% | 6.2 MB/s | 122 MB/s | 612 | 269 |
+| FLZ (1.0 format) | 80.7% | 2.9 MB/s | 234 MB/s | 1,750 | 167 |
+| xz `-9e` | 53.7% | 5.0 MB/s | 60 MB/s | 656 | 66 |
+| 7-Zip `-mx9` (LZMA2) | 53.8% | 4.9 MB/s | 87 MB/s | 840 | 108 |
+| lzma `-9e` | 54.3% | 5.0 MB/s | 55 MB/s | 654 | 66 |
+| Zstandard `-22` | 57.3% | 4.6 MB/s | 262 MB/s | 739 | 84 |
+| 7-Zip PPMd | 64.7% | 4.1 MB/s | 4.0 MB/s | 283 | 264 |
+| Brotli `-q11` | 65.0% | 0.57 MB/s | 113 MB/s | 441 | 33 |
+
+### What the tables show
+
+- **Text**: `-x -m4` is 8% smaller than 7-Zip PPMd, the best of the others.
+  `-z` is 9% smaller than xz and unpacks at 24 MB/s, almost twice as fast as
+  PPMd. `-y` is 1.4% larger than xz on text but unpacks 1.6 times as fast
+  (248 MB/s against 151).
+- **XML**: `-x -m4` is 6% smaller than PPMd; `-y` is 3% smaller than xz and
+  unpacks 1.5 times as fast.
+- **Executables**: `-y` is 11% smaller than xz and unpacks 1.7 times as fast
+  (186 MB/s against 111), although xz was given its x86 or Arm filter for
+  each file. `-x` is 17% smaller than xz.
+- **Network models**: `-y` is 4% smaller than xz and unpacks 3.4 times as
+  fast (153 MB/s against 45).
+- **Raw photographs**: `-y` is 17% smaller than 7-Zip, the best of the
+  others, and packs the four files in 2.9 seconds against 7-Zip's 34. On the
+  Canon CR2, whose data the camera compressed, every other compressor keeps
+  96% or more; FLZ packs it to 79.4%.
+- **What it costs**: FLZ needs more memory to unpack than the LZ77-family
+  tools: up to 269 MiB with `-y` (for the Canon CR2; 22 MiB on text), where
+  xz needs 66. The 1.0 format needs 1,750 MiB to pack the model files, as it
+  runs three parses at once. `-y` packs text more slowly than xz (2.8 MB/s
+  against 3.6) even with several threads, and `-x` unpacks at only a few
+  megabytes per second.
+
+### Against tools made for photographs
+
+Measured on other files (details in [DESIGN.md](DESIGN.md)):
+
+- Uncompressed 24-megapixel Sony ARW files pack 3–5% smaller than with their
+  sensor data coded by JPEG XL's lossless mode, and Fujifilm X-T1 files 7–14%
+  smaller.
+- 41 JPEG previews from the raw files of eight makers pack to 75.8% of their
+  size, where JPEG XL's lossless JPEG recompression reaches 79.9%. FLZ packs
+  them more than twice as fast (16.6 MB/s against 7.2) and unpacks them half
+  again as fast (19.0 MB/s against 12.9).
+- On 4,152 photographs (35 GB of JPEG files and raw files in 21 formats from
+  about 40 makers), every file unpacked byte for byte.
+
+### How it was measured
+
+- **Files**: real data only. Text: 10 MB of English Wikipedia, source code,
+  manual pages, C headers, HTML help, a system log and a word list. XML: a
+  property list, an SVG drawing, a COLLADA 3D scene and two application
+  files. Executables: eight for 64-bit Arm and for 32-bit and 64-bit x86, on
+  macOS, Linux and Windows. Network models: Core ML, ONNX and PyTorch files
+  with 32-bit, 16-bit and 8-bit weights. Raw photographs: a Sony A7C, a
+  Fujifilm X-T1, a Fujifilm X-T2 (compressed in camera) and a Canon 7D
+  (lossless JPEG), from the RawNIND dataset of UCLouvain.
+- **Machine**: Apple M3 Pro (6 performance and 6 efficiency cores), macOS
+  26.2, December 2026, with other programs running, so single times vary by
+  about 10%.
+- **Times** are wall-clock times of the whole program; the fastest of three
+  unpackings counts. Every unpacked file was compared byte for byte with the
+  original.
+- **Threads**: xz, 7-Zip and Zstandard were limited to one thread; Brotli and
+  LZMA use one. FLZ packs on several threads (`-y` codes its blocks on up to
+  four). It unpacks on one thread, except for the sensor data of raw
+  photographs and JPEG images, which it decodes in bands on all cores.
+- **Settings**: FLZ at level 3 (`-m3`, the default) unless `-m4` is shown.
+  7-Zip 26.06 `-mx9 -mmt1`, which picks its own filters for executables, and
+  `-mx9 -m0=PPMd`; xz 5.8.5 `-9e`, with `--x86` or `--arm64` before
+  `--lzma2=preset=9e` on executables; lzma is xz 5.8.5 `--format=lzma -9e`;
+  Brotli 1.0.9 `-q 11 -w 24`; Zstandard 1.5.2 `--ultra -22`.
 
 ## Build
 
@@ -149,6 +200,26 @@ Apple silicon an Intel CMake running under Rosetta is detected and the build
 still targets `arm64`.
 
 ## Command line
+
+```bash
+flz -y file
+```
+
+```bash
+flz file.flz
+```
+
+```bash
+flz photos
+```
+
+```bash
+flz photos.flza
+```
+
+`file` packs to `file.flz`, and `file.flz` unpacks to `file`. The directory
+`photos` packs to the archive `photos.flza`, which unpacks to a new directory
+`photos`; archives code with byte codes, or with context models under `-x`.
 
 ```
 flz [options] <input> [output]
@@ -184,55 +255,10 @@ flz [options] <input> [output]
   -v          print sizes and timings (-debug is accepted too)
 ```
 
-`file` compresses to `file.flz`; `file.flz` decompresses to `file`.
-
-### Archives of directories
-
-`flz dir` packs a whole directory into `dir.flza`; `flz dir.flza` unpacks it
-into a new directory `dir` (`flz -t dir.flza` checks it without writing).
-Every file is sorted into one of six kinds: machine code (the executables FLZ
-transforms), text, compressed media (JPEG, PNG, GIF, ZIP, gzip, MP4 and the
-like), raw photographs (those whose sensor data FLZ codes, below), large
-binary data (1 MiB and more, such as network weights) and small binary data. The files of each kind are packed together as one stream, in
-order of extension and path, so repeats between files are found as within one
-file. A stream is cut into pieces of at most 512 MiB, which FLZ codes one
-after another; a file may run on into the next piece, but a 16-bit twin (below)
-and the files rewritten against it start a new piece together when they would
-not fit in the current one. Executables keep their transforms: each is recognized at its own start
-in the stream (`member_starts` below). So do raw photographs: each one's sensor
-data is coded by the sensor model, and a photograph starts a new piece when it
-would not fit whole in the current one. JPEG images among the compressed media
-are coded through their coefficients, and every compressed file likewise starts
-a new piece when it would not fit. Byte codes code every kind, except text,
-which takes token cells; with `-x`, context models code machine code, text and
-small binary data, at the cost of slow unpacking.
-
-A network is often shipped twice, with 32-bit weights and with the same
-weights rounded to 16 bits. The archive finds such twins by content (anchors
-of 32 bytes chosen by their hash, taken from the 16-bit roundings of the
-32-bit file and looked up in the other large files) and rewrites each run of
-32-bit floats in the twin as its 16-bit roundings followed by what the
-rounding dropped, the twin's copy placed just before it. The roundings then
-repeat the twin byte for byte, and only the dropped bits are coded: about 13
-bits per weight instead of about 27. Weights that do not round to a normal
-16-bit number are listed apart. The rewriting works on integers only, and
-without a twin a file is left as it is, since the split alone does not pay.
-
-Unpacking decodes several pieces at once on threads of their own, up to
-1 GiB of them ahead of the piece whose files are being written. Each piece is
-decoded into memory mapped from the system and given back as soon as its files
-are written, the packed pieces are read through a mapping of the archive, and
-a rewritten weight file is rebuilt and written one run of floats at a time, so
-memory stays near the pieces in flight: about twice the piece size plus the
-pieces decoded ahead. With `-l` unpacking decodes one piece at a time: about
-half the memory (a little over twice the piece size) and twice the time.
-
-Folders, symbolic links, permissions and modification times (to the
-nanosecond) are kept; owners, hard links and extended attributes are not.
-Every piece and the catalog carry a 64-bit checksum. Unpacking refuses paths
-that would leave the target directory, writes no file through a link (links
-are made last) and never writes into an existing directory. The layout is
-described in [tools/archive.hpp](tools/archive.hpp).
+Archives keep folders, symbolic links, permissions and modification times (to
+the nanosecond); owners, hard links and extended attributes are not kept.
+Unpacking never writes into an existing directory, writes no file through a
+link and refuses paths that would leave the target directory.
 
 ## Library
 
@@ -252,775 +278,15 @@ unpacked size is stored elsewhere. For several files joined into one input,
 code of every executable among them is transformed (64-bit Arm executables
 need a start at a multiple of 4) and the sensor data of every raw photograph
 coded by its model. `flz::is_executable`, `flz::is_text` and
-`flz::is_raw_photograph` say how the coder would see an input. All functions are reentrant and can be called
-from several threads at once.
+`flz::is_raw_photograph` say how the coder would see an input. All functions
+are reentrant and can be called from several threads at once. A `.flz` file
+holds at most 4 GiB − 1 bytes.
 
-## File format
+## How it works
 
-A `.flz` file is
-
-| bytes | content |
-|---|---|
-| 0–3 | unpacked size, unsigned 32-bit little-endian |
-| 4–7 | packed size, unsigned 32-bit little-endian (may be omitted when the unpacked size is 0) |
-| 8– | packed stream |
-
-The packed stream:
-
-| bytes | content |
-|---|---|
-| 0 | header flags: 1 = literals go through an alphabet (with 8 or 16: a code region table follows), 2 = context 2 offsets are 24 bits wide (else 15; with 8: offsets are 31 bits wide, else 24), 4 = context 1 lengths are 7 bits wide (else 3), 8 = context model, 16 = byte codes, 32 = word contexts, 64 = text contexts, 128 = rich text contexts (8 and 16 together, with no other flag or with 1 alone: token cells; otherwise 16 never together with another flag; 8 only with at most one of 32, 64 and 128, and with 2; 32, 64 and 128 only with 8) |
-| 1–4 | only with flag 1 without 8 and 16: offset of the alphabet, counted from byte 1, little-endian |
-| … | only with flag 1 and 8 or 16: the code region table, then the branch streams when a region has kind 4, the field streams when a region has kind 10 or 11, the XML stream table when the region has kind 12, the size of the transformed text when the region has kind 13, or the layout and code of each region of kind 14 and the code of each region of kind 15 (below) |
-| … | bit stream, most significant bit of each byte first; with flag 8, the modelled stream instead; with flag 16, the byte-coded stream instead |
-| … | only with flag 1: alphabet size minus 1 (one byte), then the alphabet |
-
-**Numbers.** A field that holds values of up to *w* bits is written as an
-exponent of `bit_width(w)` bits, equal to the bit width of the value (0 for the
-value 0), followed by the value's bits below its leading one.
-
-**Contexts.** Three sets of field widths; decoding starts in context 1.
-
-| context | offset width | length width |
-|---|---|---|
-| 1 | 15 | 3 or 7 (header flag 4) |
-| 2 | 24 or 15 (header flag 2) | 7 |
-| 3 | 24 | 15 |
-
-**Symbols.** Each symbol starts with a flag bit, except inside a block (below).
-
-* Flag 1, literal: `literal_bits` bits (initially 8), plus `literal_base`
-  (initially 0). With an alphabet, the sum indexes it; otherwise it is the byte.
-* Flag 0: a code in the current offset width, then:
-
-| code | meaning | followed by |
-|---|---|---|
-| 0 | literal switch | a 15-bit-wide number *v*: `literal_base = v / 9`, `literal_bits = v % 9` |
-| 1 | match relative to the previous match | length, then a 6-bit-wide index *i*: offset = *i* + 64 × (previous offset / 64) |
-| 2, 3, 4 | switch to context 1, 2, 3 | nothing |
-| 5 | block | length *n*: the next *n* + 11 symbols other than literals carry no flag bit |
-| 6 | run | length *n*: repeat the previous byte *n* + 1 times |
-| ≥ 7 | match | length *n*: copy *n* + 3 bytes from distance offset − 7 + *n* + 3 |
-
-Every match offset (direct or relative) becomes the "previous offset". Lengths
-use the current context's length width. A match never overlaps the bytes it
-produces (distance ≥ length).
-
-**Context model (header flag 8).** Everything after byte 0 is one binary range
-code (LZMA style, without its leading zero byte). It holds the same kinds of
-symbol, with these differences:
-
-* there is a single context, with 24-bit offsets (31-bit with header flag 2,
-  which the encoder sets only when a match reaches further back than 24 bits
-  allow; a value that fits 24 bits is coded the same either way) and 15-bit
-  lengths;
-* there are no blocks, literal switches or context switches;
-* codes 0, 2 and 3 are matches at the most recent, second and third most recent
-  distinct match distances (runs do not count), followed by a length *n*: copy
-  *n* + 3 bytes from that distance; the distance used moves to the front, and
-  every other match puts its distance at the front (codes 4 and 5 are invalid);
-* a literal is a whole byte;
-* the two lowest bits of an offset of 64 or more come after the length, coded
-  as the two lowest bits of the distance.
-
-Every decision is coded with an adaptive probability, in symbol order:
-
-* a flag, with a probability chosen by the six flags before it; in streams of
-  256 KiB or more, by the four flags before it and the byte before it instead;
-* a literal byte, most significant bit first, each bit's probability mixed from
-  adaptive predictions keyed by the bits of the byte so far and by one to four
-  previous bytes, plus the byte at the distance of the most recent match (1
-  after a run) while the bits agree with it, then refined by the previous byte.
-  With word contexts (flag 32, for machine code and other data in 4-byte words)
-  the position of the byte modulo 4 joins the one-byte context and the choice
-  of mixing weights, and the prediction keyed by the bits of the byte so far is
-  keyed by that position and the byte four back as well. One more prediction
-  reads the words as 64-bit Arm instructions stored most significant byte
-  first, as the code transform leaves them: it is keyed by the position in the
-  word, by the opcode bits (31–21) and the top two bits of the first source
-  register (9–8) of the current word as far as they are known, and by the
-  opcode bits and destination register (4–0) of the word before, so that
-  instructions that differ only in their immediate fields share statistics
-  (about 3% smaller on a 64-bit Arm application, decompression about 15%
-  slower). With text contexts
-  (flag 64) the prediction keyed by the bits of the byte so far is keyed
-  instead by the letters of the word the byte continues (ASCII letters, case
-  folded, and the bytes of multi-byte UTF-8 characters), and the mixing weights
-  are chosen by all the bits of the byte so far. With rich text contexts (flag
-  128) the bits-only prediction stays, and three more join it: the one keyed by
-  the word, one keyed by the five previous bytes, and a context match: the byte
-  that followed the latest earlier occurrence of the six previous bytes,
-  trusted by how many bytes in a row that prediction has held and by whether
-  the previous byte is a letter. The mixing weights are then chosen by that
-  trust and by all the bits of the byte so far;
-* a code, length or index: its exponent bit by bit along a binary tree, then
-  the first four bits below its leading one along a tree chosen by the
-  exponent, then any further bits at probability one half. Codes keep separate
-  statistics by the kind of the symbol before (literal, match or run); lengths
-  by their code (run, repeated distance, relative offset, or the width of the
-  offset) and by the position of the symbol modulo 4;
-* the two low bits of a distance split off its offset: two bits along a tree
-  chosen by the two low bits of the most recent distance.
-
-The compressor codes its first candidate parse with plain contexts and, at the
-same time, with word contexts when the parse's distances lean towards multiples
-of 4 and with text contexts when the input is mostly text: rich text contexts
-at level 4, text contexts below. It keeps word or text contexts only when they
-make the output at least 1% smaller, since they cost decompression speed.
-
-At level 3 the parse of text gets one candidate whose literal prices are 1.2
-times what the text model spends on each byte: priced that high, the literals
-stay few, so decompression keeps its speed while the output shrinks (0.6% on
-the 10 MB test text).
-
-Level 4 trades decompression speed for size on text. Besides the rich text
-contexts, its parse prices the literals of text by what the rich text model
-actually spends on each byte, instead of an order 1 estimate, and so codes many
-short repeats as literals rather than matches. On the 10 MB test text this
-makes the output 6% smaller than level 3 (and 3% smaller than PPMd), and
-decompression about 2.4 times slower, because a literal costs far more to
-decode than a copy.
-
-The models are defined by [src/model.hpp](src/model.hpp); any change to them
-changes the format.
-
-**Byte codes (header flag 16).** Everything after byte 0 is one bit stream,
-read least significant bit first, made of blocks until the output is complete.
-Each block holds:
-
-* its output size and its number of sequences, 32 bits each;
-* the context mode (3 bits), the number of literal tables less one (8 bits)
-  and, when there are several, the context map: the table of each previous byte
-  (256 entries) for mode 0, of each context (1,024 entries) otherwise, each
-  entry of just enough bits;
-* one bit that is 1 when there are four command tables, chosen by the position
-  modulo 4 of the first byte of each sequence (else one); one bit that is 1
-  when there are four distance tables, chosen by the length of the match: 3 or
-  less, 4, 5–7, 8 or more (else one); and one bit that is 1 when the block's
-  literals are coded as differences (below);
-* the lengths of a "length code" (15 × 3 bits), then, coded with it, the code
-  lengths of every literal table (256 symbols), of the command tables (640
-  symbols each), of the count and length escape tables (72 symbols each) and
-  of the distance tables (288 symbols each). Lengths are 0–11; length-code
-  symbols 12, 13 and 14 repeat the previous length 3–6 times or write 3–10 or
-  11–138 zeros (2, 3 or 7 extra bits);
-* the sequences: a command; when its count is an escape, the count; that many
-  literals; when its length is an escape, the length; when its distance is
-  explicit, the distance;
-* the literals that complete the block.
-
-Codes are canonical Huffman codes of at most 11 bits, sent least significant
-bit first; a table with one symbol takes no bits, and a command table by
-position, an escape table or a distance table that no sequence uses may be
-empty. Each literal is coded with the
-table of its context: the byte before it in the output (0 at the start) times 4,
-plus a sub-context that the block's mode picks: 0 for mode 0; the literal's
-position modulo 4 for mode 1 (instruction words of machine code); for mode 2 the
-class of the byte two before (letters and bytes from 0x80 up, digits and white
-space, other printable characters, control characters); for mode 3 that byte's
-top two bits. Mode 4 suits instruction words: a literal at a position that is a
-multiple of 4 takes the byte four before it times 4, any other literal the
-byte before it times 4 plus its position modulo 4. In a block whose literals
-are differences, the symbol of a literal is the literal minus the byte that
-distance kind 0 would copy from at that point, modulo 256 (minus 0 while
-there is no recent distance); records and tables of numbers code much smaller
-so.
-
-A command *c* stands for a literal count *c* / 80, a distance kind
-(*c* / 16) mod 5 and a length (*c* mod 16) + 1. A count of 7 and a length of
-16 are escapes: the count is then 7 plus a value from the count escape table,
-and the length 16 plus a value from the length escape table. Distance
-kinds 0, 1 and 2 reuse the most recent, second and third most recent distinct
-match distances (the one used moves to the front); kind 3 copies from distance
-1 and leaves them alone; kind 4 is an explicit distance, which moves to the
-front. A value *v* is coded as a symbol: symbols 0–15 are *v* itself; symbol
-16 + 2(*t* − 4) + *b* stands for the values whose leading one is bit *t* and
-whose next bit is *b*, followed by the *t* − 1 bits below that. An explicit
-distance less one, *v*, is coded alike, except that a symbol from 16 up also
-holds the two lowest bits of *v*: symbol 16 + 4(2(*t* − 4) + *b*) + (*v* mod 4),
-followed by the *t* − 3 bits above those two. Distance symbols 240–287 are near
-repeats: symbol 240 + 16*k* + *j* stands for recent distance *k* (0, 1 or 2)
-minus *j* + 1 for *j* < 8, plus *j* − 7 for *j* ≥ 8. Copies may overlap the bytes
-they produce. The code is defined by [src/table_coding.hpp](src/table_coding.hpp).
-
-The compressor makes every choice a block offers (context mode, tables,
-bytes or differences) by estimating the coded size, and chooses the block
-lengths too: it cuts the input into spans of 2 MiB, estimates each span and
-its halves, quarters and eighths from their symbol counts, keeps the cheapest
-partition, and keeps a partition into several blocks only if it really codes
-smaller than one block. Blocks then end where the data changes, between the
-code and the tables of an executable or between the two images of a
-universal binary. At level 4 the parse takes a third pass and also tries, at
-every position, the distances within 8 of the recent ones (near repeats):
-the output is slightly smaller, and compression much slower.
-
-With byte codes, a branch stream (below) of up to 64 KiB is coded with
-context models instead when that is smaller: Huffman tables weigh on so few
-bytes, while decoding them with context models takes little time.
-
-**Token cells (header flags 8 and 16 together).** The data is taken as tokens:
-runs of word bytes (letters, digits, `_` and bytes from 0x80 up) and runs of
-all other bytes, of at most 32 bytes each. A token spelled for the first time
-gets the next number, from 1, while fewer than 2^*v* − 1 tokens are numbered;
-later new tokens stay without a number and are spelled every time they come.
-
-Byte 1 is the model version, 1. Bytes 2–5 hold four limits: the number of
-contexts *c* (1–8), the slot bits *s* (8–18, and no more than the bit width
-of the unpacked size less 2 when that is above 8), the vocabulary bits *v*
-(4–22) and the window bits *w* (4–24). Blocks follow until the output is
-complete: a varint with the size of the block, then its bytes.
-
-The coder is an asymmetric numeral system with a 32-bit state *x* kept in
-[2^23, 2^31). A step divides 2^*b* cells among its outcomes; the low *b* bits
-of *x* name a cell and with it the outcome. When the outcome has *f* cells, of
-which the named one is number *r*, *x* becomes *f* × (*x* >> *b*) + *r*, and
-while *x* is below 2^23 it is shifted left by 8 bits and the next byte of the
-block is added. A block starts with the four bytes of *x*, most significant
-first. It ends after the event that brings its number of steps to 2^18, or
-with the output; *x* is then 2^23 and every byte of the block has been read.
-The models carry over from block to block.
-
-Each event is one token or one repeat. A token is coded at the first of four
-levels that has it:
-
-1. *The cells.* A context is some of the eight tokens before, by number,
-   together with the kind of token expected: a word after another kind of
-   token and the reverse, or the same kind again after a token of 32 bytes.
-   The stream takes the first *c* of these contexts: the 1, 2, 3 and 4
-   tokens before, the tokens 2 and 4 back, the token 2 back, the tokens 2,
-   4 and 6 back, and the tokens 2, 4, 6 and 8 back (before a word, the
-   tokens 1, 3, 5 and 7 back are usually separators, so these contexts are
-   words alone). Each context has a slot, found by hashing among 2^*s* per
-   context, that keeps the last 14 tokens that followed it, the newest
-   first. The
-   slots found share 1,024 cells. Between 1 and 512 are kept for "none of
-   these", by how often the cells failed in the same situation; the rest are
-   split among the slots by the square of how often slots in the same state
-   held the token; and each slot deals its cells to its followers in turn,
-   the newest first, so a token that followed several times holds several.
-   The cell that *x* names is the token, and its cells in all the slots
-   together are the outcome.
-2. *The tokens used lately:* up to 256 per expected kind, the latest first. A
-   16-way table gives the bit width of the token's place (0–8), and the bits
-   below the leading one follow as they are. The place is counted without
-   the tokens that held cells at level 1, which this token cannot be. Value
-   9 starts a repeat instead, and 15 passes to the next level.
-3. *The rank.* The numbered tokens are kept in order of use: a token used
-   once more changes places with the first of those used as often. A 16-way
-   table gives the class of the rank plus one (0: below 64; 1–13: 7–19 bits;
-   14: 20 bits and more; 15: pass on), and its bits follow.
-4. *The spelling:* the length less one as two 16-way values (the high and the
-   low four bits), then each byte the same way, each value through a mix of
-   two tables: the one chosen by the kind and the byte before, and the one
-   chosen by a hash of the kind and the two bytes before, which weighs 0, 1,
-   2 or 3 quarters when it was used 0 times, once, 2–3 times or more.
-
-A repeat says that the next *n* ≥ 2 tokens are those that stood *d* tokens
-back, in the same order; the two stretches may overlap. After value 9 at
-level 2 come the count, a 16-way value (*n* − 2 itself for 0–7, a bit width
-class with the bits below the leading one up to 1,023, or 15 with *n* − 1,026
-in 16 bits), and the distance, another (0: the distance of the repeat
-before; 1: below 256, in 8 bits; 2–14: 9–21 bits; 15: in 28 bits). *d* is
-below 2^*w*, and a repeat holds no token without a number. Its tokens are
-copied without being coded, and enter the slots, the tokens used lately and
-the order by use as coded tokens do.
-
-A 16-way table divides 2^15 among its values and moves towards each value
-that comes: by a half, a quarter, an eighth and a sixteenth for the first
-four, by 1/32 from then on; every value keeps at least 32.
-
-The encoder prices every token as coded with no repeats, then takes a repeat
-wherever it costs fewer bits than the tokens it replaces (level 0 takes
-none; higher levels try more earlier places). It uses 5 contexts below level
-4 and all 8 at level 4, 2^16 slots per context for inputs of 512 KiB and
-more, fewer below, *v* = 22 and *w* = 22.
-The models are defined by [src/token_coding.hpp](src/token_coding.hpp); any
-change to them changes the format.
-
-**Code regions (header flag 1 with 8 or 16).** The table that follows byte 0
-lists regions of the unpacked data that hold machine code or unwind tables,
-which the encoder transformed before coding and the decoder restores after
-decoding. Numbers in the table are LEB128 varints (7 bits per byte, least
-significant first, the top bit set on every byte but the last). It holds the
-number of regions, then for each region, in order and without overlaps: its
-kind (one byte: 1 = 64-bit Arm, 2 = 32-bit x86 by byte scan, 3 = 64-bit x86,
-4 = 32-bit x86 with branch streams, 5 to 9 = unwind and exception tables, 10 =
-64-bit x86 with field streams, 11 = 32-bit x86 with field streams, 12 = an XML
-document, 13 = a source text, 14 = the sensor data of a raw photograph, 15 = a
-JPEG image, 16 = camera data kept as it is, below),
-its distance from the end of the region before (from the start of the data for
-the first) and its size. 64-bit Arm regions start and end on multiples of 4.
-Positions below are offsets in the whole unpacked data.
-
-* 64-bit Arm: each aligned 4-byte word of the region is stored with its bytes in
-  reverse order (most significant first). Before that, a BL instruction (top six
-  bits 100101) has its 26-bit field replaced by the field plus the word's
-  position divided by 4, modulo 2^26; an ADRP instruction (bit 31 set, bits 28–24
-  equal to 10000) has its 21-bit page field (bits 23–5 above bits 30–29) replaced
-  by the field plus the word's position divided by 4096, modulo 2^21. The
-  decoder reverses the bytes, then subtracts.
-* 32-bit x86, byte scan (kind 2; the encoder no longer writes it): the region is scanned from its start. At a byte E8 or E9 (CALL or JMP
-  with a 32-bit displacement) followed by four bytes in the region, the four
-  bytes are read little-endian as *v*; when the top byte of *v* is 00 or FF,
-  they are replaced by (*v* + *p* + 5) modulo 2^25, with bit 24 copied into bits
-  25–31, where *p* is the position of the E8 or E9 byte (the decoder subtracts
-  instead). Either way the scan continues after the four bytes; at any other
-  byte it continues at the next one.
-* 64-bit x86: the region is decoded instruction by instruction from its start:
-  legacy prefixes, a REX prefix, the opcode (one byte, 0F and one byte, 0F 38
-  or 0F 3A and one byte, or a VEX or EVEX instruction), the ModRM and SIB
-  bytes, then the sizes of the displacement and the immediate as the opcode and
-  prefixes give them. The walk ends at the first instruction that would not end
-  by the end of the region; the rest of the region is left alone. Two 32-bit fields are replaced by the field plus the position of
-  the end of the instruction, modulo 2^32: the displacement of a CALL (E8), and
-  the displacement of a memory operand relative to the instruction pointer
-  (ModRM mod 00 and r/m 101, without SIB), which addresses global data; the
-  decoder subtracts. The lengths depend only on bytes the transform leaves
-  alone, so the decoder finds the same instructions. The exact tables are in
-  the source.
-* 32-bit x86 with branch streams (kind 4, after the BCJ2 filter of 7-Zip): the
-  region is decoded instruction by instruction as for 64-bit x86, in 32-bit mode:
-  no REX prefix (40–4F are one-byte instructions); C4, C5 and 62 start a VEX or
-  EVEX prefix only when the next byte is C0 or above, else they take a ModRM
-  byte; 9A and EA take a 6-byte far address, D4 and D5 one byte; the address
-  size prefix selects 16-bit ModRM addressing; ModRM mod 00 r/m 101 is an
-  absolute address. The 32-bit displacement of every CALL (E8), JMP (E9) and
-  conditional jump (0F 80–8F) leaves the data (an operand size prefix makes it
-  16 bits, which stay): it goes to the end of one of three branch streams,
-  calls, jumps and conditional jumps, as four bytes, most significant first,
-  holding either the displacement or the position of the target (displacement
-  + position of the end of the instruction, modulo 2^32), as the stream's entry
-  in the branch stream table says. The walk ends as for 64-bit x86. The main
-  stream codes the bytes left, in order.
-* x86 with field streams (kind 10 in 64-bit mode, kind 11 in 32-bit mode): the
-  region is decoded instruction by instruction as for kinds 3 and 4. Each
-  instruction is its head (prefixes, opcode, ModRM and SIB bytes), then a
-  displacement, then an immediate (branch displacements and the addresses of
-  A0–A3 count as immediates); both may be empty. The head stays in the data;
-  the displacement and the immediate leave it, each to the end of one of eight
-  field streams: (0) the displacement of a memory operand relative to the
-  instruction pointer, as the position of its target; (1) the displacement of
-  a CALL (E8), as the position of its target; (2) the displacement of a JMP
-  (E9) or conditional jump (0F 80–8F) with 32 bits, as it is; (3) the 8-bit
-  displacement of a jump (70–7F, E0–E3, EB); (4) other 1-byte displacements;
-  (5) other displacements; (6) other 1-byte immediates; (7) other immediates.
-  Positions are the displacement plus the position of the end of the
-  instruction, modulo 2^32; the entries of streams 0, 1 and 2 are four bytes,
-  most significant first, those of the others the bytes of the field as they
-  are. The walk ends as for 64-bit x86. The main stream codes the bytes left,
-  in order.
-
-**Unwind and exception tables (kinds 5 to 9).** These regions hold the tables
-of ELF files that describe every function: `.eh_frame` (5), `.eh_frame_hdr`
-(6), `.gcc_except_table` (7), `.ARM.exidx` (8) and `.ARM.extab` (9). Their
-pointers become distances from the pointer before, in place: a number of *b*
-bytes (little-endian) changes modulo 2^(8*b*); a LEB128 number of *n* bytes
-changes modulo 2^(7*n*) and is written back in *n* bytes with the same top bits;
-a 31-bit offset (the low 31 bits of a word, relative to the word) changes modulo
-2^31 and keeps bit 31. A pointer encoding (as in DWARF) that the transforms
-change is one of 2, 4 or 8 bytes (low four bits 2, 3, 4, A, B or C), absolute
-or relative to its own position (high four bits 0 or 1); a relative pointer
-is taken as its value plus its position. The decoder restores kinds 5 and 8
-before 6, 7 and 9, which read pointers in them; the encoder transforms them
-after.
-
-* `.eh_frame` (kind 5): records from the start of the region, each a 4-byte
-  length and that many bytes, the first 4 of them an id. The walk ends at a
-  length below 4, at FFFFFFFF, at a record that does not end inside the region,
-  and at an FDE whose CIE is not a CIE before it in the region. Id 0 starts a
-  CIE: version 1 or 3, an augmentation string of at most 8 letters starting with
-  `z`, two LEB128 numbers, the return address register (a byte in version 1, else
-  LEB128) and the LEB128 length of the augmentation data; then per letter after
-  the `z`, `R` and `L` an encoding byte, `P` an encoding byte and a pointer in
-  that encoding (FF: none), `S`, `B` and `G` nothing. Any other letter, an `R`
-  encoding the transforms do not change, or such an `L` encoding (other than FF),
-  leaves the FDEs of the CIE alone but for their id. Any other id starts an FDE
-  and is the distance back from the id to its CIE: it becomes the CIE's distance
-  from the start of the region plus 1. In an FDE of a CIE with an `R` encoding of
-  *b* bytes, the function start that follows the id becomes its distance from
-  the end of the function of the FDE before (start + the *b*-byte size that
-  follows it; 0 before the first). When the CIE has an `L` encoding of *c*
-  bytes and the augmentation data after the size (a LEB128 length, then the
-  data) holds *c* bytes or more, the LSDA pointer at its start becomes its
-  distance from the LSDA pointer of the FDE before (0 before the first).
-* `.eh_frame_hdr` (kind 6), when it starts 01 1B 03 3B: the FDEs of the kind 5
-  regions give pairs (function start − region start, FDE position − region
-  start) modulo 2^32, sorted by the first number as a signed number, then by the
-  second; of pairs with the same first number only the first stays. The table at
-  byte 12, of as many pairs as the 4 bytes at byte 8 say (at most (size − 12) / 8),
-  holds each number less the number in the same place of the predicted pairs
-  (0 past their end), modulo 2^32.
-* `.gcc_except_table` (kind 7): the LSDA pointers of the FDEs of the kind 5
-  regions, when their encoding is relative and they lead into the region,
-  sorted; each LSDA is visited when it does not start before the end of the
-  bytes the visit before read. An LSDA it changes starts FF, then a type table
-  encoding (unless FF, followed by a LEB128 number), then 01 and the LEB128
-  length of a call-site table that ends inside the region; each call site is
-  four LEB128 numbers of at most 9 bytes (start, length, landing pad, action),
-  and the visit stops at a call site that is not. The start becomes its distance
-  from the end of the call site before (start + length; 0 before the first). A
-  landing pad other than 0 becomes its distance *d* from the last landing pad
-  other than 0 before it (0 before the first), and when *d* is 0 it becomes
-  instead the distance of 0 from that landing pad. The bytes a visit reads end
-  at the end of the call-site table, or where the LSDA turned out not to be one it
-  changes.
-* `.ARM.exidx` (kind 8): entries of two words. The function, a 31-bit offset in
-  the first word, becomes its distance from the function of the entry before (0
-  before the first). The second word, unless it is 1 or has bit 31 set, is a
-  31-bit offset to an `.ARM.extab` entry, which becomes its distance from the
-  entry of such a word before (0 before the first); when that distance is 1, the
-  word becomes instead what 1 would have become.
-* `.ARM.extab` (kind 9): the entries the second words of the kind 8 regions
-  lead to, when 8 bytes of them lie in the region, sorted, visited as in kind 7.
-  An entry whose first word has bit 31 set holds unwind instructions; the visit
-  reads that word only. Otherwise the first word, a 31-bit offset to the
-  personality routine, becomes the routine's position modulo 2^31; the top byte
-  of the second word counts further words of unwind instructions, and the LSDA
-  after them, when it starts in the region, gets the call-site transform of
-  kind 7.
-
-**Branch streams.** When a region has kind 4, the region table is followed by
-three entries, for calls, jumps and conditional jumps in this order: a varint
-holding twice the number of displacements in the stream, plus 1 when the
-stream holds displacements rather than target positions; then, when that
-number is not zero, a varint with the size of the packed stream and the packed
-stream itself: a header byte with flag 8 or 16 (never 1) and its stream. The
-main stream follows; it unpacks to the unpacked size less four bytes per
-displacement. The encoder stores the targets of calls and the displacements
-of conditional jumps, and codes jumps both ways and keeps the smaller.
-
-**Field streams.** When a region has kind 10 or 11, the region table is
-followed by eight entries, for the field streams in order: a varint with the
-number of bytes of the stream; then, when it is not zero, a varint with the
-size of the packed stream and the packed stream itself: a header byte with
-flag 8 or 16 (never 1) and its stream. The main stream follows; it unpacks to
-the unpacked size less the bytes of the field streams. A table never holds
-kinds 4 and 10 or 11 together.
-
-**XML documents (kind 12).** A region of kind 12 covers the whole unpacked
-data and is the only one. The region table is followed by a varint with the
-size of the main stream, a varint with the number of containers (at most 64),
-and per container a varint holding twice its number of bytes, plus 1 when it
-shares the shared stream; then, for each container that does not share it in
-order, and last for the shared stream when any container shares it, a varint
-with the size of the packed stream and the packed stream (a header byte with
-flag 8 or 16, never 1). The shared stream holds the containers that share it,
-one after the other. The main stream follows.
-
-The decoder walks the main stream with this parser, writing the document:
-content runs up to "<"; "<?" starts a processing instruction up to "?>",
-"<!--" a comment up to "-->", "<![CDATA[" a section up to "]]>", any other
-"<!" a declaration up to the first ">" outside square brackets (each up to the
-end of the data when it does not end); "</" starts a closing tag up to ">";
-"<" followed by a byte that is not white space, "/" or ">" starts a start tag,
-any other "<" is content. A start tag has a name (up to white space, "/" or
-">") and then, up to ">", white space, "/", other single bytes, and attributes:
-a name (bytes other than white space, "=", ">", "/", quotes), optional white
-space, "=", optional white space, and a value in double or single quotes. Open
-elements form a stack of at most 65,536 names: a start tag pushes its name
-unless the last byte before its ">" that is not white space is "/"; a closing tag whose name is the innermost one pops it, and
-one that names an element among the 64 innermost pops up to it. Two bytes of
-the main stream stand for what the encoder took out: 01 in content for the
-closing tag ("</", name, ">") of the innermost open element, which it pops;
-02 right after the opening quote of a value for the next value of the
-attribute's container, which ends at a 00 there. Containers are numbered by
-the first value of each attribute name; the 64th and later names share the
-last container (63). A value whose closing quote is missing stays in the main
-stream, with the rest of the data. The encoder transforms documents that
-start with an XML declaration (after a UTF-8 byte order mark and white space)
-and hold no byte 00, 01 or 02; containers of fewer than 4 KiB share the
-shared stream, and documents of fewer than 256 KiB, and every document at
-level 4, are also coded as they are, the smaller kept.
-
-**Source text (kind 13).** A region of kind 13 covers the whole unpacked data
-and is the only one. The region table is followed by a varint with the size
-of the transformed text, to which the stream unpacks; with token cells (header
-flags 8, 16 and 1, below) the table follows byte 0 the same way and the token
-cell stream follows it. The transformed text has as many lines (ended by 0A)
-as the text, and each line stands for one line of the text:
-
-* an empty line for an empty line;
-* 07 followed by a line for that line as it is;
-* a byte *r* from 01 to 03 followed by a line for the line with the indent of
-  rank *r* in front, and any other line for itself with the indent of rank 0
-  in front (such a line never starts with a space or a tab).
-
-The indent of a line is its leading spaces and tabs; a line with nothing else
-is blank. The decoder ranks four predictions of each indent, from the lines
-before and from the rest of the line, which it reads first:
-
-1. *from line*: the base is the indent of the line that opened the innermost
-   open bracket, or no indent when no bracket is open or the line starts with
-   "#"; none inside a block comment or a raw string;
-2. *from column*: the base is that indent followed by spaces up to the column
-   just after the innermost open bracket when it is "(" or "[";
-3. *previous*: the indent of the last line that is not blank;
-4. *none*: no indent.
-
-A base gives a prediction once a line of the same kind has had an indent that
-starts with the base followed by copies of one byte (the change is that many
-of that byte) or that the base starts with (the change is minus the
-difference); the prediction is the base changed likewise, cut at no indent.
-The kind of a line: inside a block comment, by whether it starts with "*";
-inside a raw string; starting with "#"; otherwise how it starts ("}", ")",
-"]", the word `case` or `default`, `public`, `private` or `protected` followed
-by ":", "//" or "/*", "{", one of `< > & | + - * / ? : . , =`, anything else),
-whether the last code byte before it that is not white space is other than
-";", "{", "}", ":" (and "#" after a preprocessor line) — not counted for a
-line that starts with a closing bracket — and, inside brackets, the innermost
-open bracket ("{", "(", "[") with the first word of the line that opened it
-(`namespace`, `class`, `struct`, `union`, `enum`, `switch`, `extern`,
-`template`, anything else). Rank 0 goes to the prediction that has been right
-most often for the kind, the first of the four in a tie; ranks 1 to 3 to the
-other three in order.
-
-After each line the decoder walks it: "//" ends the code of the line, "/*"
-starts a block comment up to "*/", a double quote a string up to the next
-unescaped one (a raw string up to its closing delimiter when the quote follows
-"R" and "(" comes within 17 bytes), a single quote not after a letter or digit
-a character literal; a line starting with "#" outside comments and strings is
-a preprocessor line, continued while a line ends with a backslash (before any
-carriage returns). Outside those, "{", "(" and "[" open a bracket (at most 256
-stay open, the outermost dropped) and a closing bracket closes the innermost
-one when it matches. The encoder transforms text that has no byte 01 to 07,
-is text (as for text contexts) and loses at least 1/32 of its bytes to the
-transform; texts of fewer than 256 KiB, and every text at level 4, are also
-coded as they are, the smaller kept.
-
-**Sensor data (kind 14).** Regions of kind 14 hold the samples of a camera
-sensor: 16-bit numbers, two bytes each, behind a colour filter mosaic, either
-Bayer (2x2 cells, two green cells on a diagonal) or a pattern of red, green and
-blue that repeats every *n* samples both ways, 2 ≤ *n* ≤ 8 (X-Trans: 6); or
-Fujifilm's lossless compression of such samples, or other cameras' packed or
-compressed forms of them. A table with a region of kind 14, 15 or 16 holds no
-other kinds than these three. After the table come, for each region in order,
-for kind 15 a varint with the size of its code and the code (below), for kind 16
-a varint with its size and its bytes as they are, for kind 14 a varint with its
-width in samples (without bits 3 and 4 below, the region's size is a whole
-number of rows of twice that many bytes), a layout byte (bit 0 set: the samples
-are big-endian, else little-endian; bit 1 set, Bayer: the green cells are those
-whose row and column add up to an even number, else to an odd one; bit 2 set: a
-pattern, and bit 1 clear; bit 3 set: Fujifilm's compressed data, and bit 0
-clear; bit 4 set: data a camera packed or compressed otherwise, below, and bits
-0 and 3 clear; the other bits 0), with bit 2 a byte *n* and *n*² bytes with the
-colours of the pattern row by row from the region's first sample (0 red, 1
-green, 2 blue), with bit 3 the 16 bytes of the compressed data's header and the
-colours that place its samples (36 for X-Trans, 6 rows of 6; 4 for Bayer), with
-bit 4 a byte naming the coding (1 packed, 2 lossless JPEG, 3 Nikon's, 4
-Olympus's, 5 Sony's, 6 Panasonic's, 7 Phase One's) and a varint with the size of
-its parameters and the parameters, then a varint with the size of the region's
-code and the code. The main stream follows; it unpacks to the unpacked size less
-the regions' bytes, which are the bytes before, between and after the regions in
-order.
-
-With bit 4 the region's code holds the samples of a grid that the camera's data
-fills, and the decoder writes that data again from them:
-[src/raw_codecs.hpp](src/raw_codecs.hpp) is the definition, with
-[lossless_jpeg.hpp](src/lossless_jpeg.hpp),
-[nikon_coding.hpp](src/nikon_coding.hpp),
-[olympus_coding.hpp](src/olympus_coding.hpp),
-[sony_coding.hpp](src/sony_coding.hpp),
-[panasonic_coding.hpp](src/panasonic_coding.hpp) and
-[phase_one_coding.hpp](src/phase_one_coding.hpp). In short: the data is pieces
-(strips, tiles or rows) on a grid, in the file's order row by row, column by
-column or as listed, each with the bytes before its data (a lossless JPEG
-frame's markers) and after it up to the next piece kept as they are; the samples
-leave out the low bits that are 0 in all of them. Packed data holds each row in
-a given number of bits per sample, in one of four bit orders, its rows padded or
-not. Lossless JPEG frames fill their tile row by row, or two by two for four
-components; Canon's fill vertical slices. Nikon's data is coded with one of its
-six tables from given starting predictions; Olympus's, Sony's, Panasonic's and
-Phase One's with their own codes. Where the samples do not settle what the
-camera wrote (which place of two holds a block's largest value, a larger shift
-or bit length than needed, a step of 0 that keeps a value), the parameters list
-the exceptions. The data written again must be exactly the region's.
-
-With bit 3 the region's code holds the samples of the compressed data, the
-height its header gives, and the width either the image's (the samples past
-it, up to the width rounded up to whole blocks, are then zero) or the rounded
-width; the decoder encodes them into Fujifilm's data again:
-[src/fuji_coding.hpp](src/fuji_coding.hpp) is the definition. In short: the
-header, the size of each block's data, zeros up to a multiple of 16 bytes, and
-the blocks, vertical strips of the image coded on their own, each padded with
-zeros to a multiple of 16 bytes. A block is coded in groups of 6 rows, as 12
-lines of one colour each (red and blue a line per two rows, green a line per
-row), in 6 passes of two lines, with predictions from the lines above and
-adaptive Golomb-Rice codes in 41 contexts.
-
-A region's code is a varint with its number of bands, a varint per band with
-the size of the band's range code, then those range codes (the LZMA-style coder
-of the context model, without its leading zero byte). The bands are runs of
-whole rows from the top, *r* rows each and the last one shorter, where *r* is
-the height divided by *b* = ⌊*s* / 2^21⌋ for *s* samples (at least 1, at most
-64), rounded up to a multiple of the period (2 for Bayer, else *n*). Each band is coded on its own, from fresh
-models, so the decoder can work on all of them at once. Its samples are coded
-row by row, left to right, as residuals from a prediction made from samples
-already coded in the band; [src/sensor_coding.hpp](src/sensor_coding.hpp) is
-the definition. In short: ten sub-predictions of each sample (from the nearest
-greens for a green sample, and for the other colours from the nearest samples of
-the same colour, alone and corrected by the change of the greens beside them)
-are blended with weights of 2^40 / *e*², where *e* is 1 plus each
-sub-prediction's error at the samples of the same colour to the left and above
-plus half of those at the two diagonal ones above; a running bias per context
-is added. The residual's magnitude is coded through a value model (an exponent
-tree and four bits below the leading one, the rest at probability one half) and
-its sign through a counter keyed by the sign before; both are chosen by the
-context: the colour (green, other colour on even rows, on odd rows), the
-prediction in half octaves (the top 12 of 32) and a bucket of the residuals at
-those neighbours. Samples in the first two rows of a band, the first four
-columns or the last three are predicted by the nearest sample of the same
-colour to the left, else above, else 0, with a fixed bucket.
-
-A pattern is coded the same way with other sub-predictions, made per place in
-the pattern from the nearest samples of the same colour already coded (up to
-12 within 6 rows above and 6 columns either side, nearest first): the nearest,
-the second, the mean of the first 2, 4 and 8, least-squares planes through the
-first 4, 6 and 10 (weights with 12 fraction bits, computed with integers), the
-first plus the second minus their parallelogram's fourth corner when it is
-there, and for red and blue the nearest corrected by the change of the greens
-left, above left, above and above right of both; for green, the mean of the
-nearest and the 4-point plane. Errors are taken at the first four neighbours.
-The colour class of the context is red, blue, green with a green beside it, or
-another green. Samples within 7 rows of the top of a band or 7 columns of an
-edge, and places with fewer than 10 such neighbours, take the nearest sample
-of the same colour inside the band, or 0.
-
-**JPEG images (kind 15).** A region of kind 15 is a JPEG image of the kind
-cameras, phones and the previews in raw files hold: sequential DCT with
-Huffman codes (markers C0 and C1), 8-bit samples, 1 to 4 components with
-sampling factors of 1 to 4 and at most 10 blocks per MCU, every component in
-one scan, with or without restart markers. The region runs from the first
-marker after the start of image marker and the application segments (APPn,
-COM) that follow it, up to and including the end of image marker; the start
-of image marker and the application segments stay in the main stream. The
-region's code is a varint with the size of its marker segments up to and
-including the start of scan, those segments as they are, a byte with the
-restart marker after the last MCU (0 for none, 1 to 8 for D0 to D7: some
-encoders write one), a varint with the number of bands, a varint per band
-with the size of its range code, then those range codes. The decoder writes
-the entropy-coded data from the coefficients the way the standard describes
-(a DC difference from the component's block before, reset at each restart;
-ZRL only before a non-zero coefficient; EOB after the last non-zero one unless
-it is the 63rd), each restart interval and the scan padded with 1 bits, the
-restart markers D0 to D7 in turn, then the end of image marker; the encoder
-takes only images whose data is exactly that.
-
-The bands are runs of whole MCU rows: *b* = ⌊*B* / 2^16⌋ bands for *B*
-blocks (at least 1, at most the number of MCU rows), band *i* starting at MCU
-row ⌊*R* · *i* / *b*⌋ of *R*. Each band is coded on its own, from fresh models,
-component after component in the order of the scan, each component's blocks
-row by row; [src/jpeg_coding.hpp](src/jpeg_coding.hpp) is the definition. In
-short: every decision is binary, its probability made by a mixer from two to
-three adaptive contexts. Per block come the count of its inner non-zero
-coefficients (neither frequency 0); its inner coefficients in zigzag order up
-to the last non-zero one (whether zero, the bit width in unary, the bits below
-the leading one, the sign), in contexts of the position, the non-zero ones
-still to come, the size of the same coefficient in the blocks above, to the
-left, above left and above right, and of the coefficients above and to the
-left of it in the block; its first row and first column, each coefficient in
-contexts of a prediction from the block above (left): the pixels at the
-boundary continue the neighbour's last two rows (columns) with their
-gradient, which, the inner coefficients known, gives the row's (column's)
-coefficients; and the DC coefficient as the difference from the mean of such
-estimates from every row and column at the boundaries, keyed by their spread.
-
-The encoder takes the regions from the input's own headers: the sections that
-hold instructions in 64-bit Mach-O images (also inside universal binaries), the
-executable sections of ELF files and the code sections of PE files, for 64-bit
-Arm and for x86 (32 and 64 bits), and the unwind and exception tables of ELF
-files for any machine. Sensor regions come from TIFF-based raw files (Sony ARW,
-Nikon NEF, Pentax PEF, DNG and others, whose headers start II*\0 or MM\0*): a
-directory (the first, those chained after it, or their SubIFDs) that describes
-an uncompressed colour filter array image of 9 to 16 bits per sample, one
-sample per pixel, stored two bytes per sample in the file's byte order in
-strips that follow each other, 64 KiB or more, with a pattern of red, green and
-blue of 2 to 8 samples a side (or none given: Bayer); and from Fujifilm RAF
-files, through the container of the sensor data that the header points to,
-the X-Trans pattern taken from the Fuji tag 0x0131. Sensor data of a RAF file
-that starts with the header of Fujifilm's lossless compression is a region as
-far as its block sizes reach, its samples placed by the tag read backwards
-(Bayer: red, green, green, blue); the encoder leaves it in the main stream
-when its samples do not encode back into exactly its bytes, or when its code
-would not save a 128th of them, since the main stream's models hardly shrink
-such data. Files describe their
-patterns in more than one way, so the encoder chooses the layout from the data:
-of the pattern's shifts and its half turn (for Bayer, of the two diagonals),
-the one under which the samples differ least from their nearest neighbours of
-the same colour in every 16th row. A region whose code would not save a
-sixteenth of its bytes is left in the main stream. JPEG regions come from raw
-files and from any other input without code regions: each start of image
-marker (FF D8 FF) whose marker segments describe an image of the kind above
-and whose scan ends at an end of image marker, of 4 KiB or more, outside the
-sensor regions; the application segments of such an image are searched too
-(thumbnails sit there), the image's own data is not. The encoder leaves an
-image in the main stream when its coefficients do not encode back into exactly
-its bytes, or when its code would not save a sixteenth of them. x86 code gets field streams (kinds 10 and 11) when the
-input holds 2 KiB of it or more, else kinds 3 and 4; with byte codes, field
-streams of up to 4 KiB also try context models, the smaller kept. A table
-region starts where its section starts (a table that overlaps the region
-before is left out); a kind 5 region ends after the last record the walk
-takes, a kind 8 region after its last whole entry; kinds 6 and 7 come only
-with a kind 5 region, kind 9 only with a kind 8 region.
-Classic streams never carry the table, so FLZ 1.0 reads them as before. The
-transforms are defined by [src/code_filter.hpp](src/code_filter.hpp) and
-[src/unwind_filter.hpp](src/unwind_filter.hpp), the XML transform by
-[src/xml_filter.hpp](src/xml_filter.hpp), the source text transform by
-[src/source_filter.hpp](src/source_filter.hpp), and the sensor regions by
-[src/raw_filter.hpp](src/raw_filter.hpp),
-[src/sensor_coding.hpp](src/sensor_coding.hpp) and
-[src/fuji_coding.hpp](src/fuji_coding.hpp), the JPEG regions by
-[src/jpeg_coding.hpp](src/jpeg_coding.hpp).
-
-## Notes
-
-* The three context parses of classic FLZ run in parallel, so peak memory
-  holds three match finders at once. The optimal parses of `-x` and `-y` take
-  their matches from a binary tree of up to 8 MiB of positions at levels up
-  to 3 and 16 MiB at level 4 (about 8 bytes per position), searched on a
-  thread of its own ahead of the parse; the
-  candidate parses of `-x` share one such tree and run side by side. With
-  `-y`, the blocks are coded and the literal prices worked out on up to four
-  threads.
-* Repeats of 128 bytes or more that lie beyond that window (as in model files
-  that store their weights more than once) are found before the parse: a
-  rolling hash of 32 bytes picks about one position in 32 by content, and a
-  table of these, 4 bytes per entry and up to 64 MB, finds the earlier copy,
-  which is then checked and extended both ways. The parse takes such a repeat
-  at once, and the tree skips its positions. `-y` reaches back up to 4 GiB,
-  `-x` up to 2 GiB.
-* Before those parses, on inputs of 1 MiB or more, a quick pass estimates
-  what short matches would save in each 64 KiB of the input: it looks up
-  the four bytes at each position in a table of the latest position with
-  the same hash and prices a match there at the bit count of its distance
-  plus 12 bits. Where the savings come to less than 1/128 of what the bytes
-  cost as literals, as in the weights of neural network models and in
-  compressed data, no match finder looks at those positions: the parse
-  takes repeats found as above, now at any distance, plus runs and the
-  recent distances. Text, machine code and tables of records save far more
-  and are searched as before. On model files `-y` compresses about nine
-  times as fast so, and `-x` about twice as fast, within 0.2% of the size.
-* The greedy parse that prices the candidate parses of `-x` searches as
-  level 1 does on inputs of 1 MiB or more, and never deeper than level 3 on
-  shorter ones. A deeper search moves the output by a few bytes, but on short
-  inputs whose three-byte keys keep repeating, such as tables of numbers, it
-  walks thousands of earlier positions at every byte: at `-x -m4` a 0.9 MB
-  colour lookup table took 61 s that way and takes 5 s now.
-* Token cells need about 25 MB of tables for inputs of 512 KiB and more
-  (37 MB at level 4; less below), 4 bytes for each of the last 4 million tokens and about 25
-  bytes per distinct token, in both directions. The encoder holds a second
-  set of tables to price the tokens, on a thread of its own, and 9 bytes per
-  token.
-* A `.flz` file never claims more than 16,384 times its packed size, so that
-  a damaged header cannot ask for an absurd amount of memory. `-x`, `-y` and
-  `-z` can pack very repetitive input tighter than that; such input is
-  stored with the classic coding instead.
-* Inputs larger than 4 GiB − 1 bytes are refused: the container stores 32-bit sizes.
-* Damaged input raises `flz::Error`; the decoder checks every read and copy.
-* The context model needs up to about 53 MB of model tables in both directions
-  (69 MB with word or text contexts, 101 MB with rich text contexts; less for inputs
-  under 1 MiB), and the encoder one
-  more byte per input byte. While choosing the literal contexts the encoder
-  codes up to three candidates at once, with tables for each.
+[DESIGN.md](DESIGN.md) describes every mode, model and transform, the layout
+of archives and the exact layout of a `.flz` file, with the memory each mode
+needs.
 
 ## License
 
