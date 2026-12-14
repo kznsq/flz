@@ -7,6 +7,7 @@
 
 #include "code_filter.hpp"
 #include "jpeg_coding.hpp"
+#include "png_coding.hpp"
 #include "raw_filter.hpp"
 #include "source_filter.hpp"
 #include "xml_filter.hpp"
@@ -508,19 +509,17 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
             split_fields = has_field_regions(regions);
             if (split_fields && has_split_regions(regions))
                 corrupt("branch streams and field streams together");
-            const auto photo = [](const CodeRegion& r) {
-                return r.kind == CodeKind::kSensor || r.kind == CodeKind::kJpeg || r.kind == CodeKind::kStored;
-            };
+            const auto photo = [](const CodeRegion& r) { return is_photo(r.kind); };
             raw = std::any_of(regions.begin(), regions.end(), photo);
             if (raw) {
                 if (!std::all_of(regions.begin(), regions.end(), photo))
-                    corrupt("sensor data or JPEG images with other regions");
+                    corrupt("sensor data or JPEG or PNG images with other regions");
                 for (const CodeRegion& r : regions) {
                     std::uint64_t width = 0, size = 0;
-                    if (r.kind == CodeKind::kJpeg || r.kind == CodeKind::kStored) {
+                    if (r.kind == CodeKind::kJpeg || r.kind == CodeKind::kStored || r.kind == CodeKind::kPng) {
                         if (!read_varint(packed, start, size) || size > packed.size() - start ||
                             (r.kind == CodeKind::kStored && size != r.size))
-                            corrupt(r.kind == CodeKind::kJpeg ? "bad JPEG region" : "bad stored region");
+                            corrupt(r.kind == CodeKind::kJpeg ? "bad JPEG region" : r.kind == CodeKind::kPng ? "bad PNG region" : "bad stored region");
                         sensor_fuji.emplace_back();
                         sensor_codecs.emplace_back();
                         sensor_layouts.emplace_back();
@@ -700,6 +699,15 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                         if (regions[k].kind == CodeKind::kJpeg) {
                             if (!decode_jpeg(sensor_codes[k], sensor[k]))
                                 failed[k] = "bad JPEG image stream";
+                            return;
+                        }
+                        if (regions[k].kind == CodeKind::kPng) {
+                            try {
+                                if (!decode_png(sensor_codes[k], sensor[k]))
+                                    failed[k] = "bad PNG image stream";
+                            } catch (const std::bad_alloc&) {
+                                failed[k] = "bad PNG image stream";
+                            }
                             return;
                         }
                         if (regions[k].kind == CodeKind::kStored) {

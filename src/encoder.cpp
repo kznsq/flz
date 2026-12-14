@@ -44,6 +44,7 @@
 
 #include "code_filter.hpp"
 #include "jpeg_coding.hpp"
+#include "png_coding.hpp"
 #include "raw_filter.hpp"
 #include "source_filter.hpp"
 #include "xml_filter.hpp"
@@ -3925,7 +3926,7 @@ std::vector<std::uint8_t> code_sensor(SensorRegion& r, std::span<const std::uint
 // shrinks, and Canon's CR3 data, is kept as it is, so that coding the rest
 // does not spend time on it.
 std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, const std::vector<SensorRegion>& found,
-                                       const std::vector<JpegRegion>& jpegs, const CompressOptions& options)
+                                       const std::vector<JpegRegion>& jpegs, const std::vector<PngRegion>& pngs, const CompressOptions& options)
 {
     struct Coded {
         CodeRegion region;
@@ -3933,18 +3934,34 @@ std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, cons
         std::vector<std::uint8_t> code;
     };
     // The regions are coded side by side, the largest first: sensor regions
-    // first in `order` (index i), then JPEG regions (index found.size() + j).
+    // first in `order` (index i), then JPEG regions (index found.size() + j),
+    // then PNG files (after those).
     std::vector<SensorRegion> regions(found.begin(), found.end());
-    std::vector<std::vector<std::uint8_t>> codes(found.size() + jpegs.size());
+    std::vector<std::vector<std::uint8_t>> codes(found.size() + jpegs.size() + pngs.size());
+    const std::size_t first_png = found.size() + jpegs.size();
     std::vector<char> stored(found.size(), 0);
     std::vector<std::size_t> order;
     for (std::size_t i = 0; i < codes.size(); ++i)
         order.push_back(i);
-    const auto size_of = [&](std::size_t i) { return i < found.size() ? found[i].size : jpegs[i - found.size()].size; };
+    const auto size_of = [&](std::size_t i) {
+        return i < found.size() ? found[i].size : i < first_png ? jpegs[i - found.size()].size : pngs[i - first_png].size;
+    };
     std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return size_of(a) > size_of(b); });
     if (!order.empty())
         sensor_detail::for_each_band(order.size(), [&](std::size_t n) {
             const std::size_t i = order[n];
+            if (i >= first_png) {
+                const PngRegion& g = pngs[i - first_png];
+                std::vector<std::uint8_t> code;
+                try {
+                    code = encode_png(input.subspan(static_cast<std::size_t>(g.offset), static_cast<std::size_t>(g.size)));
+                } catch (const std::bad_alloc&) {
+                    code.clear();
+                }
+                if (!code.empty() && code.size() < g.size - g.size / 32)
+                    codes[i] = std::move(code);
+                return;
+            }
             if (i >= found.size()) {
                 const JpegRegion& j = jpegs[i - found.size()];
                 std::vector<std::uint8_t> code =
@@ -3974,8 +3991,10 @@ std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, cons
         if (i < found.size())
             coded.push_back({{regions[i].offset, regions[i].size, stored[i] != 0 ? CodeKind::kStored : CodeKind::kSensor}, i,
                              std::move(codes[i])});
-        else
+        else if (i < first_png)
             coded.push_back({{jpegs[i - found.size()].offset, jpegs[i - found.size()].size, CodeKind::kJpeg}, 0, std::move(codes[i])});
+        else
+            coded.push_back({{pngs[i - first_png].offset, pngs[i - first_png].size, CodeKind::kPng}, 0, std::move(codes[i])});
     }
     if (coded.empty())
         return {};
@@ -3987,7 +4006,7 @@ std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, cons
     std::vector<std::uint8_t> table;
     write_code_regions(table, table_regions);
     for (const Coded& c : coded) {
-        if (c.region.kind == CodeKind::kJpeg || c.region.kind == CodeKind::kStored) {
+        if (c.region.kind == CodeKind::kJpeg || c.region.kind == CodeKind::kStored || c.region.kind == CodeKind::kPng) {
             write_varint(table, c.code.size());
             table.insert(table.end(), c.code.begin(), c.code.end());
             continue;
@@ -4078,12 +4097,20 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
         std::vector<CodeRegion> regions = regions_of(input, options.member_starts);
         {
             const std::vector<SensorRegion> sensor = sensor_regions_of(input, options.member_starts);
-            std::vector<JpegRegion> taken;
+            std::vector<PngRegion> png_taken;
             for (const SensorRegion& r : sensor)
+                png_taken.push_back({r.offset, r.size});
+            const std::vector<PngRegion> pngs = find_png_regions(input, png_taken);
+            // JPEG images outside the sensor data and the PNG files, in order.
+            std::vector<JpegRegion> taken;
+            for (const PngRegion& r : png_taken)
                 taken.push_back({r.offset, r.size});
+            for (const PngRegion& r : pngs)
+                taken.push_back({r.offset, r.size});
+            std::sort(taken.begin(), taken.end(), [](const JpegRegion& a, const JpegRegion& b) { return a.offset < b.offset; });
             const std::vector<JpegRegion> jpegs = find_jpeg_regions(input, taken);
-            if (!sensor.empty() || (!jpegs.empty() && regions.empty())) {
-                std::vector<std::uint8_t> packed = encode_photo(input, sensor, jpegs, options);
+            if (!sensor.empty() || ((!jpegs.empty() || !pngs.empty()) && regions.empty())) {
+                std::vector<std::uint8_t> packed = encode_photo(input, sensor, jpegs, pngs, options);
                 if (!packed.empty())
                     return packed;
             }

@@ -76,10 +76,14 @@ enum class CodeKind : std::uint8_t {
     kX86Fields = 11,
     kXml = 12,     // a whole XML document (xml_filter.hpp), the only region
     kSource = 13,  // a whole source text (source_filter.hpp), the only region
-    kSensor = 14,  // sensor data of a raw photograph (raw_filter.hpp); only with kSensor, kJpeg and kStored regions
-    kJpeg = 15,    // a JPEG image coded through its coefficients (jpeg_coding.hpp); only with kSensor, kJpeg and kStored regions
-    kStored = 16,  // camera data no model takes that hardly shrinks, kept as it is; only with kSensor, kJpeg and kStored regions
+    kSensor = 14,  // sensor data of a raw photograph (raw_filter.hpp); only with photo regions (kSensor to kPng)
+    kJpeg = 15,    // a JPEG image coded through its coefficients (jpeg_coding.hpp); only with photo regions
+    kStored = 16,  // camera data no model takes that hardly shrinks, kept as it is; only with photo regions
+    kPng = 17,     // a PNG file coded through its pixels (png_coding.hpp); only with photo regions
 };
+
+// Kinds of regions that come only with each other: parts of photographs and images.
+inline constexpr bool is_photo(CodeKind k) { return k >= CodeKind::kSensor && k <= CodeKind::kPng; }
 
 inline constexpr bool has_fields(CodeKind k) { return k == CodeKind::kX86_64Fields || k == CodeKind::kX86Fields; }
 
@@ -1097,7 +1101,7 @@ inline bool read_code_regions(std::span<const std::uint8_t> in, std::size_t& at,
             return false;
         const std::uint8_t kind = in[at++];
         std::uint64_t gap = 0, length = 0;
-        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kStored) ||
+        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kPng) ||
             !read_varint(in, at, gap) || !read_varint(in, at, length) || length == 0 || gap > size - end ||
             length > size - end - gap)
             return false;

@@ -8,7 +8,8 @@
 // each executable is transformed, and the sensor data of each raw photograph
 // coded by its own model, at the file's own start
 // (CompressOptions::member_starts). JPEG images among the compressed media
-// are coded through their coefficients. A raw photograph or a compressed file
+// are coded through their coefficients, PNG files through their pixels. A raw
+// photograph or a compressed file
 // starts a new piece when it would not fit whole in the current one. A file of
 // 32-bit network weights whose 16-bit twin is in the archive is rewritten so
 // that it repeats the twin (float_twins.hpp), and the twin is placed just

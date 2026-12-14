@@ -25,7 +25,9 @@
 #include "float_twins.hpp"
 #include "flz/flz.hpp"
 #include "fuji_coding.hpp"
+#include "deflate_coding.hpp"
 #include "jpeg_coding.hpp"
+#include "png_coding.hpp"
 #include "raw_filter.hpp"
 #include "sensor_coding.hpp"
 #include "source_filter.hpp"
@@ -2990,6 +2992,240 @@ void test_progressive_jpeg(const fs::path& dir)
     CHECK(restores(rewritten, "with invented runs", false) > restores(jpeg, "progressive_libjpeg.jpg", false) + 50);
 }
 
+// A deflate stream of `raw` as an encoder of the replay `r` would write it,
+// with some of its tokens changed (with one chance in `odds` each): a match
+// written as literals or shortened, another position of the chain taken. The
+// blocks hold `block` tokens each, as zlib makes them, except every fifth,
+// written with the fixed code, and a stored block of the bytes of a few
+// literals now and then.
+Bytes deflate_stream(const Bytes& raw, flz::detail::deflate_detail::Replay r, std::uint32_t odds, std::size_t block, std::mt19937& rng)
+{
+    namespace dd = flz::detail::deflate_detail;
+    dd::ZlibReplay replay(raw, r);
+    dd::Stream stream;
+    std::size_t at = 0;
+    while (at < raw.size()) {
+        dd::Token t = replay.predict();
+        if (odds != 0 && rng() % odds == 0) {
+            if (t.length != 0 && rng() % 2 == 0)
+                t = {};
+            else if (t.length > 3)
+                t.length = static_cast<std::uint16_t>(3 + rng() % (t.length - 3));
+            else if (t.length != 0)
+                replay.chain(64, [&](std::uint32_t d, std::uint32_t l) {
+                    if (l >= t.length && rng() % 3 == 0) {
+                        t.distance = static_cast<std::uint16_t>(d);
+                        return false;
+                    }
+                    return true;
+                });
+        }
+        if (t.length != 0) {
+            bool same = t.distance != 0 && t.distance <= at && at + t.length <= raw.size();
+            for (std::size_t i = 0; same && i < t.length; ++i)
+                same = raw[at + i] == raw[at + i - t.distance];
+            if (!same) {
+                std::fprintf(stderr, "deflate stream: token at %zu does not fit the data\n", at);
+                ++g_failures;
+                return {};
+            }
+        }
+        stream.tokens.push_back(t);
+        replay.advance(t);
+        at += t.length != 0 ? t.length : 1;
+    }
+    std::size_t first = 0, start = 0;
+    for (std::size_t n = 0; first < stream.tokens.size(); ++n) {
+        dd::Block b;
+        b.size = static_cast<std::uint32_t>(std::min(block, stream.tokens.size() - first));
+        std::size_t bytes = 0;
+        bool literals = true;
+        for (std::size_t i = first; i < first + b.size; ++i) {
+            bytes += stream.tokens[i].length != 0 ? stream.tokens[i].length : 1;
+            literals &= stream.tokens[i].length == 0;
+        }
+        dd::zlib_block(std::span<const dd::Token>(stream.tokens).subspan(first, b.size), raw, start, b);
+        if (n % 5 == 4)
+            b.type = 1;
+        if (n % 7 == 6 && literals && bytes < 65536)
+            b.type = 0;
+        if (b.type == 0)
+            b.size = static_cast<std::uint32_t>(bytes);
+        else if (b.type == 1)
+            dd::fixed_lengths(b.lengths);
+        stream.blocks.push_back(b);
+        first += b.size;
+        start += bytes;
+    }
+    Bytes out;
+    CHECK(dd::write(stream, raw, out));
+    return out;
+}
+
+// The deflate coder: streams of zlib's levels, hash sizes and strategies come
+// back whole, also with tokens no replay predicts, with fixed and stored
+// blocks; their codes are small when the replay is the stream's own. Damaged
+// codes are refused or give some bytes; a stream that ends early, or damaged,
+// is refused or comes back.
+void test_deflate_coding()
+{
+    namespace d = flz::detail;
+    namespace dd = flz::detail::deflate_detail;
+    std::mt19937 rng(181);
+    // Data with repeats near and far: rows of a picture, then words.
+    Bytes raw;
+    for (std::size_t y = 0; y < 300; ++y)
+        for (std::size_t x = 0; x < 400; ++x)
+            raw.push_back(static_cast<std::uint8_t>((x * 3 + y * 5) / 7 + (rng() % 5 == 0 ? rng() % 9 : 0)));
+    const Bytes text = generated_text(60000, 182);
+    raw.insert(raw.end(), text.begin(), text.end());
+    struct Case {
+        dd::Replay replay;
+        std::uint32_t odds;
+        std::size_t block;
+    };
+    const std::vector<Case> cases = {{{1, 8, 15, dd::kDefault}, 0, 16383},  {{6, 8, 15, dd::kDefault}, 0, 16383},
+                                     {{9, 9, 15, dd::kDefault}, 0, 32767},  {{6, 8, 15, dd::kFiltered}, 0, 16383},
+                                     {{3, 7, 12, dd::kDefault}, 0, 8191},   {{1, 8, 15, dd::kRunLength}, 0, 16383},
+                                     {{1, 8, 15, dd::kHuffmanOnly}, 0, 16383}, {{6, 8, 15, dd::kDefault}, 20, 5000},
+                                     {{4, 9, 15, dd::kDefault}, 3, 777}};
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        const Case& k = cases[i];
+        const Bytes stream = deflate_stream(raw, k.replay, k.odds, k.block, rng);
+        if (stream.empty())
+            continue;
+        Bytes back_raw;
+        std::size_t size = 0;
+        const Bytes code = d::encode_deflate(stream, k.replay.window, 2, back_raw, size, raw.size());
+        Bytes back;
+        if (code.empty() || size != stream.size() || back_raw != raw || !d::decode_deflate(code, raw, back) || back != stream) {
+            dd::Stream parsed;
+            Bytes parsed_raw;
+            const bool parses = dd::parse(stream, parsed, parsed_raw, raw.size());
+            Bytes again;
+            const bool writes = parses && dd::write(parsed, parsed_raw, again) && again == stream;
+            std::fprintf(stderr, "deflate coder does not restore stream %zu (code %zu, parses %d, writes back %d, raw same %d)\n", i, code.size(), parses,
+                         writes, parsed_raw == raw);
+            ++g_failures;
+            continue;
+        }
+        if (k.odds == 0 && code.size() * 100 > stream.size()) {
+            std::fprintf(stderr, "deflate stream %zu of its own replay costs %zu of %zu\n", i, code.size(), stream.size());
+            ++g_failures;
+        }
+        for (int trial = 0; trial < 40; ++trial) {
+            Bytes bad = code;
+            if (trial % 2 == 0)
+                bad.resize(rng() % bad.size());
+            else
+                for (int n = 0; n < 3; ++n)
+                    bad[rng() % bad.size()] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+            Bytes out;
+            (void)d::decode_deflate(bad, raw, out);
+        }
+        for (int trial = 0; trial < 10; ++trial) {
+            Bytes bad = stream;
+            if (trial % 2 == 0)
+                bad.resize(rng() % bad.size());
+            else
+                bad[rng() % bad.size()] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+            Bytes r2;
+            std::size_t n = 0;
+            const Bytes c2 = d::encode_deflate(bad, 15, 2, r2, n, raw.size() * 2);
+            Bytes out;
+            CHECK(c2.empty() || (d::decode_deflate(c2, r2, out) && out.size() == n && std::equal(out.begin(), out.end(), bad.begin())));
+        }
+    }
+}
+
+// The PNG files of tests/data, written from a drawn picture by Python's zlib
+// (levels 1, 6 and 9, filtered and run length strategies, one hash size of
+// 9, short IDAT chunks, every filter type; RGB, RGBA, grey, grey and alpha,
+// 16-bit RGB), by Pillow and by Apple's ImageIO: each is found after its
+// signature, its code is smaller and decodes into exactly its chunks, and the
+// file comes back through the container, also inside other bytes. Damaged
+// files come back, coded or not; damaged codes are refused or give some bytes.
+void test_png_coding(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    std::mt19937 rng(191);
+    for (const char* name : {"png_zlib1_rgb.png", "png_zlib6f_rgba.png", "png_zlib9_gray.png", "png_zlib6_rgb16.png", "png_zlib1rle_ga.png",
+                             "png_pillow_rgb.png", "png_imageio_rgb.png"}) {
+        const Bytes file = read_file(dir / name);
+        const std::vector<d::PngRegion> found = d::find_png_regions(file, {});
+        if (found.size() != 1 || found[0].offset != 8 || found[0].size != file.size() - 8) {
+            std::fprintf(stderr, "PNG file %s not found\n", name);
+            ++g_failures;
+            continue;
+        }
+        const std::span<const std::uint8_t> region = std::span(file).subspan(8);
+        const Bytes code = d::encode_png(region);
+        Bytes back(region.size(), 0xAB);
+        if (code.empty() || !d::decode_png(code, back) || !std::equal(back.begin(), back.end(), region.begin())) {
+            std::fprintf(stderr, "PNG coder does not restore %s\n", name);
+            ++g_failures;
+            continue;
+        }
+        if (code.size() * 100 >= region.size() * 90) {
+            std::fprintf(stderr, "PNG coding of %s does not pay: %zu of %zu\n", name, code.size(), region.size());
+            ++g_failures;
+        }
+        Bytes longer(region.size() + 1);
+        CHECK(!d::decode_png(code, longer));
+        for (int trial = 0; trial < 30; ++trial) {
+            Bytes bad = code;
+            if (trial % 2 == 0)
+                bad.resize(rng() % bad.size());
+            else
+                for (int n = 0; n < 3; ++n)
+                    bad[rng() % bad.size()] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+            try {
+                (void)d::decode_png(bad, back);
+            } catch (const std::bad_alloc&) {
+            }
+        }
+        for (int coding = 1; coding < 4; ++coding) {
+            flz::CompressOptions options;
+            options.context_model = coding == 1;
+            options.byte_codes = coding == 2;
+            options.token_cells = coding == 3;
+            const Bytes packed = flz::compress(file, options);
+            CHECK(flz::decompress(packed) == file);
+            CHECK(region_kinds(packed, file.size()) == std::vector<d::CodeKind>{d::CodeKind::kPng});
+        }
+        // Damaged files: found or not, coded or not, they come back.
+        for (int trial = 0; trial < 12; ++trial) {
+            Bytes bad = file;
+            if (trial % 3 == 0)
+                bad.resize(rng() % bad.size());
+            for (int k = 0; k < 1 + trial % 4; ++k)
+                bad[rng() % bad.size()] = static_cast<std::uint8_t>(rng());
+            for (const d::PngRegion& g : d::find_png_regions(bad, {})) {
+                const std::span<const std::uint8_t> r = std::span(bad).subspan(g.offset, g.size);
+                const Bytes c = d::encode_png(r);
+                Bytes b(r.size());
+                CHECK(c.empty() || (d::decode_png(c, b) && std::equal(b.begin(), b.end(), r.begin())));
+            }
+            if (trial % 4 == 0)
+                CHECK(round_trip(bad, flz::kDefaultLevel, 2) == bad);
+        }
+    }
+    // Two PNG files among other bytes, and a JPEG image after them.
+    Bytes mixed = generated_text(20000, 192);
+    const Bytes a = read_file(dir / "png_zlib1_rgb.png"), b = read_file(dir / "png_imageio_rgb.png");
+    mixed.insert(mixed.begin() + 5000, a.begin(), a.end());
+    mixed.insert(mixed.end() - 3000, b.begin(), b.end());
+    JpegSpec jpeg;
+    jpeg.seed = 193;
+    const Bytes j = generated_jpeg(jpeg);
+    mixed.insert(mixed.end(), j.begin(), j.end());
+    flz::CompressOptions options;
+    options.byte_codes = true;
+    const Bytes packed = flz::compress(mixed, options);
+    CHECK(flz::decompress(packed) == mixed);
+    CHECK((region_kinds(packed, mixed.size()) == std::vector<d::CodeKind>{d::CodeKind::kPng, d::CodeKind::kPng, d::CodeKind::kJpeg}));
+}
+
 void test_raw()
 {
     namespace d = flz::detail;
@@ -3659,6 +3895,14 @@ void test_golden(const fs::path& dir)
     CHECK(flz::decompress(read_file(dir / "raw_jpeg_m3x.flz")) == generated_raf(small_jpeg_raf(), true, false));
     // And of a progressive JPEG image.
     CHECK(flz::decompress(read_file(dir / "jpeg_progressive_m3x.flz")) == read_file(dir / "progressive_imageio.jpg"));
+    // And of PNG images coded through their pixels: one written by Pillow,
+    // whose deflate data differs from zlib's, and a 16-bit one.
+    for (const auto& [archive, image] : {std::pair{"png_pillow_m3x.flz", "png_pillow_rgb.png"}, std::pair{"png_rgb16_m3y.flz", "png_zlib6_rgb16.png"}}) {
+        const Bytes packed = read_file(dir / archive);
+        const Bytes png = read_file(dir / image);
+        CHECK(flz::decompress(packed) == png);
+        CHECK(region_kinds(packed, png.size()) == std::vector<flz::detail::CodeKind>{flz::detail::CodeKind::kPng});
+    }
     // And of raw files whose sensor data a camera codec holds: lossless JPEG
     // tiles two by two, column by column, with low bits 0; Nikon's lossy data
     // with a split; packed data with padded rows; Olympus's data; Sony's
@@ -3704,7 +3948,8 @@ void test_corrupt_input(const fs::path& dir)
     std::vector<Bytes> archives;
     for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz", "source_m3x.flz", "source_m3y.flz", "source_m3z.flz", "raw_m3x.flz", "raw_m3y.flz", "raw_xtrans_m3x.flz", "raw_fuji_m3x.flz", "raw_jpeg_m3x.flz", "raw_ljpeg_m3x.flz",
                              "raw_nikon_m3x.flz", "raw_packed_m3y.flz", "raw_olympus_m3x.flz", "raw_sony_m3x.flz",
-                             "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz", "jpeg_progressive_m3x.flz"})
+                             "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz", "jpeg_progressive_m3x.flz", "png_pillow_m3x.flz",
+                             "png_rgb16_m3y.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
     // with limits that are reached.
@@ -4246,6 +4491,8 @@ int main(int argc, char* argv[])
         {"fuji coding", [](const fs::path&) { test_fuji_coding(); }},
         {"jpeg coding", [](const fs::path&) { test_jpeg_coding(); }},
         {"progressive jpeg", test_progressive_jpeg},
+        {"deflate coding", [](const fs::path&) { test_deflate_coding(); }},
+        {"png coding", test_png_coding},
         {"raw", [](const fs::path&) { test_raw(); }},
         {"lossless jpeg", [](const fs::path&) { test_lossless_jpeg(); }},
         {"raw codecs", [](const fs::path&) { test_raw_codecs(); }},

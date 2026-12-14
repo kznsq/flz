@@ -774,6 +774,48 @@ private:
     std::size_t history_ = 0, slot_ = 0;
 };
 
+// A gated linear mixer in the logistic domain: N predictions and a bias,
+// weighted by the weights of a set the caller chooses.
+template <std::size_t N>
+class Mixer {
+public:
+    explicit Mixer(std::size_t sets) : weights_(sets * (N + 1), kInitialWeight)
+    {
+        for (std::size_t s = 0; s < sets; ++s)
+            weights_[s * (N + 1) + N] = 0;
+    }
+
+    FLZ_ALWAYS_INLINE int p(std::size_t set, const std::array<int, N>& probabilities)
+    {
+        set_ = set * (N + 1);
+        std::int64_t dot = 0;
+        for (std::size_t i = 0; i < N; ++i) {
+            inputs_[i] = stretch(probabilities[i]);
+            dot += std::int64_t{weights_[set_ + i]} * inputs_[i];
+        }
+        inputs_[N] = 256;
+        dot += std::int64_t{weights_[set_ + N]} * inputs_[N];
+        mixed_ = kSquash[static_cast<std::size_t>(std::clamp<std::int64_t>(dot >> 16, -2047, 2047) + 2047)];
+        return std::clamp(mixed_, 1, kProbabilityOne - 1);
+    }
+
+    FLZ_ALWAYS_INLINE void update(int bit)
+    {
+        const int error = ((bit << kProbabilityBits) - mixed_) * kRate;
+        for (std::size_t i = 0; i <= N; ++i)
+            weights_[set_ + i] += (inputs_[i] * error) >> 16;
+    }
+
+private:
+    static constexpr std::int32_t kInitialWeight = static_cast<std::int32_t>(65536 * 6 / (5 * N));
+    static constexpr int kRate = 12;
+
+    std::vector<std::int32_t> weights_;
+    std::array<int, N + 1> inputs_{};
+    std::size_t set_ = 0;
+    int mixed_ = kProbabilityOne / 2;
+};
+
 // Adaptive coding of a number in the exponent and mantissa form of format.hpp.
 // The exponent (the bit width of the value) is coded most significant bit
 // first along a binary tree; the first kModelledMantissaBits bits below the

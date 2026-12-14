@@ -147,6 +147,25 @@ one smaller than 4 KB; the 14 progressive ones among them pack to 85.0% (98.1%
 before the model took them, 89.1% with JPEG XL). It codes the previews of 1,195
 of the raw files; most of the others have no JPEG image inside.
 
+PNG images in any input without machine code, a PNG file itself among them,
+are decompressed into their pixels, coded by a model of their own, and their
+compressed data written again byte for byte. Encoders make different choices
+within deflate, so the stream is not compressed again from scratch: a replay
+of zlib's encoder runs along it and the code keeps only where the stream
+differs from what the replay predicts. Streams that zlib wrote, and those of
+Apple's ImageIO (macOS screenshots among them), cost about a hundredth of a
+percent of their size that way; those of zlib-ng (Pillow, OpenCV) 7–15%, and
+those of stb_image_write 11–15%. On a sample of 784 PNG files of 1.27 GB
+(icons, screenshots, masks, renders and photographs, drawn from 7,716 files on
+one Mac and its external disk), every file unpacked byte for byte. With `-x`
+they pack to 62.2% of their size, where FLZ packed them to 95.9% before; JPEG
+XL's lossless mode (effort 7), which keeps only the pixels and cannot give the
+file back, reaches 53.3%. 605 of the files pack smaller than before and 27
+larger, by 50 KB in all: small images with large metadata chunks, which the
+region keeps as they are, and nearly blank or few-colour images, whose deflate
+data the context models packed better as it was. Large photographs pack at
+1.2–2 MB/s and unpack at 2.5–4 MB/s on 12 cores.
+
 ## Archives of directories
 
 `flz dir` packs a whole directory into `dir.flza`; `flz dir.flza` unpacks it
@@ -163,7 +182,8 @@ not fit in the current one. Executables keep their transforms: each is recognize
 in the stream (`member_starts` below). So do raw photographs: each one's sensor
 data is coded by the sensor model, and a photograph starts a new piece when it
 would not fit whole in the current one. JPEG images among the compressed media
-are coded through their coefficients, and every compressed file likewise starts
+are coded through their coefficients, PNG images through their pixels, and
+every compressed file likewise starts
 a new piece when it would not fit. Byte codes code every kind, except text,
 which takes token cells; with `-x`, context models code machine code, text and
 small binary data, at the cost of slow unpacking.
@@ -211,7 +231,7 @@ The packed stream:
 |---|---|
 | 0 | header flags: 1 = literals go through an alphabet (with 8 or 16: a code region table follows), 2 = context 2 offsets are 24 bits wide (else 15; with 8: offsets are 31 bits wide, else 24), 4 = context 1 lengths are 7 bits wide (else 3), 8 = context model, 16 = byte codes, 32 = word contexts, 64 = text contexts, 128 = rich text contexts (8 and 16 together, with no other flag or with 1 alone: token cells; otherwise 16 never together with another flag; 8 only with at most one of 32, 64 and 128, and with 2; 32, 64 and 128 only with 8) |
 | 1–4 | only with flag 1 without 8 and 16: offset of the alphabet, counted from byte 1, little-endian |
-| … | only with flag 1 and 8 or 16: the code region table, then the branch streams when a region has kind 4, the field streams when a region has kind 10 or 11, the XML stream table when the region has kind 12, the size of the transformed text when the region has kind 13, or the layout and code of each region of kind 14 and the code of each region of kind 15 (below) |
+| … | only with flag 1 and 8 or 16: the code region table, then the branch streams when a region has kind 4, the field streams when a region has kind 10 or 11, the XML stream table when the region has kind 12, the size of the transformed text when the region has kind 13, or the layout and code of each region of kind 14 and the code of each region of kind 15 or 17 (below) |
 | … | bit stream, most significant bit of each byte first; with flag 8, the modelled stream instead; with flag 16, the byte-coded stream instead |
 | … | only with flag 1: alphabet size minus 1 (one byte), then the alphabet |
 
@@ -487,7 +507,7 @@ kind (one byte: 1 = 64-bit Arm, 2 = 32-bit x86 by byte scan, 3 = 64-bit x86,
 4 = 32-bit x86 with branch streams, 5 to 9 = unwind and exception tables, 10 =
 64-bit x86 with field streams, 11 = 32-bit x86 with field streams, 12 = an XML
 document, 13 = a source text, 14 = the sensor data of a raw photograph, 15 = a
-JPEG image, 16 = camera data kept as it is, below),
+JPEG image, 16 = camera data kept as it is, 17 = a PNG image, below),
 its distance from the end of the region before (from the start of the data for
 the first) and its size. 64-bit Arm regions start and end on multiples of 4.
 Positions below are offsets in the whole unpacked data.
@@ -732,9 +752,9 @@ sensor: 16-bit numbers, two bytes each, behind a colour filter mosaic, either
 Bayer (2x2 cells, two green cells on a diagonal) or a pattern of red, green and
 blue that repeats every *n* samples both ways, 2 ≤ *n* ≤ 8 (X-Trans: 6); or
 Fujifilm's lossless compression of such samples, or other cameras' packed or
-compressed forms of them. A table with a region of kind 14, 15 or 16 holds no
-other kinds than these three. After the table come, for each region in order,
-for kind 15 a varint with the size of its code and the code (below), for kind 16
+compressed forms of them. A table with a region of kind 14, 15, 16 or 17 holds
+no other kinds than these four. After the table come, for each region in order,
+for kinds 15 and 17 a varint with the size of its code and the code (below), for kind 16
 a varint with its size and its bytes as they are, for kind 14 a varint with its
 width in samples (without bits 3 and 4 below, the region's size is a whole
 number of rows of twice that many bytes), a layout byte (bit 0 set: the samples
@@ -871,32 +891,6 @@ the image best), except after the blocks listed as exceptions, where it does
 the opposite. Unpacking a progressive image holds all its coefficients, 128
 bytes per block, where a sequential one is written band by band.
 
-A region of kind 15 may also hold a progressive JPEG image (marker C2) with
-8-bit samples and components as above, its coefficients written in several
-scans, each of a band of frequencies and some of their bits. The scans must
-follow each other as the standard allows (each coefficient first coded once,
-then refined a bit at a time; each component's first DC scan before its AC
-scans), the quantisation tables must come before the first scan, and between
-scans only Huffman tables, restart intervals, comments and application
-segments may come. The code is a varint with the size of the marker segments,
-those segments as they are without the entropy-coded data between them (up to
-and including each scan's start of scan, then those after the last scan);
-per scan a byte with the restart marker after its last MCU, for a refinement
-scan of AC coefficients a varint with its limit of waiting correction bits
-(below), a varint with the number of its exceptions and a varint per
-exception (the first its block, each other the blocks after the one before);
-then the bands of the image's final coefficients, as above. The decoder
-writes each scan from the coefficients as the standard describes. The one
-choice left to an encoder is where an end-of-band run ends, a run of blocks
-with nothing more to code in the band, written as one code: a run ends before
-a block with codes of its own, at a restart and at the end of the scan;
-otherwise the decoder ends it when it reaches 32,767 blocks and, in a
-refinement scan, when more correction bits wait to be written with it than the
-scan's limit (937 as libjpeg has it; the encoder chooses the limit that fits
-the image best), except after the blocks listed as exceptions, where it does
-the opposite. Unpacking a progressive image holds all its coefficients, 128
-bytes per block, where a sequential one is written band by band.
-
 The bands are runs of whole MCU rows: *b* = ⌊*B* / 2^16⌋ bands for *B*
 blocks (at least 1, at most the number of MCU rows), band *i* starting at MCU
 row ⌊*R* · *i* / *b*⌋ of *R*. Each band is coded on its own, from fresh models,
@@ -915,6 +909,72 @@ boundary continue the neighbour's last two rows (columns) with their
 gradient, which, the inner coefficients known, gives the row's (column's)
 coefficients; and the DC coefficient as the difference from the mean of such
 estimates from every row and column at the boundaries, keyed by their spread.
+
+**PNG images (kind 17).** A region of kind 17 is a PNG file without its
+8-byte signature, which stays in the main stream: its chunks from IHDR to the
+end of IEND. It holds an image of 8- or 16-bit samples, grey, grey and alpha,
+RGB or RGBA (colour types 0, 4, 2 and 6), not interlaced, whose IDAT chunks
+follow each other and hold one zlib stream. The region's code is a varint with
+the size of the kept bytes and those bytes (the region without the data and
+the CRC of its IDAT chunks, whose lengths still say how much each held); a
+flags byte (bit 0: the IDAT chunks' CRCs follow, 4 bytes each, since they are
+not those of the chunks; bit 1: the zlib stream's Adler-32 follows, 4 bytes,
+for the same reason; the other bits 0); the zlib header's two bytes; a varint
+with the number of bytes after the zlib stream in the IDAT data and those
+bytes; a varint with the size of the deflate code and that code; a varint with
+the size of the filter code and that code; then the pixels' code. The
+decoder decodes the pixels, filters each row with its filter type as PNG
+defines them, writes the deflate stream from those bytes, the Adler-32 and
+the bytes after it, and puts the IDAT data back into the chunks, each with its
+CRC. The encoder takes only files whose data comes back exactly so.
+
+The deflate code is a byte with the replay's level (1 to 9) and, above it, its
+strategy (0 default, 1 filtered, 2 Huffman codes only, 3 run lengths), a byte
+with zlib's memory level (8 or 9) and, above it, the window's bits (8 to 15,
+from the zlib header), then a range code;
+[src/deflate_coding.hpp](src/deflate_coding.hpp) is the definition. The replay
+is zlib's encoder with these settings: its hash of three bytes and chains of
+the earlier positions with the same hash, its chain, lazy, good and nice
+lengths, its lazy matching, its block size and the Huffman trees it builds.
+It follows the stream's own tokens (literals and matches), predicting each
+from the state zlib would be in had it written the tokens before. In short:
+the range code holds the number of blocks; per block its type, for a stored
+block its padding bits and size, for another its number of tokens unless it
+is the last (whether it equals the one before, else the number); each token:
+whether the replay predicted it, else whether it is a match, its length
+(whether it is the predicted length, else the length) and its distance as its
+rank among the chain's positions that match at least as long, up to 8,192 of
+them in chain order, or, when the chain does not reach it, the distance
+itself; for a block with codes of its own, whether its code lengths are those
+zlib builds from the block's symbol counts and whether its header writes them
+as zlib does, else the lengths and the header; then the bits after the last
+block. All of it through adaptive bit models. The encoder tries the replays
+on the first 8,192 tokens (every level with memory levels 8 and 9, levels 4 to
+9 also filtered, and level 1 with run lengths and with Huffman codes only),
+those of the level the zlib header names first, and takes at once one that
+predicts them all; otherwise it keeps the cheapest of the three cheapest on
+the first 65,536 tokens.
+
+The filter code holds each row's filter type (0 to 4) through the range coder,
+in the context of the one before. The pixels' code is a varint with the number
+of bands, a varint per band with the size of its range code, then those range
+codes: *b* = ⌊*S* / 2^21⌋ bands for *S* samples (at least 1, at most 64 and
+the number of rows), band *i* starting at row ⌊*H* · *i* / *b*⌋ of *H*, each
+coded on its own, from fresh models, pixel by pixel, the green channel first
+in a colour image; [src/image_coding.hpp](src/image_coding.hpp) is the
+definition. In short: each sample is predicted by 12 sub-predictions (the
+neighbours left, above, above left and above right, gradients and means of
+them, and for the channels after the first the same neighbours corrected by
+how the first channel changes from them to this pixel), blended with weights
+that fall with the square of each one's errors at the neighbours, and corrected
+by the running bias of its context. The residual's bit width is coded in unary
+and its first three bits below the leading one, each bit mixed from three
+contexts (the size of the residuals and the texture around it; the residuals
+left, above and diagonally apart; the spread of the sub-predictions and the
+predicted value), the other bits at even odds, then its sign. A table keeps
+the pixel that last followed each combination of the four neighbours left,
+above left, above and above right; once the same pixel has followed them
+twice, each of its samples is first offered with one bit.
 
 The encoder takes the regions from the input's own headers: the sections that
 hold instructions in 64-bit Mach-O images (also inside universal binaries), the
@@ -946,7 +1006,12 @@ and whose scan ends at an end of image marker, of 4 KiB or more, outside the
 sensor regions; the application segments of such an image are searched too
 (thumbnails sit there), the image's own data is not. The encoder leaves an
 image in the main stream when its coefficients do not encode back into exactly
-its bytes, or when its code would not save a sixteenth of them. x86 code gets field streams (kinds 10 and 11) when the
+its bytes, or when its code would not save a sixteenth of them. PNG regions
+come from the same inputs: each PNG signature that starts a file of the kind
+above, of 512 bytes or more, outside the sensor regions; JPEG images are not
+searched inside them. The encoder leaves a file in the main stream when its
+data does not come back exactly, or when its code would not save a 32nd of
+its bytes. x86 code gets field streams (kinds 10 and 11) when the
 input holds 2 KiB of it or more, else kinds 3 and 4; with byte codes, field
 streams of up to 4 KiB also try context models, the smaller kept. A table
 region starts where its section starts (a table that overlaps the region
@@ -961,7 +1026,10 @@ transforms are defined by [src/code_filter.hpp](src/code_filter.hpp) and
 [src/raw_filter.hpp](src/raw_filter.hpp),
 [src/sensor_coding.hpp](src/sensor_coding.hpp) and
 [src/fuji_coding.hpp](src/fuji_coding.hpp), the JPEG regions by
-[src/jpeg_coding.hpp](src/jpeg_coding.hpp).
+[src/jpeg_coding.hpp](src/jpeg_coding.hpp), and the PNG regions by
+[src/png_coding.hpp](src/png_coding.hpp),
+[src/deflate_coding.hpp](src/deflate_coding.hpp) and
+[src/image_coding.hpp](src/image_coding.hpp).
 
 ## Notes
 

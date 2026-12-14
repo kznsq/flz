@@ -4,8 +4,8 @@ A lossless compressor and C++20 library by Andrii Frolov aka kznsq.
 
 FLZ looks at what it is packing and codes each kind of data with a model made
 for it: text as words, executables as instructions, XML as markup, raw
-photographs as sensor samples and JPEG images as their coefficients. Every
-file comes back byte for byte.
+photographs as sensor samples, JPEG images as their coefficients and PNG
+images as pixels. Every file comes back byte for byte.
 
 On 32 real files (483 MB of text, XML, executables, neural network models and
 raw photographs), `flz` with no option packs to 48.7% of the original size,
@@ -30,7 +30,7 @@ each of them from the start.
 (smallest); the default is 3.
 
 **Models for each kind of data**: executables, XML, program source, raw
-photographs and JPEG images, described [below](#models-for-each-kind-of-data).
+photographs, JPEG and PNG images, described [below](#models-for-each-kind-of-data).
 
 **Archives of directories**: `flz dir` packs a whole directory into one file.
 
@@ -258,6 +258,19 @@ mode but `-1`, with no further option.
   Progressive JPEG images, which store the picture in several passes from
   coarse to fine, are taken too: FLZ codes their final coefficients and writes
   every pass again when unpacking.
+- **PNG images**. PNG stores pixels compressed with deflate, the method of zip
+  and gzip, which finds repeats in the bytes but knows nothing of pictures.
+  FLZ decompresses them and codes the pixels with a model of its own, which
+  predicts each one from its neighbours, green first and the other colours
+  from how green changed. When unpacking, it has to compress the pixels again
+  exactly as the program that wrote the file did, and programs differ in the
+  repeats they choose. So FLZ replays the encoder of zlib, the library most
+  programs use, along the file's own data, and stores only the choices where
+  the file differs from the replay: almost nothing for files that zlib or
+  macOS wrote, 7–15% of the compressed size for files from other libraries.
+  It takes grey, grey and alpha, RGB and RGBA images of 8 or 16 bits per
+  sample; other PNG files, palette and interlaced images among them, are
+  packed like any other data.
 
 ## Archives of directories
 
@@ -265,7 +278,7 @@ mode but `-1`, with no further option.
 (machine code, text, compressed media, raw photographs, large and small binary
 data), and each kind is packed as one stream, so a repeat between two files is
 found as easily as a repeat within one file, while every executable, raw
-photograph and JPEG image still gets its own model. Neural network weights
+photograph, JPEG and PNG image still gets its own model. Neural network weights
 shipped twice, once as 32-bit numbers and once rounded to 16 bits, are found by
 their content, and for the 32-bit copy only the bits that the rounding dropped
 are coded. Unpacking decodes several pieces at once and writes each file as
@@ -369,6 +382,10 @@ Measured on other files (details in [DESIGN.md](DESIGN.md)):
   pack to 76.7% of their size, where JPEG XL's lossless JPEG recompression
   reaches 81.2%; the 14 progressive ones among them pack to 85.0%, where JPEG
   XL reaches 89.1%.
+- On 784 PNG files (1.27 GB of icons, screenshots, masks, renders and
+  photographs), every file unpacked byte for byte. They pack to 62.2% of their
+  size, where FLZ packed them to 95.9% before it coded their pixels. JPEG XL's
+  lossless mode reaches 53.3%, but it keeps only the pixels, not the file.
 
 ### How it was measured
 
@@ -389,7 +406,7 @@ Measured on other files (details in [DESIGN.md](DESIGN.md)):
 - **Threads**: xz, 7-Zip and Zstandard were limited to one thread; Brotli and
   LZMA use one. FLZ packs on several threads (`-y` codes its blocks on up to
   four). It unpacks on one thread, except for the sensor data of raw
-  photographs and JPEG images, which it decodes in bands on all cores.
+  photographs, JPEG and PNG images, which it decodes in bands on all cores.
 - **Settings**: FLZ at level 3 (`-m3`, the default) unless `-m4` is shown.
   7-Zip 26.06 `-mx9 -mmt1`, which picks its own filters for executables, and
   `-mx9 -m0=PPMd`; xz 5.8.5 `-9e`, with `--x86` or `--arm64` before
