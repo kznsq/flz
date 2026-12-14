@@ -1452,7 +1452,7 @@ LiteralPlan plan_literals(std::span<const std::uint8_t> input, const std::vector
                           const std::vector<std::uint8_t>& bytes, const std::vector<std::uint8_t>& differences = {})
 {
     constexpr std::size_t kModeChoiceLiterals = 4096;
-    const std::uint32_t modes = positions.size() < kModeChoiceLiterals ? 1 : kContextModes;
+    const std::uint32_t modes = positions.size() < kModeChoiceLiterals ? 1u : static_cast<std::uint32_t>(kContextModes);
     const std::size_t streams = differences.empty() ? 1 : 2;
     std::array<std::array<std::vector<std::array<std::uint32_t, 256>>, kContextModes>, 2> counts;
     for (std::size_t s = 0; s < streams; ++s)
@@ -3511,19 +3511,19 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
         // decode than copies (the order 1 estimate at offset 0 stays as a
         // fallback). Level 3 prices text once by what the fast text model
         // spends, at a factor above 1, which keeps the literals few.
-        struct Prices {
+        struct PriceSet {
             int factor_tenths;  // 0: the order 1 estimate
             int offset_halves;
         };
-        const std::vector<Prices> price_sets = s.level >= 4 && text ? std::vector<Prices>{{8, 0}, {6, 0}, {0, 0}}
-                                               : s.level >= 4        ? std::vector<Prices>{{0, -2}, {0, -1}, {0, 0}}
-                                               : s.level == 3 && text ? std::vector<Prices>{{0, -1}, {12, 0}}
-                                               : s.level == 3        ? std::vector<Prices>{{0, -1}, {0, 0}}
-                                                                     : std::vector<Prices>{{0, -1}};
+        const std::vector<PriceSet> price_sets = s.level >= 4 && text ? std::vector<PriceSet>{{8, 0}, {6, 0}, {0, 0}}
+                                                 : s.level >= 4        ? std::vector<PriceSet>{{0, -2}, {0, -1}, {0, 0}}
+                                                 : s.level == 3 && text ? std::vector<PriceSet>{{0, -1}, {12, 0}}
+                                                 : s.level == 3        ? std::vector<PriceSet>{{0, -1}, {0, 0}}
+                                                                       : std::vector<PriceSet>{{0, -1}};
         // The text model's prices are worked out while the greedy parse runs.
         auto model_prices_job = std::async(std::launch::async, [&] {
             std::vector<int> factors;
-            for (const Prices& set : price_sets)
+            for (const PriceSet& set : price_sets)
                 if (set.factor_tenths > 0)
                     factors.push_back(set.factor_tenths);
             if (factors.empty())
@@ -3574,7 +3574,7 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
         std::vector<std::vector<std::uint8_t>> literal_price_sets;
         std::vector<ModelPricing> pricings;
         std::size_t next_model_prices = 0;
-        for (const Prices& set : price_sets)
+        for (const PriceSet& set : price_sets)
             literal_price_sets.push_back(set.factor_tenths > 0 ? std::move(model_prices[next_model_prices++])
                                                               : estimate_literal_costs(input, 7, set.offset_halves));
         for (const auto& literal_prices_of_set : literal_price_sets) {

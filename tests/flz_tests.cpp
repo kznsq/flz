@@ -2,6 +2,14 @@
 //
 // The .flz files in tests/data are fixed reference archives of the samples
 // there; they must keep decoding, whatever the encoder produces today.
+//
+// Generated test data must come out the same on every compiler and standard
+// library, since some of it is compared with those archives. So no
+// expression depends on the order of its random draws: each draws at most one
+// random number, unless C++ fixes the order (the condition of ?: before its
+// branches, the right side of an assignment before the left) or the order
+// cannot change the result (a sum of draws). No distribution of <random> is
+// used either: their output differs between standard libraries.
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -207,16 +215,20 @@ Bytes generated_text(std::size_t size, std::uint32_t seed)
                 b.push_back(b[from + k]);
             continue;
         }
-        if (what < 80)
+        if (what < 80) {
             piece = std::to_string(counter++);
-        else if (what < 90)
-            piece = std::string(40 + rng() % 60, static_cast<char>('A' + rng() % 26));
-        else if (what < 95)
-            piece = std::string(100 + rng() % 5000, "=-* "[rng() % 4]);
-        else if (what < 110)
+        } else if (what < 90) {
+            const std::size_t length = 40 + rng() % 60;
+            piece = std::string(length, static_cast<char>('A' + rng() % 26));
+        } else if (what < 95) {
+            const std::size_t length = 100 + rng() % 5000;
+            piece = std::string(length, "=-* "[rng() % 4]);
+        } else if (what < 110) {
             piece = "\xC3\xA9t\xC3\xA9";
-        else
-            piece = words[rng() % words.size() % (1 + rng() % words.size())];
+        } else {
+            const std::size_t word = rng() % words.size();
+            piece = words[word % (1 + rng() % words.size())];
+        }
         piece += kBetween[rng() % kBetween.size()];
         b.insert(b.end(), piece.begin(), piece.end());
     }
@@ -535,7 +547,11 @@ void arm64_code(Bytes& b, std::size_t at, std::size_t words, std::mt19937& rng)
                 break;
             }
             case 4: w = 0xD65F03C0u; break;
-            default: w = 0xAA0003E0u | (rng() % 4) << 16 | (rng() % 8); break;
+            default: {
+                const std::uint32_t source = rng() % 4;
+                w = 0xAA0003E0u | source << 16 | (rng() % 8);
+                break;
+            }
         }
         put(b, at + 4 * i, w, 4);
     }
@@ -654,8 +670,10 @@ Bytes unwind_elf(bool arm, std::uint32_t seed)
     Bytes b;
     if (arm) {
         static constexpr std::uint32_t kWords[] = {0xE92D4800u, 0xE8BD8800u, 0xE1A00000u, 0xE59F0010u, 0xE3A00000u, 0xEB000000u};
-        for (std::size_t at = kText; at < end; at += 4)
-            put(b, at, kWords[rng() % 6] | (rng() % 2) << 12, 4);
+        for (std::size_t at = kText; at < end; at += 4) {
+            const std::uint32_t word = kWords[rng() % 6];
+            put(b, at, word | (rng() % 2) << 12, 4);
+        }
     } else {
         x86_code(b, kText, end - kText, rng);
     }
@@ -1152,11 +1170,21 @@ Bytes generated_xml(std::size_t size, std::uint32_t seed)
             x += std::string(static_cast<std::size_t>(depth) * 2, ' ') + "<" + name;
             for (std::uint32_t k = 0, n = rng() % 5; k < n; ++k) {
                 const std::string a = kAttributes[rng() % 8];
-                std::string v = a == "color" ? "#" + std::to_string(100000 + rng() % 900000)
-                                : a == "name" ? "label " + std::to_string(rng() % 50) + (rng() % 9 == 0 ? " > b" : "")
-                                              : std::to_string(static_cast<int>(rng() % 2000) - 1000) + "." + std::to_string(rng() % 100);
+                std::string v;
+                if (a == "color") {
+                    v = "#" + std::to_string(100000 + rng() % 900000);
+                } else if (a == "name") {
+                    v = "label " + std::to_string(rng() % 50);
+                    v += rng() % 9 == 0 ? " > b" : "";
+                } else {
+                    v = std::to_string(static_cast<int>(rng() % 2000) - 1000) + ".";
+                    v += std::to_string(rng() % 100);
+                }
                 const char quote = rng() % 7 == 0 ? '\'' : '"';
-                x += (rng() % 10 == 0 ? "  " : " ") + a + (rng() % 12 == 0 ? " = " : "=") + quote + v + quote;
+                x += rng() % 10 == 0 ? "  " : " ";
+                x += a;
+                x += rng() % 12 == 0 ? " = " : "=";
+                x += quote + v + quote;
             }
             if (rng() % 4 == 0) {
                 x += "/>\n";
@@ -1172,7 +1200,8 @@ Bytes generated_xml(std::size_t size, std::uint32_t seed)
                 }
             }
         } else if (pick < 13 && depth > 1) {
-            x += "</" + std::string(rng() % 2 == 0 ? "group" : kNames[rng() % 6]) + (rng() % 15 == 0 ? " >" : ">") + "\n";
+            x += "</" + std::string(rng() % 2 == 0 ? "group" : kNames[rng() % 6]);
+            x += rng() % 15 == 0 ? " >\n" : ">\n";
             --depth;
         } else if (pick == 13) {
             x += "<!-- note " + std::to_string(rng() % 100) + " </item> -->\n";
@@ -3366,7 +3395,8 @@ void test_pdf_coding(const fs::path& dir)
     // zeros, which decompress into many times their size.
     Bytes content;
     for (int i = 0; i < 3000; ++i) {
-        const std::string line = std::to_string(rng() % 600) + " " + std::to_string(rng() % 800) + (i % 3 == 0 ? " m\n" : " l\n");
+        std::string line = std::to_string(rng() % 600) + " ";
+        line += std::to_string(rng() % 800) + (i % 3 == 0 ? " m\n" : " l\n");
         content.insert(content.end(), line.begin(), line.end());
     }
     Bytes picture;
@@ -3763,7 +3793,8 @@ void test_raw()
             const std::size_t size = std::min<std::size_t>(1 + rng() % 900, data.size() - at);
             table.push_back({at, size, rng() % 2 ? d::CodeKind::kSensor : d::CodeKind::kJpeg});
             parts.emplace_back(data.begin() + static_cast<std::ptrdiff_t>(at), data.begin() + static_cast<std::ptrdiff_t>(at + size));
-            at += size + rng() % 3 * (rng() % 70);
+            const std::size_t gaps = rng() % 3;
+            at += size + gaps * (rng() % 70);
         }
         const Bytes rest = d::split_regions(data, table);
         Bytes out(data.size(), 0);
@@ -4291,10 +4322,13 @@ void test_half_floats()
 Bytes network_weights(std::size_t count, std::uint32_t seed)
 {
     std::mt19937 rng(seed);
-    std::normal_distribution<float> weight(0.0f, 0.05f);
     Bytes out;
     for (std::size_t i = 0; i < count; ++i) {
-        float w = weight(rng);
+        // About normal with a standard deviation of 0.05: a sum of four
+        // uniform 32-bit draws, whose standard deviation is 2^32 / sqrt(3).
+        const std::int64_t sum = static_cast<std::int64_t>(rng()) + static_cast<std::int64_t>(rng()) +
+                                 static_cast<std::int64_t>(rng()) + static_cast<std::int64_t>(rng()) - (std::int64_t{1} << 33);
+        float w = static_cast<float>(sum) * 2.0163725e-11f;
         const std::uint32_t pick = static_cast<std::uint32_t>(rng() % 1000);
         if (pick < 10)
             w = 0.0f;

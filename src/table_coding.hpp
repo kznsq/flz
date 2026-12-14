@@ -505,6 +505,10 @@ inline constexpr std::array<int, kLengthCodeSymbols> kLengthTokenExtraBits{0, 0,
 
 inline void append_length_tokens(std::span<const std::uint8_t> lengths, std::vector<LengthToken>& out)
 {
+    // Every token stands for one length or more, so there are no more tokens
+    // than lengths: the space is made once and the tokens written by index.
+    std::size_t k = out.size();
+    out.resize(k + lengths.size());
     for (std::size_t i = 0; i < lengths.size();) {
         const std::uint8_t l = lengths[i];
         std::size_t run = 1;
@@ -514,25 +518,26 @@ inline void append_length_tokens(std::span<const std::uint8_t> lengths, std::vec
         if (l == 0) {
             while (run >= 11) {
                 const std::size_t n = std::min<std::size_t>(run, 138);
-                out.push_back({14, static_cast<std::uint8_t>(n - 11)});
+                out[k++] = {14, static_cast<std::uint8_t>(n - 11)};
                 run -= n;
             }
             if (run >= 3) {
-                out.push_back({13, static_cast<std::uint8_t>(run - 3)});
+                out[k++] = {13, static_cast<std::uint8_t>(run - 3)};
                 run = 0;
             }
         } else {
-            out.push_back({l, 0});
+            out[k++] = {l, 0};
             --run;
             while (run >= 3) {
                 const std::size_t n = std::min<std::size_t>(run, 6);
-                out.push_back({12, static_cast<std::uint8_t>(n - 3)});
+                out[k++] = {12, static_cast<std::uint8_t>(n - 3)};
                 run -= n;
             }
         }
         for (; run > 0; --run)
-            out.push_back({l, 0});
+            out[k++] = {l, 0};
     }
+    out.resize(k);
 }
 
 }  // namespace flz::detail
