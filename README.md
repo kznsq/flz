@@ -1,12 +1,15 @@
 # FLZ
 
-A lossless compressor and C++20 library by Andrii Frolov aka kznsq.
+A universal lossless compressor and C++20 library built for maximum
+compression, by Andrii Frolov aka kznsq.
 
-FLZ looks at what it is packing and codes each kind of data with a model made
-for it: text as words, executables as instructions, XML as markup, raw
-photographs as sensor samples, JPEG images as their coefficients, PNG
-images as pixels, and the compressed parts of PDF documents as what they
-hold. Every file comes back byte for byte.
+FLZ packs any file or folder. It looks at what it is packing and codes each
+kind of data with a model made for it: text as words, source code with its
+indents predicted, executables as instructions, XML as markup. It even
+shrinks files that are already compressed: PDF documents through what their
+compressed parts hold, JPEG images through their coefficients, PNG images
+through their pixels and raw photographs through their sensor samples. Every
+file comes back byte for byte.
 
 On 32 real files (483 MB of text, XML, executables, neural network models and
 raw photographs), `flz` with no option packs to 48.7% of the original size,
