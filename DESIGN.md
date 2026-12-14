@@ -167,6 +167,23 @@ Only the image data goes through the pixel model; the other chunks (colour
 profiles, text, editing metadata) stay with the rest of the input. Large
 photographs pack at 1.2–2 MB/s and unpack at 2.5–4 MB/s on 12 cores.
 
+PDF documents in any input have the compressed streams that FLZ can write
+again exactly decompressed in place (kind 18, below), and the input so
+transformed is coded as any other: page content as text, fonts and pictures as
+bytes, JPEG images through their coefficients. Unpacking writes each stream's
+deflate data again from its decompressed bytes with the same replay of zlib's
+encoder as for PNG images, on all cores. The streams of a document mostly come
+from one encoder, so the replays that its longest streams take are tried
+first on the others. Streams that deflate shrank to less than an eighth of
+their size are left as they are, except with `-x`: decompressed, they pack
+smaller, but in many times the time (on one document, 8% smaller in 6.7 times
+as long). On a sample of 530 PDF files of 240 MB (from the 2,822 on one Mac),
+every file unpacked byte for byte. With no option they pack to 67.1% of their
+size, where FLZ packed them to 77.1% before and xz `-9e` to 77.4%; with `-x`,
+to 62.7%. Packing took about twice as long and unpacking 1.6 times as long,
+one program start per file counted; 15 files packed larger than before, by 9
+KB in all.
+
 ## Archives of directories
 
 `flz dir` packs a whole directory into `dir.flza`; `flz dir.flza` unpacks it
@@ -508,7 +525,8 @@ kind (one byte: 1 = 64-bit Arm, 2 = 32-bit x86 by byte scan, 3 = 64-bit x86,
 4 = 32-bit x86 with branch streams, 5 to 9 = unwind and exception tables, 10 =
 64-bit x86 with field streams, 11 = 32-bit x86 with field streams, 12 = an XML
 document, 13 = a source text, 14 = the sensor data of a raw photograph, 15 = a
-JPEG image, 16 = camera data kept as it is, 17 = a PNG image's data, below),
+JPEG image, 16 = camera data kept as it is, 17 = a PNG image's data, 18 = the
+whole input with the zlib streams of its PDF documents decompressed, below),
 its distance from the end of the region before (from the start of the data for
 the first) and its size. 64-bit Arm regions start and end on multiples of 4.
 Positions below are offsets in the whole unpacked data.
@@ -955,11 +973,17 @@ itself; for a block with codes of its own, whether its code lengths are those
 zlib builds from the block's symbol counts and whether its header writes them
 as zlib does, else the lengths and the header; then the bits after the last
 block. All of it through adaptive bit models. The encoder tries the replays
-on the first 8,192 tokens (every level with memory levels 8 and 9, levels 4 to
-9 also filtered, and level 1 with run lengths and with Huffman codes only),
-those of the level the zlib header names first, and takes at once one that
-predicts them all; otherwise it keeps the cheapest of the three cheapest on
-the first 65,536 tokens.
+on the first tokens, up to 8,192 of them and no more than decompress into 32
+KiB (every level with memory levels 8 and 9, levels 4 to 9 also filtered, and
+level 1 with run lengths and with Huffman codes only), those of the level the
+zlib header names first, and takes at once one whose code of them is small (16
+bytes and a 256th of a byte a token); otherwise it keeps the cheapest of the
+three cheapest on the first tokens, up to 65,536 of them and 128 KiB. Replays
+that other streams of the same document took (PDF documents, below) are tried
+before the others: the cheapest of them on the first tokens is taken when that
+code is small and its code of the whole stream is small too (18 bytes and a
+256th of a byte a token); otherwise the search runs as well, and the smaller
+code is kept.
 
 The filter code holds each row's filter type (0 to 4) through the range coder,
 in the context of the one before. The pixels' code is a varint with the number
@@ -981,6 +1005,45 @@ predicted value), the other bits at even odds, then its sign. A table keeps
 the pixel that last followed each combination of the four neighbours left,
 above left, above and above right; once the same pixel has followed them
 twice, each of its samples is first offered with one bit.
+
+**PDF documents (kind 18).** Byte 0 is 17 (byte codes and code regions)
+whatever the coding, and the table holds one region of kind 18, the whole
+unpacked data. The table of the zlib streams follows: a varint with the size of
+the transformed input (the input with each stream's zlib data replaced by the
+bytes it decompresses into; at most 16 times the unpacked size and 64 MiB, and
+below 2^32), a varint with the number of streams (one or more), then per
+stream, in order: a varint with the number of bytes kept as they are between
+the end of the stream before (or the start) and the stream's zlib header,
+counted in the transformed input; a varint with the number of bytes it
+decompresses into (one or more); a flags byte (bit 0: the zlib header is that
+of the stream before; bit 1: the Adler-32 check is not that of the
+decompressed bytes; bit 2: the deflate code names the replay of the stream
+before; the other bits 0); the zlib header's two bytes unless bit 0; the check's
+four bytes, most significant first, if bit 1; a varint with the size of the
+deflate code and the code (as for PNG images, above), without its first two
+bytes if bit 2. Then a whole packed stream, with its own byte 0, that unpacks
+to the transformed input; it is never itself a stream of byte 0 = 17 whose
+table's one region is of kind 18. The decoder unpacks the transformed input,
+writes each stream's deflate data from its decompressed bytes and its code,
+on all cores, the longest first, and puts the input together: the bytes kept,
+then per stream its zlib header, its deflate data and its check.
+
+The encoder looks for streams in input with `%PDF-` in it, after the first
+`%PDF-`: after each `stream` keyword that does not end `endstream`, followed by
+a carriage return, a line feed or both, two bytes that make a zlib header of
+deflate data without a preset dictionary, unless `endstream` follows within 80
+bytes, too few to pay for a code. It codes the four longest streams of
+each window size (by the distance to the next stream) side by side, trying
+every replay, and then the others side by side, the longest first, trying first
+the replays the first ones took, those that took the most decompressed bytes
+first. A stream is taken when its deflate data comes back exactly, its 4-byte
+check follows, its deflate code and 6 bytes are at most an eighth of its bytes,
+and, except with context models, when it decompresses into less than 8 times
+its size: data that deflate packs that well packs little better decompressed,
+at many times the time. Streams are taken in order, none overlapping the one
+before or running across the start of a joined file, while the transformed
+input stays within its limit; the starts of joined files move with the
+streams before them. The classic coding never transforms PDF documents.
 
 The encoder takes the regions from the input's own headers: the sections that
 hold instructions in 64-bit Mach-O images (also inside universal binaries), the
@@ -1036,7 +1099,8 @@ transforms are defined by [src/code_filter.hpp](src/code_filter.hpp) and
 [src/jpeg_coding.hpp](src/jpeg_coding.hpp), and the PNG regions by
 [src/png_coding.hpp](src/png_coding.hpp),
 [src/deflate_coding.hpp](src/deflate_coding.hpp) and
-[src/image_coding.hpp](src/image_coding.hpp).
+[src/image_coding.hpp](src/image_coding.hpp), and the PDF streams by
+[src/pdf_coding.hpp](src/pdf_coding.hpp).
 
 ## Notes
 

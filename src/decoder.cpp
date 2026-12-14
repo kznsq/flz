@@ -7,6 +7,7 @@
 
 #include "code_filter.hpp"
 #include "jpeg_coding.hpp"
+#include "pdf_coding.hpp"
 #include "png_coding.hpp"
 #include "raw_filter.hpp"
 #include "source_filter.hpp"
@@ -437,6 +438,34 @@ std::size_t source_text_size(std::span<const std::uint8_t> packed, std::size_t& 
     return static_cast<std::size_t>(size);
 }
 
+// Whether the region table at `at` is that of the zlib streams of PDF
+// documents: one region, of kind kPdf.
+bool is_pdf_table(std::span<const std::uint8_t> packed, std::size_t at)
+{
+    return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kPdf);
+}
+
+// Unpacks into `output` an input whose PDF zlib streams were decompressed in
+// place (pdf_coding.hpp): the region table at `at` (its one region must cover
+// the whole output), the table of the streams, then the packed stream of the
+// transformed input, which never holds such a table itself.
+void decode_pdf(std::span<const std::uint8_t> packed, std::size_t at, std::span<std::uint8_t> output)
+{
+    std::vector<CodeRegion> regions;
+    std::uint64_t transformed = 0;
+    std::vector<PdfEntry> entries;
+    if (!read_code_regions(packed, at, output.size(), regions) || regions.size() != 1 || regions[0].kind != CodeKind::kPdf ||
+        regions[0].offset != 0 || regions[0].size != output.size() || !read_pdf_table(packed, at, output.size(), transformed, entries))
+        corrupt("bad PDF table");
+    const std::span<const std::uint8_t> inner = packed.subspan(at);
+    if (inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && is_pdf_table(inner, 1))
+        corrupt("bad PDF table");
+    std::vector<std::uint8_t> t(static_cast<std::size_t>(transformed));
+    decode_stream(inner, t);
+    if (!restore_pdf(entries, t, output))
+        corrupt("PDF streams do not fit the input");
+}
+
 }  // namespace
 
 void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t> output)
@@ -495,6 +524,12 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
         std::vector<std::span<const std::uint8_t>> sensor_codes;
         std::vector<std::span<std::uint8_t>> sensor;
         if (header_flags & kCodeRegions) {
+            if (is_pdf_table(packed, start)) {
+                if (header_flags != (kByteCodes | kCodeRegions))
+                    corrupt("bad PDF table");
+                decode_pdf(packed, start, output);
+                return;
+            }
             if (is_source_table(packed, start)) {
                 std::vector<std::uint8_t> text(source_text_size(packed, start, output.size()));
                 decode_coded(static_cast<std::uint8_t>(header_flags & ~kCodeRegions), packed.subspan(start), text);
@@ -503,7 +538,8 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                 return;
             }
             if (!read_code_regions(packed, start, output.size(), regions) ||
-                std::any_of(regions.begin(), regions.end(), [](const CodeRegion& r) { return r.kind == CodeKind::kSource; }))
+                std::any_of(regions.begin(), regions.end(),
+                            [](const CodeRegion& r) { return r.kind == CodeKind::kSource || r.kind == CodeKind::kPdf; }))
                 corrupt("bad code region table");
             header_flags &= static_cast<std::uint8_t>(~kCodeRegions);
             split_fields = has_field_regions(regions);

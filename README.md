@@ -4,8 +4,9 @@ A lossless compressor and C++20 library by Andrii Frolov aka kznsq.
 
 FLZ looks at what it is packing and codes each kind of data with a model made
 for it: text as words, executables as instructions, XML as markup, raw
-photographs as sensor samples, JPEG images as their coefficients and PNG
-images as pixels. Every file comes back byte for byte.
+photographs as sensor samples, JPEG images as their coefficients, PNG
+images as pixels, and the compressed parts of PDF documents as what they
+hold. Every file comes back byte for byte.
 
 On 32 real files (483 MB of text, XML, executables, neural network models and
 raw photographs), `flz` with no option packs to 48.7% of the original size,
@@ -30,7 +31,8 @@ each of them from the start.
 (smallest); the default is 3.
 
 **Models for each kind of data**: executables, XML, program source, raw
-photographs, JPEG and PNG images, described [below](#models-for-each-kind-of-data).
+photographs, JPEG and PNG images and PDF documents, described
+[below](#models-for-each-kind-of-data).
 
 **Archives of directories**: `flz dir` packs a whole directory into one file.
 
@@ -274,6 +276,19 @@ mode but `-1`, with no further option.
   file's other parts, such as colour profiles, text and editing metadata,
   are packed with the rest of the data, where repeats across files in an
   archive are found too.
+- **PDF documents**. A PDF file keeps most of what it holds (the text and
+  drawing commands of its pages, its fonts, many of its pictures)
+  compressed with deflate, as PNG does, which leaves little for any other
+  compressor to find. FLZ decompresses each of these parts where it stands,
+  so that the rest of its coding sees the text, fonts and pixels themselves;
+  JPEG images inside a PDF file are coded through their coefficients as
+  anywhere else. When unpacking, it compresses each part again exactly as
+  the file had it, with the same replay of zlib's encoder as for PNG, on all
+  cores at once. The parts of one document mostly come from the same
+  encoder, so the settings found on its longest parts are tried first on
+  the others. Parts that deflate shrank to less than an eighth of their size,
+  such as pictures with large flat areas, are left as they are, except with
+  `-x`: decompressed, they pack smaller, but in many times the time.
 
 ## Archives of directories
 
@@ -281,11 +296,12 @@ mode but `-1`, with no further option.
 (machine code, text, compressed media, raw photographs, large and small binary
 data), and each kind is packed as one stream, so a repeat between two files is
 found as easily as a repeat within one file, while every executable, raw
-photograph, JPEG and PNG image still gets its own model. Neural network weights
-shipped twice, once as 32-bit numbers and once rounded to 16 bits, are found by
-their content, and for the 32-bit copy only the bits that the rounding dropped
-are coded. Unpacking decodes several pieces at once and writes each file as
-soon as its piece is decoded; `-l` unpacks in half the memory.
+photograph, JPEG and PNG image and PDF document still gets its own model.
+Neural network weights shipped twice, once as 32-bit numbers and once rounded
+to 16 bits, are found by their content, and for the 32-bit copy only the bits
+that the rounding dropped are coded. Unpacking decodes several pieces at once
+and writes each file as soon as its piece is decoded; `-l` unpacks in half the
+memory.
 
 ## Safe and predictable
 
@@ -389,6 +405,16 @@ Measured on other files (details in [DESIGN.md](DESIGN.md)):
   photographs), every file unpacked byte for byte. They pack to 62.2% of their
   size, where FLZ packed them to 95.9% before it coded their pixels. JPEG XL's
   lossless mode reaches 53.3%, but it keeps only the pixels, not the file.
+- On 530 PDF files (240 MB, a sample of the 2,822 PDF files on one Mac,
+  written by Adobe, Apple, TeX, Microsoft Word, Chrome and many other
+  programs), every file unpacked byte for byte. With no option they pack to
+  67.1% of their size, where FLZ packed them to 77.1% before decompressing
+  their parts and xz `-9e` packs them to 77.4%; with `-x`, to 62.7%. Packing
+  takes about twice as long as before and unpacking 1.6 times as long (one
+  program start for each file counted). 15 files pack larger than before, by
+  9 KB in all. On the three files over 10 MB, xz is still a little smaller
+  (64.4% against 65.9%): one scanned document holds JPEG images that share
+  long runs of data, and FLZ codes each JPEG image on its own.
 
 ### How it was measured
 
@@ -409,7 +435,9 @@ Measured on other files (details in [DESIGN.md](DESIGN.md)):
 - **Threads**: xz, 7-Zip and Zstandard were limited to one thread; Brotli and
   LZMA use one. FLZ packs on several threads (`-y` codes its blocks on up to
   four). It unpacks on one thread, except for the sensor data of raw
-  photographs, JPEG and PNG images, which it decodes in bands on all cores.
+  photographs, JPEG and PNG images, which it decodes in bands on all cores,
+  and the compressed parts of PDF documents, which it writes again on all
+  cores.
 - **Settings**: FLZ at level 3 (`-m3`, the default) unless `-m4` is shown.
   7-Zip 26.06 `-mx9 -mmt1`, which picks its own filters for executables, and
   `-mx9 -m0=PPMd`; xz 5.8.5 `-9e`, with `--x86` or `--arm64` before

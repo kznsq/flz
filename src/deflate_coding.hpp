@@ -30,6 +30,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -1259,6 +1260,19 @@ bool code_stream(Coder& c, Replay r, std::span<const std::uint8_t> raw, Stream& 
     return at == raw.size();
 }
 
+// How many of the first tokens of `stream`, at most `limit`, decompress into
+// at most `max_bytes` bytes (at least one token).
+inline std::size_t tokens_within(const Stream& stream, std::size_t limit, std::size_t max_bytes)
+{
+    std::size_t n = 0, bytes = 0;
+    for (; n < std::min(limit, stream.tokens.size()); ++n) {
+        bytes += std::max<std::size_t>(stream.tokens[n].length, 1);
+        if (bytes > max_bytes && n > 0)
+            break;
+    }
+    return n;
+}
+
 // The cost in bytes of the first `limit` tokens of `stream` with replay `r`.
 inline std::size_t replay_cost(const Stream& stream, std::span<const std::uint8_t> raw, Replay r, std::size_t limit)
 {
@@ -1311,14 +1325,29 @@ inline bool decode_deflate(std::span<const std::uint8_t> code, std::span<const s
 }
 
 
+// The replay a code of encode_deflate names.
+inline deflate_detail::Replay deflate_replay(std::span<const std::uint8_t> code)
+{
+    deflate_detail::Replay r;
+    r.level = code[0] & 15;
+    r.strategy = static_cast<std::uint8_t>(code[0] >> 4);
+    r.memory = code[1] & 15;
+    r.window = static_cast<std::uint8_t>(code[1] >> 4);
+    return r;
+}
+
 // The code of the deflate stream at the start of `data`, made with zlib's
 // window of 2^`window` bytes (8 to 15) and level hint `hint` (0 to 3, from a
 // zlib header); its decompressed bytes go to `raw` (at most `max_raw`), the
 // bytes it takes to `size`. Empty when it is not a stream this coder takes
 // or writes back exactly. The code: a byte with the replay's level and
 // strategy, a byte with its hash size and window, then the range code.
+// The replays in `first` with this window are tried before the others (those
+// that other streams of the same document took, say): the one whose code of
+// the first tokens is smallest, when that code is small, is taken without
+// trying the others, unless its code of the whole stream is large.
 inline std::vector<std::uint8_t> encode_deflate(std::span<const std::uint8_t> data, std::uint8_t window, int hint, std::vector<std::uint8_t>& raw,
-                                                std::size_t& size, std::size_t max_raw)
+                                                std::size_t& size, std::size_t max_raw, std::span<const deflate_detail::Replay> first = {})
 {
     using namespace deflate_detail;
     Stream stream;
@@ -1327,35 +1356,72 @@ inline std::vector<std::uint8_t> encode_deflate(std::span<const std::uint8_t> da
     std::vector<std::uint8_t> again;
     if (!write(stream, raw, again) || again.size() != stream.size || !std::equal(again.begin(), again.end(), data.begin()))
         return {};
-    // The replay whose code of the first tokens is smallest: every replay
-    // on a few tokens (one that predicts them all is taken at once), the
-    // three best on more.
-    constexpr std::size_t kShortTrial = 1 << 13, kLongTrial = 1 << 16;
-    std::vector<std::pair<std::size_t, Replay>> tried;
-    for (const Replay& r : replays(window, hint)) {
-        const std::size_t cost = replay_cost(stream, raw, r, kShortTrial);
-        tried.push_back({cost, r});
-        if (cost <= 4)
-            break;
-    }
-    std::stable_sort(tried.begin(), tried.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    Replay best = tried[0].second;
-    if (tried[0].first > 4 && stream.tokens.size() > kShortTrial) {
-        std::size_t best_cost = SIZE_MAX;
-        for (std::size_t i = 0; i < std::min<std::size_t>(3, tried.size()); ++i) {
-            const std::size_t cost = replay_cost(stream, raw, tried[i].second, kLongTrial);
-            if (cost < best_cost) {
-                best_cost = cost;
-                best = tried[i].second;
-            }
+    // The code of the whole stream with replay `r`; empty when the stream
+    // does not fit it.
+    const auto code_with = [&](const Replay& r) {
+        RangeEncoder coder;
+        std::vector<std::uint8_t> code;
+        if (!code_stream(coder, r, raw, stream))
+            return code;
+        code = {static_cast<std::uint8_t>(r.level | r.strategy << 4), static_cast<std::uint8_t>(r.memory | r.window << 4)};
+        const std::vector<std::uint8_t> body = coder.finish();
+        code.insert(code.end(), body.begin(), body.end());
+        return code;
+    };
+    // The trials take up to 8,192 tokens (65,536 for the longer ones), but
+    // no more than decompress into 32 KiB (128 KiB), so that data that packs
+    // very well does not make them as long as the stream.
+    const std::size_t short_trial = tokens_within(stream, std::size_t{1} << 13, std::size_t{1} << 15);
+    const std::size_t long_trial = tokens_within(stream, std::size_t{1} << 16, std::size_t{1} << 17);
+    std::vector<std::uint8_t> out;
+    // Of the replays in `first`, the one whose code of the first tokens is
+    // smallest, if that code is small. A replay that predicts the first
+    // tokens may not predict the rest: when the code of the whole stream is
+    // not small either, the search below runs too, and the smaller code is
+    // kept.
+    std::optional<Replay> chosen;
+    std::size_t chosen_cost = 16 + short_trial / 256 + 1;  // above a small code
+    for (const Replay& r : first) {
+        if (r.window != window)
+            continue;
+        const std::size_t cost = replay_cost(stream, raw, r, short_trial);
+        if (cost < chosen_cost) {
+            chosen = r;
+            chosen_cost = cost;
         }
     }
-    RangeEncoder coder;
-    if (!code_stream(coder, best, raw, stream))
+    if (chosen)
+        out = code_with(*chosen);
+    if (out.empty() || out.size() > 18 + stream.tokens.size() / 256) {
+        // The replay whose code of the first tokens is smallest: every
+        // replay on a few tokens, in the order of the level hint (one whose
+        // code is small is taken at once), the three best on more.
+        const std::size_t small = 16 + short_trial / 256;
+        std::vector<std::pair<std::size_t, Replay>> tried;
+        for (const Replay& r : replays(window, hint)) {
+            const std::size_t cost = replay_cost(stream, raw, r, short_trial);
+            tried.push_back({cost, r});
+            if (cost <= small)
+                break;
+        }
+        std::stable_sort(tried.begin(), tried.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        Replay best = tried[0].second;
+        if (tried[0].first > small && long_trial > short_trial) {
+            std::size_t best_cost = SIZE_MAX;
+            for (std::size_t i = 0; i < std::min<std::size_t>(3, tried.size()); ++i) {
+                const std::size_t cost = replay_cost(stream, raw, tried[i].second, long_trial);
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    best = tried[i].second;
+                }
+            }
+        }
+        std::vector<std::uint8_t> searched = code_with(best);
+        if (out.empty() || (!searched.empty() && searched.size() < out.size()))
+            out = std::move(searched);
+    }
+    if (out.empty())
         return {};
-    std::vector<std::uint8_t> out{static_cast<std::uint8_t>(best.level | best.strategy << 4), static_cast<std::uint8_t>(best.memory | best.window << 4)};
-    const std::vector<std::uint8_t> body = coder.finish();
-    out.insert(out.end(), body.begin(), body.end());
     // The code must give the stream back.
     again.clear();
     if (!decode_deflate(out, raw, again) || again.size() != stream.size || !std::equal(again.begin(), again.end(), data.begin()))

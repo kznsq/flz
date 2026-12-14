@@ -68,7 +68,12 @@
 // fuji_coding.hpp) and a varint of the size of its code with the code
 // (sensor_coding.hpp); for kJpeg, a varint of the size of its code with the
 // code (jpeg_coding.hpp). The main stream unpacks to the unpacked size less
-// the regions' bytes.
+// the regions' bytes. A region of kind kPdf (an input whose PDF zlib streams
+// are decompressed in place, pdf_coding.hpp) is the only region and covers
+// the whole unpacked data, under byte 0 = kByteCodes | kCodeRegions whatever
+// the coding; the table of the streams follows, then a whole packed stream,
+// with its own byte 0, of the transformed input, which never holds such a
+// region itself.
 #pragma once
 
 #include <array>

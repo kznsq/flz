@@ -18,6 +18,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "archive.hpp"
@@ -27,6 +28,7 @@
 #include "fuji_coding.hpp"
 #include "deflate_coding.hpp"
 #include "jpeg_coding.hpp"
+#include "pdf_coding.hpp"
 #include "png_coding.hpp"
 #include "raw_filter.hpp"
 #include "sensor_coding.hpp"
@@ -3272,6 +3274,187 @@ void test_png_coding(const fs::path& dir)
     CHECK((region_kinds(packed, mixed.size()) == std::vector<d::CodeKind>{d::CodeKind::kPng, d::CodeKind::kPng, d::CodeKind::kJpeg}));
 }
 
+// A zlib stream of `raw`: the header for the replay `r`, its deflate stream as
+// deflate_stream writes it (one token in `odds` changed), the Adler-32 check.
+Bytes zlib_stream(const Bytes& raw, flz::detail::deflate_detail::Replay r, std::uint32_t odds, std::mt19937& rng)
+{
+    const auto cmf = static_cast<std::uint8_t>((r.window - 8) << 4 | 8);
+    const std::uint32_t level_bits = r.level < 2 ? 0 : r.level < 6 ? 1 : r.level == 6 ? 2 : 3;
+    std::uint32_t flg = level_bits << 6;
+    flg += (31 - (cmf * 256u + flg) % 31) % 31;
+    Bytes out{cmf, static_cast<std::uint8_t>(flg)};
+    const Bytes deflated = deflate_stream(raw, r, odds, 16383, rng);
+    out.insert(out.end(), deflated.begin(), deflated.end());
+    flz::detail::png_detail::put_be32(out, flz::detail::png_detail::adler32(raw));
+    return out;
+}
+
+// The bytes with every "%PDF-" changed to "%PDX-": coded with no stream decompressed.
+Bytes without_pdf_marker(Bytes v)
+{
+    for (std::size_t i = 0; i + 5 <= v.size(); ++i)
+        if (std::memcmp(&v[i], "%PDF-", 5) == 0)
+            v[i + 3] = 'X';
+    return v;
+}
+
+bool contains(const Bytes& data, std::string_view what)
+{
+    return std::search(data.begin(), data.end(), what.begin(), what.end()) != data.end();
+}
+
+// PDF documents (pdf_coding.hpp). The PDF file of tests/data (written by
+// Python's zlib: page content at level 6, a font at level 9, a picture at
+// level 1 with a window of 4 KB, metadata whose Adler-32 check is wrong and
+// whose "stream" ends with a carriage return alone, and a JPEG image): its four
+// Flate streams are decompressed in place, cost a few bytes, and the JPEG
+// image of the transformed input is coded by its own model; every coding but
+// the classic one packs it smaller than with no stream decompressed, the same
+// every time, and it comes back. In a document of streams written by replays,
+// some with tokens no replay predicts, streams too small to pay or cut short
+// are left as they are, and so are those that decompress into 8 times their
+// size or more unless every stream is taken (by context models); so are
+// streams across a file start in joined files. Damaged packed documents are
+// refused or give some bytes.
+void test_pdf_coding(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    namespace dd = flz::detail::deflate_detail;
+    std::mt19937 rng(201);
+    const Bytes sample = read_file(dir / "pdf_sample.pdf");
+    {
+        const d::PdfTransform t = d::transform_pdf(sample, {}, SIZE_MAX);
+        std::size_t code = 0, other_checks = 0;
+        for (const d::PdfStream& s : t.streams) {
+            code += s.code.size();
+            other_checks += s.own_check ? 0 : 1;
+        }
+        CHECK(t.streams.size() == 4 && other_checks == 1 && code < 100);
+        CHECK(contains(t.transformed, "BT /F1 11 Tf") && contains(t.transformed, "FLZ test document"));
+    }
+    for (int coding = 1; coding < 4; ++coding) {
+        flz::CompressOptions options;
+        options.context_model = coding == 1;
+        options.byte_codes = coding == 2;
+        options.token_cells = coding == 3;
+        const Bytes packed = flz::compress(sample, options);
+        CHECK(flz::decompress(packed) == sample);
+        CHECK(region_kinds(packed, sample.size()) == std::vector<d::CodeKind>{d::CodeKind::kPdf});
+        CHECK(flz::compress(sample, options) == packed);
+        const std::size_t without = flz::compress(without_pdf_marker(sample), options).size();
+        if (packed.size() >= without) {
+            std::fprintf(stderr, "PDF coding does not pay%s: %zu vs %zu\n", kCodings[static_cast<std::size_t>(coding)], packed.size(), without);
+            ++g_failures;
+        }
+        // The transformed input, after the tables, has its JPEG image as a region.
+        std::vector<d::CodeRegion> regions;
+        std::vector<d::PdfEntry> entries;
+        std::uint64_t transformed = 0;
+        std::size_t at = 9;
+        CHECK(d::read_code_regions(packed, at, sample.size(), regions) && d::read_pdf_table(packed, at, sample.size(), transformed, entries) &&
+              entries.size() == 4 && at < packed.size() && (packed[at] & 1) != 0);
+        if (at < packed.size() && (packed[at] & 1) != 0) {
+            std::size_t inner = at + 1;
+            regions.clear();
+            CHECK(d::read_code_regions(packed, inner, transformed, regions) && regions.size() == 1 && regions[0].kind == d::CodeKind::kJpeg);
+        }
+    }
+    CHECK(flz::decompress(flz::compress(sample)) == sample);
+    CHECK(region_kinds(flz::compress(sample), sample.size()).empty());
+    // A document of streams written by replays: page content (paths with
+    // numbers), a picture with noise, text, a stream too small to pay and
+    // zeros, which decompress into many times their size.
+    Bytes content;
+    for (int i = 0; i < 3000; ++i) {
+        const std::string line = std::to_string(rng() % 600) + " " + std::to_string(rng() % 800) + (i % 3 == 0 ? " m\n" : " l\n");
+        content.insert(content.end(), line.begin(), line.end());
+    }
+    Bytes picture;
+    for (std::size_t y = 0; y < 120; ++y)
+        for (std::size_t x = 0; x < 300; ++x)
+            picture.push_back(static_cast<std::uint8_t>((x * 5 + y * 3) / 4 + rng() % 13));
+    const Bytes text = generated_text(30000, 202);
+    const Bytes tiny = {'q', ' ', '1', ' ', '0', ' ', '0', ' ', '1', ' ', '0', ' ', '0', ' ', 'c', 'm', ' ', 'Q'};
+    const Bytes zeros(200000, 0);
+    struct Part {
+        Bytes stream;
+        const char* line_end;
+        bool takes;        // a stream the coding takes, its expansion apart
+        std::size_t raw;   // the bytes it decompresses into
+    };
+    std::vector<Part> parts;
+    parts.push_back({zlib_stream(content, {6, 8, 15, dd::kDefault}, 0, rng), "\n", true, content.size()});
+    parts.push_back({zlib_stream(picture, {9, 9, 15, dd::kDefault}, 20, rng), "\r\n", true, picture.size()});
+    parts.push_back({zlib_stream(tiny, {6, 8, 15, dd::kDefault}, 0, rng), "\n", false, tiny.size()});
+    parts.push_back({zlib_stream(zeros, {1, 8, 15, dd::kDefault}, 0, rng), "\n", true, zeros.size()});
+    parts.push_back({zlib_stream(text, {3, 7, 12, dd::kDefault}, 3, rng), "\r", true, text.size()});
+    CHECK(parts[0].raw / parts[0].stream.size() < 8 && parts[1].raw / parts[1].stream.size() < 8 && parts[3].raw / parts[3].stream.size() >= 8);
+    Bytes cut = zlib_stream(picture, {6, 8, 15, dd::kDefault}, 0, rng);
+    cut.resize(cut.size() - 2);
+    Bytes doc;
+    const auto add = [&](std::string_view s) { doc.insert(doc.end(), s.begin(), s.end()); };
+    add("%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
+    std::vector<std::size_t> offsets;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        add(std::to_string(i + 1) + " 0 obj\n<< /Length " + std::to_string(parts[i].stream.size()) + " /Filter /FlateDecode >>\nstream" +
+            parts[i].line_end);
+        offsets.push_back(doc.size());
+        doc.insert(doc.end(), parts[i].stream.begin(), parts[i].stream.end());
+        add("\nendstream\nendobj\n");
+    }
+    add("9 0 obj\n<< /Length 5000 /Filter /FlateDecode >>\nstream\n");
+    doc.insert(doc.end(), cut.begin(), cut.end());
+    for (const auto& [ratio, all] : {std::pair{std::size_t{8}, false}, std::pair{SIZE_MAX, true}}) {
+        const d::PdfTransform t = d::transform_pdf(doc, {}, ratio);
+        std::vector<std::size_t> taken;
+        for (const d::PdfStream& s : t.streams)
+            taken.push_back(s.offset);
+        std::vector<std::size_t> expected;
+        for (std::size_t i = 0; i < parts.size(); ++i)
+            if (parts[i].takes && (all || parts[i].raw / parts[i].stream.size() < 8))
+                expected.push_back(offsets[i]);
+        if (taken != expected) {
+            std::fprintf(stderr, "PDF streams taken (limit %zu): %zu, expected %zu\n", ratio, taken.size(), expected.size());
+            ++g_failures;
+        }
+    }
+    for (int coding = 0; coding < 4; ++coding)
+        CHECK(round_trip(doc, flz::kDefaultLevel, coding) == doc);
+    // Joined files: text, the document, the sample; then a file start inside
+    // the first stream of the document, whose stream is then left as it is.
+    Bytes joined = generated_text(5000, 203);
+    std::vector<std::uint64_t> starts = {joined.size()};
+    joined.insert(joined.end(), doc.begin(), doc.end());
+    starts.push_back(joined.size());
+    joined.insert(joined.end(), sample.begin(), sample.end());
+    for (int inside = 0; inside < 2; ++inside) {
+        std::vector<std::uint64_t> s = starts;
+        if (inside != 0)
+            s.insert(s.begin() + 1, starts[0] + offsets[0] + 100);
+        const d::PdfTransform t = d::transform_pdf(joined, s, 8);
+        const bool first_taken = std::any_of(t.streams.begin(), t.streams.end(), [&](const d::PdfStream& x) { return x.offset == starts[0] + offsets[0]; });
+        CHECK(first_taken == (inside == 0) && t.member_starts.size() == s.size());
+        flz::CompressOptions options;
+        options.byte_codes = true;
+        options.member_starts = s;
+        const Bytes packed = flz::compress(joined, options);
+        CHECK(flz::decompress(packed) == joined);
+        // Damaged packed data: refused or some bytes, never a crash.
+        for (int trial = 0; trial < 60; ++trial) {
+            Bytes bad = packed;
+            if (trial % 3 == 0)
+                bad.resize(8 + rng() % (bad.size() - 8));
+            for (int n = 0; n < 1 + trial % 3; ++n)
+                bad[8 + rng() % std::min<std::size_t>(bad.size() - 8, 400)] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+            try {
+                (void)flz::decompress(bad);
+            } catch (const flz::Error&) {
+            } catch (const std::bad_alloc&) {
+            }
+        }
+    }
+}
+
 void test_raw()
 {
     namespace d = flz::detail;
@@ -3949,6 +4132,12 @@ void test_golden(const fs::path& dir)
         CHECK(flz::decompress(packed) == png);
         CHECK(region_kinds(packed, png.size()) == std::vector<flz::detail::CodeKind>{flz::detail::CodeKind::kPng});
     }
+    for (const char* archive : {"pdf_m3y.flz", "pdf_m3x.flz"}) {
+        const Bytes packed = read_file(dir / archive);
+        const Bytes pdf = read_file(dir / "pdf_sample.pdf");
+        CHECK(flz::decompress(packed) == pdf);
+        CHECK(region_kinds(packed, pdf.size()) == std::vector<flz::detail::CodeKind>{flz::detail::CodeKind::kPdf});
+    }
     // And of raw files whose sensor data a camera codec holds: lossless JPEG
     // tiles two by two, column by column, with low bits 0; Nikon's lossy data
     // with a split; packed data with padded rows; Olympus's data; Sony's
@@ -3995,7 +4184,7 @@ void test_corrupt_input(const fs::path& dir)
     for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz", "source_m3x.flz", "source_m3y.flz", "source_m3z.flz", "raw_m3x.flz", "raw_m3y.flz", "raw_xtrans_m3x.flz", "raw_fuji_m3x.flz", "raw_jpeg_m3x.flz", "raw_ljpeg_m3x.flz",
                              "raw_nikon_m3x.flz", "raw_packed_m3y.flz", "raw_olympus_m3x.flz", "raw_sony_m3x.flz",
                              "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz", "jpeg_progressive_m3x.flz", "png_pillow_m3x.flz",
-                             "png_rgb16_m3y.flz"})
+                             "png_rgb16_m3y.flz", "pdf_m3y.flz", "pdf_m3x.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
     // with limits that are reached.
@@ -4539,6 +4728,7 @@ int main(int argc, char* argv[])
         {"progressive jpeg", test_progressive_jpeg},
         {"deflate coding", [](const fs::path&) { test_deflate_coding(); }},
         {"png coding", test_png_coding},
+        {"pdf coding", test_pdf_coding},
         {"raw", [](const fs::path&) { test_raw(); }},
         {"lossless jpeg", [](const fs::path&) { test_lossless_jpeg(); }},
         {"raw codecs", [](const fs::path&) { test_raw_codecs(); }},

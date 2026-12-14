@@ -80,6 +80,7 @@ enum class CodeKind : std::uint8_t {
     kJpeg = 15,    // a JPEG image coded through its coefficients (jpeg_coding.hpp); only with photo regions
     kStored = 16,  // camera data no model takes that hardly shrinks, kept as it is; only with photo regions
     kPng = 17,     // a PNG file coded through its pixels (png_coding.hpp); only with photo regions
+    kPdf = 18,     // an input whose PDF zlib streams are decompressed in place (pdf_coding.hpp), the only region
 };
 
 // Kinds of regions that come only with each other: parts of photographs and images.
@@ -1101,7 +1102,7 @@ inline bool read_code_regions(std::span<const std::uint8_t> in, std::size_t& at,
             return false;
         const std::uint8_t kind = in[at++];
         std::uint64_t gap = 0, length = 0;
-        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kPng) ||
+        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kPdf) ||
             !read_varint(in, at, gap) || !read_varint(in, at, length) || length == 0 || gap > size - end ||
             length > size - end - gap)
             return false;

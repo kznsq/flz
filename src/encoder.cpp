@@ -44,6 +44,7 @@
 
 #include "code_filter.hpp"
 #include "jpeg_coding.hpp"
+#include "pdf_coding.hpp"
 #include "png_coding.hpp"
 #include "raw_filter.hpp"
 #include "source_filter.hpp"
@@ -4042,9 +4043,9 @@ std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, cons
     return packed;
 }
 
-}  // namespace
-
-std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, const CompressOptions& options)
+// The packed stream of `input`, as encode_stream makes it once the zlib
+// streams of PDF documents are decompressed.
+std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, const CompressOptions& options)
 {
     if (options.token_cells) {
         // Token cells are for text that is long enough for its tokens to
@@ -4071,7 +4072,7 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
                 CompressOptions quiet = other;
                 quiet.progress = {};
                 if (options.level == kMaxLevel || looks_like_xml(input))
-                    rival = std::async(std::launch::async, [&] { return encode_stream(input, quiet); });
+                    rival = std::async(std::launch::async, [&] { return encode_input(input, quiet); });
                 std::vector<std::uint8_t> packed = code_tokens(text, tokens, options.level, limits, options.progress);
                 if (!transformed.empty())
                     add_source_table(packed, input.size(), transformed.size());
@@ -4083,7 +4084,7 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
                 return packed;
             }
         }
-        return encode_stream(input, other);
+        return encode_input(input, other);
     }
     // Streams with context models or byte codes carry the machine code of an
     // executable transformed (code_filter.hpp); classic streams stay readable
@@ -4218,6 +4219,35 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
             return encode_source(input, transformed, options);
     }
     return encode_unfiltered(input, options);
+}
+
+}  // namespace
+
+std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, const CompressOptions& options)
+{
+    // PDF documents (pdf_coding.hpp): the stream of the input with its zlib
+    // streams decompressed in place, after the table that writes them again.
+    // Context models, for the smallest output, take every stream; the other
+    // codings leave as they are the streams that decompress into 8 times
+    // their size or more, which pack much more slowly decompressed for
+    // little gain. Not for the classic coding, which FLZ 1.0 reads.
+    if ((options.token_cells || options.context_model || options.byte_codes) && options.level >= kMinLevel &&
+        options.level <= kMaxLevel && input.size() <= kMaxInputSize) {
+        constexpr std::size_t kMaxRatio = 8;
+        const bool models = options.context_model && !options.token_cells;
+        PdfTransform pdf = transform_pdf(input, options.member_starts, models ? SIZE_MAX : kMaxRatio);
+        if (!pdf.streams.empty()) {
+            CompressOptions inner = options;
+            inner.member_starts = std::move(pdf.member_starts);
+            const std::vector<std::uint8_t> packed = encode_input(pdf.transformed, inner);
+            std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+            write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kPdf}});
+            write_pdf_table(out, pdf);
+            out.insert(out.end(), packed.begin(), packed.end());
+            return out;
+        }
+    }
+    return encode_input(input, options);
 }
 
 bool is_executable(std::span<const std::uint8_t> input)
