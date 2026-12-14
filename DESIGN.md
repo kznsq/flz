@@ -160,11 +160,12 @@ those of stb_image_write 11–15%. On a sample of 784 PNG files of 1.27 GB
 one Mac and its external disk), every file unpacked byte for byte. With `-x`
 they pack to 62.2% of their size, where FLZ packed them to 95.9% before; JPEG
 XL's lossless mode (effort 7), which keeps only the pixels and cannot give the
-file back, reaches 53.3%. 605 of the files pack smaller than before and 27
-larger, by 50 KB in all: small images with large metadata chunks, which the
-region keeps as they are, and nearly blank or few-colour images, whose deflate
-data the context models packed better as it was. Large photographs pack at
-1.2–2 MB/s and unpack at 2.5–4 MB/s on 12 cores.
+file back, reaches 53.3%. 611 of the files pack smaller than before and 19
+larger, by 30 KB in all: nearly blank or few-colour images (textures, logos,
+masks, maps), whose deflate data the context models packed better as it was.
+Only the image data goes through the pixel model; the other chunks (colour
+profiles, text, editing metadata) stay with the rest of the input. Large
+photographs pack at 1.2–2 MB/s and unpack at 2.5–4 MB/s on 12 cores.
 
 ## Archives of directories
 
@@ -507,7 +508,7 @@ kind (one byte: 1 = 64-bit Arm, 2 = 32-bit x86 by byte scan, 3 = 64-bit x86,
 4 = 32-bit x86 with branch streams, 5 to 9 = unwind and exception tables, 10 =
 64-bit x86 with field streams, 11 = 32-bit x86 with field streams, 12 = an XML
 document, 13 = a source text, 14 = the sensor data of a raw photograph, 15 = a
-JPEG image, 16 = camera data kept as it is, 17 = a PNG image, below),
+JPEG image, 16 = camera data kept as it is, 17 = a PNG image's data, below),
 its distance from the end of the region before (from the start of the data for
 the first) and its size. 64-bit Arm regions start and end on multiples of 4.
 Positions below are offsets in the whole unpacked data.
@@ -910,23 +911,28 @@ gradient, which, the inner coefficients known, gives the row's (column's)
 coefficients; and the DC coefficient as the difference from the mean of such
 estimates from every row and column at the boundaries, keyed by their spread.
 
-**PNG images (kind 17).** A region of kind 17 is a PNG file without its
-8-byte signature, which stays in the main stream: its chunks from IHDR to the
-end of IEND. It holds an image of 8- or 16-bit samples, grey, grey and alpha,
-RGB or RGBA (colour types 0, 4, 2 and 6), not interlaced, whose IDAT chunks
-follow each other and hold one zlib stream. The region's code is a varint with
-the size of the kept bytes and those bytes (the region without the data and
-the CRC of its IDAT chunks, whose lengths still say how much each held); a
+**PNG images (kind 17).** A region of kind 17 is the IDAT chunks of a PNG
+file, from the length field of the first to the end of the CRC of the last;
+the signature, the image header and the other chunks stay in the main stream.
+The file holds an image of 8- or 16-bit samples, grey, grey and alpha, RGB or
+RGBA (colour types 0, 4, 2 and 6), not interlaced, whose IDAT chunks follow
+each other and hold one zlib stream. The region's code is the image header's
+width and height as varints and its bit depth and colour type, a byte each; a
 flags byte (bit 0: the IDAT chunks' CRCs follow, 4 bytes each, since they are
 not those of the chunks; bit 1: the zlib stream's Adler-32 follows, 4 bytes,
-for the same reason; the other bits 0); the zlib header's two bytes; a varint
-with the number of bytes after the zlib stream in the IDAT data and those
-bytes; a varint with the size of the deflate code and that code; a varint with
-the size of the filter code and that code; then the pixels' code. The
-decoder decodes the pixels, filters each row with its filter type as PNG
-defines them, writes the deflate stream from those bytes, the Adler-32 and
-the bytes after it, and puts the IDAT data back into the chunks, each with its
-CRC. The encoder takes only files whose data comes back exactly so.
+for the same reason; bit 2: the chunks' lengths are listed one by one; the
+other bits 0); a varint with the number of IDAT chunks, then as varints
+either the length of every chunk (bit 2) or, when there are two chunks or
+more, the length each chunk but the last has and then the last one's; the
+CRCs and the Adler-32 the flags call for; the zlib header's two bytes; a
+varint with the number of bytes after the zlib stream in the IDAT data and
+those bytes; a varint with the size of the deflate code and that code; a
+varint with the size of the filter code and that code; then the pixels'
+code. The decoder decodes the pixels, filters each row with its filter type
+as PNG defines them, writes the deflate stream from those bytes, the Adler-32
+and the bytes after it, and cuts the IDAT data into chunks of those lengths,
+each with its type and CRC. The encoder takes only chunks whose data comes
+back exactly so.
 
 The deflate code is a byte with the replay's level (1 to 9) and, above it, its
 strategy (0 default, 1 filtered, 2 Huffman codes only, 3 run lengths), a byte
@@ -1007,11 +1013,12 @@ sensor regions; the application segments of such an image are searched too
 (thumbnails sit there), the image's own data is not. The encoder leaves an
 image in the main stream when its coefficients do not encode back into exactly
 its bytes, or when its code would not save a sixteenth of them. PNG regions
-come from the same inputs: each PNG signature that starts a file of the kind
-above, of 512 bytes or more, outside the sensor regions; JPEG images are not
-searched inside them. The encoder leaves a file in the main stream when its
-data does not come back exactly, or when its code would not save a 32nd of
-its bytes. x86 code gets field streams (kinds 10 and 11) when the
+come from the same inputs: the IDAT chunks of each file of the kind above
+that a PNG signature starts, outside the sensor regions, when they hold 512
+bytes or more; JPEG images are not searched inside them, though they are in
+the file's other chunks. The encoder leaves the chunks in the main stream
+when their data does not come back exactly, or when their code would not save
+a 32nd of their bytes. x86 code gets field streams (kinds 10 and 11) when the
 input holds 2 KiB of it or more, else kinds 3 and 4; with byte codes, field
 streams of up to 4 KiB also try context models, the smaller kept. A table
 region starts where its section starts (a table that overlaps the region

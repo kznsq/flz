@@ -270,7 +270,10 @@ mode but `-1`, with no further option.
   macOS wrote, 7–15% of the compressed size for files from other libraries.
   It takes grey, grey and alpha, RGB and RGBA images of 8 or 16 bits per
   sample; other PNG files, palette and interlaced images among them, are
-  packed like any other data.
+  packed like any other data. Only the image data is coded this way: the
+  file's other parts, such as colour profiles, text and editing metadata,
+  are packed with the rest of the data, where repeats across files in an
+  archive are found too.
 
 ## Archives of directories
 

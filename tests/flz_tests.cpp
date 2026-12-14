@@ -3141,9 +3141,9 @@ void test_deflate_coding()
 // The PNG files of tests/data, written from a drawn picture by Python's zlib
 // (levels 1, 6 and 9, filtered and run length strategies, one hash size of
 // 9, short IDAT chunks, every filter type; RGB, RGBA, grey, grey and alpha,
-// 16-bit RGB), by Pillow and by Apple's ImageIO: each is found after its
-// signature, its code is smaller and decodes into exactly its chunks, and the
-// file comes back through the container, also inside other bytes. Damaged
+// 16-bit RGB), by Pillow and by Apple's ImageIO: each one's region is its
+// IDAT chunks, its code is smaller and decodes into exactly those chunks, and
+// the file comes back through the container, also inside other bytes. Damaged
 // files come back, coded or not; damaged codes are refused or give some bytes.
 void test_png_coding(const fs::path& dir)
 {
@@ -3153,13 +3153,17 @@ void test_png_coding(const fs::path& dir)
                              "png_pillow_rgb.png", "png_imageio_rgb.png"}) {
         const Bytes file = read_file(dir / name);
         const std::vector<d::PngRegion> found = d::find_png_regions(file, {});
-        if (found.size() != 1 || found[0].offset != 8 || found[0].size != file.size() - 8) {
+        // The region starts with the first IDAT chunk, after the header, and
+        // ends no later than the IEND chunk.
+        if (found.size() != 1 || found[0].offset < 8 + 25 || found[0].offset + found[0].size > file.size() - 12 ||
+            std::memcmp(&file[found[0].offset + 4], "IDAT", 4) != 0 || found[0].header.width != d::png_detail::be32(&file[16]) ||
+            found[0].header.height != d::png_detail::be32(&file[20]) || found[0].header.depth != file[24] || found[0].header.colour != file[25]) {
             std::fprintf(stderr, "PNG file %s not found\n", name);
             ++g_failures;
             continue;
         }
-        const std::span<const std::uint8_t> region = std::span(file).subspan(8);
-        const Bytes code = d::encode_png(region);
+        const std::span<const std::uint8_t> region = std::span(file).subspan(found[0].offset, found[0].size);
+        const Bytes code = d::encode_png(region, found[0].header);
         Bytes back(region.size(), 0xAB);
         if (code.empty() || !d::decode_png(code, back) || !std::equal(back.begin(), back.end(), region.begin())) {
             std::fprintf(stderr, "PNG coder does not restore %s\n", name);
@@ -3202,12 +3206,54 @@ void test_png_coding(const fs::path& dir)
                 bad[rng() % bad.size()] = static_cast<std::uint8_t>(rng());
             for (const d::PngRegion& g : d::find_png_regions(bad, {})) {
                 const std::span<const std::uint8_t> r = std::span(bad).subspan(g.offset, g.size);
-                const Bytes c = d::encode_png(r);
+                const Bytes c = d::encode_png(r, g.header);
                 Bytes b(r.size());
                 CHECK(c.empty() || (d::decode_png(c, b) && std::equal(b.begin(), b.end(), r.begin())));
             }
             if (trial % 4 == 0)
                 CHECK(round_trip(bad, flz::kDefaultLevel, 2) == bad);
+        }
+    }
+    // The image data of one file in IDAT chunks of uneven lengths, one of
+    // them empty, then also with a wrong CRC: their lengths are listed in the
+    // code, and then their CRCs too.
+    {
+        const Bytes file = read_file(dir / "png_zlib1_rgb.png");
+        Bytes head, idat, tail;
+        for (std::size_t p = 8; p < file.size();) {
+            const std::size_t length = d::png_detail::be32(&file[p]);
+            Bytes& to = std::memcmp(&file[p + 4], "IDAT", 4) == 0 ? idat : idat.empty() ? head : tail;
+            to.insert(to.end(), file.begin() + static_cast<std::ptrdiff_t>(p + (&to == &idat ? 8 : 0)),
+                      file.begin() + static_cast<std::ptrdiff_t>(p + (&to == &idat ? 8 + length : 12 + length)));
+            p += 12 + length;
+        }
+        for (int wrong_crc = 0; wrong_crc < 2; ++wrong_crc) {
+            Bytes uneven(file.begin(), file.begin() + 8);
+            uneven.insert(uneven.end(), head.begin(), head.end());
+            std::size_t from = 0;
+            for (const std::size_t length : {std::size_t{100}, std::size_t{0}, std::size_t{9000}, idat.size() - 9100}) {
+                Bytes chunk;
+                d::png_detail::put_be32(chunk, static_cast<std::uint32_t>(length));
+                chunk.insert(chunk.end(), {'I', 'D', 'A', 'T'});
+                chunk.insert(chunk.end(), idat.begin() + static_cast<std::ptrdiff_t>(from), idat.begin() + static_cast<std::ptrdiff_t>(from + length));
+                d::png_detail::put_be32(chunk, d::png_detail::crc32(0, std::span(chunk).subspan(4)) ^ (wrong_crc != 0 && length == 9000 ? 1u : 0u));
+                uneven.insert(uneven.end(), chunk.begin(), chunk.end());
+                from += length;
+            }
+            uneven.insert(uneven.end(), tail.begin(), tail.end());
+            const std::vector<d::PngRegion> found = d::find_png_regions(uneven, {});
+            CHECK(found.size() == 1);
+            if (found.size() != 1)
+                continue;
+            const std::span<const std::uint8_t> region = std::span(uneven).subspan(found[0].offset, found[0].size);
+            const Bytes code = d::encode_png(region, found[0].header);
+            Bytes back(region.size());
+            CHECK(!code.empty() && d::decode_png(code, back) && std::equal(back.begin(), back.end(), region.begin()));
+            flz::CompressOptions options;
+            options.byte_codes = true;
+            const Bytes packed = flz::compress(uneven, options);
+            CHECK(flz::decompress(packed) == uneven);
+            CHECK(region_kinds(packed, uneven.size()) == std::vector<d::CodeKind>{d::CodeKind::kPng});
         }
     }
     // Two PNG files among other bytes, and a JPEG image after them.

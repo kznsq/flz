@@ -3954,7 +3954,7 @@ std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, cons
                 const PngRegion& g = pngs[i - first_png];
                 std::vector<std::uint8_t> code;
                 try {
-                    code = encode_png(input.subspan(static_cast<std::size_t>(g.offset), static_cast<std::size_t>(g.size)));
+                    code = encode_png(input.subspan(static_cast<std::size_t>(g.offset), static_cast<std::size_t>(g.size)), g.header);
                 } catch (const std::bad_alloc&) {
                     code.clear();
                 }
@@ -4101,7 +4101,7 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
             for (const SensorRegion& r : sensor)
                 png_taken.push_back({r.offset, r.size});
             const std::vector<PngRegion> pngs = find_png_regions(input, png_taken);
-            // JPEG images outside the sensor data and the PNG files, in order.
+            // JPEG images outside the sensor data and the PNG image data, in order.
             std::vector<JpegRegion> taken;
             for (const PngRegion& r : png_taken)
                 taken.push_back({r.offset, r.size});

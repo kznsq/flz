@@ -5,20 +5,23 @@
 //
 // Images taken: 8- or 16-bit grey, grey and alpha, RGB and RGBA, not
 // interlaced, with one zlib stream over consecutive IDAT chunks. A region of
-// this coder is a PNG file's chunks, from its IHDR chunk to the end of its
-// IEND chunk; the signature before them stays in the main stream. It is found
-// by the signature in any input.
+// this coder is a PNG file's IDAT chunks, from the length field of the first
+// to the end of the CRC of the last; the rest of the file (its signature, its
+// header and the other chunks) stays in the main stream. It is found by the
+// signature in any input.
 //
-// Code: a varint with the size of the kept bytes and those bytes (the file
-// without the data and the CRC of its IDAT chunks, from the IHDR chunk on); a
-// flags byte (1: the
-// IDAT chunks' CRCs follow, 4 bytes each, as they are not those of their
-// contents; 2: the zlib stream's Adler-32 follows, 4 bytes, for the same
-// reason); the zlib header's two bytes; a varint with the number of bytes
-// after the zlib stream in the IDAT data and those bytes; a varint with the
-// size of the deflate code (deflate_coding.hpp) and that code; a varint with
-// the size of the rows' filter types code and that code; then the pixels'
-// code (image_coding.hpp).
+// Code: the image header's width and height (varints), bit depth and colour
+// type (a byte each); a flags byte (1: the IDAT chunks' CRCs follow, 4 bytes
+// each, as they are not those of their contents; 2: the zlib stream's
+// Adler-32 follows, 4 bytes, for the same reason; 4: the chunks' lengths are
+// listed one by one); a varint with the number of IDAT chunks, then their
+// lengths: all of them (flag 4), or the length every chunk but the last has
+// (when there are two or more) and the last one's, as varints; the CRCs and
+// the Adler-32 the flags call for; the zlib header's two bytes; a varint with
+// the number of bytes after the zlib stream in the IDAT data and those bytes;
+// a varint with the size of the deflate code (deflate_coding.hpp) and that
+// code; a varint with the size of the rows' filter types code and that code;
+// then the pixels' code (image_coding.hpp).
 #pragma once
 
 #include <algorithm>
@@ -50,7 +53,7 @@ inline constexpr std::array<std::uint32_t, 256> kCrcTable = [] {
     return t;
 }();
 
-inline std::uint32_t crc32(std::uint32_t crc, std::span<const std::uint8_t> data)
+constexpr std::uint32_t crc32(std::uint32_t crc, std::span<const std::uint8_t> data)
 {
     crc = ~crc;
     for (const std::uint8_t b : data)
@@ -95,6 +98,19 @@ struct Png {
 
 inline constexpr std::size_t kMaxPixels = std::size_t{1} << 31;
 
+// Fills the image facts of `png` from its width, height, depth and colour
+// type; false for an image this coder does not take.
+inline bool set_layout(Png& png)
+{
+    png.channels = png.colour == 0 ? 1 : png.colour == 2 ? 3 : png.colour == 4 ? 2 : png.colour == 6 ? 4 : 0;
+    if (png.width == 0 || png.height == 0 || png.channels == 0 || (png.depth != 8 && png.depth != 16) ||
+        std::uint64_t{png.width} * png.height > kMaxPixels)
+        return false;
+    png.pixel_bytes = std::size_t{png.channels} * png.depth / 8;
+    png.row_bytes = png.pixel_bytes * png.width;
+    return true;
+}
+
 // Parses the chunks of a PNG file at the start of `data` (after its
 // signature); false for anything but an image this coder takes.
 inline bool parse(std::span<const std::uint8_t> data, Png& png)
@@ -120,13 +136,8 @@ inline bool parse(std::span<const std::uint8_t> data, Png& png)
             png.height = be32(h + 4);
             png.depth = h[8];
             png.colour = h[9];
-            if (png.width == 0 || png.height == 0 || h[10] != 0 || h[11] != 0 || h[12] != 0 || (png.depth != 8 && png.depth != 16))
+            if (h[10] != 0 || h[11] != 0 || h[12] != 0 || !set_layout(png))
                 return false;
-            png.channels = png.colour == 0 ? 1 : png.colour == 2 ? 3 : png.colour == 4 ? 2 : png.colour == 6 ? 4 : 0;
-            if (png.channels == 0 || std::uint64_t{png.width} * png.height > kMaxPixels)
-                return false;
-            png.pixel_bytes = std::size_t{png.channels} * png.depth / 8;
-            png.row_bytes = png.pixel_bytes * png.width;
         } else if (std::memcmp(type, "IDAT", 4) == 0) {
             if (idat_done)
                 return false;
@@ -145,6 +156,11 @@ inline bool parse(std::span<const std::uint8_t> data, Png& png)
         p += 12 + length;
     }
 }
+
+inline constexpr std::array<std::uint8_t, 4> kIdat = {'I', 'D', 'A', 'T'};
+
+// The CRC of an IDAT chunk's type, where each chunk's CRC starts.
+inline constexpr std::uint32_t kIdatCrc = crc32(0, kIdat);
 
 inline int paeth(int a, int b, int c)
 {
@@ -230,30 +246,28 @@ void code_filters(Coder& coder, Counters& model, std::vector<std::uint8_t>& filt
 
 }  // namespace png_detail
 
-// The size of the PNG file at the start of `data` (signature included) when
-// it is one this coder takes, else 0.
-inline std::size_t png_size(std::span<const std::uint8_t> data)
-{
-    png_detail::Png png;
-    if (data.size() < 8 || !std::equal(png_detail::kSignature.begin(), png_detail::kSignature.end(), data.begin()))
-        return 0;
-    return png_detail::parse(data.subspan(8), png) ? 8 + png.size : 0;
-}
+// The fields of a PNG file's image header that its region's code needs.
+struct PngHeader {
+    std::uint32_t width = 0, height = 0;
+    std::uint8_t depth = 0, colour = 0;
+};
 
 struct PngRegion {
     std::uint64_t offset = 0;
     std::uint64_t size = 0;
+    PngHeader header{};
 };
 
 inline constexpr std::uint64_t kMinPngBytes = 512;
 
 // The regions (see the top of this file) of the PNG files in `data` that
-// this coder takes, of kMinPngBytes or more, in order, outside the regions
-// `taken` (in order); the encoder makes sure of each.
+// this coder takes, of kMinPngBytes or more, in order, with their files
+// outside the regions `taken` (in order); the encoder makes sure of each.
 inline std::vector<PngRegion> find_png_regions(std::span<const std::uint8_t> data, const std::vector<PngRegion>& taken)
 {
     std::vector<PngRegion> found;
     std::size_t next_taken = 0;
+    png_detail::Png png;
     for (std::size_t p = 0; data.size() - p >= 8;) {
         const auto* hit = static_cast<const std::uint8_t*>(std::memchr(data.data() + p, 0x89, data.size() - p));
         if (hit == nullptr)
@@ -265,46 +279,60 @@ inline std::vector<PngRegion> find_png_regions(std::span<const std::uint8_t> dat
             p = static_cast<std::size_t>(taken[next_taken].offset + taken[next_taken].size);
             continue;
         }
-        if (data.size() - p < 8 || !std::equal(png_detail::kSignature.begin(), png_detail::kSignature.end(), hit)) {
+        if (data.size() - p < 8 || !std::equal(png_detail::kSignature.begin(), png_detail::kSignature.end(), hit) ||
+            !png_detail::parse(data.subspan(p + 8), png)) {
             ++p;
             continue;
         }
-        const std::size_t size = png_size(data.subspan(p));
+        const std::size_t size = 8 + png.size;
+        const std::size_t first = 8 + png.chunks[png.first_idat];
+        const std::size_t end = 8 + png.chunks[png.last_idat] + 12 + png_detail::be32(&data[p + 8 + png.chunks[png.last_idat]]);
         const bool clear = next_taken >= taken.size() || p + size <= taken[next_taken].offset;
-        if (size < kMinPngBytes || !clear) {
+        if (end - first < kMinPngBytes || !clear) {
             ++p;
             continue;
         }
-        found.push_back({p + 8, size - 8});
+        found.push_back({p + first, end - first, {png.width, png.height, png.depth, png.colour}});
         p += size;
     }
     return found;
 }
 
-// The code of a PNG region `data` (see the top of this file), or nothing
-// when it is not one this coder takes or writes back exactly.
-inline std::vector<std::uint8_t> encode_png(std::span<const std::uint8_t> data)
+// The code of a PNG region `data` (see the top of this file) of an image with
+// the header `header`, or nothing when it is not one this coder takes or
+// writes back exactly.
+inline std::vector<std::uint8_t> encode_png(std::span<const std::uint8_t> data, const PngHeader& header)
 {
     using namespace png_detail;
     Png png;
-    if (!parse(data, png) || png.size != data.size())
+    png.width = header.width;
+    png.height = header.height;
+    png.depth = header.depth;
+    png.colour = header.colour;
+    if (!set_layout(png))
         return {};
-    // The kept bytes, the IDAT data, and whether the CRCs are those of the contents.
-    std::vector<std::uint8_t> kept, idat;
-    std::vector<std::uint32_t> crcs;
+    // The IDAT chunks: their data, lengths and CRCs, and whether the CRCs are
+    // those of the contents.
+    std::vector<std::uint8_t> idat;
+    std::vector<std::uint32_t> lengths, crcs;
     bool crcs_kept = false;
-    std::size_t from = 0;
-    for (std::size_t i = png.first_idat; i <= png.last_idat; ++i) {
-        const std::size_t p = png.chunks[i];
+    for (std::size_t p = 0; p < data.size();) {
+        if (data.size() - p < 12 || std::memcmp(&data[p + 4], kIdat.data(), 4) != 0)
+            return {};
         const std::uint32_t length = be32(&data[p]);
-        kept.insert(kept.end(), data.begin() + static_cast<std::ptrdiff_t>(from), data.begin() + static_cast<std::ptrdiff_t>(p + 8));
-        idat.insert(idat.end(), data.begin() + static_cast<std::ptrdiff_t>(p + 8), data.begin() + static_cast<std::ptrdiff_t>(p + 8 + length));
+        if (length > data.size() - p - 12)
+            return {};
+        const std::span<const std::uint8_t> contents = data.subspan(p + 8, length);
+        idat.insert(idat.end(), contents.begin(), contents.end());
         const std::uint32_t crc = be32(&data[p + 8 + length]);
+        lengths.push_back(length);
         crcs.push_back(crc);
-        crcs_kept |= crc != crc32(0, data.subspan(p + 4, std::size_t{length} + 4));
-        from = p + 12 + length;
+        crcs_kept |= crc != crc32(kIdatCrc, contents);
+        p += 12 + std::size_t{length};
     }
-    kept.insert(kept.end(), data.begin() + static_cast<std::ptrdiff_t>(from), data.end());
+    if (lengths.empty())
+        return {};
+    const bool listed = std::any_of(lengths.begin(), lengths.end() - 1, [&](std::uint32_t l) { return l != lengths[0]; });
     // The zlib stream.
     if (idat.size() < 2 + 4 || (idat[0] & 15) != 8 || (idat[0] >> 4) > 7 || (idat[1] & 0x20) != 0 || (idat[0] * 256u + idat[1]) % 31 != 0)
         return {};
@@ -338,12 +366,21 @@ inline std::vector<std::uint8_t> encode_png(std::span<const std::uint8_t> data)
         filter_code = coder.finish();
     }
     const std::vector<std::uint8_t> image_code = encode_image(samples, layout);
-    if (image_code.size() + deflate_code.size() + kept.size() >= data.size() / 32 * 31)
-        return {};
     std::vector<std::uint8_t> out;
-    write_varint(out, kept.size());
-    out.insert(out.end(), kept.begin(), kept.end());
-    out.push_back(static_cast<std::uint8_t>((crcs_kept ? 1 : 0) | (adler_kept ? 2 : 0)));
+    write_varint(out, png.width);
+    write_varint(out, png.height);
+    out.push_back(png.depth);
+    out.push_back(png.colour);
+    out.push_back(static_cast<std::uint8_t>((crcs_kept ? 1 : 0) | (adler_kept ? 2 : 0) | (listed ? 4 : 0)));
+    write_varint(out, lengths.size());
+    if (listed)
+        for (const std::uint32_t l : lengths)
+            write_varint(out, l);
+    else {
+        if (lengths.size() > 1)
+            write_varint(out, lengths[0]);
+        write_varint(out, lengths.back());
+    }
     if (crcs_kept)
         for (const std::uint32_t c : crcs)
             put_be32(out, c);
@@ -366,61 +403,51 @@ inline bool decode_png(std::span<const std::uint8_t> code, std::span<std::uint8_
 {
     using namespace png_detail;
     std::size_t at = 0;
-    std::uint64_t size = 0;
-    if (!read_varint(code, at, size) || size > code.size() - at || size > out.size())
+    std::uint64_t width = 0, height = 0;
+    if (!read_varint(code, at, width) || !read_varint(code, at, height) || width > UINT32_MAX || height > UINT32_MAX ||
+        code.size() - at < 3)
         return false;
-    const std::span<const std::uint8_t> kept = code.subspan(at, static_cast<std::size_t>(size));
-    at += static_cast<std::size_t>(size);
-    // The kept bytes are a PNG file whose IDAT chunks hold neither data nor
-    // CRC: their chunk lengths still say how much each held.
     Png png;
-    std::vector<std::size_t> idat_at;  // in `kept`, after each IDAT chunk's type
-    std::uint64_t idat_size = 0;
-    {
-        std::size_t p = 0;
-        bool ended = false;
-        while (!ended) {
-            if (kept.size() - p < 8)
-                return false;
-            const std::uint32_t length = be32(&kept[p]);
-            const std::uint8_t* type = &kept[p + 4];
-            if (std::memcmp(type, "IDAT", 4) == 0) {
-                idat_at.push_back(p + 8);
-                idat_size += length;
-                p += 8;
-                continue;
-            }
-            if (length > kept.size() - p - 12)
-                return false;
-            if (p == 0) {
-                if (std::memcmp(type, "IHDR", 4) != 0 || length != 13)
-                    return false;
-                const std::uint8_t* h = &kept[p + 8];
-                png.width = be32(h);
-                png.height = be32(h + 4);
-                png.depth = h[8];
-                png.colour = h[9];
-                png.channels = png.colour == 0 ? 1 : png.colour == 2 ? 3 : png.colour == 4 ? 2 : png.colour == 6 ? 4 : 0;
-                if (png.width == 0 || png.height == 0 || png.channels == 0 || (png.depth != 8 && png.depth != 16) ||
-                    std::uint64_t{png.width} * png.height > kMaxPixels)
-                    return false;
-                png.pixel_bytes = std::size_t{png.channels} * png.depth / 8;
-                png.row_bytes = png.pixel_bytes * png.width;
-            }
-            ended = std::memcmp(type, "IEND", 4) == 0;
-            p += 12 + length;
-        }
-        if (p != kept.size() || idat_at.empty() || png.channels == 0)
-            return false;
-    }
-    if (at >= code.size())
+    png.width = static_cast<std::uint32_t>(width);
+    png.height = static_cast<std::uint32_t>(height);
+    png.depth = code[at];
+    png.colour = code[at + 1];
+    const std::uint8_t flags = code[at + 2];
+    at += 3;
+    if (flags > 7 || !set_layout(png))
         return false;
-    const std::uint8_t flags = code[at++];
+    // The IDAT chunks' lengths: 12 bytes of each chunk are its length, type
+    // and CRC.
+    std::uint64_t count = 0;
+    if (!read_varint(code, at, count) || count == 0 || count > out.size() / 12)
+        return false;
+    std::vector<std::uint32_t> lengths(static_cast<std::size_t>(count));
+    const std::uint64_t room = out.size() - 12 * count;
+    std::uint64_t idat_size = 0;
+    if (flags & 4) {
+        for (std::uint32_t& l : lengths) {
+            std::uint64_t v = 0;
+            if (!read_varint(code, at, v) || v > UINT32_MAX || v > room - idat_size)
+                return false;
+            l = static_cast<std::uint32_t>(v);
+            idat_size += v;
+        }
+    } else {
+        std::uint64_t each = 0, last = 0;
+        if ((count > 1 && !read_varint(code, at, each)) || !read_varint(code, at, last) || each > UINT32_MAX || last > UINT32_MAX ||
+            last > room || (count > 1 && each > (room - last) / (count - 1)))
+            return false;
+        std::fill(lengths.begin(), lengths.end() - 1, static_cast<std::uint32_t>(each));
+        lengths.back() = static_cast<std::uint32_t>(last);
+        idat_size = each * (count - 1) + last;
+    }
+    if (idat_size != room)
+        return false;
     std::vector<std::uint32_t> crcs;
     if (flags & 1) {
-        if ((code.size() - at) / 4 < idat_at.size())
+        if ((code.size() - at) / 4 < count)
             return false;
-        for (std::size_t i = 0; i < idat_at.size(); ++i, at += 4)
+        for (std::size_t i = 0; i < count; ++i, at += 4)
             crcs.push_back(be32(&code[at]));
     }
     std::uint32_t adler = 0;
@@ -430,7 +457,7 @@ inline bool decode_png(std::span<const std::uint8_t> code, std::span<std::uint8_
         adler = be32(&code[at]);
         at += 4;
     }
-    if (flags > 3 || code.size() - at < 2)
+    if (code.size() - at < 2)
         return false;
     const std::uint8_t header[2] = {code[at], code[at + 1]};
     at += 2;
@@ -479,26 +506,23 @@ inline bool decode_png(std::span<const std::uint8_t> code, std::span<std::uint8_
         return false;
     put_be32(idat, (flags & 2) ? adler : adler32(raw));
     idat.insert(idat.end(), trailer.begin(), trailer.end());
-    if (idat.size() != idat_size || kept.size() + idat.size() + 4 * idat_at.size() != out.size())
+    if (idat.size() != idat_size)
         return false;
-    // The file: the kept bytes with each IDAT chunk's data and CRC put back.
-    std::size_t o = 0, k = 0, d = 0;
-    for (std::size_t i = 0; i < idat_at.size(); ++i) {
-        const std::size_t p = idat_at[i];
-        std::copy(kept.begin() + static_cast<std::ptrdiff_t>(k), kept.begin() + static_cast<std::ptrdiff_t>(p), out.begin() + static_cast<std::ptrdiff_t>(o));
-        o += p - k;
-        k = p;
-        const std::uint32_t length = be32(&kept[p - 8]);
-        std::copy(idat.begin() + static_cast<std::ptrdiff_t>(d), idat.begin() + static_cast<std::ptrdiff_t>(d + length), out.begin() + static_cast<std::ptrdiff_t>(o));
-        const std::uint32_t crc = (flags & 1) ? crcs[i] : crc32(crc32(0, kept.subspan(p - 4, 4)), std::span(idat).subspan(d, length));
+    // The chunks: each one's length, type, data and CRC.
+    std::size_t o = 0, d = 0;
+    for (std::size_t i = 0; i < lengths.size(); ++i) {
+        const std::uint32_t length = lengths[i];
+        const std::span<const std::uint8_t> contents = std::span(idat).subspan(d, length);
+        const std::uint32_t crc = (flags & 1) ? crcs[i] : crc32(kIdatCrc, contents);
+        for (const std::uint32_t v : {length, be32(kIdat.data())})
+            for (int s = 24; s >= 0; s -= 8)
+                out[o++] = static_cast<std::uint8_t>(v >> s);
+        std::copy(contents.begin(), contents.end(), out.begin() + static_cast<std::ptrdiff_t>(o));
         o += length;
         d += length;
-        out[o++] = static_cast<std::uint8_t>(crc >> 24);
-        out[o++] = static_cast<std::uint8_t>(crc >> 16);
-        out[o++] = static_cast<std::uint8_t>(crc >> 8);
-        out[o++] = static_cast<std::uint8_t>(crc);
+        for (int s = 24; s >= 0; s -= 8)
+            out[o++] = static_cast<std::uint8_t>(crc >> s);
     }
-    std::copy(kept.begin() + static_cast<std::ptrdiff_t>(k), kept.end(), out.begin() + static_cast<std::ptrdiff_t>(o));
     return true;
 }
 
