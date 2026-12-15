@@ -158,14 +158,19 @@ percent of their size that way; those of zlib-ng (Pillow, OpenCV) 7–15%, and
 those of stb_image_write 11–15%. On a sample of 784 PNG files of 1.27 GB
 (icons, screenshots, masks, renders and photographs, drawn from 7,716 files on
 one Mac and its external disk), every file unpacked byte for byte. With `-x`
-they pack to 62.2% of their size, where FLZ packed them to 95.9% before; JPEG
-XL's lossless mode (effort 7), which keeps only the pixels and cannot give the
-file back, reaches 53.3%. 611 of the files pack smaller than before and 19
-larger, by 30 KB in all: nearly blank or few-colour images (textures, logos,
-masks, maps), whose deflate data the context models packed better as it was.
+they pack to 58.2% of their size (62.4% without the pixel networks described
+under kind 17), where FLZ packed them to 95.9% before it coded their pixels;
+JPEG XL's lossless mode (effort 7), which keeps only the pixels and cannot give
+the file back, reaches 53.3%. 625 of the files pack smaller than before FLZ
+coded their pixels and 15 larger, by 77 KB in all: nearly blank or few-colour
+images (textures, logos, masks, maps), whose deflate data the context models
+packed better as it was. The networks make 606 of the files smaller, by 52 MB
+in all, and 2 larger by a byte each.
 Only the image data goes through the pixel model; the other chunks (colour
 profiles, text, editing metadata) stay with the rest of the input. Large
-photographs pack at 1.2–2 MB/s and unpack at 2.5–4 MB/s on 12 cores.
+photographs pack at 1.2–2 MB/s and unpack at 2.5–4 MB/s on 12 cores without
+the pixel networks; with them, about 15% more slowly to pack and 20% more
+slowly to unpack (medians over the 35 files of the sample above 8 MB).
 
 H.264 videos (MP4, QuickTime or Annex B) have the slice data of their CABAC
 slices coded by a model of the arithmetic coder's decisions (kind 19, below):
@@ -975,8 +980,9 @@ each other and hold one zlib stream. The region's code is the image header's
 width and height as varints and its bit depth and colour type, a byte each; a
 flags byte (bit 0: the IDAT chunks' CRCs follow, 4 bytes each, since they are
 not those of the chunks; bit 1: the zlib stream's Adler-32 follows, 4 bytes,
-for the same reason; bit 2: the chunks' lengths are listed one by one; the
-other bits 0); a varint with the number of IDAT chunks, then as varints
+for the same reason; bit 2: the chunks' lengths are listed one by one; bit 3:
+the pixels are coded with the pixel networks, set for every 8-bit image and
+never for a 16-bit one; the other bits 0); a varint with the number of IDAT chunks, then as varints
 either the length of every chunk (bit 2) or, when there are two chunks or
 more, the length each chunk but the last has and then the last one's; the
 CRCs and the Adler-32 the flags call for; the zlib header's two bytes; a
@@ -1042,6 +1048,36 @@ predicted value), the other bits at even odds, then its sign. A table keeps
 the pixel that last followed each combination of the four neighbours left,
 above left, above and above right; once the same pixel has followed them
 twice, each of its samples is first offered with one bit.
+
+With bit 3 of the flags, small neural networks also predict the first three
+channels in coding order of an 8-bit image (green, red, blue; for grey and
+grey-and-alpha images the first only; alpha is coded as above);
+[src/pixel_network.hpp](src/pixel_network.hpp) is the definition and
+[src/pixel_network_weights.hpp](src/pixel_network_weights.hpp) holds the
+weights. There is one network per channel, with layers of 64, 64 and 32 and
+two outputs (25,638 weights in all, 25 KB), computed in integers only: int8
+weights times 8-bit inputs into 32-bit sums, a bias and a multiplier with 24
+fractional bits per output, clamped to 0..255. The inputs for the channel coded
+*k*-th are, clipped to −127..127: the 15 samples of the causal window (three
+to the left, the row above from three left to three right, the row two up from
+two left to two right) of each channel coded so far, this one included, minus
+that channel's median edge reference (the median of left, above and left + above
+− above left, with left taken as above in the first column, above as left on
+the band's first row and 128 at its first pixel; 0 for samples outside the
+band); the residuals of the channels
+before it at this pixel against their references; its own reference minus 128;
+64 on the first row of the band and 64 in its first column. The two outputs
+give the mean, in sixteenths of a sample, and the scale exp(*i* / 16 − 3), *i*
+from 0 to 144, of a logistic distribution of the sample, whose distribution
+function comes from a table of the logistic function at steps of 1/64 times
+2^31, linear between its points; all values below 0 belong to 0 and all above
+the largest to the largest. From it the coder takes, for every bit it codes
+of the residual's magnitude (each unary step of the bit width, each of the
+three modelled bits below the leading one) and for its sign, the probability
+of that bit given the bits before, and mixes it with the three probabilities
+of the contexts as one more input (a mixer of its own for these bits). The
+networks were trained on crops of 613 public-domain (CC0) raw photographs
+from raw.pixls.us developed to 8-bit sRGB, at full, half and quarter size.
 
 **PDF documents (kind 18).** Byte 0 is 17 (byte codes and code regions)
 whatever the coding, and the table holds one region of kind 18, the whole

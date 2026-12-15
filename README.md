@@ -280,7 +280,10 @@ mode but `-1`, with no further option.
   and gzip, which finds repeats in the bytes but knows nothing of pictures.
   FLZ decompresses them and codes the pixels with a model of its own, which
   predicts each one from its neighbours, green first and the other colours
-  from how green changed. When unpacking, it has to compress the pixels again
+  from how green changed. For 8-bit images, small neural networks trained
+  on public-domain photographs add their own prediction of each colour; they
+  compute in integers only, so every machine gets the same numbers and
+  unpacks the same bytes. When unpacking, it has to compress the pixels again
   exactly as the program that wrote the file did, and programs differ in the
   repeats they choose. So FLZ replays the encoder of zlib, the library most
   programs use, along the file's own data, and stores only the choices where
@@ -438,9 +441,10 @@ Measured on other files (details in [DESIGN.md](DESIGN.md)):
   reaches 81.2%; the 14 progressive ones among them pack to 85.0%, where JPEG
   XL reaches 89.1%.
 - On 784 PNG files (1.27 GB of icons, screenshots, masks, renders and
-  photographs), every file unpacked byte for byte. They pack to 62.2% of their
-  size, where FLZ packed them to 95.9% before it coded their pixels. JPEG XL's
-  lossless mode reaches 53.3%, but it keeps only the pixels, not the file.
+  photographs), every file unpacked byte for byte. With `-x` they pack to
+  58.2% of their size (62.4% without the pixel networks), where FLZ packed
+  them to 95.9% before it coded their pixels. JPEG XL's lossless mode reaches
+  53.3%, but it keeps only the pixels, not the file.
 - On 530 PDF files (240 MB, a sample of the 2,822 PDF files on one Mac,
   written by Adobe, Apple, TeX, Microsoft Word, Chrome and many other
   programs), every file unpacked byte for byte. With no option they pack to

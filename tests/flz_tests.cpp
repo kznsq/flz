@@ -3218,6 +3218,50 @@ void test_deflate_coding()
 // IDAT chunks, its code is smaller and decodes into exactly those chunks, and
 // the file comes back through the container, also inside other bytes. Damaged
 // files come back, coded or not; damaged codes are refused or give some bytes.
+// The pixel networks give the same predictions on every machine and with
+// either evaluation (8-bit dot products or plain loops): a hash of the
+// predictions for a generated picture is fixed. A sample's distribution
+// adds up to one and falls off from its centre.
+inline constexpr std::uint64_t kPixelNetworkHash = 9566230041352037854ull;
+
+void test_pixel_network()
+{
+    namespace pn = flz::detail::pixel_network;
+    const std::size_t w = 37, h = 23, c = 3;
+    std::vector<std::uint16_t> s(w * h * c);
+    std::uint32_t state = 12345;
+    for (std::size_t y = 0; y < h; ++y)
+        for (std::size_t x = 0; x < w; ++x)
+            for (std::size_t ch = 0; ch < c; ++ch) {
+                state = state * 1664525u + 1013904223u;
+                s[(y * w + x) * c + ch] = static_cast<std::uint16_t>((x * 7 + y * 5 + ch * 40 + (state >> 28)) & 255);
+            }
+    const std::array<std::uint8_t, 4> order{1, 0, 2, 3};
+    std::uint64_t hash = 14695981039346656037ull;
+    pn::Inputs inputs;
+    for (std::size_t y = 0; y < h; ++y)
+        for (std::size_t x = 0; x < w; ++x) {
+            const std::uint16_t* line = &s[y * w * c];
+            inputs.start({line, y > 0 ? line - w * c : nullptr, y > 1 ? line - 2 * w * c : nullptr, w, c, x}, order);
+            for (int k = 0; k < 3; ++k) {
+                std::int32_t reference = 0;
+                const std::int8_t* in = inputs.get(k, reference);
+                const pn::Prediction p = pn::predict(k, in, reference);
+                for (const std::int32_t v : {p.mean, p.scale}) {
+                    hash ^= static_cast<std::uint32_t>(v);
+                    hash *= 1099511628211ull;
+                }
+                const pn::Distribution d(p, reference, 255);
+                CHECK(d.at_least(1) + d.value(0) == std::uint64_t{1} << 31);
+                CHECK(d.at_least(4) <= d.at_least(2) && d.at_least(2) <= d.at_least(1));
+            }
+        }
+    if (hash != kPixelNetworkHash) {
+        std::fprintf(stderr, "pixel network predictions hash to %llu\n", static_cast<unsigned long long>(hash));
+        ++g_failures;
+    }
+}
+
 void test_png_coding(const fs::path& dir)
 {
     namespace d = flz::detail;
@@ -3237,6 +3281,14 @@ void test_png_coding(const fs::path& dir)
         }
         const std::span<const std::uint8_t> region = std::span(file).subspan(found[0].offset, found[0].size);
         const Bytes code = d::encode_png(region, found[0].header);
+        // 8-bit images are coded with the pixel networks (flag 8 after the
+        // width, height, depth and colour type).
+        {
+            std::size_t at = 0;
+            std::uint64_t v = 0;
+            CHECK(d::read_varint(code, at, v) && d::read_varint(code, at, v) && at + 2 < code.size());
+            CHECK(((code[at + 2] & 8) != 0) == (found[0].header.depth == 8));
+        }
         Bytes back(region.size(), 0xAB);
         if (code.empty() || !d::decode_png(code, back) || !std::equal(back.begin(), back.end(), region.begin())) {
             std::fprintf(stderr, "PNG coder does not restore %s\n", name);
@@ -4689,7 +4741,9 @@ void test_golden(const fs::path& dir)
     CHECK(flz::decompress(read_file(dir / "jpeg_progressive_m3x.flz")) == read_file(dir / "progressive_imageio.jpg"));
     // And of PNG images coded through their pixels: one written by Pillow,
     // whose deflate data differs from zlib's, and a 16-bit one.
-    for (const auto& [archive, image] : {std::pair{"png_pillow_m3x.flz", "png_pillow_rgb.png"}, std::pair{"png_rgb16_m3y.flz", "png_zlib6_rgb16.png"}}) {
+    // The same Pillow image and an RGBA one coded with the pixel networks.
+    for (const auto& [archive, image] : {std::pair{"png_pillow_m3x.flz", "png_pillow_rgb.png"}, std::pair{"png_rgb16_m3y.flz", "png_zlib6_rgb16.png"},
+                                         std::pair{"png_pillow_net_m3x.flz", "png_pillow_rgb.png"}, std::pair{"png_rgba_net_m3x.flz", "png_zlib6f_rgba.png"}}) {
         const Bytes packed = read_file(dir / archive);
         const Bytes png = read_file(dir / image);
         CHECK(flz::decompress(packed) == png);
@@ -4754,7 +4808,8 @@ void test_corrupt_input(const fs::path& dir)
     for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3xh.flz", "sample_bin_m3xh.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz", "source_m3x.flz", "source_m3y.flz", "source_m3z.flz", "raw_m3x.flz", "raw_m3y.flz", "raw_xtrans_m3x.flz", "raw_fuji_m3x.flz", "raw_jpeg_m3x.flz", "raw_ljpeg_m3x.flz",
                              "raw_nikon_m3x.flz", "raw_packed_m3y.flz", "raw_olympus_m3x.flz", "raw_sony_m3x.flz",
                              "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz", "jpeg_progressive_m3x.flz", "png_pillow_m3x.flz",
-                             "png_rgb16_m3y.flz", "pdf_m3y.flz", "pdf_m3x.flz", "video_m3y.flz", "video_m3x.flz"})
+                             "png_rgb16_m3y.flz", "png_pillow_net_m3x.flz", "png_rgba_net_m3x.flz", "pdf_m3y.flz", "pdf_m3x.flz",
+                             "video_m3y.flz", "video_m3x.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
     // with limits that are reached.
@@ -5301,6 +5356,7 @@ int main(int argc, char* argv[])
         {"jpeg coding", [](const fs::path&) { test_jpeg_coding(); }},
         {"progressive jpeg", test_progressive_jpeg},
         {"deflate coding", [](const fs::path&) { test_deflate_coding(); }},
+        {"pixel network", [](const fs::path&) { test_pixel_network(); }},
         {"png coding", test_png_coding},
         {"pdf coding", test_pdf_coding},
         {"cabac engine", [](const fs::path&) { test_cabac_engine(); }},

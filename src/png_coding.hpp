@@ -14,7 +14,8 @@
 // type (a byte each); a flags byte (1: the IDAT chunks' CRCs follow, 4 bytes
 // each, as they are not those of their contents; 2: the zlib stream's
 // Adler-32 follows, 4 bytes, for the same reason; 4: the chunks' lengths are
-// listed one by one); a varint with the number of IDAT chunks, then their
+// listed one by one; 8: the pixels are coded with the pixel networks, set for
+// every 8-bit image); a varint with the number of IDAT chunks, then their
 // lengths: all of them (flag 4), or the length every chunk but the last has
 // (when there are two or more) and the last one's, as varints; the CRCs and
 // the Adler-32 the flags call for; the zlib header's two bytes; a varint with
@@ -365,13 +366,14 @@ inline std::vector<std::uint8_t> encode_png(std::span<const std::uint8_t> data, 
         code_filters(coder, model, f);
         filter_code = coder.finish();
     }
-    const std::vector<std::uint8_t> image_code = encode_image(samples, layout);
+    const bool network = png.depth == 8;
+    const std::vector<std::uint8_t> image_code = encode_image(samples, layout, network);
     std::vector<std::uint8_t> out;
     write_varint(out, png.width);
     write_varint(out, png.height);
     out.push_back(png.depth);
     out.push_back(png.colour);
-    out.push_back(static_cast<std::uint8_t>((crcs_kept ? 1 : 0) | (adler_kept ? 2 : 0) | (listed ? 4 : 0)));
+    out.push_back(static_cast<std::uint8_t>((crcs_kept ? 1 : 0) | (adler_kept ? 2 : 0) | (listed ? 4 : 0) | (network ? 8 : 0)));
     write_varint(out, lengths.size());
     if (listed)
         for (const std::uint32_t l : lengths)
@@ -414,7 +416,7 @@ inline bool decode_png(std::span<const std::uint8_t> code, std::span<std::uint8_
     png.colour = code[at + 1];
     const std::uint8_t flags = code[at + 2];
     at += 3;
-    if (flags > 7 || !set_layout(png))
+    if (flags > 15 || !set_layout(png) || ((flags & 8) && png.depth != 8))
         return false;
     // The IDAT chunks' lengths: 12 bytes of each chunk are its length, type
     // and CRC.
@@ -480,7 +482,7 @@ inline bool decode_png(std::span<const std::uint8_t> code, std::span<std::uint8_
         return false;
     const ImageLayout layout{png.width, png.height, png.channels, png.depth};
     std::vector<std::uint16_t> samples(static_cast<std::size_t>(pixel_count) * png.channels);
-    if (!decode_image(code.subspan(at), layout, samples))
+    if (!decode_image(code.subspan(at), layout, samples, (flags & 8) != 0))
         return false;
     std::vector<std::uint8_t> filters(png.height, 0);
     {

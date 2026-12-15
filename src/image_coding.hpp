@@ -19,6 +19,15 @@
 // pixel), the other bits at even odds, and its sign through a counter keyed by
 // the sign before.
 //
+// For 8-bit images the coder can also take the predictions of the pixel
+// networks (pixel_network.hpp) for the first three channels in coding order
+// (the first only for grey): each network gives a distribution of the
+// sample, and from it the probability of every bit of the residual's code
+// (each unary step of the bit width, each of the three modelled bits below
+// the leading one, the sign) joins the probabilities mixed for that bit as
+// one more input. Other channels (alpha) and 16-bit images are coded as
+// above.
+//
 // Images drawn on a computer repeat small patterns, so a table remembers the
 // pixel that last followed each combination of the four neighbours left,
 // above left, above and above right. Once the same pixel has followed them
@@ -38,11 +47,13 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <span>
 #include <vector>
 
 #include "code_filter.hpp"
 #include "model.hpp"
+#include "pixel_network.hpp"
 #include "sensor_coding.hpp"
 
 namespace flz::detail {
@@ -99,12 +110,15 @@ inline std::array<std::uint8_t, 4> channel_order(int channels)
 // written when decoding). Returns false when a decoded value does not fit.
 class ImageCoder {
 public:
-    explicit ImageCoder(const ImageLayout& layout)
+    // `network`: the pixel networks take part (8-bit images only).
+    ImageCoder(const ImageLayout& layout, bool network)
         : width_(layout.width), channels_(layout.channels), max_(layout.depth == 16 ? 65535 : 255), bits_(layout.depth),
+          network_channels_(network && layout.depth == 8 ? (layout.channels >= 3 ? pixel_network::kChannels : 1) : 0),
           unary_{Counters(kContexts * kSteps, 255), Counters(kNeighbourContexts * kSteps, 255), Counters(kSpreadContexts * kSteps, 255)},
           mantissa_{Counters(kContexts * kSteps * kMantissaNodes, 255), Counters(kNeighbourContexts * kSteps * kMantissaNodes, 255),
                     Counters(kSpreadContexts * kSteps * kMantissaNodes, 255)},
-          unary_mix_(4 * kSteps * 4), mantissa_mix_(4 * kSteps * kMantissaNodes), signs_(kContexts * 3, 255), matches_(4 * 16 * 4, 255),
+          unary_mix_(4 * kSteps * 4), mantissa_mix_(4 * kSteps * kMantissaNodes), unary_net_mix_(4 * kSteps * 4),
+          mantissa_net_mix_(4 * kSteps * kMantissaNodes), sign_net_mix_(4 * 3), signs_(kContexts * 3, 255), matches_(4 * 16 * 4, 255),
           bias_(kContexts)
     {
         const std::size_t row = std::size_t{width_} * channels_;
@@ -149,6 +163,7 @@ public:
                     check = static_cast<std::uint32_t>(h) | 1;
                     candidate = seen->check == check && seen->state > 0;
                 }
+                bool inputs_started = false;  // the pixel networks' inputs for this pixel
                 for (std::size_t k = 0; k < c; ++k) {
                     const std::size_t ch = order[k];
                     // The neighbours, those outside the image taken from the nearest inside.
@@ -270,12 +285,32 @@ public:
                         }
                     }
                     if (!matched) {
+                        // The network's distribution of the sample, for the
+                        // channels it predicts.
+                        std::optional<pixel_network::Distribution> net;
+                        if (k < network_channels_) {
+                            if (!inputs_started) {
+                                inputs_.start({line, above, above2, w, c, x}, order);
+                                inputs_started = true;
+                            }
+                            std::int32_t reference = 0;
+                            const std::int8_t* in = inputs_.get(static_cast<int>(k), reference);
+                            net.emplace(pixel_network::predict(static_cast<int>(k), in, reference), static_cast<std::int32_t>(corrected), max_);
+                        }
                         const std::uint32_t magnitude = this->magnitude(coder, k, static_cast<std::size_t>(activity_bucket(activity)),
                                                                         {context, neighbour_context, spread_context},
-                                                                        static_cast<std::uint32_t>(std::abs(residual)));
+                                                                        static_cast<std::uint32_t>(std::abs(residual)), net ? &*net : nullptr);
                         if (magnitude != 0) {
                             const std::size_t s = context * 3 + static_cast<std::size_t>(sign_before);
-                            const int negative = coder.bit(residual < 0 ? 1 : 0, std::clamp(signs_.p(s), 1, kProbabilityOne - 1));
+                            int q = std::clamp(signs_.p(s), 1, kProbabilityOne - 1);
+                            if (net) {
+                                const std::uint64_t positive = net->value(magnitude), negative = net->value(-static_cast<std::int64_t>(magnitude));
+                                q = sign_net_mix_.p(k * 3 + static_cast<std::size_t>(sign_before),
+                                                    {q, pixel_network::probability(negative, positive + negative, kProbabilityOne)});
+                            }
+                            const int negative = coder.bit(residual < 0 ? 1 : 0, q);
+                            if (net)
+                                sign_net_mix_.update(negative);
                             signs_.update(s, negative);
                             residual = negative ? -static_cast<std::int32_t>(magnitude) : static_cast<std::int32_t>(magnitude);
                             sign_before = negative ? 2 : 1;
@@ -326,27 +361,52 @@ private:
 
     // Codes the magnitude of a residual: its bit width in unary, then the
     // bits below the leading one, the first three each mixed from the three
-    // contexts, the rest at even odds.
+    // contexts (and the network's distribution `net` when there is one), the
+    // rest at even odds.
     template <class Coder>
-    std::uint32_t magnitude(Coder& coder, std::size_t k, std::size_t activity, const std::array<std::size_t, 3>& contexts, std::uint32_t value)
+    std::uint32_t magnitude(Coder& coder, std::size_t k, std::size_t activity, const std::array<std::size_t, 3>& contexts, std::uint32_t value,
+                            const pixel_network::Distribution* net)
     {
         const int width = std::bit_width(value);
+        // With the network: P(|residual| >= 2^(e-1)) (all for e == 0) and
+        // P(|residual| >= 2^e), out of 2^31.
+        std::uint64_t here = std::uint64_t{1} << 31, wider = 0;
+        bool stopped = false;
         int e = 0;
         for (; e < bits_; ++e) {
             const auto step = static_cast<std::size_t>(e);
             std::array<int, 3> p;
             for (std::size_t i = 0; i < 3; ++i)
                 p[i] = unary_[i].p(contexts[i] * kSteps + step);
-            const int q = unary_mix_.p((k * kSteps + step) * 4 + std::min<std::size_t>(activity / 4, 3), p);
-            const int bit = coder.bit(width > e, q);
-            unary_mix_.update(bit);
+            const std::size_t set = (k * kSteps + step) * 4 + std::min<std::size_t>(activity / 4, 3);
+            int q, bit;
+            if (net != nullptr) {
+                // P(width > e) given width >= e.
+                wider = net->at_least(std::int64_t{1} << e);
+                q = unary_net_mix_.p(set, {p[0], p[1], p[2], pixel_network::probability(wider, here, kProbabilityOne)});
+                bit = coder.bit(width > e, q);
+                unary_net_mix_.update(bit);
+                if (bit)
+                    here = wider;
+            } else {
+                q = unary_mix_.p(set, p);
+                bit = coder.bit(width > e, q);
+                unary_mix_.update(bit);
+            }
             for (std::size_t i = 0; i < 3; ++i)
                 unary_[i].update(contexts[i] * kSteps + step, bit);
-            if (!bit)
+            if (!bit) {
+                stopped = true;
                 break;
+            }
         }
         if (e == 0)
             return 0;
+        // With the network: P(|residual| >= the lowest magnitude left) and
+        // P(|residual| > the highest), out of 2^31.
+        std::uint64_t at_low = here, above_high = 0;
+        if (net != nullptr)
+            above_high = stopped ? wider : net->at_least(std::int64_t{1} << e);
         std::uint32_t v = 1;
         std::size_t node = 1;
         for (int i = e - 2; i >= 0; --i) {
@@ -356,9 +416,19 @@ private:
                 std::array<int, 3> p;
                 for (std::size_t j = 0; j < 3; ++j)
                     p[j] = mantissa_[j].p(contexts[j] * kSteps * kMantissaNodes + slot);
-                const int q = mantissa_mix_.p((k * kSteps + static_cast<std::size_t>(e)) * kMantissaNodes + node, p);
-                bit = coder.bit(static_cast<int>((value >> i) & 1), q);
-                mantissa_mix_.update(bit);
+                const std::size_t set = (k * kSteps + static_cast<std::size_t>(e)) * kMantissaNodes + node;
+                if (net != nullptr) {
+                    // The magnitudes left are v followed by i + 1 more bits; a 1 bit keeps the upper half.
+                    const std::uint64_t at_middle = net->at_least((std::int64_t{v} * 2 + 1) << i);
+                    const int q = mantissa_net_mix_.p(set, {p[0], p[1], p[2], pixel_network::probability(at_middle - above_high, at_low - above_high, kProbabilityOne)});
+                    bit = coder.bit(static_cast<int>((value >> i) & 1), q);
+                    mantissa_net_mix_.update(bit);
+                    (bit ? at_low : above_high) = at_middle;
+                } else {
+                    const int q = mantissa_mix_.p(set, p);
+                    bit = coder.bit(static_cast<int>((value >> i) & 1), q);
+                    mantissa_mix_.update(bit);
+                }
                 for (std::size_t j = 0; j < 3; ++j)
                     mantissa_[j].update(contexts[j] * kSteps * kMantissaNodes + slot, bit);
                 node = node << 1 | static_cast<std::size_t>(bit);
@@ -373,8 +443,12 @@ private:
     std::uint32_t width_, channels_;
     std::int32_t max_;
     int bits_;
+    std::size_t network_channels_;  // channels in coding order the networks predict
     std::array<Counters, 3> unary_, mantissa_;
     Mixer<3> unary_mix_, mantissa_mix_;
+    Mixer<4> unary_net_mix_, mantissa_net_mix_;  // with the network's probability
+    Mixer<2> sign_net_mix_;
+    pixel_network::Inputs inputs_;
     // A pixel seen after a neighbourhood: its samples, 16 bits each, a check
     // of the neighbourhood's hash, and how often it came again.
     struct Seen {
@@ -405,8 +479,9 @@ inline std::vector<std::uint32_t> band_starts(const ImageLayout& layout)
 }  // namespace image_detail
 
 // The code of an image's samples (layout.width * layout.height *
-// layout.channels of them, pixel by pixel).
-inline std::vector<std::uint8_t> encode_image(std::span<const std::uint16_t> samples, const ImageLayout& layout)
+// layout.channels of them, pixel by pixel); `network`: with the pixel
+// networks (decode with the same choice).
+inline std::vector<std::uint8_t> encode_image(std::span<const std::uint16_t> samples, const ImageLayout& layout, bool network)
 {
     using namespace image_detail;
     const std::vector<std::uint32_t> starts = band_starts(layout);
@@ -415,7 +490,7 @@ inline std::vector<std::uint8_t> encode_image(std::span<const std::uint16_t> sam
     sensor_detail::for_each_band(starts.size(), [&](std::size_t i) {
         const std::uint32_t end = i + 1 < starts.size() ? starts[i + 1] : layout.height;
         RangeEncoder coder;
-        ImageCoder band(layout);
+        ImageCoder band(layout, network);
         (void)band.code(coder, const_cast<std::uint16_t*>(samples.data()) + starts[i] * stride, end - starts[i]);
         bands[i] = coder.finish();
     });
@@ -428,8 +503,9 @@ inline std::vector<std::uint8_t> encode_image(std::span<const std::uint16_t> sam
     return out;
 }
 
-// Decodes a code of encode_image into `samples`; false when it does not fit.
-inline bool decode_image(std::span<const std::uint8_t> code, const ImageLayout& layout, std::span<std::uint16_t> samples)
+// Decodes a code of encode_image made with the same `network` choice into
+// `samples`; false when it does not fit.
+inline bool decode_image(std::span<const std::uint8_t> code, const ImageLayout& layout, std::span<std::uint16_t> samples, bool network)
 {
     using namespace image_detail;
     const std::vector<std::uint32_t> starts = band_starts(layout);
@@ -457,7 +533,7 @@ inline bool decode_image(std::span<const std::uint8_t> code, const ImageLayout& 
     sensor_detail::for_each_band(starts.size(), [&](std::size_t i) {
         const std::uint32_t end = i + 1 < starts.size() ? starts[i + 1] : layout.height;
         RangeDecoder coder(codes[i]);
-        ImageCoder band(layout);
+        ImageCoder band(layout, network);
         if (!band.code(coder, samples.data() + starts[i] * stride, end - starts[i]) || coder.overrun() != 0)
             good = false;
     });
