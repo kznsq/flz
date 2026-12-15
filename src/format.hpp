@@ -86,12 +86,19 @@
 // the whole unpacked data, under byte 0 = kByteCodes | kCodeRegions whatever
 // the coding; the table of the streams follows, then a whole packed stream,
 // with its own byte 0, of the transformed input, which never holds such a
-// region itself. A region of kind kVideo (an input whose H.264 slice data is
-// coded by a model, video_coding.hpp) is the only region and covers the whole
-// unpacked data, under byte 0 = kByteCodes | kCodeRegions whatever the
-// coding; the video table with the codes of its segments follows, then a
-// whole packed stream, with its own byte 0, of the input without the slice
-// data, which never holds such a region itself.
+// region itself, nor one of kind kVideo or kZip. A region of kind kVideo (an
+// input whose H.264 slice data is coded by a model, video_coding.hpp) is the
+// only region and covers the whole unpacked data, under byte 0 = kByteCodes |
+// kCodeRegions whatever the coding; the video table with the codes of its
+// segments follows, then a whole packed stream, with its own byte 0, of the
+// input without the slice data, which never holds a region of kind kPdf,
+// kVideo or kZip itself. A region of kind kZip (an input whose ZIP and gzip
+// deflate members are decompressed in place, zip_coding.hpp) is the same: the
+// only region, covering the whole unpacked data, under byte 0 = kByteCodes |
+// kCodeRegions; the table of the members follows, then a whole packed stream
+// of the transformed input, which may hold a kPdf region, or a kZip region
+// again as long as at most kMaxZipLayers kZip regions nest, but never a
+// kVideo region.
 #pragma once
 
 #include <array>

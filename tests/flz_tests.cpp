@@ -37,6 +37,7 @@
 #include "deflate_coding.hpp"
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
+#include "zip_coding.hpp"
 #include "png_coding.hpp"
 #include "raw_filter.hpp"
 #include "sensor_coding.hpp"
@@ -4069,6 +4070,336 @@ void test_video_coding(const fs::path& dir)
     }
 }
 
+// Appends the `bytes` low bytes of `v`, least significant first.
+void put_le(Bytes& out, std::uint64_t v, int bytes)
+{
+    for (int i = 0; i < bytes; ++i)
+        out.push_back(static_cast<std::uint8_t>(v >> (8 * i)));
+}
+
+// A member of a generated ZIP file: its name, its bytes, its data as stored
+// (deflate data, or the bytes themselves when stored), the method (8 deflate,
+// 0 stored) and the general purpose flags (bit 0 encrypted, bit 3 sizes in a
+// data descriptor after the data).
+struct ZipPart {
+    std::string name;
+    Bytes raw, data;
+    std::uint16_t method = 8, flags = 0;
+};
+
+// A ZIP file of `parts`: local headers and data (with data descriptors where
+// the flags ask for them), the central directory and its end record; the
+// offset of each part's data to `offsets`.
+Bytes zip_file(const std::vector<ZipPart>& parts, std::vector<std::size_t>& offsets)
+{
+    namespace pd = flz::detail::png_detail;
+    Bytes out, directory;
+    offsets.clear();
+    for (const ZipPart& p : parts) {
+        const std::uint32_t crc = pd::crc32(0, p.raw);
+        const bool descriptor = (p.flags & 8) != 0;
+        const std::size_t local = out.size();
+        put_le(out, 0x04034B50u, 4);
+        put_le(out, 20, 2);
+        put_le(out, p.flags, 2);
+        put_le(out, p.method, 2);
+        put_le(out, 0x5A210000u, 4);  // time and date
+        put_le(out, descriptor ? 0 : crc, 4);
+        put_le(out, descriptor ? 0 : p.data.size(), 4);
+        put_le(out, descriptor ? 0 : p.raw.size(), 4);
+        put_le(out, p.name.size(), 2);
+        put_le(out, 0, 2);
+        out.insert(out.end(), p.name.begin(), p.name.end());
+        offsets.push_back(out.size());
+        out.insert(out.end(), p.data.begin(), p.data.end());
+        if (descriptor) {
+            put_le(out, 0x08074B50u, 4);
+            put_le(out, crc, 4);
+            put_le(out, p.data.size(), 4);
+            put_le(out, p.raw.size(), 4);
+        }
+        put_le(directory, 0x02014B50u, 4);
+        put_le(directory, 0x0314, 2);
+        put_le(directory, 20, 2);
+        put_le(directory, p.flags, 2);
+        put_le(directory, p.method, 2);
+        put_le(directory, 0x5A210000u, 4);
+        put_le(directory, crc, 4);
+        put_le(directory, p.data.size(), 4);
+        put_le(directory, p.raw.size(), 4);
+        put_le(directory, p.name.size(), 2);
+        put_le(directory, 0, 2);
+        put_le(directory, 0, 2);
+        put_le(directory, 0, 2);
+        put_le(directory, 0, 2);
+        put_le(directory, 0x81A40000u, 4);
+        put_le(directory, local, 4);
+        directory.insert(directory.end(), p.name.begin(), p.name.end());
+    }
+    const std::size_t start = out.size();
+    out.insert(out.end(), directory.begin(), directory.end());
+    put_le(out, 0x06054B50u, 4);
+    put_le(out, 0, 4);
+    put_le(out, parts.size(), 2);
+    put_le(out, parts.size(), 2);
+    put_le(out, directory.size(), 4);
+    put_le(out, start, 4);
+    put_le(out, 0, 2);
+    return out;
+}
+
+// A gzip member of `raw`: a header with the file name `name` and the extra
+// flags of the replay's level, its deflate stream as deflate_stream writes it
+// (one token in `odds` changed), then the CRC-32 and size of `raw`, the CRC-32
+// changed when `wrong_check`; the offset of its deflate data to `offset`.
+Bytes gzip_member(const Bytes& raw, flz::detail::deflate_detail::Replay r, std::uint32_t odds, std::string_view name, bool wrong_check,
+                  std::size_t& offset, std::mt19937& rng)
+{
+    Bytes out = {0x1F, 0x8B, 8, 8, 0, 0, 0, 0, static_cast<std::uint8_t>(r.level == 9 ? 2 : r.level == 1 ? 4 : 0), 3};
+    out.insert(out.end(), name.begin(), name.end());
+    out.push_back(0);
+    offset = out.size();
+    const Bytes deflated = deflate_stream(raw, r, odds, 16383, rng);
+    out.insert(out.end(), deflated.begin(), deflated.end());
+    put_le(out, flz::detail::png_detail::crc32(0, raw) ^ (wrong_check ? 1u : 0u), 4);
+    put_le(out, raw.size(), 4);
+    return out;
+}
+
+// The bytes with every ZIP local header signature and gzip magic changed:
+// coded with no member decompressed.
+Bytes without_zip_markers(Bytes v)
+{
+    for (std::size_t i = 0; i + 4 <= v.size(); ++i) {
+        if (v[i] == 'P' && v[i + 1] == 'K' && v[i + 2] == 3 && v[i + 3] == 4)
+            v[i + 3] = 7;
+        if (v[i] == 0x1F && v[i + 1] == 0x8B && v[i + 2] == 8)
+            v[i + 2] = 9;
+    }
+    return v;
+}
+
+// ZIP and gzip files (zip_coding.hpp). The ZIP file of tests/data (written
+// by Python's zipfile: a text at zlib level 6, the PDF file of tests/data at
+// level 9 and a stored ZIP file holding a note at level 1): all three members
+// are decompressed in place, the stored one's inside the stored file, and the
+// PDF document's streams then are too. Every coding but the classic one packs
+// it smaller than with no member decompressed, the same every time, and it
+// comes back. In generated files of members written by replays, some with
+// tokens no replay predicts: members too small to pay, encrypted, cut short
+// or of one stored block are left as they are; a member with a data
+// descriptor is taken, and so are members that decompress into many times
+// their size; the member of a ZIP file deflated inside another is taken by a
+// second transform; gzip members are taken, with their CRC-32 and size
+// written again when they are right; members across a file start in joined
+// files are left as they are. Damaged packed files are refused or give some
+// bytes.
+void test_zip_coding(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    namespace dd = flz::detail::deflate_detail;
+    std::mt19937 rng(301);
+    const Bytes sample = read_file(dir / "zip_sample.zip");
+    {
+        const d::ZipTransform t = d::transform_zip(sample, {});
+        std::size_t code = 0;
+        for (const d::ZipMember& m : t.members)
+            code += m.code.size();
+        CHECK(t.members.size() == 3 && code < 60);
+        CHECK(contains(t.transformed, "%PDF-") && contains(t.transformed, "The amber jars stay on the left"));
+    }
+    for (int coding = 1; coding < 4; ++coding) {
+        flz::CompressOptions options;
+        options.context_model = coding == 1;
+        options.byte_codes = coding == 2;
+        options.token_cells = coding == 3;
+        const Bytes packed = flz::compress(sample, options);
+        CHECK(flz::decompress(packed) == sample);
+        CHECK(region_kinds(packed, sample.size()) == std::vector<d::CodeKind>{d::CodeKind::kZip});
+        CHECK(flz::compress(sample, options) == packed);
+        const std::size_t without = flz::compress(without_zip_markers(sample), options).size();
+        if (packed.size() >= without) {
+            std::fprintf(stderr, "ZIP coding does not pay%s: %zu vs %zu\n", kCodings[static_cast<std::size_t>(coding)], packed.size(), without);
+            ++g_failures;
+        }
+        // The transformed input, after the tables, is coded with its PDF
+        // document's streams decompressed in place.
+        std::vector<d::CodeRegion> regions;
+        std::vector<d::ZipEntry> entries;
+        std::uint64_t transformed = 0;
+        std::size_t at = 9;
+        CHECK(d::read_code_regions(packed, at, sample.size(), regions) && d::read_zip_table(packed, at, sample.size(), transformed, entries) &&
+              entries.size() == 3 && at + 2 < packed.size() && packed[at] == (d::kByteCodes | d::kCodeRegions));
+        if (at + 2 < packed.size()) {
+            std::size_t inner = at + 1;
+            regions.clear();
+            CHECK(d::read_code_regions(packed, inner, transformed, regions) && regions.size() == 1 && regions[0].kind == d::CodeKind::kPdf);
+        }
+    }
+    CHECK(flz::decompress(flz::compress(sample)) == sample);
+    CHECK(region_kinds(flz::compress(sample), sample.size()).empty());
+    // A ZIP file of members written by replays: text, a picture with noise,
+    // text with tokens no replay predicts, a member too small to pay, an
+    // encrypted one, one with a data descriptor, zeros (which decompress into
+    // many times their size), a stored ZIP file with a member of its own, a
+    // deflated one with a member of its own, a member of one stored block, and
+    // a member cut short.
+    const Bytes text = generated_text(40000, 302);
+    Bytes picture;
+    for (std::size_t y = 0; y < 100; ++y)
+        for (std::size_t x = 0; x < 300; ++x)
+            picture.push_back(static_cast<std::uint8_t>((x * 5 + y * 3) / 4 + rng() % 13));
+    const Bytes other = generated_text(25000, 303);
+    const Bytes tiny = {'a', 'b', 'c', ' ', 'a', 'b', 'c', '\n'};
+    const Bytes zeros(150000, 0);
+    const Bytes note = generated_text(12000, 304);
+    std::vector<std::size_t> inner_offsets;
+    const Bytes inner = zip_file({{"note.txt", note, deflate_stream(note, {6, 8, 15, dd::kDefault}, 0, 16383, rng)}}, inner_offsets);
+    std::vector<ZipPart> parts;
+    parts.push_back({"text.txt", text, deflate_stream(text, {6, 8, 15, dd::kDefault}, 0, 16383, rng)});
+    parts.push_back({"picture.bin", picture, deflate_stream(picture, {9, 9, 15, dd::kDefault}, 20, 16383, rng)});
+    parts.push_back({"other.txt", other, deflate_stream(other, {3, 7, 15, dd::kDefault}, 3, 16383, rng)});
+    parts.push_back({"tiny.txt", tiny, deflate_stream(tiny, {6, 8, 15, dd::kDefault}, 0, 16383, rng)});
+    parts.push_back({"secret.txt", text, deflate_stream(text, {6, 8, 15, dd::kDefault}, 0, 16383, rng), 8, 1});
+    parts.push_back({"streamed.txt", other, deflate_stream(other, {6, 8, 15, dd::kDefault}, 0, 16383, rng), 8, 8});
+    parts.push_back({"zeros.bin", zeros, deflate_stream(zeros, {1, 8, 15, dd::kDefault}, 0, 16383, rng)});
+    parts.push_back({"inner.zip", inner, inner, 0, 0});
+    // The deflated ZIP file also stores a text, so that deflate codes it
+    // with Huffman codes rather than as a stored block, in which its member
+    // would be found at once.
+    const Bytes readme = generated_text(20000, 306);
+    const Bytes bundled = generated_text(4000, 307);
+    std::vector<std::size_t> bundle_offsets;
+    const Bytes bundle = zip_file({{"readme.txt", readme, readme, 0, 0},
+                                   {"inside.txt", bundled, deflate_stream(bundled, {6, 8, 15, dd::kDefault}, 0, 16383, rng)}},
+                                  bundle_offsets);
+    parts.push_back({"bundle.zip", bundle, deflate_stream(bundle, {6, 8, 15, dd::kDefault}, 0, 16383, rng)});
+    Bytes block = {1, static_cast<std::uint8_t>(picture.size()), static_cast<std::uint8_t>(picture.size() >> 8),
+                   static_cast<std::uint8_t>(~picture.size()), static_cast<std::uint8_t>(~picture.size() >> 8)};
+    block.insert(block.end(), picture.begin(), picture.end());
+    parts.push_back({"plain.bin", picture, block});
+    Bytes cut = deflate_stream(picture, {6, 8, 15, dd::kDefault}, 0, 16383, rng);
+    cut.resize(cut.size() / 2);
+    parts.push_back({"cut.bin", picture, cut});
+    std::vector<std::size_t> offsets;
+    const Bytes zip = zip_file(parts, offsets);
+    std::vector<std::size_t> expected = {offsets[0], offsets[1], offsets[2], offsets[5], offsets[6], offsets[7] + inner_offsets[0], offsets[8]};
+    {
+        const d::ZipTransform t = d::transform_zip(zip, {});
+        std::vector<std::size_t> taken;
+        for (const d::ZipMember& m : t.members)
+            taken.push_back(m.offset);
+        if (taken != expected) {
+            std::fprintf(stderr, "ZIP members taken: %zu, expected %zu\n", taken.size(), expected.size());
+            ++g_failures;
+        }
+    }
+    for (int coding = 0; coding < 4; ++coding)
+        CHECK(round_trip(zip, flz::kDefaultLevel, coding) == zip);
+    {
+        // The transformed input is itself transformed, its one member the one
+        // inside the deflated ZIP file.
+        flz::CompressOptions options;
+        options.byte_codes = true;
+        const Bytes packed = flz::compress(zip, options);
+        std::vector<d::CodeRegion> regions;
+        std::vector<d::ZipEntry> entries;
+        std::uint64_t transformed = 0, inner_transformed = 0;
+        std::size_t at = 9;
+        CHECK(d::read_code_regions(packed, at, zip.size(), regions) && d::read_zip_table(packed, at, zip.size(), transformed, entries) &&
+              entries.size() == expected.size() && at + 2 < packed.size() && packed[at] == (d::kByteCodes | d::kCodeRegions));
+        if (at + 2 < packed.size()) {
+            ++at;
+            regions.clear();
+            CHECK(d::read_code_regions(packed, at, transformed, regions) && regions.size() == 1 && regions[0].kind == d::CodeKind::kZip &&
+                  d::read_zip_table(packed, at, transformed, inner_transformed, entries) && entries.size() == 1 &&
+                  entries[0].decoded == bundled.size());
+        }
+    }
+    {
+        // ZIP files deflated inside each other four deep: kMaxZipLayers
+        // transforms nest, and the file comes back.
+        Bytes nest = generated_text(3000, 308);
+        for (int depth = 0; depth < 4; ++depth) {
+            const Bytes note_text = generated_text(6000, 309 + static_cast<std::uint32_t>(depth));
+            std::vector<std::size_t> nest_offsets;
+            nest = zip_file({{"note.txt", note_text, note_text, 0, 0}, {"next.zip", nest, deflate_stream(nest, {6, 8, 15, dd::kDefault}, 0, 16383, rng)}},
+                            nest_offsets);
+        }
+        flz::CompressOptions options;
+        options.byte_codes = true;
+        const Bytes packed = flz::compress(nest, options);
+        CHECK(flz::decompress(packed) == nest);
+        int layers = 0;
+        std::size_t at = 8;
+        std::uint64_t size = nest.size();
+        while (at + 2 < packed.size() && packed[at] == (d::kByteCodes | d::kCodeRegions) && packed[at + 1] == 1 &&
+               packed[at + 2] == static_cast<std::uint8_t>(d::CodeKind::kZip)) {
+            std::vector<d::CodeRegion> regions;
+            std::vector<d::ZipEntry> entries;
+            std::uint64_t transformed = 0;
+            ++at;
+            if (!d::read_code_regions(packed, at, size, regions) || !d::read_zip_table(packed, at, size, transformed, entries))
+                break;
+            size = transformed;
+            ++layers;
+        }
+        CHECK(layers == d::zip_detail::kMaxZipLayers);
+    }
+    // A gzip file of two members, the second with a wrong CRC-32, then bytes
+    // of no member.
+    std::size_t first = 0, second = 0;
+    Bytes gz = gzip_member(text, {9, 8, 15, dd::kDefault}, 0, "text.txt", false, first, rng);
+    const Bytes more = gzip_member(picture, {6, 8, 15, dd::kDefault}, 50, "picture.bin", true, second, rng);
+    const std::size_t first_end = gz.size();
+    second += first_end;
+    gz.insert(gz.end(), more.begin(), more.end());
+    gz.insert(gz.end(), tiny.begin(), tiny.end());
+    {
+        // The first member takes its trailer, the second leaves it as it is.
+        const d::ZipTransform t = d::transform_zip(gz, {});
+        CHECK(t.members.size() == 2 && t.members[0].offset == first && t.members[0].trailer &&
+              t.members[0].offset + t.members[0].stored == first_end && t.members[1].offset == second && !t.members[1].trailer &&
+              t.members[1].offset + t.members[1].stored == first_end + more.size() - 8);
+        CHECK(contains(t.transformed, std::string_view(reinterpret_cast<const char*>(text.data()), 200)));
+    }
+    for (int coding = 0; coding < 4; ++coding)
+        CHECK(round_trip(gz, flz::kDefaultLevel, coding) == gz);
+    // Joined files: text, the ZIP file, the gzip file; then a file start
+    // inside the first member of the ZIP file, which is then left as it is.
+    Bytes joined = generated_text(5000, 305);
+    std::vector<std::uint64_t> starts = {joined.size()};
+    joined.insert(joined.end(), zip.begin(), zip.end());
+    starts.push_back(joined.size());
+    joined.insert(joined.end(), gz.begin(), gz.end());
+    for (int inside = 0; inside < 2; ++inside) {
+        std::vector<std::uint64_t> s = starts;
+        if (inside != 0)
+            s.insert(s.begin() + 1, starts[0] + offsets[0] + 100);
+        const d::ZipTransform t = d::transform_zip(joined, s);
+        const bool first_taken = std::any_of(t.members.begin(), t.members.end(), [&](const d::ZipMember& m) { return m.offset == starts[0] + offsets[0]; });
+        CHECK(first_taken == (inside == 0) && t.member_starts.size() == s.size() && t.members.size() == expected.size() + 2 - inside);
+        flz::CompressOptions options;
+        options.byte_codes = true;
+        options.member_starts = s;
+        const Bytes packed = flz::compress(joined, options);
+        CHECK(flz::decompress(packed) == joined);
+        // Damaged packed data: refused or some bytes, never a crash.
+        for (int trial = 0; trial < 60; ++trial) {
+            Bytes bad = packed;
+            if (trial % 3 == 0)
+                bad.resize(8 + rng() % (bad.size() - 8));
+            for (int n = 0; n < 1 + trial % 3; ++n)
+                bad[8 + rng() % std::min<std::size_t>(bad.size() - 8, 400)] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+            try {
+                (void)flz::decompress(bad);
+            } catch (const flz::Error&) {
+            } catch (const std::bad_alloc&) {
+            }
+        }
+    }
+}
+
 void test_raw()
 {
     namespace d = flz::detail;
@@ -4762,6 +5093,14 @@ void test_golden(const fs::path& dir)
         CHECK(flz::decompress(packed) == original);
         CHECK(region_kinds(packed, original.size()) == std::vector<flz::detail::CodeKind>{flz::detail::CodeKind::kVideo});
     }
+    // And of a ZIP file whose members are decompressed in place, a PDF
+    // document among them with its streams decompressed too.
+    for (const char* archive : {"zip_m3y.flz", "zip_m3x.flz"}) {
+        const Bytes packed = read_file(dir / archive);
+        const Bytes zip = read_file(dir / "zip_sample.zip");
+        CHECK(flz::decompress(packed) == zip);
+        CHECK(region_kinds(packed, zip.size()) == std::vector<flz::detail::CodeKind>{flz::detail::CodeKind::kZip});
+    }
     // And of raw files whose sensor data a camera codec holds: lossless JPEG
     // tiles two by two, column by column, with low bits 0; Nikon's lossy data
     // with a split; packed data with padded rows; Olympus's data; Sony's
@@ -4809,7 +5148,7 @@ void test_corrupt_input(const fs::path& dir)
                              "raw_nikon_m3x.flz", "raw_packed_m3y.flz", "raw_olympus_m3x.flz", "raw_sony_m3x.flz",
                              "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz", "jpeg_progressive_m3x.flz", "png_pillow_m3x.flz",
                              "png_rgb16_m3y.flz", "png_pillow_net_m3x.flz", "png_rgba_net_m3x.flz", "pdf_m3y.flz", "pdf_m3x.flz",
-                             "video_m3y.flz", "video_m3x.flz"})
+                             "video_m3y.flz", "video_m3x.flz", "zip_m3y.flz", "zip_m3x.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
     // with limits that are reached.
@@ -5361,6 +5700,7 @@ int main(int argc, char* argv[])
         {"pdf coding", test_pdf_coding},
         {"cabac engine", [](const fs::path&) { test_cabac_engine(); }},
         {"video coding", test_video_coding},
+        {"zip coding", test_zip_coding},
         {"raw", [](const fs::path&) { test_raw(); }},
         {"lossless jpeg", [](const fs::path&) { test_lossless_jpeg(); }},
         {"raw codecs", [](const fs::path&) { test_raw_codecs(); }},

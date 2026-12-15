@@ -6,11 +6,12 @@ compression, by Andrii Frolov aka kznsq.
 FLZ packs any file or folder. It looks at what it is packing and codes each
 kind of data with a model made for it: text as words, source code with its
 indents predicted, executables as instructions, XML as markup. It even
-shrinks files that are already compressed: PDF documents through what their
-compressed parts hold, H.264 videos through the decisions of their arithmetic
-coder, JPEG images through their coefficients, PNG images through their pixels
-and raw photographs through their sensor samples. Every file comes back byte
-for byte.
+shrinks files that are already compressed: ZIP and gzip files (and the Office
+documents, Java and Android packages built on ZIP) and PDF documents through
+what their compressed parts hold, H.264 videos through the decisions of their
+arithmetic coder, JPEG images through their coefficients, PNG images through
+their pixels and raw photographs through their sensor samples. Every file
+comes back byte for byte.
 
 On 32 real files (483 MB of text, XML, executables, neural network models and
 raw photographs), `flz` with no option packs to 48.7% of the original size,
@@ -35,8 +36,8 @@ each of them from the start.
 (smallest); the default is 3.
 
 **Models for each kind of data**: executables, XML, program source, raw
-photographs, JPEG and PNG images, PDF documents and H.264 videos, described
-[below](#models-for-each-kind-of-data).
+photographs, JPEG and PNG images, PDF documents, H.264 videos and ZIP and gzip
+files, described [below](#models-for-each-kind-of-data).
 
 **Archives of directories**: `flz dir` packs a whole directory into one file.
 
@@ -328,6 +329,26 @@ mode but `-1`, with no further option.
   videos are cut into parts of 192 MiB coded on up to six cores at once (the
   2.5 GB recording packs in 5 minutes and unpacks in 3.5, ten times slower
   than without the model, in up to 5 GB of memory).
+- **ZIP and gzip files**. A ZIP file holds its members compressed with
+  deflate, and so do the many formats built on ZIP: Office and OpenDocument
+  files, Java and Android packages, EPUB books, Python wheels, browser
+  extensions. A gzip file is a deflate stream too, often of a tar file. FLZ
+  finds the compressed data of each member by its header, wherever it is: in
+  a ZIP file joined to a program, inside a tar file, or inside another ZIP
+  file that stores it. It decompresses each member where it stands, and what
+  the members hold is then coded like any other data: text as text, programs
+  as instructions, JPEG images through their coefficients, and a PDF document
+  inside a ZIP file has its own compressed parts decompressed too. Members
+  inside members, such as a ZIP file packed inside another or the Java
+  package inside an Android library, are decompressed as well, up to three
+  levels deep. With no option, the text of the decompressed members is coded
+  both as words and with byte codes, and the smaller is kept, since they mix
+  XML, text and other data. When unpacking, FLZ compresses each member again
+  exactly as the file had it, with the same replay of zlib's encoder as for
+  PNG and PDF, on all cores at once. Every member is taken, however much
+  deflate shrank it; encrypted members, members that deflate only stored as
+  they were, and members written by an encoder so unlike zlib that the
+  corrections would not pay are left as they are.
 
 ## Archives of directories
 
@@ -335,7 +356,8 @@ mode but `-1`, with no further option.
 (machine code, text, compressed media, raw photographs, large and small binary
 data), and each kind is packed as one stream, so a repeat between two files is
 found as easily as a repeat within one file, while every executable, raw
-photograph, JPEG and PNG image and PDF document still gets its own model.
+photograph, JPEG and PNG image, PDF document, H.264 video and ZIP or gzip file
+still gets its own model.
 Neural network weights shipped twice, once as 32-bit numbers and once rounded
 to 16 bits, are found by their content, and for the 32-bit copy only the bits
 that the rounding dropped are coded. Unpacking decodes several pieces at once
@@ -455,6 +477,19 @@ Measured on other files (details in [DESIGN.md](DESIGN.md)):
   9 KB in all. On the three files over 10 MB, xz is still a little smaller
   (64.4% against 65.9%): one scanned document holds JPEG images that share
   long runs of data, and FLZ codes each JPEG image on its own.
+- On 1,690 ZIP and gzip files (1.27 GB from one Mac: Office documents and
+  EPUB books, Java archives, Python wheels, browser extensions, ZIP
+  archives, gzip files and two Android packages), every file unpacked byte
+  for byte. With no option they pack to 59.0% of their size, where FLZ packed
+  them to 80.7% before decompressing their members and xz `-9e` packs them to
+  80.9%. Against FLZ before: gzip files 40% smaller, Python wheels 35%, Java
+  archives 33%, ZIP archives 24%, browser extensions 19%, Office documents
+  and books 13%; the Android packages store most of their data, and gain 1%.
+  Packing takes 3.3 times as long as before and unpacking 2.8 times as long
+  (one program start for each file counted): the decompressed members are
+  several times the bytes, coded as text, programs and pictures, and each
+  member's deflate data is written again. 4 files pack larger than before,
+  by 3 KB in all.
 
 ### How it was measured
 
@@ -476,8 +511,8 @@ Measured on other files (details in [DESIGN.md](DESIGN.md)):
   LZMA use one. FLZ packs on several threads (`-y` codes its blocks on up to
   four). It unpacks on one thread, except for the sensor data of raw
   photographs, JPEG and PNG images, which it decodes in bands on all cores,
-  and the compressed parts of PDF documents, which it writes again on all
-  cores.
+  and the compressed parts of PDF documents and of ZIP and gzip files, which
+  it writes again on all cores.
 - **Settings**: FLZ at level 3 (`-m3`, the default) unless `-m4` is shown.
   7-Zip 26.06 `-mx9 -mmt1`, which picks its own filters for executables, and
   `-mx9 -m0=PPMd`; xz 5.8.5 `-9e`, with `--x86` or `--arm64` before

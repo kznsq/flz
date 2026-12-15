@@ -196,6 +196,21 @@ to 62.7%. Packing took about twice as long and unpacking 1.6 times as long,
 one program start per file counted; 15 files packed larger than before, by 9
 KB in all.
 
+ZIP and gzip files in any input have their deflate members decompressed in
+place the same way (kind 20, below): the members of ZIP files and of the
+formats built on ZIP (Office and OpenDocument files, Java and Android
+packages, EPUB books, Python wheels, browser extensions), found by their local
+headers wherever they are, and the members of gzip files. Members inside
+members are decompressed by a second and a third transform. Every member is
+taken whatever it decompresses into, except one that deflate only stored. On a
+sample of 1,690 such files of 1.27 GB from one Mac, every file unpacked byte
+for byte. With no option they pack to 59.0% of their size, where FLZ packed
+them to 80.7% before and xz `-9e` to 80.9%: gzip files 40% smaller than
+before, Python wheels 35%, Java archives 33%, ZIP archives 24%, browser
+extensions 19%, Office documents and books 13%. Packing took 3.3 times as long
+and unpacking 2.8 times as long, one program start per file counted; 4 files
+packed larger than before, by 3 KB in all.
+
 ## Archives of directories
 
 `flz dir` packs a whole directory into `dir.flza`; `flz dir.flza` unpacks it
@@ -568,7 +583,10 @@ kind (one byte: 1 = 64-bit Arm, 2 = 32-bit x86 by byte scan, 3 = 64-bit x86,
 64-bit x86 with field streams, 11 = 32-bit x86 with field streams, 12 = an XML
 document, 13 = a source text, 14 = the sensor data of a raw photograph, 15 = a
 JPEG image, 16 = camera data kept as it is, 17 = a PNG image's data, 18 = the
-whole input with the zlib streams of its PDF documents decompressed, below),
+whole input with the zlib streams of its PDF documents decompressed, 19 = the
+whole input with the slice data of its H.264 videos coded by a model, 20 = the
+whole input with the deflate members of its ZIP and gzip files decompressed,
+below),
 its distance from the end of the region before (from the start of the data for
 the first) and its size. 64-bit Arm regions start and end on multiples of 4.
 Positions below are offsets in the whole unpacked data.
@@ -1096,10 +1114,10 @@ four bytes, most significant first, if bit 1; a varint with the size of the
 deflate code and the code (as for PNG images, above), without its first two
 bytes if bit 2. Then a whole packed stream, with its own byte 0, that unpacks
 to the transformed input; it is never itself a stream of byte 0 = 17 whose
-table's one region is of kind 18. The decoder unpacks the transformed input,
-writes each stream's deflate data from its decompressed bytes and its code,
-on all cores, the longest first, and puts the input together: the bytes kept,
-then per stream its zlib header, its deflate data and its check.
+table's one region is of kind 18, 19 or 20. The decoder unpacks the transformed
+input, writes each stream's deflate data from its decompressed bytes and its
+code, on all cores, the longest first, and puts the input together: the bytes
+kept, then per stream its zlib header, its deflate data and its check.
 
 The encoder looks for streams in input with `%PDF-` in it, after the first
 `%PDF-`: after each `stream` keyword that does not end `endstream`, followed by
@@ -1136,7 +1154,7 @@ more, at most the number of entries), per segment a varint with the number of
 entries it holds (the entries in order, all of them) and a varint with the
 size of its code, then the codes. Then a whole packed stream, with its own
 byte 0, that unpacks to the reduced input; it is never itself a stream of byte
-0 = 17 whose table's one region is of kind 19.
+0 = 17 whose table's one region is of kind 18, 19 or 20.
 
 The decoder unpacks the reduced input, reads the parameter sets of the entries
 from it in order to know those in force at the start of each segment, and
@@ -1181,6 +1199,64 @@ as they reproduce. Segments start at a frame start once the segment before holds
 group of pictures (from one IDR picture to the next), within its limits. Videos
 with less than 4 KiB of slice data are left as they are. The classic coding never
 transforms video.
+
+**ZIP and gzip files (kind 20).** Byte 0 is 17 (byte codes and code regions)
+whatever the coding, and the table holds one region of kind 20, the whole
+unpacked data. The table of the members follows: a varint with the size of
+the transformed input (the input with each member's deflate data replaced by
+the bytes it decompresses into, and for a gzip member whose trailer is
+written again, its trailer removed; within the same limits as for PDF
+documents), a varint with the number of members (one or more), then per
+member, in order: a varint with the number of bytes kept as they are between
+the end of the member before (or the start) and the member's deflate data,
+counted in the transformed input; a varint with the number of bytes it
+decompresses into (one or more); a flags byte (bit 0: the deflate code names
+the replay of the member before; bit 1: the deflate data is followed by the
+CRC-32 and the size (modulo 2^32) of the decompressed bytes, four bytes each,
+least significant first, as in a gzip trailer, which the decoder writes again;
+the other bits 0); a varint with the size of the deflate code and the code (as
+for PNG images, above), without its first two bytes if bit 0. Then a whole
+packed stream, with its own byte 0, that unpacks to the transformed input; it
+may be a stream of kind 18, so that the PDF documents inside ZIP and gzip files
+have their streams decompressed too, or of kind 20 again, for members inside
+members, as long as at most three streams of kind 20 nest, but never one of
+kind 19. The decoder unpacks the transformed input, writes each member's
+deflate data from its decompressed bytes and its code, on all cores, the
+longest first, and puts the input together: the bytes kept, then per member
+its deflate data and, with bit 1, its trailer.
+
+The encoder looks for members anywhere in the input: after each ZIP local
+file header (the signature `PK` 3 4, method 8, deflate, and bit 0 of the flags,
+encryption, clear), at the end of its name and extra field; and after each
+gzip member header (1F 8B 08, the reserved flag bits clear, extra flags 0, 2 or
+4, a system of 0 to 13 or 255), past its optional fields. The sizes the
+headers give are not used: a member's deflate data ends where its last block
+ends, so members with data descriptors are found too, and so are members of a
+ZIP file inside a tar file, joined to a program or stored inside another ZIP
+file. The level hint for the replays comes from the ZIP flags (bits 1 and 2)
+or the gzip extra flags; the window is 2^15 bytes. As for PDF streams, the
+encoder codes the four longest members (by the distance to the next start)
+side by side with every replay, and then the others side by side, the longest
+first, trying first the replays the first ones took. A member is taken when
+its deflate data comes back exactly and its deflate code and 6 bytes are at
+most an eighth of its deflate data, whatever it decompresses into: members are
+mostly whole files that deflate packed, and even data that deflate packed very
+well packs smaller decompressed, in little more time. A member whose deflate
+data is one stored block (its first byte's three low bits 001) is not taken:
+its bytes are there as they are, and members inside it are found directly.
+Members are taken in order, none overlapping the one before, none running
+across the start of a joined file, while the transformed input stays within
+its limit; the starts of joined files move with the members before them. The
+transformed input is then transformed again, looking for members only inside
+the decompressed bytes of the members just taken (a ZIP file deflated inside
+another, a Java package inside an Android library), up to three transforms
+in all. The transformed input of a transform is coded as any other input,
+except that the automatic coding codes its text both ways, with token cells
+and with byte codes, and keeps the smaller, as for XML documents: the
+decompressed members mix XML, text and other data, and which way packs them
+smaller varies from file to file. The classic coding never transforms ZIP or
+gzip files, and no coding looks for members in an input whose H.264 video it
+takes (kind 19).
 
 The encoder takes the regions from the input's own headers: the sections that
 hold instructions in 64-bit Mach-O images (also inside universal binaries), the
@@ -1236,8 +1312,9 @@ transforms are defined by [src/code_filter.hpp](src/code_filter.hpp) and
 [src/jpeg_coding.hpp](src/jpeg_coding.hpp), and the PNG regions by
 [src/png_coding.hpp](src/png_coding.hpp),
 [src/deflate_coding.hpp](src/deflate_coding.hpp) and
-[src/image_coding.hpp](src/image_coding.hpp), and the PDF streams by
-[src/pdf_coding.hpp](src/pdf_coding.hpp).
+[src/image_coding.hpp](src/image_coding.hpp), the PDF streams by
+[src/pdf_coding.hpp](src/pdf_coding.hpp), and the ZIP and gzip members by
+[src/zip_coding.hpp](src/zip_coding.hpp).
 
 ## Notes
 

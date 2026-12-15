@@ -46,6 +46,7 @@
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
 #include "video_coding.hpp"
+#include "zip_coding.hpp"
 #include "png_coding.hpp"
 #include "raw_filter.hpp"
 #include "source_filter.hpp"
@@ -4139,8 +4140,9 @@ std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, cons
 }
 
 // The packed stream of `input`, as encode_stream makes it once the zlib
-// streams of PDF documents are decompressed.
-std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, const CompressOptions& options)
+// streams of PDF documents are decompressed. With `both_ways`, text is coded
+// both ways at every level, as at the highest.
+std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways = false)
 {
     if (options.token_cells) {
         // Token cells are for text that is long enough for its tokens to
@@ -4149,7 +4151,9 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
         // text of any length both ways at once and keeps the smaller. Lower
         // levels do the same for XML documents: byte codes take them
         // transformed (xml_filter.hpp), token cells as plain text, and which
-        // packs smaller depends on how much of the document is attributes.
+        // packs smaller depends on how much of the document is attributes;
+        // and for the decompressed members of ZIP and gzip files (with
+        // `both_ways`), where XML, text and other data mix.
         constexpr std::size_t kMinTokenInput = std::size_t{1} << 18, kMinComparedInput = std::size_t{1} << 12;
         CompressOptions other = options;
         other.token_cells = false;
@@ -4166,7 +4170,7 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
                 std::future<std::vector<std::uint8_t>> rival;
                 CompressOptions quiet = other;
                 quiet.progress = {};
-                if (options.level == kMaxLevel || looks_like_xml(input))
+                if (options.level == kMaxLevel || both_ways || looks_like_xml(input))
                     rival = std::async(std::launch::async, [&] { return encode_input(input, quiet); });
                 std::vector<std::uint8_t> packed = code_tokens(text, tokens, options.level, limits, options.progress);
                 if (!transformed.empty())
@@ -4316,15 +4320,79 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
     return encode_unfiltered(input, options);
 }
 
+// Whether `options` ask for a coding that may transform an input before
+// coding it (decompress its deflate data, take out the slice data of its
+// videos): any but the classic coding, which FLZ 1.0 reads.
+bool may_transform(std::span<const std::uint8_t> input, const CompressOptions& options)
+{
+    return (options.token_cells || options.context_model || options.byte_codes) && options.level >= kMinLevel &&
+           options.level <= kMaxLevel && input.size() <= kMaxInputSize;
+}
+
+// The packed stream of `input`, as encode_stream makes it once the deflate
+// members of ZIP and gzip files are decompressed; `both_ways` as for
+// encode_input.
+std::vector<std::uint8_t> encode_documents(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways)
+{
+    // PDF documents (pdf_coding.hpp): the stream of the input with its zlib
+    // streams decompressed in place, after the table that writes them again.
+    // Context models, for the smallest output, take every stream; the other
+    // codings leave as they are the streams that decompress into 8 times
+    // their size or more, which pack much more slowly decompressed for
+    // little gain.
+    if (may_transform(input, options)) {
+        constexpr std::size_t kMaxRatio = 8;
+        const bool models = options.context_model && !options.token_cells;
+        PdfTransform pdf = transform_pdf(input, options.member_starts, models ? SIZE_MAX : kMaxRatio);
+        if (!pdf.streams.empty()) {
+            CompressOptions inner = options;
+            inner.member_starts = std::move(pdf.member_starts);
+            const std::vector<std::uint8_t> packed = encode_input(pdf.transformed, inner, both_ways);
+            std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+            write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kPdf}});
+            write_pdf_table(out, pdf);
+            out.insert(out.end(), packed.begin(), packed.end());
+            return out;
+        }
+    }
+    return encode_input(input, options, both_ways);
+}
+
+// ZIP and gzip files (zip_coding.hpp): the stream of the input with the
+// deflate data of its members decompressed in place, after the table that
+// writes them again; the transformed input is coded the same way, looking
+// for members only inside the members decompressed (`within`; everywhere
+// when null), as long as fewer than kMaxZipLayers transforms nest (`layer`
+// of them already do). Then the PDF documents are coded as those of any
+// input, and the decompressed members' text both ways. Every member is
+// taken, however much it decompresses into: unlike a PDF stream, a member is
+// mostly whole files that a general compressor packed.
+std::vector<std::uint8_t> encode_members(std::span<const std::uint8_t> input, const CompressOptions& options, const std::vector<ZipRange>* within,
+                                         int layer)
+{
+    if (layer < zip_detail::kMaxZipLayers && may_transform(input, options)) {
+        ZipTransform zip = transform_zip(input, options.member_starts, within);
+        if (!zip.members.empty()) {
+            CompressOptions inner = options;
+            inner.member_starts = std::move(zip.member_starts);
+            const std::vector<std::uint8_t> packed = encode_members(zip.transformed, inner, &zip.decompressed, layer + 1);
+            std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+            write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kZip}});
+            write_zip_table(out, zip);
+            out.insert(out.end(), packed.begin(), packed.end());
+            return out;
+        }
+    }
+    return encode_documents(input, options, layer > 0);
+}
+
 }  // namespace
 
 std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, const CompressOptions& options)
 {
     // H.264 video (video_coding.hpp): the input without the slice data of its
     // CABAC slices, after the table that holds the code of their decisions.
-    // Not for the classic coding, which FLZ 1.0 reads.
-    if ((options.token_cells || options.context_model || options.byte_codes) && options.level >= kMinLevel &&
-        options.level <= kMaxLevel && input.size() <= kMaxInputSize) {
+    if (may_transform(input, options)) {
         VideoTransform video = transform_video(input, options.member_starts);
         if (!video.entries.empty()) {
             CompressOptions inner = options;
@@ -4339,29 +4407,7 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
             return out;
         }
     }
-    // PDF documents (pdf_coding.hpp): the stream of the input with its zlib
-    // streams decompressed in place, after the table that writes them again.
-    // Context models, for the smallest output, take every stream; the other
-    // codings leave as they are the streams that decompress into 8 times
-    // their size or more, which pack much more slowly decompressed for
-    // little gain. Not for the classic coding, which FLZ 1.0 reads.
-    if ((options.token_cells || options.context_model || options.byte_codes) && options.level >= kMinLevel &&
-        options.level <= kMaxLevel && input.size() <= kMaxInputSize) {
-        constexpr std::size_t kMaxRatio = 8;
-        const bool models = options.context_model && !options.token_cells;
-        PdfTransform pdf = transform_pdf(input, options.member_starts, models ? SIZE_MAX : kMaxRatio);
-        if (!pdf.streams.empty()) {
-            CompressOptions inner = options;
-            inner.member_starts = std::move(pdf.member_starts);
-            const std::vector<std::uint8_t> packed = encode_input(pdf.transformed, inner);
-            std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
-            write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kPdf}});
-            write_pdf_table(out, pdf);
-            out.insert(out.end(), packed.begin(), packed.end());
-            return out;
-        }
-    }
-    return encode_input(input, options);
+    return encode_members(input, options, nullptr, 0);
 }
 
 bool is_executable(std::span<const std::uint8_t> input)
