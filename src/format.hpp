@@ -86,7 +86,12 @@
 // the whole unpacked data, under byte 0 = kByteCodes | kCodeRegions whatever
 // the coding; the table of the streams follows, then a whole packed stream,
 // with its own byte 0, of the transformed input, which never holds such a
-// region itself.
+// region itself. A region of kind kVideo (an input whose H.264 slice data is
+// coded by a model, video_coding.hpp) is the only region and covers the whole
+// unpacked data, under byte 0 = kByteCodes | kCodeRegions whatever the
+// coding; the video table with the codes of its segments follows, then a
+// whole packed stream, with its own byte 0, of the input without the slice
+// data, which never holds such a region itself.
 #pragma once
 
 #include <array>

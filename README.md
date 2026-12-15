@@ -7,9 +7,10 @@ FLZ packs any file or folder. It looks at what it is packing and codes each
 kind of data with a model made for it: text as words, source code with its
 indents predicted, executables as instructions, XML as markup. It even
 shrinks files that are already compressed: PDF documents through what their
-compressed parts hold, JPEG images through their coefficients, PNG images
-through their pixels and raw photographs through their sensor samples. Every
-file comes back byte for byte.
+compressed parts hold, H.264 videos through the decisions of their arithmetic
+coder, JPEG images through their coefficients, PNG images through their pixels
+and raw photographs through their sensor samples. Every file comes back byte
+for byte.
 
 On 32 real files (483 MB of text, XML, executables, neural network models and
 raw photographs), `flz` with no option packs to 48.7% of the original size,
@@ -34,7 +35,7 @@ each of them from the start.
 (smallest); the default is 3.
 
 **Models for each kind of data**: executables, XML, program source, raw
-photographs, JPEG and PNG images and PDF documents, described
+photographs, JPEG and PNG images, PDF documents and H.264 videos, described
 [below](#models-for-each-kind-of-data).
 
 **Archives of directories**: `flz dir` packs a whole directory into one file.
@@ -304,6 +305,26 @@ mode but `-1`, with no further option.
   the others. Parts that deflate shrank to less than an eighth of their size,
   such as pictures with large flat areas, are left as they are, except with
   `-x`: decompressed, they pack smaller, but in many times the time.
+- **H.264 videos**. Most video (screen recordings, phone and camera video,
+  much of the web) is H.264, and its last step is an arithmetic coder, CABAC,
+  whose output no general compressor can shrink. FLZ follows the video's
+  syntax to read the yes-or-no decisions that coder made and codes them again
+  with a model that sees more than CABAC does: the decisions before, the same
+  place in the frame before, and long runs of decisions seen earlier. When
+  unpacking, it writes every slice again with the standard's coder, byte for
+  byte. Screen recordings gain the most: much of the screen stays the same
+  from frame to frame, and each key frame repeats the one before almost
+  exactly, but CABAC's state changes at every decision, so a repeated part of
+  the picture comes out as different bytes and only the decisions show the
+  repeat. Four whole macOS screen recordings of 41 MB to 2.5 GB pack to
+  57–86% of their size (without this model 88–99%), pieces of them to as
+  little as 29%, and phone and camera video shrinks by 2–4%.
+  It takes MP4 and QuickTime files and plain H.264 streams with CABAC on
+  progressive frames; interlaced and CAVLC video and HEVC are packed like any
+  other data. Video packs and unpacks at about 1.5–2.5 MB/s per core; long
+  videos are cut into parts of 192 MiB coded on up to six cores at once (the
+  2.5 GB recording packs in 5 minutes and unpacks in 3.5, ten times slower
+  than without the model, in up to 5 GB of memory).
 
 ## Archives of directories
 

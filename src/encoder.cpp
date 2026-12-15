@@ -45,6 +45,7 @@
 #include "code_filter.hpp"
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
+#include "video_coding.hpp"
 #include "png_coding.hpp"
 #include "raw_filter.hpp"
 #include "source_filter.hpp"
@@ -4319,6 +4320,25 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
 
 std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, const CompressOptions& options)
 {
+    // H.264 video (video_coding.hpp): the input without the slice data of its
+    // CABAC slices, after the table that holds the code of their decisions.
+    // Not for the classic coding, which FLZ 1.0 reads.
+    if ((options.token_cells || options.context_model || options.byte_codes) && options.level >= kMinLevel &&
+        options.level <= kMaxLevel && input.size() <= kMaxInputSize) {
+        VideoTransform video = transform_video(input, options.member_starts);
+        if (!video.entries.empty()) {
+            CompressOptions inner = options;
+            const VideoPlaces places(video);
+            for (std::uint64_t& s : inner.member_starts)
+                s = places.reduced(static_cast<std::size_t>(s));
+            const std::vector<std::uint8_t> packed = encode_input(video.reduced, inner);
+            std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+            write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kVideo}});
+            write_video_table(out, video);
+            out.insert(out.end(), packed.begin(), packed.end());
+            return out;
+        }
+    }
     // PDF documents (pdf_coding.hpp): the stream of the input with its zlib
     // streams decompressed in place, after the table that writes them again.
     // Context models, for the smallest output, take every stream; the other

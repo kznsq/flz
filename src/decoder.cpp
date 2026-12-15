@@ -8,6 +8,7 @@
 #include "code_filter.hpp"
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
+#include "video_coding.hpp"
 #include "png_coding.hpp"
 #include "raw_filter.hpp"
 #include "source_filter.hpp"
@@ -521,6 +522,33 @@ void decode_pdf(std::span<const std::uint8_t> packed, std::size_t at, std::span<
         corrupt("PDF streams do not fit the input");
 }
 
+// Whether the region table at `at` is that of an H.264 video: one region, of
+// kind kVideo.
+bool is_video_table(std::span<const std::uint8_t> packed, std::size_t at)
+{
+    return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kVideo);
+}
+
+// Unpacks into `output` an input whose H.264 slice data was coded by a model
+// (video_coding.hpp): the region table at `at` (its one region must cover the
+// whole output), the video table with the codes of the segments, then the
+// packed stream of the reduced input, which never holds such a table itself.
+void decode_video(std::span<const std::uint8_t> packed, std::size_t at, std::span<std::uint8_t> output)
+{
+    std::vector<CodeRegion> regions;
+    VideoTable table;
+    if (!read_code_regions(packed, at, output.size(), regions) || regions.size() != 1 || regions[0].kind != CodeKind::kVideo ||
+        regions[0].offset != 0 || regions[0].size != output.size() || !read_video_table(packed, at, output.size(), table))
+        corrupt("bad video table");
+    const std::span<const std::uint8_t> inner = packed.subspan(at);
+    if (inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && is_video_table(inner, 1))
+        corrupt("bad video table");
+    std::vector<std::uint8_t> reduced(static_cast<std::size_t>(table.reduced_size));
+    decode_stream(inner, reduced);
+    if (!restore_video(table, reduced, output))
+        corrupt("video slices do not fit the input");
+}
+
 }  // namespace
 
 void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t> output)
@@ -579,6 +607,12 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
         std::vector<std::span<const std::uint8_t>> sensor_codes;
         std::vector<std::span<std::uint8_t>> sensor;
         if (header_flags & kCodeRegions) {
+            if (is_video_table(packed, start)) {
+                if (header_flags != (kByteCodes | kCodeRegions))
+                    corrupt("bad video table");
+                decode_video(packed, start, output);
+                return;
+            }
             if (is_pdf_table(packed, start)) {
                 if (header_flags != (kByteCodes | kCodeRegions))
                     corrupt("bad PDF table");
@@ -594,7 +628,9 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
             }
             if (!read_code_regions(packed, start, output.size(), regions) ||
                 std::any_of(regions.begin(), regions.end(),
-                            [](const CodeRegion& r) { return r.kind == CodeKind::kSource || r.kind == CodeKind::kPdf; }))
+                            [](const CodeRegion& r) {
+                                return r.kind == CodeKind::kSource || r.kind == CodeKind::kPdf || r.kind == CodeKind::kVideo;
+                            }))
                 corrupt("bad code region table");
             header_flags &= static_cast<std::uint8_t>(~kCodeRegions);
             split_fields = has_field_regions(regions);

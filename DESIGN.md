@@ -167,6 +167,13 @@ Only the image data goes through the pixel model; the other chunks (colour
 profiles, text, editing metadata) stay with the rest of the input. Large
 photographs pack at 1.2–2 MB/s and unpack at 2.5–4 MB/s on 12 cores.
 
+H.264 videos (MP4, QuickTime or Annex B) have the slice data of their CABAC
+slices coded by a model of the arithmetic coder's decisions (kind 19, below):
+the decisions repeat where the picture repeats, from frame to frame and from
+key frame to key frame, though CABAC's changing state hides the repeat from any
+coding of the bytes. Unpacking decodes the decisions and writes the slice data
+again with the standard's CABAC encoder, segments of 192 MiB side by side.
+
 PDF documents in any input have the compressed streams that FLZ can write
 again exactly decompressed in place (kind 18, below), and the input so
 transformed is coded as any other: page content as text, fonts and pictures as
@@ -1074,6 +1081,70 @@ at many times the time. Streams are taken in order, none overlapping the one
 before or running across the start of a joined file, while the transformed
 input stays within its limit; the starts of joined files move with the
 streams before them. The classic coding never transforms PDF documents.
+
+**H.264 video (kind 19).** Byte 0 is 17 (byte codes and code regions)
+whatever the coding, and the table holds one region of kind 19, the whole
+unpacked data. The video table follows: a byte with the model version (1); a
+varint with the size of the reduced input (the input without the slice data
+taken out; at least 1 and below the unpacked size); a varint with the bit
+width of the decision history (20 to 26, and at most the bit width of 24
+times the unpacked size when above 20); a varint with the number of entries
+(one or more), then per entry, in decoding order: a varint of zigzag(start -
+end of the entry before) times 2, plus 1 for a parameter set, where start is
+the place of the NAL unit's header byte in the reduced input and the first
+entry's previous end is 0; a varint with the size of a parameter set, or with
+the number of bytes of a slice's NAL unit before its slice data (two or more);
+per slice, a varint with the number of bytes of slice data taken out. The
+slices' places increase. Then a varint with the number of segments (one or
+more, at most the number of entries), per segment a varint with the number of
+entries it holds (the entries in order, all of them) and a varint with the
+size of its code, then the codes. Then a whole packed stream, with its own
+byte 0, that unpacks to the reduced input; it is never itself a stream of byte
+0 = 17 whose table's one region is of kind 19.
+
+The decoder unpacks the reduced input, reads the parameter sets of the entries
+from it in order to know those in force at the start of each segment, and
+decodes the segments side by side, at most six at once, each with a fresh
+model and a range decoder over its code. For each slice it reads the slice
+header from the reduced input (it must end exactly where the entry says),
+walks the macroblock layer, taking every decision from the model, and writes
+the slice data with the standard's CABAC encoder; the first bytes of those,
+escaped as the NAL unit needs after the header's last bytes, as many as the
+entry says, go into the output after the header. The slice data's bytes after
+them (an encoder's own end of the arithmetic code, cabac_zero_words) were never
+taken out of the reduced input.
+
+The model codes each decision with a probability mixed from twelve inputs:
+CABAC's own probability (from the context's state), a slow and a fast counter
+per context, counters by the context's count within the macroblock, by the last
+four decisions, by the slice QP and slice type, by the decision before, and by
+a detail of the syntax (coefficients so far, the previous level, the block), and
+two matches into the history of decisions, each as a counter of how well it
+predicted at its length and misses and as its prediction scaled by its length.
+One match finds repeats through anchors: places whose rolling hash of the last
+24 decisions has its top three bits zero. The other restarts each macroblock at
+the place where the same macroblock started in the last frame of the same slice
+type. A match follows the decision it predicts only while the decision's context
+is the one being coded, and it survives up to eight differing decisions. Inside
+a repeat of 64 decisions or more without a miss, one counter by the repeat's
+length stands in for the mixer. Mixer weights are chosen by the context and the
+two matches' predictions; a final map refines the mixed probability by context.
+Bypass bins (signs, suffixes) get contexts of their own by the regular context
+before them and their run; terminating bins and I_PCM samples have small models
+of their own.
+
+The encoder finds video in an MP4 or QuickTime file with an H.264 track (avc1 or
+avc3, one sample description; the parameter sets of its avcC first, then each
+sample's NAL units through the sample tables) or in an Annex B stream, in the
+input or in each joined file. A slice is taken when it uses CABAC on a
+progressive frame in 4:0:0, 4:2:0 or 4:2:2, its slice header is read, and its
+macroblock layer is followed to the end; the encoder writes the standard CABAC
+bytes of its decisions alongside and takes out as many of the slice data's bytes
+as they reproduce. Segments start at a frame start once the segment before holds
+192 MiB of slice data; the history holds 24 decisions per byte of the longest
+group of pictures (from one IDR picture to the next), within its limits. Videos
+with less than 4 KiB of slice data are left as they are. The classic coding never
+transforms video.
 
 The encoder takes the regions from the input's own headers: the sections that
 hold instructions in 64-bit Mach-O images (also inside universal binaries), the

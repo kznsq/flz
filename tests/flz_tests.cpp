@@ -44,6 +44,7 @@
 #include "xml_filter.hpp"
 #include "table_coding.hpp"
 #include "token_coding.hpp"
+#include "video_coding.hpp"
 
 namespace fs = std::filesystem;
 using Bytes = std::vector<std::uint8_t>;
@@ -3526,6 +3527,496 @@ void test_pdf_coding(const fs::path& dir)
     }
 }
 
+// H.264 video (video_coding.hpp, h264_syntax.hpp).
+
+// Bits written most significant first, with the Exp-Golomb codes of H.264.
+struct BitWriter {
+    Bytes bytes;
+    int used = 0;  // bits used of the last byte
+    void bit(std::uint32_t b)
+    {
+        if (used == 0)
+            bytes.push_back(0);
+        bytes.back() = static_cast<std::uint8_t>(bytes.back() | (b & 1) << (7 - used));
+        used = (used + 1) & 7;
+    }
+    void bits(std::uint32_t v, int n)
+    {
+        for (int i = n - 1; i >= 0; --i)
+            bit(v >> i);
+    }
+    void ue(std::uint32_t v)
+    {
+        const int n = static_cast<int>(std::bit_width(v + 1)) - 1;
+        bits(0, n);
+        bits(v + 1, n + 1);
+    }
+    void se(std::int32_t v) { ue(v > 0 ? static_cast<std::uint32_t>(2 * v - 1) : static_cast<std::uint32_t>(-2 * v)); }
+    void trailing()
+    {
+        bit(1);
+        while (used != 0)
+            bit(0);
+    }
+};
+
+// An Annex B NAL unit from its header byte and RBSP.
+void put_nal(Bytes& stream, std::uint8_t head, const Bytes& rbsp)
+{
+    for (const std::uint8_t b : {0, 0, 0, 1})
+        stream.push_back(b);
+    stream.push_back(head);
+    flz::detail::h264_detail::escape(rbsp.data(), rbsp.size(), stream, 0, true);
+}
+
+// Writes the decisions it chooses with the CABAC encoder: random syntax of
+// every kind, I_PCM macroblocks among it, ending each slice where planned.
+struct SyntaxGenerator {
+    explicit SyntaxGenerator(Bytes& out, std::mt19937& r) : enc(out), rng(r) {}
+    flz::detail::h264_detail::CabacEncoder enc;
+    std::mt19937& rng;
+    std::uint8_t st[1024];
+    int last_mb = 0, mb = 0, pcm_percent = 0;
+    int pcm_count = 0;
+
+    int choose(int percent) { return static_cast<int>(rng() % 100) < percent ? 1 : 0; }
+    int decision(int ctx, const flz::detail::h264_detail::Where& w)
+    {
+        using namespace flz::detail::h264_detail;
+        int percent = 50;
+        switch (w.element) {
+            case kSkip: percent = 35; break;
+            case kMvd: percent = w.index == 0 ? 50 : 30; break;
+            case kQpDelta: percent = w.index == 0 ? 20 : 30; break;
+            case kCodedBlockFlag: percent = 60; break;
+            case kSignificant: percent = 40; break;
+            case kLast: percent = 30; break;
+            case kLevel: percent = 30; break;
+            default: break;
+        }
+        const int bit = choose(percent);
+        enc.decision(st[ctx], bit);
+        return bit;
+    }
+    int bypass(const flz::detail::h264_detail::Where&)
+    {
+        const int bit = choose(50);
+        enc.bypass(bit);
+        return bit;
+    }
+    int terminate(const flz::detail::h264_detail::Where& w)
+    {
+        const int bit = w.element == flz::detail::h264_detail::kEndOfSlice ? (mb == last_mb ? 1 : 0) : choose(pcm_percent);
+        enc.terminate(bit);
+        return bit;
+    }
+    void pcm(std::size_t bytes)
+    {
+        enc.align();
+        for (std::size_t i = 0; i < bytes; ++i)
+            enc.raw_byte(static_cast<std::uint8_t>(rng()));
+        enc.start();
+        ++pcm_count;
+    }
+    void mb_start(int x, int y) { mb = y * 1000 + x; }
+};
+
+struct SyntaxConfig {
+    int profile, chroma_format, bit_depth, width_mbs, height_mbs;
+    bool transform_8x8, direct_8x8;
+    int pcm_percent, slices_per_picture;
+};
+
+// An Annex B stream of `frames` pictures (I, then P and B) whose slices hold
+// random syntax; `pcm` receives the number of I_PCM macroblocks in it.
+Bytes generated_h264(const SyntaxConfig& c, int frames, std::mt19937& rng, int& pcm)
+{
+    namespace h = flz::detail::h264_detail;
+    Bytes stream;
+    BitWriter sps;
+    sps.bits(static_cast<std::uint32_t>(c.profile), 8);
+    sps.bits(0, 8);
+    sps.bits(40, 8);
+    sps.ue(0);
+    if (c.profile != 66 && c.profile != 77) {
+        sps.ue(static_cast<std::uint32_t>(c.chroma_format));
+        sps.ue(static_cast<std::uint32_t>(c.bit_depth - 8));
+        sps.ue(static_cast<std::uint32_t>(c.bit_depth - 8));
+        sps.bit(0);
+        sps.bit(0);
+    }
+    sps.ue(0);  // log2_max_frame_num_minus4
+    sps.ue(0);  // pic_order_cnt_type
+    sps.ue(0);  // log2_max_pic_order_cnt_lsb_minus4
+    sps.ue(1);  // max_num_ref_frames
+    sps.bit(0);
+    sps.ue(static_cast<std::uint32_t>(c.width_mbs - 1));
+    sps.ue(static_cast<std::uint32_t>(c.height_mbs - 1));
+    sps.bit(1);  // frame_mbs_only_flag
+    sps.bit(c.direct_8x8 ? 1 : 0);
+    sps.bit(0);  // frame_cropping_flag
+    sps.bit(0);  // vui_parameters_present_flag
+    sps.trailing();
+    put_nal(stream, 0x67, sps.bytes);
+    BitWriter pps;
+    pps.ue(0);
+    pps.ue(0);
+    pps.bit(1);  // entropy_coding_mode_flag
+    pps.bit(0);
+    pps.ue(0);   // num_slice_groups_minus1
+    pps.ue(0);
+    pps.ue(0);
+    pps.bit(0);
+    pps.bits(0, 2);
+    pps.se(0);   // pic_init_qp_minus26
+    pps.se(0);
+    pps.se(0);
+    pps.bit(1);  // deblocking_filter_control_present_flag
+    pps.bit(0);
+    pps.bit(0);
+    if (c.transform_8x8) {
+        pps.bit(1);
+        pps.bit(0);
+        pps.se(0);
+    }
+    pps.trailing();
+    put_nal(stream, 0x68, pps.bytes);
+    h::Sps sp;
+    h::Pps pp;
+    {
+        int id = 0;
+        std::vector<h::Sps> table(h::kSpsCount);
+        h::BitReader br(sps.bytes.data(), sps.bytes.size());
+        sp = h::parse_sps(br, id);
+        table[0] = sp;
+        h::BitReader br2(pps.bytes.data(), pps.bytes.size());
+        pp = h::parse_pps(br2, id, table.data());
+    }
+    h::Picture pic;
+    const int total = c.width_mbs * c.height_mbs;
+    pcm = 0;
+    for (int f = 0; f < frames; ++f) {
+        const int type = f == 0 ? h::kSliceI : (f % 3 == 2 ? h::kSliceB : h::kSliceP);
+        int first = 0;
+        for (int s = 0; s < c.slices_per_picture && first < total; ++s) {
+            const int count = s + 1 == c.slices_per_picture ? total - first : 1 + static_cast<int>(rng() % static_cast<std::uint32_t>(total - first));
+            const int last = first + count - 1;
+            const int qp = 20 + static_cast<int>(rng() % 12);
+            const int init_idc = static_cast<int>(rng() % 3);
+            BitWriter hb;
+            hb.ue(static_cast<std::uint32_t>(first));
+            hb.ue(static_cast<std::uint32_t>(type));
+            hb.ue(0);
+            hb.bits(static_cast<std::uint32_t>(f & 15), 4);  // frame_num
+            if (f == 0)
+                hb.ue(0);  // idr_pic_id
+            hb.bits(static_cast<std::uint32_t>((2 * f) & 15), 4);  // pic_order_cnt_lsb
+            if (type == h::kSliceB)
+                hb.bit(1);  // direct_spatial_mv_pred_flag
+            if (type != h::kSliceI) {
+                hb.bit(0);  // num_ref_idx_active_override_flag
+                hb.bit(0);  // ref_pic_list_modification_flag_l0
+            }
+            if (type == h::kSliceB)
+                hb.bit(0);
+            const bool reference = type != h::kSliceB;
+            if (reference) {
+                if (f == 0) {
+                    hb.bit(0);
+                    hb.bit(0);
+                } else {
+                    hb.bit(0);
+                }
+            }
+            if (type != h::kSliceI)
+                hb.ue(static_cast<std::uint32_t>(init_idc));
+            hb.se(qp - 26);
+            hb.ue(1);  // disable_deblocking_filter_idc
+            while (hb.used != 0)
+                hb.bit(1);  // cabac_alignment_one_bit
+            h::SliceHeader header;
+            header.first_mb = first;
+            header.slice_type = type;
+            header.num_ref_idx_active[0] = type != h::kSliceI ? 1 : 0;
+            header.num_ref_idx_active[1] = type == h::kSliceB ? 1 : 0;
+            header.cabac_init_idc = type != h::kSliceI ? init_idc : 0;
+            header.slice_qp = qp;
+            Bytes rbsp = hb.bytes;
+            SyntaxGenerator gen(rbsp, rng);
+            gen.enc.start_ = rbsp.size();
+            gen.pcm_percent = c.pcm_percent;
+            gen.last_mb = (last / c.width_mbs) * 1000 + last % c.width_mbs;
+            h::init_contexts(gen.st, type, header.cabac_init_idc, qp);
+            gen.enc.start();
+            h::SliceWalker<SyntaxGenerator>(sp, pp, header, pic, gen).walk();
+            gen.enc.align();
+            pcm += gen.pcm_count;
+            put_nal(stream, static_cast<std::uint8_t>((reference ? (f == 0 ? 0x60 : 0x40) : 0) | (f == 0 ? 5 : 1)), rbsp);
+            first = last + 1;
+        }
+    }
+    return stream;
+}
+
+// A copy of `data` in which the video coder finds no video: the sample
+// description of an MP4 file renamed, or the first start code of an Annex B
+// stream broken.
+Bytes video_hidden(Bytes v)
+{
+    for (std::size_t i = 0; i + 4 <= v.size(); ++i)
+        if (std::memcmp(&v[i], "avc1", 4) == 0)
+            v[i + 3] = 'X';
+    if (v.size() > 4 && v[0] == 0 && v[1] == 0)
+        v[2] = v[3] = 9;
+    return v;
+}
+
+// Slices whose data the transform takes out.
+std::size_t taken_slices(const flz::detail::VideoTransform& t)
+{
+    return static_cast<std::size_t>(std::count_if(t.entries.begin(), t.entries.end(), [](const flz::detail::VideoEntry& e) { return !e.parameter_set; }));
+}
+
+// The CABAC engines: decisions of random contexts with random values, and
+// bypass and terminating bins, written by the word-wise encoder of
+// h264_syntax.hpp, give the bytes of the standard's bit-serial encoder
+// (clause 9.3.4.2, written out here) and read back as written.
+void test_cabac_engine()
+{
+    namespace h = flz::detail::h264_detail;
+    std::mt19937 rng(301);
+    for (int trial = 0; trial < 200; ++trial) {
+        std::vector<int> kinds, bins, ctxs;
+        const int n = 1 + static_cast<int>(rng() % 20000);
+        for (int i = 0; i < n; ++i) {
+            const int kind = static_cast<int>(rng() % 16) == 0 ? 1 : 0;  // 0 decision, 1 bypass
+            kinds.push_back(kind);
+            ctxs.push_back(static_cast<int>(rng() % 64));
+            const int skew = static_cast<int>(rng() % 100);
+            bins.push_back(skew < 3 + trial % 40 ? 1 : 0);
+        }
+        Bytes fast;
+        h::CabacEncoder enc(fast);
+        std::uint8_t st[64];
+        for (int i = 0; i < 64; ++i)
+            st[i] = static_cast<std::uint8_t>(rng() % 126);
+        std::uint8_t start[64];
+        std::memcpy(start, st, sizeof st);
+        enc.start();
+        for (int i = 0; i < n; ++i) {
+            if (kinds[static_cast<std::size_t>(i)] == 1)
+                enc.bypass(bins[static_cast<std::size_t>(i)]);
+            else
+                enc.decision(st[ctxs[static_cast<std::size_t>(i)]], bins[static_cast<std::size_t>(i)]);
+        }
+        enc.terminate(1);
+        enc.align();
+        // The standard's encoder, bit by bit.
+        Bytes serial;
+        {
+            std::uint8_t s2[64];
+            std::memcpy(s2, start, sizeof s2);
+            std::uint32_t low = 0, range = 510, outstanding = 0;
+            bool first = true;
+            std::uint8_t acc = 0;
+            int nacc = 0;
+            const auto write = [&](int b) {
+                acc = static_cast<std::uint8_t>((acc << 1) | b);
+                if (++nacc == 8) {
+                    serial.push_back(acc);
+                    nacc = 0;
+                    acc = 0;
+                }
+            };
+            const auto put = [&](int b) {
+                if (first)
+                    first = false;
+                else
+                    write(b);
+                for (; outstanding > 0; --outstanding)
+                    write(1 - b);
+            };
+            const auto renorm = [&] {
+                while (range < 256) {
+                    if (low < 256) {
+                        put(0);
+                    } else if (low >= 512) {
+                        low -= 512;
+                        put(1);
+                    } else {
+                        low -= 256;
+                        ++outstanding;
+                    }
+                    range <<= 1;
+                    low <<= 1;
+                }
+            };
+            for (int i = 0; i < n; ++i) {
+                const int bin = bins[static_cast<std::size_t>(i)];
+                if (kinds[static_cast<std::size_t>(i)] == 1) {
+                    low <<= 1;
+                    if (bin != 0)
+                        low += range;
+                    if (low >= 1024) {
+                        put(1);
+                        low -= 1024;
+                    } else if (low < 512) {
+                        put(0);
+                    } else {
+                        low -= 512;
+                        ++outstanding;
+                    }
+                    continue;
+                }
+                std::uint8_t& s = s2[ctxs[static_cast<std::size_t>(i)]];
+                const int p = s >> 1, mps = s & 1;
+                const std::uint32_t lps = flz::detail::h264_tables::kRangeLps[p][(range >> 6) & 3];
+                range -= lps;
+                if (bin != mps) {
+                    low += range;
+                    range = lps;
+                }
+                s = h::next_state(s, bin);
+                renorm();
+            }
+            range -= 2;
+            low += range;
+            range = 2;
+            renorm();
+            put(static_cast<int>((low >> 9) & 1));
+            write(static_cast<int>((low >> 8) & 1));
+            write(1);
+            while (nacc != 0)
+                write(0);
+        }
+        CHECK(fast == serial);
+        h::CabacDecoder dec;
+        dec.start(fast.data(), fast.size());
+        std::memcpy(st, start, sizeof st);
+        bool same = true;
+        for (int i = 0; i < n && same; ++i) {
+            const int got = kinds[static_cast<std::size_t>(i)] == 1 ? dec.bypass() : dec.decision(st[ctxs[static_cast<std::size_t>(i)]]);
+            same = got == bins[static_cast<std::size_t>(i)];
+        }
+        CHECK(same && dec.terminate() == 1 && (dec.bit_position() + 7) / 8 == fast.size());
+    }
+}
+
+// H.264 video. The sample videos of tests/data (drawn by a script, written
+// by FFmpeg's libx264 encoder: High profile with B pictures, three reference
+// pictures, weighted prediction, two slices per picture and the 8x8
+// transform in MP4, 4:2:2 as an Annex B stream, and CAVLC in MP4; by Apple's
+// VideoToolbox encoder: Main profile in a QuickTime file, as screen
+// recordings are) have all their CABAC slices taken, pack smaller than with
+// their video hidden in every coding but the classic one, the same every
+// time, and come back; the CAVLC video is left as it is. Streams of random
+// syntax written here (4:0:0, 4:2:0 and 4:2:2, 8 and 10 bits, the 8x8
+// transform, I_PCM macroblocks, P and B slices, several slices per picture)
+// come back too; videos joined into one input are found in each file.
+void test_video_coding(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    std::mt19937 rng(302);
+    for (const char* name : {"video_apple.mov", "video_x264.mp4", "video_x264_422.h264", "video_x264_cavlc.mp4"}) {
+        const Bytes sample = read_file(dir / name);
+        const bool cavlc = std::strstr(name, "cavlc") != nullptr;
+        const d::VideoTransform t = d::transform_video(sample, {});
+        CHECK(cavlc ? t.entries.empty() : taken_slices(t) == (std::strstr(name, "x264.mp4") ? 48u : 24u));
+        for (int coding = 1; coding < 4; ++coding) {
+            flz::CompressOptions options;
+            options.context_model = coding == 1;
+            options.byte_codes = coding == 2;
+            options.token_cells = coding == 3;
+            const Bytes packed = flz::compress(sample, options);
+            CHECK(flz::decompress(packed) == sample);
+            CHECK(flz::compress(sample, options) == packed);
+            if (cavlc) {
+                CHECK(region_kinds(packed, sample.size()) != std::vector<d::CodeKind>{d::CodeKind::kVideo});
+                continue;
+            }
+            CHECK(region_kinds(packed, sample.size()) == std::vector<d::CodeKind>{d::CodeKind::kVideo});
+            const std::size_t without = flz::compress(video_hidden(sample), options).size();
+            if (packed.size() >= without * 9 / 10) {
+                std::fprintf(stderr, "video coding does not pay for %s%s: %zu vs %zu\n", name, kCodings[static_cast<std::size_t>(coding)],
+                             packed.size(), without);
+                ++g_failures;
+            }
+        }
+        CHECK(flz::decompress(flz::compress(sample)) == sample);
+        CHECK(region_kinds(flz::compress(sample), sample.size()).empty());
+    }
+    // Random syntax of every kind.
+    const SyntaxConfig configs[] = {
+        {100, 1, 8, 11, 7, true, true, 8, 1},  {77, 1, 8, 12, 8, false, true, 0, 2}, {122, 2, 8, 9, 7, true, false, 10, 3},
+        {110, 1, 10, 9, 6, false, false, 15, 2}, {100, 0, 8, 12, 7, true, true, 12, 1}, {122, 2, 10, 8, 6, true, true, 20, 2},
+    };
+    int pcm_total = 0;
+    for (const SyntaxConfig& c : configs) {
+        int pcm = 0;
+        const Bytes stream = generated_h264(c, 9, rng, pcm);
+        pcm_total += pcm;
+        const d::VideoTransform t = d::transform_video(stream, {});
+        std::size_t slices = 0;
+        for (const d::video_detail::NalRef& n : d::video_detail::video_nals(stream, {}))
+            slices += (stream[n.offset] & 31) == 1 || (stream[n.offset] & 31) == 5 ? 1 : 0;
+        CHECK(slices >= 9 && taken_slices(t) == slices);
+        flz::CompressOptions options;
+        options.byte_codes = true;
+        const Bytes packed = flz::compress(stream, options);
+        CHECK(flz::decompress(packed) == stream);
+        CHECK(region_kinds(packed, stream.size()) == std::vector<d::CodeKind>{d::CodeKind::kVideo});
+        options.byte_codes = false;
+        options.context_model = true;
+        CHECK(flz::decompress(flz::compress(stream, options)) == stream);
+    }
+    CHECK(pcm_total > 20);
+    // Videos joined into one input, with their file starts.
+    {
+        const Bytes a = read_file(dir / "video_apple.mov"), b = read_file(dir / "video_x264_422.h264");
+        Bytes joined = a;
+        joined.insert(joined.end(), b.begin(), b.end());
+        const std::vector<std::uint64_t> starts{0, a.size()};
+        CHECK(taken_slices(d::transform_video(joined, starts)) == 48u);
+        flz::CompressOptions options;
+        options.byte_codes = true;
+        options.member_starts = starts;
+        CHECK(flz::decompress(flz::compress(joined, options)) == joined);
+    }
+    // Several segments, decoded side by side, each with the parameter sets in
+    // force at its start.
+    {
+        const Bytes sample = read_file(dir / "video_x264.mp4");
+        d::VideoTransform t = d::transform_video(sample, {}, 2000);
+        CHECK(t.segment_entries.size() > 3 && taken_slices(t) == 48u);
+        Bytes table;
+        d::write_video_table(table, t);
+        d::VideoTable read;
+        std::size_t at = 0;
+        Bytes out(sample.size());
+        CHECK(d::read_video_table(table, at, sample.size(), read) && at == table.size() && d::restore_video(read, t.reduced, out) &&
+              out == sample);
+    }
+    // Damaged tables are refused or give some bytes.
+    {
+        flz::CompressOptions options;
+        options.byte_codes = true;
+        const Bytes sample = read_file(dir / "video_x264.mp4");
+        const Bytes good = flz::compress(sample, options);
+        std::size_t refused = 0;
+        for (int trial = 0; trial < 400; ++trial) {
+            Bytes bad = good;
+            const std::size_t at = 9 + rng() % std::min<std::size_t>(bad.size() - 9, 600);
+            bad[at] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+            try {
+                flz::decompress(bad);
+            } catch (const flz::Error&) {
+                ++refused;
+            }
+        }
+        CHECK(refused > 200);
+    }
+}
+
 void test_raw()
 {
     namespace d = flz::detail;
@@ -4210,6 +4701,13 @@ void test_golden(const fs::path& dir)
         CHECK(flz::decompress(packed) == pdf);
         CHECK(region_kinds(packed, pdf.size()) == std::vector<flz::detail::CodeKind>{flz::detail::CodeKind::kPdf});
     }
+    // And of H.264 videos: Apple's encoder in a QuickTime file, libx264 in MP4.
+    for (const auto& [archive, video] : {std::pair{"video_m3y.flz", "video_apple.mov"}, std::pair{"video_m3x.flz", "video_x264.mp4"}}) {
+        const Bytes packed = read_file(dir / archive);
+        const Bytes original = read_file(dir / video);
+        CHECK(flz::decompress(packed) == original);
+        CHECK(region_kinds(packed, original.size()) == std::vector<flz::detail::CodeKind>{flz::detail::CodeKind::kVideo});
+    }
     // And of raw files whose sensor data a camera codec holds: lossless JPEG
     // tiles two by two, column by column, with low bits 0; Nikon's lossy data
     // with a split; packed data with padded rows; Olympus's data; Sony's
@@ -4256,7 +4754,7 @@ void test_corrupt_input(const fs::path& dir)
     for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3xh.flz", "sample_bin_m3xh.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz", "source_m3x.flz", "source_m3y.flz", "source_m3z.flz", "raw_m3x.flz", "raw_m3y.flz", "raw_xtrans_m3x.flz", "raw_fuji_m3x.flz", "raw_jpeg_m3x.flz", "raw_ljpeg_m3x.flz",
                              "raw_nikon_m3x.flz", "raw_packed_m3y.flz", "raw_olympus_m3x.flz", "raw_sony_m3x.flz",
                              "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz", "jpeg_progressive_m3x.flz", "png_pillow_m3x.flz",
-                             "png_rgb16_m3y.flz", "pdf_m3y.flz", "pdf_m3x.flz"})
+                             "png_rgb16_m3y.flz", "pdf_m3y.flz", "pdf_m3x.flz", "video_m3y.flz", "video_m3x.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
     // with limits that are reached.
@@ -4805,6 +5303,8 @@ int main(int argc, char* argv[])
         {"deflate coding", [](const fs::path&) { test_deflate_coding(); }},
         {"png coding", test_png_coding},
         {"pdf coding", test_pdf_coding},
+        {"cabac engine", [](const fs::path&) { test_cabac_engine(); }},
+        {"video coding", test_video_coding},
         {"raw", [](const fs::path&) { test_raw(); }},
         {"lossless jpeg", [](const fs::path&) { test_lossless_jpeg(); }},
         {"raw codecs", [](const fs::path&) { test_raw_codecs(); }},
