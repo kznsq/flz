@@ -686,7 +686,7 @@ inline int terminate_kind(const Where& w, int width_mbs, int total_mbs)
 // the model, and writes the standard CABAC bytes alongside, which shows where
 // the original slice data ends otherwise.
 struct PackCoder {
-    PackCoder(DecisionModel& model, RangeEncoder& rc, std::vector<std::uint8_t>& out) : m(model), rc(rc), enc(out) {}
+    PackCoder(DecisionModel& model, RangeEncoder& coder, std::vector<std::uint8_t>& out) : m(model), rc(coder), enc(out) {}
     DecisionModel& m;
     RangeEncoder& rc;
     CabacDecoder dec;
@@ -756,7 +756,7 @@ struct PackCoder {
 
 // Unpacking: decodes the decisions with the model and writes the CABAC bytes.
 struct UnpackCoder {
-    UnpackCoder(DecisionModel& model, RangeDecoder& rd, std::vector<std::uint8_t>& out) : m(model), rd(rd), enc(out) {}
+    UnpackCoder(DecisionModel& model, RangeDecoder& coder, std::vector<std::uint8_t>& out) : m(model), rd(coder), enc(out) {}
     DecisionModel& m;
     RangeDecoder& rd;
     CabacEncoder enc;
