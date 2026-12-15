@@ -960,11 +960,26 @@ std::vector<std::uint8_t> emit(const Settings& s, Symbols& chosen, const std::ve
     return out;
 }
 
+// A match that names a new source takes its head (kHeadMatch) when the head
+// costs less than its offset plus this many bits: every head taken makes the
+// next one cheaper, as the models of its code and its rank learn.
+constexpr float kHeadPreference = 2.0f;
+// Heads are kept in a stream only if, at every kHeadTrial bytes and at its
+// end, they have saved at least 1 / kHeadMinShare of the bits written so far:
+// where they do not pay, as in network weights, the stream is coded again
+// without them, and the decoder is spared the lists of places and the
+// learning of heads.
+constexpr std::int64_t kHeadTrial = std::int64_t{1} << 20;
+constexpr double kHeadMinShare = 1024;
+
 // Context model: codes the symbols of one parse through the models of
-// model.hpp into one range-coded stream, without the header byte.
+// model.hpp into one range-coded stream, without the header byte; with
+// `head_sources`, as for kHeadSources, or nothing as soon as heads do not
+// pay (kHeadTrial).
 template <LiteralContexts kContexts>
-std::vector<std::uint8_t> emit_modelled_stream(std::span<const std::uint8_t> input, std::int64_t start,
-                                               std::int64_t end, const Parse& parse, const ContextFields f)
+std::optional<std::vector<std::uint8_t>> emit_modelled_stream(std::span<const std::uint8_t> input, std::int64_t start,
+                                                              std::int64_t end, const Parse& parse, const ContextFields f,
+                                                              bool head_sources)
 {
     StreamModels m(static_cast<std::size_t>(end - start));
     LiteralModel<kContexts> literals(static_cast<std::size_t>(end - start));
@@ -976,18 +991,42 @@ std::vector<std::uint8_t> emit_modelled_stream(std::span<const std::uint8_t> inp
     SymbolKind previous = kKindLiteral;
     std::size_t mi = 0;
 
+    // The context of the literal model for byte `at` of the input.
+    const auto literal_context = [&](std::int64_t at, bool after_match) {
+        LiteralContext c;
+        c.history = byte_history(input.data(), static_cast<std::size_t>(at));
+        c.expected = recent_distance ? input[static_cast<std::size_t>(at - recent_distance)] : -1;
+        c.after_match = after_match;
+        c.word_position = static_cast<std::uint32_t>((at - start) & 3);
+        literals.prepare(input.data(), static_cast<std::size_t>(at), c);
+        return c;
+    };
+    // Head-named sources: for each place of the last kHeadWindow bytes, how
+    // many earlier places start with the same two bytes (the decoder's lists
+    // of places), filled up to `head_indexed` as the coding goes.
+    const auto n = static_cast<std::size_t>(end - start);
+    std::vector<std::uint32_t> places_before, pair_count;
+    std::size_t head_mask = 0, head_indexed = 0;
+    if (head_sources) {
+        places_before.resize(std::min<std::size_t>(std::bit_ceil(std::max<std::size_t>(n, 1)), kHeadWindow));
+        head_mask = places_before.size() - 1;
+        pair_count.assign(std::size_t{1} << 16, 0);
+    }
+    const auto pair_at = [&](std::size_t j) {
+        return std::size_t{input[static_cast<std::size_t>(start) + j]} << 8 | input[static_cast<std::size_t>(start) + j + 1];
+    };
+    RecordingCoder head;
+    double head_saving = 0;  // bits the heads taken saved against their offsets
+    std::int64_t next_head_trial = start + kHeadTrial;
+    // Whether the heads paid so far (the decision of kHeadTrial).
+    const auto heads_pay = [&] { return head_saving >= 8.0 * static_cast<double>(coder.size()) / kHeadMinShare; };
+
     for (const std::uint8_t flag : parse.flags) {
         const auto position = static_cast<std::size_t>(pos - start);
         m.flags.set_context(pos > start ? input[static_cast<std::size_t>(pos - 1)] : 0);
         coder.flag(m.flags, flag);
         if (flag == kFlagLiteral) {
-            LiteralContext c;
-            c.history = byte_history(input.data(), static_cast<std::size_t>(pos));
-            c.expected = recent_distance ? input[static_cast<std::size_t>(pos - recent_distance)] : -1;
-            c.after_match = previous != kKindLiteral;
-            c.word_position = static_cast<std::uint32_t>(position & 3);
-            literals.prepare(input.data(), static_cast<std::size_t>(pos), c);
-            literals.code(coder, c, input[static_cast<std::size_t>(pos)]);
+            literals.code(coder, literal_context(pos, previous != kKindLiteral), input[static_cast<std::size_t>(pos)]);
             pos += 1;
             previous = kKindLiteral;
             continue;
@@ -1010,11 +1049,52 @@ std::vector<std::uint8_t> emit_modelled_stream(std::span<const std::uint8_t> inp
             const int relative_cost = std::max(bit_width(index) - 1, 0) + exponent_width(kBaseIndexBits) +
                                       exponent_width(f.offset_bits);
             const auto k = static_cast<std::size_t>(std::find(recent.begin(), recent.end(), distance) - recent.begin());
+            const bool use_band = band == base_band && relative_cost < value_cost(code, f.offset_bits);
+            bool named = false;
+            std::uint32_t rank = 0;
+            if (k >= kRecentDistances && head_sources) {
+                // The literal model learns the head whichever way the match
+                // is coded (the decoder learns it after the copy); its bits
+                // are kept in case the head names the source.
+                head.clear();
+                for (std::size_t b = 0; b < kHeadBytes; ++b) {
+                    const std::int64_t at = pos + static_cast<std::int64_t>(b);
+                    literals.code(head, literal_context(at, b == 0 && previous != kKindLiteral), input[static_cast<std::size_t>(at)]);
+                }
+                if (distance <= kHeadWindow) {
+                    for (; head_indexed < position; ++head_indexed)
+                        places_before[head_indexed & head_mask] = pair_count[pair_at(head_indexed)]++;
+                    rank = pair_count[pair_at(position)] - places_before[(position - distance) & head_mask] - 1;
+                    const float by_head = m.codes.cost(code_selector, f.offset_bits, kHeadMatch) +
+                                          m.lengths.cost(StreamModels::length_selector(kHeadMatch, position), f.length_bits, field) +
+                                          head.cost() + m.ranks.cost(StreamModels::rank_selector(length), f.offset_bits, rank);
+                    float by_offset;
+                    if (use_band) {
+                        by_offset = m.codes.cost(code_selector, f.offset_bits, kBaseOffset) +
+                                    m.lengths.cost(StreamModels::length_selector(kBaseOffset, position), f.length_bits, field) +
+                                    m.indexes.cost(0, kBaseIndexBits, index);
+                    } else {
+                        const bool split = bit_width(code) >= ValueModel::kSplitExponent;
+                        by_offset = m.codes.cost(code_selector, f.offset_bits, code, true) +
+                                    m.lengths.cost(StreamModels::length_selector(code, position), f.length_bits, field) +
+                                    (split ? m.distance_low.cost(recent[0], distance & 3) : 0.0f);
+                    }
+                    named = by_head < by_offset + kHeadPreference;
+                    if (named)
+                        head_saving += by_offset - by_head;
+                }
+            }
             if (k < kRecentDistances) {
                 m.codes.code(coder, code_selector, f.offset_bits, repeat_code(k));
                 m.lengths.code(coder, StreamModels::length_selector(repeat_code(k), position), f.length_bits, field);
                 use_recent(recent, k);
-            } else if (band == base_band && relative_cost < value_cost(code, f.offset_bits)) {
+            } else if (named) {
+                m.codes.code(coder, code_selector, f.offset_bits, kHeadMatch);
+                m.lengths.code(coder, StreamModels::length_selector(kHeadMatch, position), f.length_bits, field);
+                head.replay(coder);
+                m.ranks.code(coder, StreamModels::rank_selector(length), f.offset_bits, rank);
+                push_recent(recent, distance);
+            } else if (use_band) {
                 m.codes.code(coder, code_selector, f.offset_bits, kBaseOffset);
                 m.lengths.code(coder, StreamModels::length_selector(kBaseOffset, position), f.length_bits, field);
                 m.indexes.code(coder, 0, kBaseIndexBits, index);
@@ -1032,14 +1112,22 @@ std::vector<std::uint8_t> emit_modelled_stream(std::span<const std::uint8_t> inp
             previous = kKindMatch;
         }
         pos += length;
+        if (head_sources && pos >= next_head_trial) {
+            if (!heads_pay())
+                return std::nullopt;
+            next_head_trial = pos + kHeadTrial;
+        }
     }
     assert(pos == end);
+    if (head_sources && !heads_pay())
+        return std::nullopt;
     return coder.finish();
 }
 
 // The modelled stream of one parse behind its header byte. `literal_flags`
 // is 0, kWordContexts, kTextContexts or kRichTextContexts. The wide offset
 // fields (kWideDistances) are used only when an offset code needs them.
+// Matches name their sources by their heads (kHeadSources) where that pays.
 std::vector<std::uint8_t> emit_modelled(std::span<const std::uint8_t> input, std::int64_t start, std::int64_t end,
                                         const Parse& parse, std::uint8_t literal_flags)
 {
@@ -1048,14 +1136,20 @@ std::vector<std::uint8_t> emit_modelled(std::span<const std::uint8_t> input, std
         wide = parse.distances[k] != 0 &&
                offset_code(parse.distances[k], parse.lengths[k]) >> kModelledFields.offset_bits != 0;
     const ContextFields f = wide ? kWideModelledFields : kModelledFields;
-    std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kModelled | literal_flags | (wide ? kWideDistances : 0))};
-    const std::vector<std::uint8_t> stream =
-        literal_flags == kWordContexts   ? emit_modelled_stream<LiteralContexts::kWords>(input, start, end, parse, f)
-        : literal_flags == kTextContexts ? emit_modelled_stream<LiteralContexts::kText>(input, start, end, parse, f)
-        : literal_flags == kRichTextContexts
-            ? emit_modelled_stream<LiteralContexts::kRichText>(input, start, end, parse, f)
-                                         : emit_modelled_stream<LiteralContexts::kPlain>(input, start, end, parse, f);
-    out.insert(out.end(), stream.begin(), stream.end());
+    const auto emit = [&](bool heads) {
+        return literal_flags == kWordContexts   ? emit_modelled_stream<LiteralContexts::kWords>(input, start, end, parse, f, heads)
+               : literal_flags == kTextContexts ? emit_modelled_stream<LiteralContexts::kText>(input, start, end, parse, f, heads)
+               : literal_flags == kRichTextContexts
+                   ? emit_modelled_stream<LiteralContexts::kRichText>(input, start, end, parse, f, heads)
+                   : emit_modelled_stream<LiteralContexts::kPlain>(input, start, end, parse, f, heads);
+    };
+    std::optional<std::vector<std::uint8_t>> stream = emit(true);
+    const bool heads = stream.has_value();
+    if (!heads)
+        stream = emit(false);
+    std::vector<std::uint8_t> out{
+        static_cast<std::uint8_t>(kModelled | literal_flags | (wide ? kWideDistances : 0) | (heads ? kHeadSources : 0))};
+    out.insert(out.end(), stream->begin(), stream->end());
     return out;
 }
 

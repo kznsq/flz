@@ -236,6 +236,47 @@ Bytes generated_text(std::size_t size, std::uint32_t seed)
     return b;
 }
 
+// Matches of modelled streams name sources by their heads (kHeadSources):
+// the header says so; the stream depends on it (the literal model learns the
+// heads, and the head code is valid only with the flag); archives made
+// before the flag decode as they did (golden files).
+void test_head_sources(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    flz::CompressOptions modelled;
+    modelled.context_model = true;
+    for (const Bytes& data : {generated_text(300000, 61), read_file(dir / "sample.txt")}) {
+        const Bytes packed = flz::compress(data, modelled);
+        CHECK(packed.size() > 8 && (packed[8] & d::kModelled) != 0 && (packed[8] & d::kHeadSources) != 0);
+        CHECK(flz::decompress(packed) == data);
+        if (packed.size() <= 8 || (packed[8] & d::kCodeRegions) != 0)
+            continue;
+        Bytes without = packed;
+        without[8] = static_cast<std::uint8_t>(without[8] & ~d::kHeadSources);
+        bool differs = true;
+        try {
+            differs = flz::decompress(without) != data;
+        } catch (const flz::Error&) {
+        }
+        CHECK(differs);
+    }
+    // Where heads do not pay, the stream is written without them.
+    {
+        std::mt19937 rng(62);
+        Bytes noise(300000);
+        for (auto& b : noise)
+            b = static_cast<std::uint8_t>(rng() >> 24);
+        for (std::size_t k = 0; k + 64 < noise.size(); k += 997)
+            std::copy_n(noise.begin() + static_cast<std::ptrdiff_t>(k / 2), 64, noise.begin() + static_cast<std::ptrdiff_t>(k));
+        const Bytes packed = flz::compress(noise, modelled);
+        CHECK(packed.size() > 8 && (packed[8] & d::kModelled) != 0 && (packed[8] & d::kHeadSources) == 0);
+        CHECK(flz::decompress(packed) == noise);
+    }
+    // The archives of the golden files in this format.
+    CHECK(flz::decompress(read_file(dir / "sample_txt_m3xh.flz")) == read_file(dir / "sample.txt"));
+    CHECK(flz::decompress(read_file(dir / "sample_bin_m3xh.flz")) == read_file(dir / "sample.bin"));
+}
+
 // Packs `data` as a token cell stream with the given limits and unpacks it.
 bool token_stream_round_trip(const Bytes& data, int level, const flz::detail::TokenLimits& limits)
 {
@@ -4212,7 +4253,7 @@ void test_corrupt_input(const fs::path& dir)
     std::mt19937 rng(1);
     std::size_t rejected = 0, decoded = 0;
     std::vector<Bytes> archives;
-    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz", "source_m3x.flz", "source_m3y.flz", "source_m3z.flz", "raw_m3x.flz", "raw_m3y.flz", "raw_xtrans_m3x.flz", "raw_fuji_m3x.flz", "raw_jpeg_m3x.flz", "raw_ljpeg_m3x.flz",
+    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3xh.flz", "sample_bin_m3xh.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz", "source_m3x.flz", "source_m3y.flz", "source_m3z.flz", "raw_m3x.flz", "raw_m3y.flz", "raw_xtrans_m3x.flz", "raw_fuji_m3x.flz", "raw_jpeg_m3x.flz", "raw_ljpeg_m3x.flz",
                              "raw_nikon_m3x.flz", "raw_packed_m3y.flz", "raw_olympus_m3x.flz", "raw_sony_m3x.flz",
                              "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz", "jpeg_progressive_m3x.flz", "png_pillow_m3x.flz",
                              "png_rgb16_m3y.flz", "pdf_m3y.flz", "pdf_m3x.flz"})
@@ -4745,6 +4786,7 @@ int main(int argc, char* argv[])
         {"deterministic", [](const fs::path&) { test_deterministic(); }},
         {"golden files", test_golden},
         {"context model", test_context_model},
+        {"head sources", test_head_sources},
         {"byte codes", test_byte_codes},
         {"token cells", test_token_cells},
         {"far matches", [](const fs::path&) { test_far_matches(); }},

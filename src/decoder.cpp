@@ -78,9 +78,11 @@ private:
 };
 
 // Modelled stream (kModelled): the range-coded stream that follows the
-// header byte, decoded with the models the encoder used and the fields `f`.
+// header byte, decoded with the models the encoder used and the fields `f`;
+// `head_sources` when the header has kHeadSources.
 template <LiteralContexts kContexts>
-void decode_modelled(std::span<const std::uint8_t> stream, std::span<std::uint8_t> output, const ContextFields f)
+void decode_modelled(std::span<const std::uint8_t> stream, std::span<std::uint8_t> output, const ContextFields f,
+                     bool head_sources)
 {
     RangeDecoder in(stream);
     StreamModels m(output.size());
@@ -98,6 +100,33 @@ void decode_modelled(std::span<const std::uint8_t> stream, std::span<std::uint8_
             corrupt("value wider than its field");
         return std::uint64_t{v};
     };
+    // The context of the literal model for byte `at` of the output.
+    const auto literal_context = [&](std::size_t at, bool after_match) {
+        LiteralContext c;
+        c.history = byte_history(out, at);
+        c.expected = recent_distance ? out[at - recent_distance] : -1;
+        c.after_match = after_match;
+        c.word_position = static_cast<std::uint32_t>(at & 3);
+        literals.prepare(out, at, c);
+        return c;
+    };
+    // Head-named sources: the places of each two-byte string, in order, for
+    // the places before `indexed` (made when the first kHeadMatch comes);
+    // places more than kHeadWindow bytes back are dropped now and then.
+    std::vector<std::vector<std::uint32_t>> places;
+    std::size_t indexed = 0, pruned = 0;
+    const auto index_places = [&](std::size_t end) {
+        if (places.empty())
+            places.resize(std::size_t{1} << 16);
+        for (; indexed < end; ++indexed)
+            places[std::size_t{out[indexed]} << 8 | out[indexed + 1]].push_back(static_cast<std::uint32_t>(indexed));
+        if (indexed - pruned >= kHeadWindow) {
+            const std::size_t oldest = indexed - kHeadWindow;
+            for (auto& list : places)
+                list.erase(list.begin(), std::lower_bound(list.begin(), list.end(), oldest));
+            pruned = indexed;
+        }
+    };
 
     while (pos < size) {
         // A valid stream is read exactly to its end, never beyond.
@@ -105,12 +134,7 @@ void decode_modelled(std::span<const std::uint8_t> stream, std::span<std::uint8_
             corrupt("modelled stream ends early");
         m.flags.set_context(pos ? out[pos - 1] : 0);
         if (in.flag(m.flags) == kFlagLiteral) {
-            LiteralContext c;
-            c.history = byte_history(out, pos);
-            c.expected = recent_distance ? out[pos - recent_distance] : -1;
-            c.after_match = previous != kKindLiteral;
-            c.word_position = static_cast<std::uint32_t>(pos & 3);
-            literals.prepare(out, pos, c);
+            const LiteralContext c = literal_context(pos, previous != kKindLiteral);
             out[pos++] = literals.code(in, c);
             previous = kKindLiteral;
             continue;
@@ -118,7 +142,8 @@ void decode_modelled(std::span<const std::uint8_t> stream, std::span<std::uint8_
 
         bool split = false;
         std::uint64_t code = value(m.codes.code(in, StreamModels::code_selector(previous), f.offset_bits, 0, &split));
-        if (!is_repeat_code(code) && code != kBaseOffset && code != kRun && code < kFirstOffset)
+        if (!is_repeat_code(code) && code != kBaseOffset && code != kRun && code < kFirstOffset &&
+            !(head_sources && code == kHeadMatch))
             corrupt("code unused in modelled streams");
         const std::uint64_t length_field =
             value(m.lengths.code(in, StreamModels::length_selector(static_cast<std::uint32_t>(code), pos), f.length_bits));
@@ -142,6 +167,28 @@ void decode_modelled(std::span<const std::uint8_t> stream, std::span<std::uint8_
         }
 
         const std::uint64_t length = length_field + kMinMatchLength;
+        const bool head_named = code == kHeadMatch;
+        if (head_named) {
+            // The head as literals, then the rank of the source among the
+            // earlier places that start with it.
+            if (length > size - pos)
+                corrupt("match past the end of output");
+            for (std::size_t k = 0; k < kHeadBytes; ++k) {
+                const LiteralContext c = literal_context(pos + k, k == 0 && previous != kKindLiteral);
+                out[pos + k] = literals.code(in, c);
+            }
+            index_places(pos);
+            const std::uint64_t rank = value(m.ranks.code(in, StreamModels::rank_selector(length), f.offset_bits));
+            const auto& list = places[std::size_t{out[pos]} << 8 | out[pos + 1]];
+            if (rank >= list.size())
+                corrupt("head-named source beyond the places of its head");
+            const std::uint64_t d = pos - list[list.size() - 1 - static_cast<std::size_t>(rank)];
+            if (d < length)
+                corrupt("head-named source overlaps its match");
+            if (d > kHeadWindow)
+                corrupt("head-named source beyond the window of heads");
+            code = d - length + kFirstOffset;
+        }
         const bool repeated = is_repeat_code(code);
         if (repeated) {
             const std::uint64_t d = recent[repeat_index(code)];
@@ -162,6 +209,13 @@ void decode_modelled(std::span<const std::uint8_t> stream, std::span<std::uint8_
         if (length > size - pos)
             corrupt("match past the end of output");
         std::memcpy(out + pos, out + pos - distance, static_cast<std::size_t>(length));
+        if (head_sources && !repeated && !head_named) {
+            // The literal model learns the head, as the encoder's did.
+            for (std::size_t k = 0; k < kHeadBytes; ++k) {
+                LearningCoder learn;
+                literals.code(learn, literal_context(pos + k, k == 0 && previous != kKindLiteral), out[pos + k]);
+            }
+        }
         pos += static_cast<std::size_t>(length);
         recent_distance = static_cast<std::size_t>(distance);
         if (!repeated)
@@ -403,17 +457,18 @@ void decode_coded(std::uint8_t header_flags, std::span<const std::uint8_t> strea
     }
     const std::uint8_t literal_flags = header_flags & kLiteralContextFlags;
     const std::uint8_t wide = header_flags & kWideDistances;
-    if ((header_flags & ~literal_flags & ~wide) != kModelled || (literal_flags & (literal_flags - 1)) != 0)
+    const std::uint8_t heads = header_flags & kHeadSources;
+    if ((header_flags & ~literal_flags & ~wide & ~heads) != kModelled || (literal_flags & (literal_flags - 1)) != 0)
         corrupt("modelled stream with other header flags");
     const ContextFields f = wide ? kWideModelledFields : kModelledFields;
     if (literal_flags == kWordContexts)
-        decode_modelled<LiteralContexts::kWords>(stream, output, f);
+        decode_modelled<LiteralContexts::kWords>(stream, output, f, heads != 0);
     else if (literal_flags == kTextContexts)
-        decode_modelled<LiteralContexts::kText>(stream, output, f);
+        decode_modelled<LiteralContexts::kText>(stream, output, f, heads != 0);
     else if (literal_flags == kRichTextContexts)
-        decode_modelled<LiteralContexts::kRichText>(stream, output, f);
+        decode_modelled<LiteralContexts::kRichText>(stream, output, f, heads != 0);
     else
-        decode_modelled<LiteralContexts::kPlain>(stream, output, f);
+        decode_modelled<LiteralContexts::kPlain>(stream, output, f, heads != 0);
 }
 
 // Whether the region table at `at` is that of a transformed source text:

@@ -58,9 +58,11 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "format.hpp"
@@ -129,6 +131,19 @@ inline constexpr std::array<std::int16_t, kProbabilityOne> kStretch = [] {
 }();
 
 constexpr int stretch(int p) { return kStretch[static_cast<std::size_t>(p)]; }
+
+// Bits that coding `bit` takes at probability `p` (12 bits, 1..4095) of a one.
+inline float bit_cost(int bit, int p)
+{
+    static const std::array<float, kProbabilityOne> cost = [] {
+        std::array<float, kProbabilityOne> c{};
+        c[0] = static_cast<float>(kProbabilityBits);
+        for (std::size_t i = 1; i < c.size(); ++i)
+            c[i] = static_cast<float>(-std::log2(static_cast<double>(i) / kProbabilityOne));
+        return c;
+    }();
+    return cost[static_cast<std::size_t>(bit ? p : kProbabilityOne - p)];
+}
 
 // An adaptive bit probability packed in 32 bits: a 22-bit probability of a 1
 // above a 10-bit count of updates. The adaptation rate is 1 / (count + 1.5)
@@ -878,6 +893,35 @@ public:
         return v << low;
     }
 
+    // Bits that code() would take for `value` as the models stand, without
+    // coding it or learning from it; with `split`, as code() given a split
+    // pointer (the low bits it leaves out are not counted).
+    float cost(std::size_t selector, int max_value_bits, std::uint32_t value, bool split = false) const
+    {
+        const int exponent_bits = exponent_width(max_value_bits);
+        const int width = bit_width(value);
+        float bits = 0;
+        std::size_t node = 1;
+        for (int i = exponent_bits - 1; i >= 0; --i) {
+            const int b = (width >> i) & 1;
+            bits += bit_cost(b, clamped(exponent_.p(selector * kExponentNodes + node)));
+            node = node << 1 | static_cast<std::size_t>(b);
+        }
+        if (width == 0)
+            return bits;
+        const int mantissa_bits = width - 1;
+        const int modelled = std::min(mantissa_bits, kModelledMantissaBits);
+        const std::size_t tree = (selector * kExponentNodes + static_cast<std::size_t>(width)) * kMantissaNodes;
+        node = 1;
+        for (int i = mantissa_bits - 1; i >= mantissa_bits - modelled; --i) {
+            const int b = (value >> i) & 1;
+            bits += bit_cost(b, clamped(mantissa_.p(tree + node)));
+            node = node << 1 | static_cast<std::size_t>(b);
+        }
+        const int low = split && width >= kSplitExponent ? kSplitBits : 0;
+        return bits + static_cast<float>(mantissa_bits - modelled - low);
+    }
+
     static constexpr int kModelledMantissaBits = 4;
     // Values of at least this exponent have kSplitBits raw low bits to split off.
     static constexpr int kSplitBits = 2;
@@ -912,6 +956,20 @@ public:
         return static_cast<std::uint32_t>(node - 4);
     }
 
+    // Bits that code() would take for `value`, like ValueModel::cost.
+    float cost(std::uint32_t recent_distance, std::uint32_t value) const
+    {
+        const std::size_t context = static_cast<std::size_t>(recent_distance & 3) * 4;
+        float bits = 0;
+        std::size_t node = 1;
+        for (int i = 1; i >= 0; --i) {
+            const int b = (value >> i) & 1;
+            bits += bit_cost(b, std::clamp(counters_.p(context + node), 1, kProbabilityOne - 1));
+            node = node << 1 | static_cast<std::size_t>(b);
+        }
+        return bits;
+    }
+
 private:
     Counters counters_{16, 255};
 };
@@ -925,8 +983,8 @@ struct StreamModels {
     // Code of a match-class symbol: by the kind of the symbol before.
     static std::size_t code_selector(SymbolKind previous) { return previous; }
 
-    // Length: by code (run, repeated distance, relative offset, or the width
-    // of the offset) and by the position of the symbol modulo 4.
+    // Length: by code (run, repeated distance, relative offset, head, or the
+    // width of the offset) and by the position of the symbol modulo 4.
     static std::size_t length_selector(std::uint32_t code, std::size_t position)
     {
         std::size_t bucket = 0;
@@ -934,12 +992,19 @@ struct StreamModels {
             bucket = 1;
         else if (code == kBaseOffset)
             bucket = 2;
+        else if (code == kHeadMatch)
+            bucket = 7;
         else if (code != kRun)
             bucket = 3 + static_cast<std::size_t>(std::clamp((bit_width(code) - 5) / 4, 0, 3));
         return bucket * 4 + (position & 3);
     }
 
-    static constexpr std::size_t kLengthBuckets = 7;
+    static constexpr std::size_t kLengthBuckets = 8;
+
+    // Rank of a head-named source (kHeadMatch): by the length of the match.
+    static std::size_t rank_selector(std::uint64_t length) { return length <= 3 ? 0 : length <= 4 ? 1 : length <= 7 ? 2 : 3; }
+
+    static constexpr std::size_t kRankSelectors = 4;
 
     // `stream_size` is the unpacked size.
     explicit StreamModels(std::size_t stream_size) : flags(stream_size) {}
@@ -949,6 +1014,7 @@ struct StreamModels {
     ValueModel lengths{kLengthBuckets * 4};
     ValueModel indexes{1};
     DistanceLowModel distance_low;
+    ValueModel ranks{kRankSelectors};
 };
 
 // Binary range coder in the style of LZMA: a 32-bit range, renormalised a
@@ -993,6 +1059,9 @@ public:
             shift_low();
         return std::move(bytes_);
     }
+
+    // Bytes produced so far.
+    std::size_t size() const { return bytes_.size(); }
 
 private:
     static constexpr std::uint32_t kTop = std::uint32_t{1} << 24;
@@ -1083,6 +1152,46 @@ private:
     std::span<const std::uint8_t> data_;
     std::size_t position_ = 0, overrun_ = 0;
     std::uint32_t range_ = 0xFFFFFFFFu, code_ = 0;
+};
+
+// Runs models on bits that are already known, without coding them: how a
+// decoder learns bytes it has copied. It has the shape of an encoder.
+struct LearningCoder {
+    static constexpr bool kEncodes = true;
+    int bit(int bit, int) { return bit; }
+};
+
+// Runs models on known bits and keeps each bit with its probability, so that
+// they can be coded later through a RangeEncoder (replay) exactly as the
+// models saw them; cost() is what coding them takes.
+class RecordingCoder {
+public:
+    static constexpr bool kEncodes = true;
+
+    int bit(int bit, int p)
+    {
+        bits_.push_back({bit, p});
+        cost_ += bit_cost(bit, p);
+        return bit;
+    }
+
+    float cost() const { return cost_; }
+
+    void replay(RangeEncoder& coder) const
+    {
+        for (const auto& [bit, p] : bits_)
+            coder.encode(bit, p);
+    }
+
+    void clear()
+    {
+        bits_.clear();
+        cost_ = 0;
+    }
+
+private:
+    std::vector<std::pair<int, int>> bits_;
+    float cost_ = 0;
 };
 
 }  // namespace flz::detail

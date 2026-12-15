@@ -148,6 +148,18 @@ unpacks at 3 to 16 MB/s, where `-y` unpacks at well over 100 MB/s. In
 return, text packs 11% smaller than with `-y` (18% smaller at level 4, which
 mixes more estimates for text).
 
+A match may also name its source by what the source starts with. An offset
+costs about the same however expected the copied text is, yet the bytes
+before a match often say how it will start: after "of " it very likely
+starts with "th". So `-x` may send the first two bytes of a match through the
+model that codes literals, cheap when they are expected, and then only which
+of the earlier places that start with those two bytes holds the source,
+counted from the nearest. It prices both ways for every match that needs a
+new offset and keeps the cheaper. On source code this makes `-x` about 6%
+smaller, on web pages 4%, on logs 16% and on prose and executables 0.4 to 2%;
+unpacking takes up to a quarter longer. Where heads do not pay, as in network
+weights, FLZ writes the stream without them, exactly as before.
+
 ### Words for text ("token cells")
 
 This coding does not look for repeated bytes. It cuts text into tokens (words,
@@ -327,8 +339,8 @@ result in each column is in bold.
 
 | compressor | text<br>54.1 MB | XML<br>9.3 MB | executables<br>75.5 MB | network models<br>215.7 MB | raw photographs<br>128.8 MB | all 32 files<br>483.3 MB |
 |---|--:|--:|--:|--:|--:|--:|
-| FLZ `-x -m4` | **12.1%** | **5.1%** | **16.9%** | **63.7%** | **58.5%** | **48.1%** |
-| FLZ `-x` | 13.1% | 5.3% | 17.0% | **63.7%** | **58.5%** | 48.2% |
+| FLZ `-x -m4` | **11.9%** | **5.0%** | **16.8%** | **63.7%** | **58.5%** | **48.1%** |
+| FLZ `-x` | 12.6% | 5.2% | **16.8%** | **63.7%** | **58.5%** | 48.2% |
 | FLZ, no option | 13.3% | 5.5% | 18.2% | 64.2% | 58.6% | 48.7% |
 | FLZ `-y` | 14.8% | 5.6% | 18.2% | 64.2% | 58.6% | 48.9% |
 | FLZ `-1` (1.0 format) | 19.1% | 7.9% | 34.5% | 109.5% | 90.8% | 80.7% |
@@ -346,8 +358,8 @@ wall-clock times. Memory is the largest peak on any one file, in MiB.
 
 | compressor | size | packs | unpacks | memory to pack | memory to unpack |
 |---|--:|--:|--:|--:|--:|
-| FLZ `-x -m4` | 48.1% | 2.2 MB/s | 6.1 MB/s | 897 | 338 |
-| FLZ `-x` | 48.2% | 2.8 MB/s | 5.8 MB/s | 721 | 339 |
+| FLZ `-x -m4` | 48.1% | 2.2 MB/s | 6.4 MB/s | 897 | 339 |
+| FLZ `-x` | 48.2% | 3.2 MB/s | 6.9 MB/s | 721 | 339 |
 | FLZ, no option | 48.7% | 6.8 MB/s | 80 MB/s | 612 | 269 |
 | FLZ `-y` | 48.9% | 6.2 MB/s | 122 MB/s | 612 | 269 |
 | FLZ `-1` (1.0 format) | 80.7% | 2.9 MB/s | 234 MB/s | 1,750 | 167 |
@@ -363,16 +375,16 @@ wall-clock times. Memory is the largest peak on any one file, in MiB.
 On executables, network models and raw photographs, no option and `-y` give
 the same output.
 
-- **Text**: `-x -m4` is 8% smaller than 7-Zip PPMd, the best of the others.
+- **Text**: `-x -m4` is 9% smaller than 7-Zip PPMd, the best of the others.
   With no option FLZ codes text as words: 9% smaller than xz, packed 1.8
   times as fast (6.6 MB/s against 3.6), and unpacked at 24 MB/s, almost twice
   as fast as PPMd but a sixth of xz's speed. `-y` is 1.4% larger than xz on
   text but unpacks 1.6 times as fast (248 MB/s against 151).
-- **XML**: `-x -m4` is 6% smaller than PPMd. No option is 5% smaller than xz;
+- **XML**: `-x -m4` is 8% smaller than PPMd. No option is 5% smaller than xz;
   `-y` is 3% smaller than xz and unpacks 1.5 times as fast.
 - **Executables**: `-y` is 11% smaller than xz and unpacks 1.7 times as fast
   (186 MB/s against 111), although xz was given its x86 or Arm filter for
-  each file. `-x` is 17% smaller than xz.
+  each file. `-x` is 18% smaller than xz.
 - **Network models**: `-y` is 4% smaller than xz and unpacks 3.4 times as
   fast (153 MB/s against 45).
 - **Raw photographs**: `-y` is 17% smaller than 7-Zip, the best of the

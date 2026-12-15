@@ -21,7 +21,8 @@
 // first and the token cell stream unpacks to the transformed text.
 //
 // When kModelled is set, no other flag is except at most one of kWordContexts,
-// kTextContexts and kRichTextContexts and, optionally, kWideDistances, and
+// kTextContexts and kRichTextContexts and, optionally, kWideDistances and
+// kHeadSources, and
 // everything after byte 0 is one range-coded stream
 // (model.hpp). It holds the
 // same kinds of symbol in the same order, with these differences: there is a
@@ -36,6 +37,18 @@
 // smaller output, slower decoding. kWideDistances widens the offset field from
 // 24 to 31 bits (kWideModelledFields); every value of up to 24 bits is coded
 // as in the narrow field.
+//
+// kHeadSources (the bit of kLongLengths1) lets a match of a modelled stream
+// name its source by what the source starts with: code kHeadMatch, then the
+// length, then the match's first two bytes (its head) coded as literals, then
+// the rank of the source among the earlier places that start with the same
+// two bytes, 0 for the nearest, through its own value model. The source is
+// that place, at most kHeadWindow bytes before the match; the match copies
+// from it as one with an offset. With
+// kHeadSources the literal model also learns the head of every match whose
+// offset is not a recent distance (an offset code or kBaseOffset), right after
+// the match is copied, so that encoder and decoder keep the same model however
+// each match is coded.
 //
 // With kModelled or kByteCodes, kCodeRegions (the bit of kHasAlphabet) says
 // that a table of regions (machine code and unwind tables) follows byte 0 and
@@ -105,6 +118,7 @@ inline constexpr std::uint8_t kRichTextContexts = 128;  // with kModelled: more 
 inline constexpr std::uint8_t kLiteralContextFlags = kWordContexts | kTextContexts | kRichTextContexts;
 inline constexpr std::uint8_t kCodeRegions = 1;  // with kModelled or kByteCodes: a code region table follows byte 0
 inline constexpr std::uint8_t kWideDistances = 2;  // with kModelled: offsets take 31 bits (kWideModelledFields)
+inline constexpr std::uint8_t kHeadSources = 4;    // with kModelled: matches may name their source by its first bytes (kHeadMatch)
 inline constexpr std::uint8_t kTokenCells = kModelled | kByteCodes;  // the whole byte: the rest is a token cell stream (token_coding.hpp)
 inline constexpr std::uint8_t kKnownHeaderFlags =
     kHasAlphabet | kWideOffsets2 | kLongLengths1 | kModelled | kByteCodes | kLiteralContextFlags;
@@ -123,10 +137,14 @@ enum Code : std::uint32_t {
 
 // In modelled streams codes 0, 2 and 3 are matches at the most recent, second
 // and third most recent distinct match distances (runs excluded), followed by a
-// length; codes 4 and 5 are invalid.
+// length; code 4 is a match that names its source by its head (with
+// kHeadSources only, else invalid); code 5 is invalid.
 inline constexpr std::uint32_t kRepeat = 0;
 inline constexpr std::uint32_t kRepeatSecond = 2;
 inline constexpr std::uint32_t kRepeatThird = 3;
+inline constexpr std::uint32_t kHeadMatch = 4;
+inline constexpr std::size_t kHeadBytes = 2;  // bytes of a head (kHeadMatch)
+inline constexpr std::uint32_t kHeadWindow = std::uint32_t{1} << 24;  // farthest a head-named source lies back
 
 // Code of the recent distance k (0..2) in modelled streams, and back.
 constexpr std::uint32_t repeat_code(std::size_t k) { return k == 0 ? kRepeat : static_cast<std::uint32_t>(k + 1); }

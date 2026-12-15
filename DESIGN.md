@@ -247,7 +247,7 @@ The packed stream:
 
 | bytes | content |
 |---|---|
-| 0 | header flags: 1 = literals go through an alphabet (with 8 or 16: a code region table follows), 2 = context 2 offsets are 24 bits wide (else 15; with 8: offsets are 31 bits wide, else 24), 4 = context 1 lengths are 7 bits wide (else 3), 8 = context model, 16 = byte codes, 32 = word contexts, 64 = text contexts, 128 = rich text contexts (8 and 16 together, with no other flag or with 1 alone: token cells; otherwise 16 never together with another flag; 8 only with at most one of 32, 64 and 128, and with 2; 32, 64 and 128 only with 8) |
+| 0 | header flags: 1 = literals go through an alphabet (with 8 or 16: a code region table follows), 2 = context 2 offsets are 24 bits wide (else 15; with 8: offsets are 31 bits wide, else 24), 4 = context 1 lengths are 7 bits wide (else 3; with 8: matches may name their source by its head, code 4), 8 = context model, 16 = byte codes, 32 = word contexts, 64 = text contexts, 128 = rich text contexts (8 and 16 together, with no other flag or with 1 alone: token cells; otherwise 16 never together with another flag; 8 only with at most one of 32, 64 and 128, and with 2 and 4; 32, 64 and 128 only with 8) |
 | 1–4 | only with flag 1 without 8 and 16: offset of the alphabet, counted from byte 1, little-endian |
 | … | only with flag 1 and 8 or 16: the code region table, then the branch streams when a region has kind 4, the field streams when a region has kind 10 or 11, the XML stream table when the region has kind 12, the size of the transformed text when the region has kind 13, or the layout and code of each region of kind 14 and the code of each region of kind 15 or 17 (below) |
 | … | bit stream, most significant bit of each byte first; with flag 8, the modelled stream instead; with flag 16, the byte-coded stream instead |
@@ -296,7 +296,19 @@ symbol, with these differences:
 * codes 0, 2 and 3 are matches at the most recent, second and third most recent
   distinct match distances (runs do not count), followed by a length *n*: copy
   *n* + 3 bytes from that distance; the distance used moves to the front, and
-  every other match puts its distance at the front (codes 4 and 5 are invalid);
+  every other match puts its distance at the front (code 5 is invalid, and
+  code 4 without header flag 4);
+* with header flag 4, code 4 is a match that names its source by its head:
+  a length *n*, then the first two bytes of the match coded as literals, then
+  a rank *r* coded like a length, with statistics of its own by *n* (*n* + 3 = 3,
+  4, 5–7 or more). Of the earlier places of the stream that start with the
+  same two bytes, the *r*-th nearest (0 the nearest) is the source, at most
+  2^24 bytes back; the match copies *n* + 3 bytes from it and counts as a
+  match with that offset. With
+  the flag, after every other match whose offset is not a recent distance
+  (an offset or code 1), the literal model also learns the first two bytes of
+  the match as if they were literals, so that it holds the same statistics
+  however each match was coded;
 * a literal is a whole byte;
 * the two lowest bits of an offset of 64 or more come after the length, coded
   as the two lowest bits of the distance.
@@ -339,6 +351,24 @@ Every decision is coded with an adaptive probability, in symbol order:
   offset) and by the position of the symbol modulo 4;
 * the two low bits of a distance split off its offset: two bits along a tree
   chosen by the two low bits of the most recent distance.
+
+A head is what a match starts with, and the bytes before the match predict it
+far better than an offset can: after "of " a match very likely starts with
+"th", yet an offset costs the same however expected the copied text is. The
+compressor codes each match that needs a new offset both ways in its head:
+it runs the literal model on the match's first two bytes (the model learns
+them either way), prices the head, the rank and their code and length
+against the offset, its code and length, and takes the head unless it costs
+more than 2 bits over the offset, since every head taken makes the next one
+cheaper. On text, source, web pages and logs most such matches take their
+head: a two-byte head costs about 2 to 6 bits and its rank 6 to 8, against
+13 to 16 for an offset. The decoder keeps, for each pair of bytes, the list
+of the places that start with it, made the first time a head comes, and
+drops places more than 2^24 bytes back. A stream gets header flag 4 only if
+its heads have saved at least a 1024th of the bits written at every MiB and
+at its end; as soon as they have not, it is coded again without heads, so
+network weights and other data where heads do not pay pack to the same
+bytes, and unpack as fast and in as little memory, as before.
 
 The compressor codes its first candidate parse with plain contexts and, at the
 same time, with word contexts when the parse's distances lean towards multiples
