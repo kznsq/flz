@@ -330,7 +330,7 @@ mode but `-1`, with no further option.
   It takes MP4 and QuickTime files and plain H.264 streams with CABAC on
   progressive frames; interlaced and CAVLC video and HEVC are packed like any
   other data. Video packs and unpacks at about 1.5–2.5 MB/s per core; long
-  videos are cut into parts of 192 MiB coded on up to six cores at once (the
+  videos are cut into parts of 1 to 4 MiB coded on up to six cores at once (the
   2.5 GB recording packs in 5 minutes and unpacks in 3.5, ten times slower
   than without the model, in up to 5 GB of memory).
 - **ZIP and gzip files**. A ZIP file holds its members compressed with

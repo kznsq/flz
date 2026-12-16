@@ -4454,7 +4454,10 @@ std::vector<std::uint8_t> encode_documents(std::span<const std::uint8_t> input, 
         if (!pdf.streams.empty()) {
             CompressOptions inner = options;
             inner.member_starts = std::move(pdf.member_starts);
-            const std::vector<std::uint8_t> packed = encode_samples(pdf.transformed, inner, both_ways);
+            // The decompressed streams of a document are text here and
+            // other data there: what is text is coded both ways, as in the
+            // decompressed members of ZIP files.
+            const std::vector<std::uint8_t> packed = encode_samples(pdf.transformed, inner, true);
             std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
             write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kPdf}});
             write_pdf_table(out, pdf);
@@ -4500,7 +4503,9 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
     // H.264 video (video_coding.hpp): the input without the slice data of its
     // CABAC slices, after the table that holds the code of their decisions.
     if (may_transform(input, options)) {
-        VideoTransform video = transform_video(input, options.member_starts);
+        // Segments of a sixth of the input, within 1 to 4 MiB: a short
+        // video is coded and unpacked on several threads too.
+        VideoTransform video = transform_video(input, options.member_starts, std::clamp<std::uint64_t>(input.size() / 6, std::uint64_t{1} << 20, video_detail::kSegmentBytes));
         if (!video.entries.empty()) {
             CompressOptions inner = options;
             const VideoPlaces places(video);

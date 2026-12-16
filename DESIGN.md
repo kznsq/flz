@@ -177,7 +177,7 @@ slices coded by a model of the arithmetic coder's decisions (kind 19, below):
 the decisions repeat where the picture repeats, from frame to frame and from
 key frame to key frame, though CABAC's changing state hides the repeat from any
 coding of the bytes. Unpacking decodes the decisions and writes the slice data
-again with the standard's CABAC encoder, segments of 192 MiB side by side.
+again with the standard's CABAC encoder, segments of 1 to 4 MiB side by side.
 
 PDF documents in any input have the compressed streams that FLZ can write
 again exactly decompressed in place (kind 18, below), and the input so
@@ -1198,7 +1198,11 @@ its size: data that deflate packs that well packs little better decompressed,
 at many times the time. Streams are taken in order, none overlapping the one
 before or running across the start of a joined file, while the transformed
 input stays within its limit; the starts of joined files move with the
-streams before them. The classic coding never transforms PDF documents.
+streams before them. The transformed input is coded as any other input,
+except that the automatic coding codes its text both ways, with token cells
+and with byte codes, and keeps the smaller, as for the decompressed members
+of ZIP files: the decompressed streams of a document are text here and other
+data there. The classic coding never transforms PDF documents.
 
 **H.264 video (kind 19).** Byte 0 is 17 (byte codes and code regions)
 whatever the coding, and the table holds one region of kind 19, the whole
@@ -1259,7 +1263,9 @@ progressive frame in 4:0:0, 4:2:0 or 4:2:2, its slice header is read, and its
 macroblock layer is followed to the end; the encoder writes the standard CABAC
 bytes of its decisions alongside and takes out as many of the slice data's bytes
 as they reproduce. Segments start at a frame start once the segment before holds
-192 MiB of slice data; the history holds 24 decisions per byte of the longest
+a sixth of the input in slice data, at least 1 MiB and at most 4 MiB (a size
+the decoder does not depend on: with 192 MiB, a video of 27 MB packed 0.03%
+smaller at most and unpacked four times as slowly); the history holds 24 decisions per byte of the longest
 group of pictures (from one IDR picture to the next), within its limits. Videos
 with less than 4 KiB of slice data are left as they are. The classic coding never
 transforms video.
@@ -1437,13 +1443,18 @@ one, 0 to 3; bit 2: the most significant byte of a sample comes first, never
 set for samples of one byte; bit 3: the samples are signed; bits 4–5: the
 channels less one; bit 6: the stretch is a picture, coded by the picture
 coder; bit 7: the samples are floats, set only for signed samples of four
-bytes that are no picture), a byte with the number of low bits left out of
-every value (fewer than a value has bits; 0 for a picture), a varint with its
-row (0, or 8 to 131072 frames and no more than the stretch has), and for a
-picture (samples of one or two bytes, a row, a whole number of rows) a varint
-with the size of its code; then a varint with the size of the code of the
-stretches that are no pictures, and that code (empty when all are pictures);
-then the codes of the pictures, in order. A stretch is its frames times its
+bytes that are no picture), a byte (bits 0–5: the number of low bits left out
+of every value, fewer than a value has bits and 0 for a picture; bit 7: the
+stretch, no picture, has a code of its own; bit 6, only with bit 7: the
+stretch follows the latest stretch before it that has a code of its own and
+follows none itself, which must be of the same width, byte order, sign,
+channels, row and left-out bits, floats or not), a varint with its row (0, or
+8 to 131072 frames and no more than the stretch has), and for a picture
+(samples of one or two bytes, a row, a whole number of rows) or a stretch
+with a code of its own a varint with the size of that code; then a varint
+with the size of the code that the stretches without one of their own share,
+and that code (empty when there are none); then the stretches' own codes, in
+order. A stretch is its frames times its
 channels samples, the channels taking turns; the stretches lie in order and
 with the rest they make up the input exactly. Then, unless the rest is empty, a whole packed stream,
 with its own byte 0, that unpacks to the rest; it may be a stream of kind 21,
@@ -1488,8 +1499,15 @@ grows by a 16th and the slow one by a 128th of what it lacks to 65535, after a
 0 they shrink by a 16th and a 128th of themselves (all rounded down). Plain
 bits, up to 16 at once, are coded in one step: the coder's range is shifted
 right by their number, and its low end grows by their value times that range.
-The adaptive bits are kept from stretch to stretch; everything else below
-starts afresh with each stretch.
+A stretch with a code of its own has adaptive bits of its own too, all at
+their start, unless it follows another: then its adaptive bits, and per
+channel the weights of both sums, the scores and the mean of the misses,
+start as that stretch left them after its last sample; its samples so far and
+its misses so far are empty all the same. Such stretches depend on no other
+(or only on the one they follow), so a decoder may take them side by side.
+The stretches without a code of their own share one code and one set of
+adaptive bits, in order; everything else below starts afresh with each of
+them.
 
 *Predictions.* Per channel the coder keeps the samples so far, the step of
 each frame (its sample less the sample of the frame before, the first frame's
@@ -1606,7 +1624,12 @@ stretches are expected (from their parts) to save less than a fiftieth of
 the input, or less than a twentieth while what one of them holds comes again;
 and where they are expected to save less than a twentieth, or what one holds
 comes again, the input is packed as it is too, on a thread of its own, and
-the smaller stream is kept. Nothing
+the smaller stream is kept. Every array taken is cut into pieces of about 1
+MiB, of whole frames and whole rows, each a stretch with a code of its own,
+the pieces after the first following the first; a picture is cut into
+pictures of whole rows. The pieces are coded, and unpacked, on all threads:
+a 16-bit photograph of 18.5 MB unpacks in 0.22 s instead of 0.93 s, for a
+code 0.4% larger. Nothing
 is taken from an input, or from a joined file, in which machine code or
 sensor data is found: those have codings of their own that read the file's
 headers. The entropies are computed in whole numbers too, from a logarithm to

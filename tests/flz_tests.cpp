@@ -5338,8 +5338,10 @@ void test_golden(const fs::path& dir)
         CHECK(flz::decompress(packed) == numbers);
         CHECK(region_kinds(packed, numbers.size()) == std::vector<flz::detail::CodeKind>{flz::detail::CodeKind::kNumbers});
     }
-    // And of a file with arrays of binary samples, coded as samples.
-    for (const char* archive : {"samples_m3y.flz", "samples_m3x.flz"}) {
+    // And of a file with arrays of binary samples, coded as samples: in
+    // pieces with codes of their own, and as an earlier build wrote them,
+    // all in one code.
+    for (const char* archive : {"samples_m3y.flz", "samples_m3x.flz", "samples_shared_m3y.flz", "samples_shared_m3x.flz"}) {
         const Bytes packed = read_file(dir / archive);
         const Bytes samples = read_file(dir / "samples_sample.bin");
         CHECK(flz::decompress(packed) == samples);
@@ -5457,7 +5459,7 @@ void test_sample_coding(const fs::path& dir)
                             floats_end = floats.begin + floats.bytes();
         const auto near = [](std::uint64_t found, std::uint64_t place) { return found + 512 > place && found < place + 512; };
         CHECK(sound.width == 2 && !sound.big && sound.is_signed && sound.channels == 2 && sound.row == 0 && !sound.picture && !sound.is_float &&
-              sound.shift == 0);
+              sound.shift == 0 && sound.own && !sound.follows);
         CHECK(near(sound.begin, 2000) && near(sound_end, 98000));
         CHECK(picture.width == 1 && !picture.is_signed && picture.channels == 3 && picture.row == 240 && picture.picture && picture.shift == 0 &&
               picture.frames % 240 == 0);
@@ -5465,8 +5467,10 @@ void test_sample_coding(const fs::path& dir)
         CHECK(floats.width == 4 && !floats.big && floats.is_float && floats.is_signed && floats.channels == 1 && floats.shift == 8 && !floats.picture);
         CHECK(near(floats.begin, 185400) && near(floats_end, 281400));
         CHECK(whole.rest.size() == sample.size() - sound.bytes() - picture.bytes() - floats.bytes());
-        CHECK(whole.pictures.size() == 3 && whole.pictures[0].empty() && !whole.pictures[1].empty() && whole.pictures[2].empty());
-        CHECK((whole.code.size() + whole.pictures[1].size()) * 2 < sample.size());
+        // Each has a code of its own, and no code is shared.
+        CHECK(whole.codes.size() == 3 && !whole.codes[0].empty() && !whole.codes[1].empty() && !whole.codes[2].empty() && whole.code.empty() &&
+              !picture.own && floats.own);
+        CHECK((whole.codes[0].size() + whole.codes[1].size() + whole.codes[2].size()) * 2 < sample.size());
         CHECK(restores(whole, sample));
         // Joined files: at the start, inside each array, between two of
         // them, in the bytes left and at the end.
@@ -5476,7 +5480,7 @@ void test_sample_coding(const fs::path& dir)
         CHECK(sound_end + 7 < picture.begin &&
               joined.member_starts == std::vector<std::uint64_t>({0, sound.begin, sound.begin + 7, picture.begin - sound.bytes(), floats.begin - first_two,
                                                                   floats_end + 3 - first_two - floats.bytes(), whole.rest.size()}) &&
-              joined.rest == whole.rest && joined.code == whole.code && joined.pictures == whole.pictures);
+              joined.rest == whole.rest && joined.code == whole.code && joined.codes == whole.codes);
         // The sound barred: the picture and the floats, behind a rest that holds the sound.
         const std::uint64_t bar = picture.begin / sd::kSampleBlock * sd::kSampleBlock;
         const d::SampleTransform barred = d::transform_samples(sample, {}, {{0, bar}}, general);
@@ -5530,9 +5534,9 @@ void test_sample_coding(const fs::path& dir)
         t.stretches = {s};
         t.rest.assign(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(s.begin));
         t.rest.insert(t.rest.end(), data.begin() + static_cast<std::ptrdiff_t>(s.begin + s.bytes()), data.end());
-        t.pictures.emplace_back();
+        t.codes.emplace_back();
         if (s.picture) {
-            t.pictures[0] = sd::code_picture(data.data() + s.begin, s);
+            t.codes[0] = sd::code_picture(data.data() + s.begin, s);
         } else {
             d::RangeEncoder coder;
             sd::Model model;
@@ -5631,6 +5635,52 @@ void test_sample_coding(const fs::path& dir)
                         CHECK(restores(around(data, s), data));
                     }
 
+    // An array of several pieces: a 16-bit stereo sound of 3 MiB is cut
+    // into three, each with a code of its own, the second and the third
+    // starting from what the first had learned; the pieces put together by
+    // hand the same way give the same codes, and following the first costs
+    // less than starting afresh.
+    {
+        sd::Stretch s;
+        s.width = 2;
+        s.is_signed = true;
+        s.channels = 2;
+        s.frames = (std::size_t{3} << 20) / 4;
+        const std::vector<std::int64_t> values = wander(16, true, 2, 0, s.frames, 0);
+        Bytes data = generated_text(70000, 504);
+        s.begin = data.size();
+        data.resize(data.size() + static_cast<std::size_t>(s.bytes()));
+        for (std::size_t k = 0; k < values.size(); ++k)
+            sd::write_sample(data.data() + s.begin + 2 * k, 2, false, static_cast<std::int32_t>(values[k]));
+        const Bytes tail = generated_text(70000, 505);
+        data.insert(data.end(), tail.begin(), tail.end());
+        const d::SampleTransform t = d::transform_samples(data, {}, {}, general);
+        CHECK(t.stretches.size() == 3 && t.code.empty());
+        if (t.stretches.size() == 3) {
+            CHECK(t.stretches[0].own && !t.stretches[0].follows && t.stretches[1].own && t.stretches[1].follows && t.stretches[2].follows);
+            CHECK(t.stretches[1].begin == t.stretches[0].begin + t.stretches[0].bytes() && t.stretches[2].begin == t.stretches[1].begin + t.stretches[1].bytes());
+            CHECK(restores(t, data));
+            d::RangeEncoder first, second, afresh;
+            sd::Model model, cold;
+            std::vector<sd::Lane> learned;
+            sd::code_stretch(first, model, data.data() + t.stretches[0].begin, nullptr, t.stretches[0], nullptr, &learned);
+            CHECK(first.finish() == t.codes[0]);
+            sd::Model warm = model;
+            sd::code_stretch(second, warm, data.data() + t.stretches[1].begin, nullptr, t.stretches[1], &learned);
+            sd::code_stretch(afresh, cold, data.data() + t.stretches[1].begin, nullptr, t.stretches[1]);
+            CHECK(second.finish() == t.codes[1] && t.codes[1].size() < afresh.finish().size());
+            // A piece that follows needs the piece it follows: without its code, nothing is restored.
+            d::SampleTransform cut = t;
+            cut.codes[0].resize(cut.codes[0].size() / 2);
+            CHECK(!restores(cut, data));
+        }
+        CHECK(flz::decompress(flz::compress(data, [] {
+            flz::CompressOptions o;
+            o.byte_codes = true;
+            return o;
+        }())) == data);
+    }
+
     // Tables that break a rule, each made from a good one of three stretches.
     {
         const Bytes data(8000, 0);
@@ -5673,7 +5723,10 @@ void test_sample_coding(const fs::path& dir)
         CHECK(!with(3, 0) && !with(3, 1976) && !with(14, 0) && !with(14, 1000)); // no frames, frames beyond the input
         CHECK(!with(4, 4 | 3 << 4));                                             // a byte order for samples of one byte
         CHECK(with(4, 1 | 4 | 8 | 1 << 4) && with(4, 3 << 4) && with(4, 3));     // most significant byte first; four 8-bit channels; four bytes
-        CHECK(!with(5, 16) && !with(5, 200) && with(5, 15) && with(5, 0));       // every bit of a value left out
+        CHECK(!with(5, 16) && !with(5, 63) && with(5, 15) && with(5, 0));        // every bit of a value left out
+        // A code of its own (128), and following another (64): only after a stretch of the same kind with a
+        // code of its own, never for a picture.
+        CHECK(!with(5, 2 | 64) && !with(5, 2 | 64 | 128) && !with(10, 128) && !with(10, 64 | 128) && !with(16, 64 | 128));
         CHECK(!with(6, 7) && !with(6, 801) && !with(6, sd::kMaxRow + 1) && with(6, 800) && with(6, sd::kMinRow));
         // A picture: of samples of one or two bytes, all their bits, whole rows.
         CHECK(!with(10, 1) && !with(11, 0) && !with(11, 21) && !with(11, 7) && with(11, 40) && with(11, 400) && !with(12, 41));
@@ -5706,12 +5759,11 @@ void test_sample_coding(const fs::path& dir)
         CHECK(refused > 50 && refused + other >= 295);
         // A code cut short is refused: the decoder reads beyond its end. So
         // is a picture code cut short.
-        d::SampleTransform cut = whole;
-        cut.code.resize(cut.code.size() - 8);
-        CHECK(!restores(cut, sample));
-        cut = whole;
-        cut.pictures[1].resize(cut.pictures[1].size() - 8);
-        CHECK(!restores(cut, sample));
+        for (std::size_t k = 0; k < 3; ++k) {
+            d::SampleTransform cut = whole;
+            cut.codes[k].resize(cut.codes[k].size() - 8);
+            CHECK(!restores(cut, sample));
+        }
         // A rest of another size does not fit.
         d::SampleTransform longer = whole;
         longer.rest.push_back(0);
@@ -5794,6 +5846,7 @@ void test_sample_coding(const fs::path& dir)
             d::SampleTransform t;
             sd::Stretch s = found;
             s.begin = at;
+            s.own = false;  // its code is the one all such stretches share
             t.stretches = {s};
             t.rest = rest;
             d::RangeEncoder coder;
@@ -5859,7 +5912,7 @@ void test_corrupt_input(const fs::path& dir)
                              "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz", "jpeg_progressive_m3x.flz", "png_pillow_m3x.flz",
                              "png_rgb16_m3y.flz", "png_pillow_net_m3x.flz", "png_rgba_net_m3x.flz", "pdf_m3y.flz", "pdf_m3x.flz",
                              "video_m3y.flz", "video_m3x.flz", "zip_m3y.flz", "zip_m3x.flz", "numbers_m3y.flz", "numbers_m3x.flz",
-                             "samples_m3y.flz", "samples_m3x.flz"})
+                             "samples_m3y.flz", "samples_m3x.flz", "samples_shared_m3y.flz", "samples_shared_m3x.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
     // with limits that are reached.

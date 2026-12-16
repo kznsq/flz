@@ -70,8 +70,9 @@ inline constexpr std::uint8_t kModelVersion = 1;
 inline constexpr int kMinHistoryBits = 20, kMaxHistoryBits = 26;
 
 // Slice data per segment before a new one starts at the next frame. Segments
-// are coded and decoded side by side; each starts with an empty history.
-inline constexpr std::uint64_t kSegmentBytes = std::uint64_t{192} << 20;
+// are coded and decoded side by side; each starts with an empty history,
+// which costs under a thousandth of the code at this size.
+inline constexpr std::uint64_t kSegmentBytes = std::uint64_t{4} << 20;
 
 // Segments coded at once: each holds a history of up to 128 MiB.
 inline constexpr std::size_t kMaxSegmentThreads = 6;

@@ -90,9 +90,19 @@
 // the one above; else the mean of the channel's latest misses), of the miss
 // before and of the miss of the channel before at this place; then its
 // sign, its two bits under the leading one, and the rest as they are. Then
-// what the value leaves out of a sample of four bytes. One model serves all
-// stretches of an input, in order; the weights and the histories start
-// afresh with every stretch.
+// what the value leaves out of a sample of four bytes.
+//
+// Pieces. A stretch may have a code of its own, with a model of its own, so
+// that such stretches are coded and decoded side by side on all threads.
+// The encoder cuts every array into pieces of about 1 MiB (whole frames,
+// and whole rows where it has rows), each a stretch with a code of its own.
+// A piece after the first follows the first: its model and its channels'
+// weights, scores and mean misses start as the first piece left them, their
+// histories empty; that costs a few thousandths of the code where starting
+// afresh costs up to a fiftieth. A picture's pieces are pictures of their
+// own. The stretches without a code of their own (none in what this encoder
+// writes) share one code and one model, in order, their weights and
+// histories starting afresh with every stretch.
 //
 // Table, after a code region table whose one region, of kind kSamples,
 // covers the whole input: a varint with the size of the rest; a varint with
@@ -100,11 +110,13 @@
 // between the stretch before (or the start) and this one, a varint with its
 // frames, a byte (bits 0-1: the width less one; bit 2: the most significant
 // byte comes first; bit 3: signed; bits 4-5: the channels less one; bit 6:
-// coded by the picture coder; bit 7: floats), a byte with the number of low
-// bits left out of every value, a varint with its row, and for a picture a
-// varint with the size of its code; a varint with the size of the code of
-// the stretches coded as samples, and that code; then the codes of the
-// pictures, in order. Then, unless the rest is empty, the packed stream of
+// coded by the picture coder; bit 7: floats), a byte (bits 0-5: the number
+// of low bits left out of every value; bit 7: the stretch has a code of its
+// own; bit 6: it follows the latest stretch before it that has a code of its
+// own and follows none, which is of the same kind), a varint with its row,
+// and for a picture or a stretch with a code of its own a varint with the
+// size of that code; a varint with the size of the code the other stretches
+// share, and that code; then the stretches' own codes, in order. Then, unless the rest is empty, the packed stream of
 // the rest, with its own byte 0; it may hold the table of numerals coded as
 // numbers but never that of another transform of the whole input.
 #pragma once
@@ -164,6 +176,8 @@ struct Stretch {
     bool picture = false;   // coded by the picture coder (image_coding.hpp): whole rows of samples of 1 or 2 bytes
     bool is_float = false;  // samples of 4 bytes read as floating-point numbers of 32 bits
     int shift = 0;          // the low bits of every value that are 0 and left out of the code
+    bool own = false;       // no picture, and its code is its own: one that no other stretch's samples run through
+    bool follows = false;   // with a code of its own: starts from what the stretch it follows had learned at its end
     std::uint64_t saved = 0;  // for the encoder only: the bytes its code is expected to save against the general coder
 
     std::uint64_t bytes() const { return frames * static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(channels); }
@@ -371,8 +385,12 @@ inline void learn(std::int32_t* weight, const std::int32_t* input, int n, std::u
 // Codes the samples of a stretch: an encoder reads them at `source`, a
 // decoder writes them at `target`. False when a decoder reads a miss no
 // sample of the stretch can have.
+// With `from`, the channels start from what another stretch of the same
+// kind had learned (its weights, its scores, the mean of its misses), their
+// histories empty; with `to`, what this stretch has learned is left there.
 template <class Coder>
-bool code_stretch(Coder& c, Model& m, const std::uint8_t* source, std::uint8_t* target, const Stretch& s)
+bool code_stretch(Coder& c, Model& m, const std::uint8_t* source, std::uint8_t* target, const Stretch& s, const std::vector<Lane>* from = nullptr,
+                  std::vector<Lane>* to = nullptr)
 {
     // Samples of four bytes are predicted and coded as a value of 24 or 26
     // bits; what the value leaves out of them follows it in the code.
@@ -392,10 +410,13 @@ bool code_stretch(Coder& c, Model& m, const std::uint8_t* source, std::uint8_t* 
     while (keep < 2 * row + 4)
         keep <<= 1;
     const std::size_t mask = keep - 1;
-    std::vector<Lane> lanes(channels);
+    std::vector<Lane> lanes = from ? *from : std::vector<Lane>(channels);
     for (Lane& lane : lanes) {
-        lane.score.fill(8 * 64);
-        lane.first[0] = 65536;  // starts as the line through the two samples before
+        if (!from) {
+            lane.score.fill(8 * 64);
+            lane.first[0] = 65536;  // starts as the line through the two samples before
+        }
+        lane.last_miss = 0;
         lane.value.assign(keep, 0);
         lane.miss.assign(keep, 0);
         lane.step.assign(keep, 0);
@@ -588,6 +609,8 @@ bool code_stretch(Coder& c, Model& m, const std::uint8_t* source, std::uint8_t* 
         lane.last_miss = r;
         lane.mean = lane.mean - (lane.mean >> 4) + size_of(r);
     }
+    if (to)
+        *to = std::move(lanes);
     return true;
 }
 
@@ -1406,8 +1429,8 @@ inline bool come_again(std::span<const std::uint8_t> input, const std::vector<sa
 struct SampleTransform {
     std::vector<sample_detail::Stretch> stretches;  // empty: nothing is taken, and the rest is empty too
     std::vector<std::uint8_t> rest;                 // the input without its stretches
-    std::vector<std::uint8_t> code;                   // of the stretches coded as samples, in order
-    std::vector<std::vector<std::uint8_t>> pictures;  // per stretch the code of the picture coder; empty for the others
+    std::vector<std::uint8_t> code;                // one code of the stretches that are no pictures and have none of their own, in order
+    std::vector<std::vector<std::uint8_t>> codes;  // per stretch its own code: of the picture coder, or of its samples; empty for the others
     std::vector<std::uint64_t> member_starts;         // the starts of the joined files, in the rest
     // The stretches are expected to save less than a twentieth of the input,
     // or what one of them holds comes again far away in the input: packing
@@ -1437,23 +1460,75 @@ inline SampleTransform transform_samples(std::span<const std::uint8_t> input, co
         return out;
     }
     out.doubtful = again || saved < input.size() / 20;
-    RangeEncoder coder;
-    const auto model = std::make_unique<Model>();
+    // Each array is cut into pieces of about kPiece bytes, of whole frames
+    // and, where it has rows, whole rows, every piece a stretch with a code
+    // of its own: the pieces are coded here, and decoded later, on all
+    // threads at once. A piece after the first starts from what the first
+    // had learned at its end, which costs far less than starting afresh. A
+    // picture's pieces are pictures of their own.
+    constexpr std::uint64_t kPiece = std::uint64_t{1} << 20;
+    std::vector<Stretch> pieces;
+    for (const Stretch& s : out.stretches) {
+        const std::uint64_t unit = static_cast<std::uint64_t>(s.width) * static_cast<std::uint64_t>(s.channels), line = s.row ? s.row : 1;
+        const std::uint64_t count = std::max<std::uint64_t>((s.bytes() + kPiece / 2) / kPiece, 1);
+        const std::uint64_t each = ((s.frames + count - 1) / count + line - 1) / line * line;
+        for (std::uint64_t at = 0; at < s.frames;) {
+            // What would be left for a last piece of less than half the others goes with this one.
+            const std::uint64_t left = s.frames - at;
+            const std::uint64_t frames = left < each + std::max(each / 2, line) ? left : each;
+            Stretch piece = s;
+            piece.begin = s.begin + at * unit;
+            piece.frames = frames;
+            piece.own = !s.picture;
+            piece.follows = !s.picture && at != 0;
+            pieces.push_back(piece);
+            at += frames;
+        }
+    }
+    out.stretches = std::move(pieces);
+    const std::size_t n = out.stretches.size();
     std::size_t at = 0;
     for (const Stretch& s : out.stretches) {
         const auto begin = static_cast<std::size_t>(s.begin);
         out.rest.insert(out.rest.end(), input.begin() + static_cast<std::ptrdiff_t>(at), input.begin() + static_cast<std::ptrdiff_t>(begin));
-        out.pictures.emplace_back();
-        if (s.picture)
-            out.pictures.back() = code_picture(input.data() + begin, s);
-        else
-            code_stretch(coder, *model, input.data() + begin, nullptr, s);
         at = begin + static_cast<std::size_t>(s.bytes());
     }
     out.rest.insert(out.rest.end(), input.begin() + static_cast<std::ptrdiff_t>(at), input.end());
-    // No code where every stretch is a picture.
-    if (std::any_of(out.stretches.begin(), out.stretches.end(), [](const Stretch& s) { return !s.picture; }))
-        out.code = coder.finish();
+    // First the pictures and the first piece of every array, then the pieces
+    // that follow them.
+    out.codes.resize(n);
+    std::vector<std::unique_ptr<Model>> models(n);
+    std::vector<std::vector<Lane>> learned(n);
+    std::vector<std::size_t> first, others, leader(n, 0);
+    for (std::size_t k = 0, last = 0; k < n; ++k) {
+        if (!out.stretches[k].follows) {
+            last = k;
+            first.push_back(k);
+        } else {
+            leader[k] = last;
+            others.push_back(k);
+        }
+    }
+    sensor_detail::for_each_band(first.size(), [&](std::size_t i) {
+        const std::size_t k = first[i];
+        const Stretch& s = out.stretches[k];
+        if (s.picture) {
+            out.codes[k] = code_picture(input.data() + s.begin, s);
+            return;
+        }
+        RangeEncoder coder;
+        models[k] = std::make_unique<Model>();
+        code_stretch(coder, *models[k], input.data() + s.begin, nullptr, s, nullptr, &learned[k]);
+        out.codes[k] = coder.finish();
+    });
+    sensor_detail::for_each_band(others.size(), [&](std::size_t i) {
+        const std::size_t k = others[i];
+        const Stretch& s = out.stretches[k];
+        RangeEncoder coder;
+        const auto model = std::make_unique<Model>(*models[leader[k]]);
+        code_stretch(coder, *model, input.data() + s.begin, nullptr, s, &learned[leader[k]]);
+        out.codes[k] = coder.finish();
+    });
     // Where each joined file starts in the rest: its start less the bytes
     // taken before it. One that starts inside a stretch starts where the
     // stretch stood.
@@ -1480,24 +1555,25 @@ inline void write_sample_table(std::vector<std::uint8_t>& out, const SampleTrans
         write_varint(out, s.frames);
         out.push_back(static_cast<std::uint8_t>((s.width - 1) | (s.big ? 4 : 0) | (s.is_signed ? 8 : 0) | (s.channels - 1) << 4 | (s.picture ? 64 : 0) |
                                                 (s.is_float ? 128 : 0)));
-        out.push_back(static_cast<std::uint8_t>(s.shift));
+        out.push_back(static_cast<std::uint8_t>(s.shift | (s.follows ? 64 : 0) | (s.own ? 128 : 0)));
         write_varint(out, s.row);
-        if (s.picture)
-            write_varint(out, t.pictures[k].size());
+        if (s.picture || s.own)
+            write_varint(out, t.codes[k].size());
         end = s.begin + s.bytes();
     }
     write_varint(out, t.code.size());
     out.insert(out.end(), t.code.begin(), t.code.end());
-    for (const std::vector<std::uint8_t>& picture : t.pictures)
-        out.insert(out.end(), picture.begin(), picture.end());
+    for (const std::vector<std::uint8_t>& code : t.codes)
+        out.insert(out.end(), code.begin(), code.end());
 }
 
 // The table of the stretches of an input, as read.
 struct SampleTable {
     std::uint64_t rest_size = 0;
     std::vector<sample_detail::Stretch> stretches;
-    std::span<const std::uint8_t> code;                   // of the stretches coded as samples
-    std::vector<std::span<const std::uint8_t>> pictures;  // per stretch the code of the picture coder; empty for the others
+    std::span<const std::uint8_t> code;                // of the stretches that are no pictures and have no code of their own
+    std::vector<std::span<const std::uint8_t>> codes;  // per stretch its own code; empty for the others
+    std::vector<std::size_t> leader;                   // per stretch that follows another, which one
 };
 
 // Reads the table at `at` of an input of `output_size` bytes and moves `at`
@@ -1516,10 +1592,12 @@ inline bool read_sample_table(std::span<const std::uint8_t> packed, std::size_t&
     std::uint64_t end = 0, taken = 0;
     t.stretches.clear();
     t.stretches.reserve(static_cast<std::size_t>(count));
-    std::vector<std::uint64_t> picture_sizes;
+    std::vector<std::uint64_t> sizes;
+    t.leader.clear();
+    std::size_t leads = 0;  // the latest stretch with a code of its own that follows no other, plus one
     for (std::uint64_t k = 0; k < count; ++k) {
         Stretch s;
-        std::uint64_t gap = 0, row = 0, picture_size = 0;
+        std::uint64_t gap = 0, row = 0, size = 0;
         if (!read_varint(packed, at, gap) || gap > output_size - end || !read_varint(packed, at, s.frames) || at >= packed.size())
             return false;
         const std::uint8_t flags = packed[at++];
@@ -1534,30 +1612,49 @@ inline bool read_sample_table(std::span<const std::uint8_t> packed, std::size_t&
         // Floats are signed samples of four bytes. A value keeps a bit or
         // more.
         if ((s.big && s.width == 1) || (s.is_float && (s.width != 4 || !s.is_signed)) || s.frames == 0 || s.frames > (output_size - s.begin) / unit ||
-            at >= packed.size() || packed[at] >= value_bits(s.width, s.is_float))
+            at >= packed.size() || (packed[at] & 63) >= value_bits(s.width, s.is_float))
             return false;
-        s.shift = packed[at++];
+        s.shift = packed[at] & 63;
+        s.follows = (packed[at] & 64) != 0;
+        s.own = (packed[at++] & 128) != 0;
         if (!read_varint(packed, at, row) || (row != 0 && (row < kMinRow || row > kMaxRow || row > s.frames)))
             return false;
+        s.row = static_cast<std::uint32_t>(row);
+        // A stretch follows one of the same kind, the latest that has a
+        // code of its own and follows no other; a picture does neither.
+        if ((s.own && s.picture) || (s.follows && !s.own))
+            return false;
+        if (s.follows) {
+            if (leads == 0)
+                return false;
+            const Stretch& led = t.stretches[leads - 1];
+            if (led.width != s.width || led.big != s.big || led.is_signed != s.is_signed || led.is_float != s.is_float || led.shift != s.shift ||
+                led.channels != s.channels || led.row != s.row)
+                return false;
+        }
+        t.leader.push_back(s.follows ? leads - 1 : 0);
+        if (s.own && !s.follows)
+            leads = t.stretches.size() + 1;
         // A picture is whole rows of samples of one or two bytes, with all
         // their bits.
-        if (s.picture && (s.width > 2 || s.shift != 0 || row == 0 || s.frames % row != 0 || !read_varint(packed, at, picture_size)))
+        if (s.picture && (s.width > 2 || s.shift != 0 || row == 0 || s.frames % row != 0))
             return false;
-        s.row = static_cast<std::uint32_t>(row);
+        if ((s.picture || s.own) && !read_varint(packed, at, size))
+            return false;
         end = s.begin + s.bytes();
         taken += s.bytes();
         t.stretches.push_back(s);
-        picture_sizes.push_back(picture_size);
+        sizes.push_back(size);
     }
     if (output_size - taken != t.rest_size || !read_varint(packed, at, code_size) || code_size > packed.size() - at)
         return false;
     t.code = packed.subspan(at, static_cast<std::size_t>(code_size));
     at += static_cast<std::size_t>(code_size);
-    t.pictures.clear();
-    for (const std::uint64_t size : picture_sizes) {
+    t.codes.clear();
+    for (const std::uint64_t size : sizes) {
         if (size > packed.size() - at)
             return false;
-        t.pictures.push_back(packed.subspan(at, static_cast<std::size_t>(size)));
+        t.codes.push_back(packed.subspan(at, static_cast<std::size_t>(size)));
         at += static_cast<std::size_t>(size);
     }
     return true;
@@ -1570,28 +1667,76 @@ inline bool restore_samples(const SampleTable& t, std::span<const std::uint8_t> 
     using namespace sample_detail;
     if (rest.size() != t.rest_size)
         return false;
-    RangeDecoder coder(t.code);
-    const auto model = std::make_unique<Model>();
-    // The code of the stretches coded as samples is empty where there are none.
-    const bool coded = std::any_of(t.stretches.begin(), t.stretches.end(), [](const Stretch& s) { return !s.picture; });
-    if (t.pictures.size() != t.stretches.size() || (!coded && !t.code.empty()))
+    const std::size_t n = t.stretches.size();
+    if (t.codes.size() != n || t.leader.size() != n)
         return false;
+    // The bytes of the rest go between the stretches.
     std::size_t at = 0, from = 0;
-    for (std::size_t k = 0; k < t.stretches.size(); ++k) {
-        const Stretch& s = t.stretches[k];
+    for (const Stretch& s : t.stretches) {
         const auto begin = static_cast<std::size_t>(s.begin), bytes = static_cast<std::size_t>(s.bytes());
         if (begin < at || begin - at > rest.size() - from || bytes > output.size() - begin)
             return false;
         std::copy_n(rest.begin() + static_cast<std::ptrdiff_t>(from), begin - at, output.begin() + static_cast<std::ptrdiff_t>(at));
         from += begin - at;
-        if (s.picture ? !restore_picture(t.pictures[k], s, output.data() + begin) : !code_stretch(coder, *model, nullptr, output.data() + begin, s))
-            return false;
         at = begin + bytes;
     }
-    if ((coded && coder.overrun() != 0) || rest.size() - from != output.size() - at)
+    if (rest.size() - from != output.size() - at)
         return false;
     std::copy(rest.begin() + static_cast<std::ptrdiff_t>(from), rest.end(), output.begin() + static_cast<std::ptrdiff_t>(at));
-    return true;
+    // The stretches without a code of their own, in order, through one code
+    // and one model; that code is empty where there are none.
+    {
+        bool any = false;
+        RangeDecoder coder(t.code);
+        const auto model = std::make_unique<Model>();
+        for (const Stretch& s : t.stretches)
+            if (!s.picture && !s.own) {
+                any = true;
+                if (!code_stretch(coder, *model, nullptr, output.data() + s.begin, s))
+                    return false;
+            }
+        if (any ? coder.overrun() != 0 : !t.code.empty())
+            return false;
+    }
+    // The others on all threads: first the pictures and the stretches that
+    // follow no other, then those that follow them.
+    std::vector<std::size_t> first, others;
+    for (std::size_t k = 0; k < n; ++k)
+        if (t.stretches[k].follows)
+            others.push_back(k);
+        else if (t.stretches[k].picture || t.stretches[k].own)
+            first.push_back(k);
+    std::vector<std::unique_ptr<Model>> models(n);
+    std::vector<std::vector<Lane>> learned(n);
+    std::atomic<bool> good{true};
+    sensor_detail::for_each_band(first.size(), [&](std::size_t i) {
+        const std::size_t k = first[i];
+        const Stretch& s = t.stretches[k];
+        if (s.picture) {
+            if (!restore_picture(t.codes[k], s, output.data() + s.begin))
+                good = false;
+            return;
+        }
+        RangeDecoder coder(t.codes[k]);
+        models[k] = std::make_unique<Model>();
+        if (!code_stretch(coder, *models[k], nullptr, output.data() + s.begin, s, nullptr, &learned[k]) || coder.overrun() != 0)
+            good = false;
+    });
+    if (!good)
+        return false;
+    sensor_detail::for_each_band(others.size(), [&](std::size_t i) {
+        const std::size_t k = others[i], led = t.leader[k];
+        const Stretch& s = t.stretches[k];
+        if (led >= n || !models[led] || learned[led].size() != static_cast<std::size_t>(s.channels)) {
+            good = false;
+            return;
+        }
+        RangeDecoder coder(t.codes[k]);
+        const auto model = std::make_unique<Model>(*models[led]);
+        if (!code_stretch(coder, *model, nullptr, output.data() + s.begin, s, &learned[led]) || coder.overrun() != 0)
+            good = false;
+    });
+    return good;
 }
 
 }  // namespace flz::detail
