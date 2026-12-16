@@ -1,53 +1,81 @@
 // Lossless coding of the arrays of binary numbers inside an input: the
 // samples of uncompressed sound, the pixels of uncompressed pictures, tables
-// of 8-bit, 16-bit and 24-bit values, whatever file format holds them (WAV,
-// AIFF, BMP, TIFF, PPM, arrays saved as they are, archives of such files). A
-// general coder takes such an array byte by byte; but its numbers follow each
-// other: a sample of a sound lies near the line through the samples before
-// it, a pixel near the pixels beside and above it. Here every array leaves
-// the input and is coded sample by sample, by how far each sample is from
-// what its neighbours predict. No file format is read: the arrays are found
-// by what they cost.
+// of numbers of 8, 16, 24 and 32 bits and of 32-bit floats, whatever file
+// format holds them (WAV, AIFF, BMP, TIFF, PPM, arrays saved as they are,
+// archives of such files). A general coder takes such an array byte by byte;
+// but its numbers follow each other: a sample of a sound lies near the line
+// through the samples before it, a pixel near the pixels beside and above
+// it. Here every array leaves the input and is coded sample by sample, by
+// how far each sample is from what its neighbours predict. No file format is
+// read: the arrays are found by what they cost.
 //
 // Everything in this file is computed in whole numbers: the search for the
-// arrays, the predictions and the code. The same input gives the same output
-// on every machine.
+// arrays, the predictions and the code, floats included, which are taken
+// apart by their bits. The same input gives the same output on every
+// machine.
 //
-// A stretch is a run of samples: where it starts, the width of a sample (1, 2
-// or 3 bytes), its byte order, whether it is signed, the number of channels
+// A stretch is a run of samples: where it starts, the width of a sample (1
+// to 4 bytes), its byte order, whether it is signed, the number of channels
 // (samples that take turns, 1 to 4), the number of frames (one sample of
 // every channel), and the row: the frames in a row of a picture, or 0 for
 // samples that have no rows. What is left of the input once its stretches
 // are taken out, the rest, is packed like any other input.
 //
+// The value of a sample is what is predicted and coded. Up to three bytes it
+// is the sample. Of a whole number of four bytes it is the top three bytes,
+// and the last byte follows it in the code. Of a float of 32 bits it is the
+// number in steps of 2^-23, rounded towards 0, for floats of 2^-23 to under
+// 4 in size: a value of up to 26 bits, followed in the code by the bits of
+// the float's fraction that those steps leave out. Any other float (0, the
+// very small and the large ones, infinities, bits that are no number) has
+// the value 0 and follows as it is. Where the low bits of every value of a
+// stretch are 0 (a sound of 16 bits stored in 24, or turned into floats),
+// the stretch says how many, and the values are coded without them.
+//
+// A stretch of samples of one or two bytes in rows may instead be coded by
+// the picture coder (image_coding.hpp), as the pixels of a PNG file are:
+// whole rows, a frame for a pixel.
+//
 // Finding (the encoder's choice alone; the decoder only reads stretches).
-// The input is judged in blocks of kSampleBlock bytes, each by its first kSampleProbe
-// bytes. A block is priced as bytes, at 7/8 of their entropy and at most 7
-// bits each, and as samples of each kind: a width, a byte order, and a place
-// in the input a sample starts at. The price of a kind is what its samples
-// cost by the cheapest of three plain predictions per channel (the sample
-// before, the line through two, the curve through three), at the sizes of
-// the misses plus the entropy of those sizes, for the best number of
-// channels. The cheapest way through the blocks, where changing the
-// kind costs kChange, gives the stretches: runs of kMinBlocks blocks or more
-// of one kind, whose two ends are then looked for 512 bytes at a time around
-// the first and the last block. A stretch is signed if its samples jump less often read that
-// way. Its stride, the distance at which samples are nearest to each other
-// again, gives a picture's row. The number of channels, and whether the row
-// is used, are settled by coding a part from the middle of the stretch each
-// way and keeping the smallest; the stretch is taken only if that code is at
+// The input is judged in blocks of kSampleBlock bytes, each by its first
+// kSampleProbe bytes. A block is priced as bytes, at 7/8 of their entropy
+// and at most 7 bits each, and as samples of each kind: a width, a byte
+// order, and a place in the input a sample starts at. The price of a kind is
+// what its values cost by the cheapest of three plain predictions per
+// channel (the sample before, the line through two, the curve through
+// three), at the sizes of the misses plus the entropy of those sizes, for
+// the best number of channels and without the low bits that are 0 in all of
+// them; samples of four bytes are priced as whole numbers and as floats, and
+// only where the byte that leads them is steadier than another. The cheapest
+// way through the blocks, where changing the kind costs kChange, gives the
+// stretches: runs of kMinBlocks blocks or more of one kind, whose two ends
+// are then looked for 512 bytes at a time around the first and the last
+// block. A stretch is signed if its samples jump less often read that way.
+// Its stride, the distance at which samples are nearest to each other again,
+// gives a picture's row. How it is coded is settled by coding a part from
+// its middle each way and keeping the smallest code: with 1 to 4 channels,
+// with and without the row, frames that start at each sample of the part
+// (the samples of a frame belong together), as whole numbers and as floats,
+// and for rows of samples of one or two bytes by the picture coder, from
+// each sample of a pixel on. The stretch is taken only if that code is at
 // most 15/16 of what the general coder makes of the same part (and of a
 // rough size of that part, which spares asking the coder about arrays it
 // clearly packs better). Of the runs of each width the four longest are
-// judged first, and the others only if one of those is taken.
+// judged first, and the others only if one of those is taken. A part shows
+// nothing of bytes that come again far away, which a general coder gets
+// for next to nothing. So nothing is taken where the stretches are expected
+// to save less than a fiftieth of the input, or less than a twentieth while
+// what one of them holds comes again far away; and where they are expected
+// to save less than a twentieth, or what one holds comes again, the encoder
+// also packs the input as it is and keeps the smaller.
 //
-// Predictions of a sample, within its channel: the sample before; the line
+// Predictions of a value, within its channel: the value before; the line
 // through the two before and the curve through the three before; in a
-// picture the sample above, the plane through the samples before, above and
+// picture the value above, the plane through the values before, above and
 // above-before, their median, and the median moved by what the channel
-// before missed at this pixel; the sample before moved by the step the
+// before missed at this pixel; the value before moved by the step the
 // channel before took here; and two adaptive weighted sums. The first sum
-// weighs steps from sample to sample: those before in the channel (kOwn of
+// weighs steps from value to value: those before in the channel (kOwn of
 // them, kOwnPicture in a picture), kCross of the neighbouring channel, and in
 // a picture kAbove around the same place in the row above. The second weighs
 // the last kSecond misses of the first. After each sample every weight moves
@@ -56,25 +84,29 @@
 // smallest lately in the channel is the one used.
 //
 // Coding, by an adaptive binary range coder (model.hpp): the miss of the
-// prediction used, taken around the circle of the sample's values so that it
-// fits the sample's bits. First its size (its bit length) through a tree,
-// in the context of the misses around (in a picture those before, above and
-// beside the one above; else the mean of the channel's latest misses), of
-// the miss before and of the miss of the channel before at this place; then
-// its sign, its two bits under the leading one, and the rest as they are.
-// One model serves all stretches of an input, in order; the weights and the
-// histories start afresh with every stretch.
+// prediction used, taken around the circle of the values so that it fits
+// their bits. First its size (its bit length) through a tree, in the
+// context of the misses around (in a picture those before, above and beside
+// the one above; else the mean of the channel's latest misses), of the miss
+// before and of the miss of the channel before at this place; then its
+// sign, its two bits under the leading one, and the rest as they are. Then
+// what the value leaves out of a sample of four bytes. One model serves all
+// stretches of an input, in order; the weights and the histories start
+// afresh with every stretch.
 //
 // Table, after a code region table whose one region, of kind kSamples,
 // covers the whole input: a varint with the size of the rest; a varint with
 // the number of stretches; per stretch a varint with the bytes of the rest
 // between the stretch before (or the start) and this one, a varint with its
 // frames, a byte (bits 0-1: the width less one; bit 2: the most significant
-// byte comes first; bit 3: signed; bits 4-5: the channels less one) and a
-// varint with its row; a varint with the size of the code and the code. Then,
-// unless the rest is empty, the packed stream of the rest, with its own byte
-// 0; it may hold the table of numerals coded as numbers but never that of
-// another transform of the whole input.
+// byte comes first; bit 3: signed; bits 4-5: the channels less one; bit 6:
+// coded by the picture coder; bit 7: floats), a byte with the number of low
+// bits left out of every value, a varint with its row, and for a picture a
+// varint with the size of its code; a varint with the size of the code of
+// the stretches coded as samples, and that code; then the codes of the
+// pictures, in order. Then, unless the rest is empty, the packed stream of
+// the rest, with its own byte 0; it may hold the table of numerals coded as
+// numbers but never that of another transform of the whole input.
 #pragma once
 
 #include <algorithm>
@@ -92,13 +124,14 @@
 #include <vector>
 
 #include "code_filter.hpp"
+#include "image_coding.hpp"
 #include "model.hpp"
 
 namespace flz::detail {
 
 namespace sample_detail {
 
-inline constexpr int kMaxWidth = 3;     // bytes of a sample
+inline constexpr int kMaxWidth = 4;     // bytes of a sample
 inline constexpr int kMaxChannels = 4;
 inline constexpr std::uint32_t kMinRow = 8;                        // frames of the shortest row that is used
 inline constexpr std::uint32_t kMaxRow = std::uint32_t{1} << 17;   // and of the longest
@@ -128,6 +161,10 @@ struct Stretch {
     bool is_signed = false;
     int channels = 1;
     std::uint32_t row = 0;  // frames in a row; 0: no rows
+    bool picture = false;   // coded by the picture coder (image_coding.hpp): whole rows of samples of 1 or 2 bytes
+    bool is_float = false;  // samples of 4 bytes read as floating-point numbers of 32 bits
+    int shift = 0;          // the low bits of every value that are 0 and left out of the code
+    std::uint64_t saved = 0;  // for the encoder only: the bytes its code is expected to save against the general coder
 
     std::uint64_t bytes() const { return frames * static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(channels); }
 };
@@ -150,8 +187,11 @@ inline std::int32_t read_sample(const std::uint8_t* p, int width, bool big, bool
         const std::uint32_t v = big ? static_cast<std::uint32_t>(p[0]) << 8 | p[1] : static_cast<std::uint32_t>(p[1]) << 8 | p[0];
         return is_signed ? static_cast<std::int16_t>(v) : static_cast<std::int32_t>(v);
     }
-    const std::uint32_t v = big ? static_cast<std::uint32_t>(p[0]) << 16 | static_cast<std::uint32_t>(p[1]) << 8 | p[2]
-                                : static_cast<std::uint32_t>(p[2]) << 16 | static_cast<std::uint32_t>(p[1]) << 8 | p[0];
+    // Of four bytes the top three.
+    const std::uint32_t v = width == 4 ? (big ? static_cast<std::uint32_t>(p[0]) << 16 | static_cast<std::uint32_t>(p[1]) << 8 | p[2]
+                                              : static_cast<std::uint32_t>(p[3]) << 16 | static_cast<std::uint32_t>(p[2]) << 8 | p[1])
+                            : big ? static_cast<std::uint32_t>(p[0]) << 16 | static_cast<std::uint32_t>(p[1]) << 8 | p[2]
+                                  : static_cast<std::uint32_t>(p[2]) << 16 | static_cast<std::uint32_t>(p[1]) << 8 | p[0];
     return is_signed && (v & 0x800000) ? static_cast<std::int32_t>(v) - (1 << 24) : static_cast<std::int32_t>(v);
 }
 
@@ -160,6 +200,76 @@ inline void write_sample(std::uint8_t* p, int width, bool big, std::int32_t v)
     const auto u = static_cast<std::uint32_t>(v);
     for (int i = 0; i < width; ++i)
         p[big ? width - 1 - i : i] = static_cast<std::uint8_t>(u >> (8 * i));
+}
+
+// The four bytes of a sample as one number.
+inline std::uint32_t read_word(const std::uint8_t* p, bool big)
+{
+    return big ? static_cast<std::uint32_t>(p[0]) << 24 | static_cast<std::uint32_t>(p[1]) << 16 | static_cast<std::uint32_t>(p[2]) << 8 | p[3]
+               : static_cast<std::uint32_t>(p[3]) << 24 | static_cast<std::uint32_t>(p[2]) << 16 | static_cast<std::uint32_t>(p[1]) << 8 | p[0];
+}
+
+inline void write_word(std::uint8_t* p, bool big, std::uint32_t u)
+{
+    for (int i = 0; i < 4; ++i)
+        p[big ? 3 - i : i] = static_cast<std::uint8_t>(u >> (8 * i));
+}
+
+// The bits by which samples of a width are predicted: all of them up to
+// three bytes; of four bytes the top three, or for floats 26.
+inline int value_bits(int width, bool is_float)
+{
+    return width < 4 ? 8 * width : is_float ? 26 : 24;
+}
+
+// A floating-point number of 32 bits, given as its bits, taken apart with
+// whole-number operations only: its value in steps of 2^-23, rounded towards
+// 0 (from -2^25 to 2^25, so for numbers under 4 in size); the bits of its
+// fraction that those steps leave out, and how many they are. Numbers of
+// 2^-23 and more in size give a value other than 0. `special`: any other
+// bits (0, numbers under 2^-23 or of 4 and more in size, infinities, bits
+// that are no number), which have the value 0.
+struct FloatParts {
+    std::int32_t value = 0;
+    std::uint32_t spare = 0;
+    int spare_bits = 0;
+    bool special = false;
+};
+
+inline FloatParts split_float(std::uint32_t word)
+{
+    FloatParts parts;
+    const std::uint32_t exponent = word >> 23 & 255;
+    if (exponent < 104 || exponent > 128) {
+        parts.special = true;
+        return parts;
+    }
+    const std::uint32_t fraction = (word & 0x7FFFFF) | 0x800000;  // 24 bits, the leading one set
+    const int shift = 127 - static_cast<int>(exponent);            // -1 to 23
+    const std::uint32_t size = shift >= 0 ? fraction >> shift : fraction << 1;
+    parts.value = word >> 31 ? -static_cast<std::int32_t>(size) : static_cast<std::int32_t>(size);
+    parts.spare_bits = std::max(shift, 0);
+    parts.spare = fraction & ((std::uint32_t{1} << parts.spare_bits) - 1);
+    return parts;
+}
+
+// The bits a value other than 0 leaves out of its float's fraction.
+inline int spare_bits_of(std::int32_t value)
+{
+    return std::max(24 - bit_length(size_of(value)), 0);
+}
+
+// The bits of the float that split_float takes apart into `value` (not 0)
+// and `spare`; false when no float has that value.
+inline bool join_float(std::int32_t value, std::uint32_t spare, std::uint32_t& word)
+{
+    const std::uint32_t size = size_of(value);
+    const int shift = 24 - bit_length(size);  // -1 to 23 for the values of floats
+    if (shift < -1 || (shift < 0 && (size & 1)))
+        return false;
+    const std::uint32_t fraction = shift >= 0 ? size << shift | spare : size >> 1;
+    word = (value < 0 ? 0x80000000u : 0) | static_cast<std::uint32_t>(127 - shift) << 23 | (fraction & 0x7FFFFF);
+    return true;
 }
 
 // An adaptive probability of a one, as the mean of a fast and a slow count.
@@ -197,6 +307,13 @@ struct Model {
     std::vector<Bit> size = std::vector<Bit>(std::size_t{kAround} * kSizes * kChannelSizes * 32);
     std::array<Bit, 9> sign;              // by the sign of the miss before and of the channel before's
     std::array<Bit, 32 * 4> top;          // the two bits under the leading one, by the size and the first of them
+    // For samples of four bytes: the last byte of a whole number, through a
+    // tree of 256; whether a float's value leaves bits out that are not all
+    // 0, by their number and by what the sample before said; whether a
+    // float of value 0 is other bits than those of 0, by the same.
+    std::array<Bit, 256> last_byte;
+    std::array<Bit, 24 * 2> spare;
+    std::array<Bit, 2> special;
 
     template <class Coder>
     int bit(Coder& c, Bit& b, int value)
@@ -214,6 +331,7 @@ struct Lane {
     std::array<std::int32_t, kSecond> second{};
     std::int32_t last_miss = 0;
     std::uint32_t mean = 0;  // the decayed mean size of the misses, in 16ths
+    bool tidy = true;        // of floats: the sample before left no bits out but zeros and was no special one
     // The latest samples, coded misses, steps from sample to sample and
     // misses of the first sum, each in a ring.
     std::vector<std::int32_t> value, miss, step, first_miss;
@@ -256,9 +374,14 @@ inline void learn(std::int32_t* weight, const std::int32_t* input, int n, std::u
 template <class Coder>
 bool code_stretch(Coder& c, Model& m, const std::uint8_t* source, std::uint8_t* target, const Stretch& s)
 {
-    const int bits = 8 * s.width;
+    // Samples of four bytes are predicted and coded as a value of 24 or 26
+    // bits; what the value leaves out of them follows it in the code.
+    // Where the low bits of every value are 0, the value is counted without
+    // them.
+    const int bits = value_bits(s.width, s.is_float) - s.shift;
+    const bool wide = s.width == 4, is_signed = s.is_signed || s.is_float;
     const std::int32_t half = std::int32_t{1} << (bits - 1), full = std::int32_t{1} << bits;
-    const std::int32_t lowest = s.is_signed ? -half : 0, highest = s.is_signed ? half - 1 : full - 1;
+    const std::int32_t lowest = is_signed ? -half : 0, highest = is_signed ? half - 1 : full - 1;
     const std::int64_t far = std::int64_t{4} * full;  // no step and no miss of a sum is kept larger than this
     const auto channels = static_cast<std::size_t>(s.channels);
     const auto width = static_cast<std::size_t>(s.width);
@@ -348,7 +471,23 @@ bool code_stretch(Coder& c, Model& m, const std::uint8_t* source, std::uint8_t* 
         }
 
         // The miss: its size, its sign, two bits under the leading one, the rest.
-        std::int32_t sample = Coder::kEncodes ? read_sample(source + k * width, s.width, s.big, s.is_signed) : 0;
+        std::int32_t sample = 0;
+        std::uint32_t word = 0, spare = 0;  // of four bytes: the bytes as one number, and what the value leaves out of it
+        if (Coder::kEncodes) {
+            if (!wide) {
+                sample = read_sample(source + k * width, s.width, s.big, s.is_signed);
+            } else if (s.is_float) {
+                word = read_word(source + k * width, s.big);
+                const FloatParts parts = split_float(word);
+                sample = parts.value;
+                spare = parts.spare;
+            } else {
+                word = read_word(source + k * width, s.big);
+                sample = read_sample(source + k * width, 4, s.big, s.is_signed);
+                spare = word & 255;
+            }
+            sample >>= s.shift;
+        }
         std::int32_t r = Coder::kEncodes ? wrap(static_cast<std::int64_t>(sample) - guess[best]) : 0;
         const std::uint32_t around = rows ? (2 * miss_at(1) + 2 * miss_at(row) + miss_at(row + 1) + miss_at(row - 1)) * 8 / 3 : lane.mean;
         const std::int32_t before_miss = before ? before->miss[i & mask] : 0;
@@ -384,10 +523,53 @@ bool code_stretch(Coder& c, Model& m, const std::uint8_t* source, std::uint8_t* 
         } else {
             r = 0;
         }
-        if (!Coder::kEncodes) {
-            // Back onto the circle of sample values.
+        if (!Coder::kEncodes)  // back onto the circle of sample values
             sample = static_cast<std::int32_t>(((guess[best] + r - lowest) & (static_cast<std::int64_t>(full) - 1)) + lowest);
-            write_sample(target + k * width, s.width, s.big, sample);
+        const std::int32_t value = sample * (std::int32_t{1} << s.shift);  // with its low bits again
+        if (!wide) {
+            if (!Coder::kEncodes)
+                write_sample(target + k * width, s.width, s.big, value);
+        } else {
+            if (!s.is_float) {
+                // The last byte of a whole number.
+                std::size_t leaf = 1;
+                for (int t = 7; t >= 0; --t)
+                    leaf = leaf << 1 | static_cast<std::size_t>(m.bit(c, m.last_byte[leaf], static_cast<int>((spare >> t) & 1)));
+                if (!Coder::kEncodes)
+                    word = static_cast<std::uint32_t>(value) << 8 | static_cast<std::uint32_t>(leaf - 256);
+            } else if (value == 0) {
+                // A float of value 0: the bits of 0, or any others, which
+                // follow as they are.
+                if (m.bit(c, m.special[lane.tidy ? 1 : 0], word != 0 ? 1 : 0)) {
+                    const std::uint32_t high = c.plain(word >> 16, 16);
+                    word = high << 16 | c.plain(word, 16);
+                    lane.tidy = false;
+                } else {
+                    word = 0;
+                    lane.tidy = true;
+                }
+            } else {
+                // The bits of the fraction that the value leaves out: all 0, or as they are.
+                int left = spare_bits_of(value);
+                bool zeros = true;
+                if (left > 0 && m.bit(c, m.spare[static_cast<std::size_t>(left) * 2 + (lane.tidy ? 1 : 0)], spare != 0 ? 1 : 0)) {
+                    zeros = false;
+                    std::uint32_t read = 0;
+                    while (left > 0) {
+                        const int now = std::min(left, 16);
+                        left -= now;
+                        read = read << now | c.plain(spare >> left, now);
+                    }
+                    spare = read;
+                } else {
+                    spare = 0;
+                }
+                lane.tidy = zeros;
+                if (!Coder::kEncodes && !join_float(value, spare, word))
+                    return false;
+            }
+            if (!Coder::kEncodes)
+                write_word(target + k * width, s.big, word);
         }
 
         // Learn: the scores of the predictions, the weights of the sums, the histories.
@@ -427,15 +609,10 @@ inline std::uint32_t log2_16(std::uint32_t x)
     return static_cast<std::uint32_t>(whole) << 16 | part;
 }
 
-// The entropy of the bytes of `data` (at most 2^24 of them), in 64ths of a
-// bit per byte.
-inline std::uint64_t byte_cost(const std::uint8_t* data, std::size_t bytes)
+// The entropy of `bytes` bytes (1 to 2^24) of which `count` holds how many
+// have each value, in 64ths of a bit per byte.
+inline std::uint64_t entropy_of(const std::array<std::uint32_t, 256>& count, std::size_t bytes)
 {
-    if (bytes == 0)
-        return 0;
-    std::array<std::uint32_t, 256> count{};
-    for (std::size_t i = 0; i < bytes; ++i)
-        ++count[data[i]];
     // The bytes times their logarithm, less the same of every count; the
     // logarithms are rounded down, so the difference is kept from falling
     // below 0.
@@ -445,6 +622,18 @@ inline std::uint64_t byte_cost(const std::uint8_t* data, std::size_t bytes)
         if (n)
             parts += static_cast<std::uint64_t>(n) * log2_16(n);
     return (all > parts ? all - parts : 0) / bytes / 1024;
+}
+
+// The entropy of the bytes of `data` (at most 2^24 of them), in 64ths of a
+// bit per byte.
+inline std::uint64_t byte_cost(const std::uint8_t* data, std::size_t bytes)
+{
+    if (bytes == 0)
+        return 0;
+    std::array<std::uint32_t, 256> count{};
+    for (std::size_t i = 0; i < bytes; ++i)
+        ++count[data[i]];
+    return entropy_of(count, bytes);
 }
 
 // What coding `count` samples costs with `channels` channels taking turns,
@@ -460,7 +649,7 @@ inline std::uint64_t lane_cost(const std::int32_t* sample, std::size_t count, st
         return ~std::uint64_t{0};
     const std::int32_t half = full / 2;
     const auto size = [&](std::int64_t miss) { return static_cast<std::size_t>(bit_length(size_of(((miss + half) & (full - 1)) - half))); };
-    constexpr std::size_t kSizes = 26;
+    constexpr std::size_t kSizes = 28;
     std::array<std::array<std::array<std::uint32_t, kSizes>, 3>, kMaxChannels> seen{};
     for (std::size_t k = 3 * lanes; k < count; ++k) {
         const std::int64_t x = sample[k], a = sample[k - lanes], b = sample[k - 2 * lanes], d = sample[k - 3 * lanes];
@@ -572,6 +761,46 @@ inline std::uint32_t row_of(const std::uint8_t* data, std::size_t count, const S
     return best % channels == 0 && row >= kMinRow && row <= kMaxRow ? static_cast<std::uint32_t>(row) : 0;
 }
 
+// How the picture coder sees a stretch of whole rows: a row is a line of
+// pixels, a frame a pixel.
+inline ImageLayout picture_layout(const Stretch& s)
+{
+    ImageLayout layout;
+    layout.width = s.row;
+    layout.height = static_cast<std::uint32_t>(s.frames / s.row);
+    layout.channels = static_cast<std::uint8_t>(s.channels);
+    layout.depth = static_cast<std::uint8_t>(8 * s.width);
+    return layout;
+}
+
+// The code the picture coder makes of a stretch of whole rows at `data`. Its
+// samples are counted from 0: signed ones are moved up by half their range.
+// Pictures of 8 bits are coded with the pixel networks, as those of PNG
+// files are.
+inline std::vector<std::uint8_t> code_picture(const std::uint8_t* data, const Stretch& s)
+{
+    const auto width = static_cast<std::size_t>(s.width);
+    const std::int32_t lowest = s.is_signed ? -(std::int32_t{1} << (8 * s.width - 1)) : 0;
+    std::vector<std::uint16_t> samples(static_cast<std::size_t>(s.frames) * static_cast<std::size_t>(s.channels));
+    for (std::size_t k = 0; k < samples.size(); ++k)
+        samples[k] = static_cast<std::uint16_t>(read_sample(data + k * width, s.width, s.big, s.is_signed) - lowest);
+    return encode_image(samples, picture_layout(s), s.width == 1);
+}
+
+// Writes at `target` the stretch whose picture code is given; false when
+// the code does not fit it.
+inline bool restore_picture(std::span<const std::uint8_t> code, const Stretch& s, std::uint8_t* target)
+{
+    const auto width = static_cast<std::size_t>(s.width);
+    const std::int32_t lowest = s.is_signed ? -(std::int32_t{1} << (8 * s.width - 1)) : 0;
+    std::vector<std::uint16_t> samples(static_cast<std::size_t>(s.frames) * static_cast<std::size_t>(s.channels));
+    if (!decode_image(code, picture_layout(s), samples, s.width == 1))
+        return false;
+    for (std::size_t k = 0; k < samples.size(); ++k)
+        write_sample(target + k * width, s.width, s.big, static_cast<std::int32_t>(samples[k]) + lowest);
+    return true;
+}
+
 // A rough size, in bytes, of what a general coder makes of `bytes` bytes (at
 // most 2^24): each repeat of four bytes or more, found through a table of
 // the last place of every four bytes, costs three bytes, and the bytes
@@ -656,20 +885,75 @@ inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const
     // that touches a range to skip is not samples.
     constexpr std::uint32_t kNever = std::uint32_t{1} << 24;
     std::vector<std::uint32_t> cost(blocks * states);
-    std::vector<std::int32_t> probe(kSampleProbe);
+    std::vector<std::int32_t> probe(kSampleProbe), probe_float(kSampleProbe / 4);
     // The price of `bytes` bytes at `at` as plain bytes and as samples of a
     // kind, for the best number of channels.
     const auto as_bytes = [&](std::size_t at, std::size_t bytes) { return std::min<std::uint64_t>(byte_cost(input.data() + at, bytes) * 7 / 8, 7 * 64); };
-    const auto as_samples = [&](std::size_t at, std::size_t bytes, const Kind& kind) {
+    const auto as_samples = [&](std::size_t at, std::size_t bytes, const Kind& kind) -> std::uint64_t {
+        constexpr std::uint64_t kDear = 32 * 64;  // per sample: more than any sample costs
         const auto width = static_cast<std::size_t>(kind.width);
         const std::size_t start = (static_cast<std::size_t>(kind.phase) + width - at % width) % width;
         const std::size_t count = bytes > start ? (bytes - start) / width : 0;
+        const std::uint8_t* p = input.data() + at + start;
+        // The cheapest number of channels for samples of `bits` bits,
+        // counted without the low bits that are 0 in all of them.
+        const auto cheapest = [&](std::int32_t* sample, int bits) {
+            std::uint32_t low = 0;
+            for (std::size_t i = 0; i < count && (low & 1) == 0; ++i)
+                low |= static_cast<std::uint32_t>(sample[i]);
+            if (const int zeros = low == 0 ? 0 : std::min(std::countr_zero(low), bits - 1)) {
+                for (std::size_t i = 0; i < count; ++i)
+                    sample[i] >>= zeros;
+                bits -= zeros;
+            }
+            std::uint64_t best = kDear;
+            for (int channels = 1; channels <= kMaxChannels; ++channels)
+                best = std::min(best, lane_cost(sample, count, std::int32_t{1} << bits, channels));
+            return best;
+        };
+        if (kind.width < 4) {
+            for (std::size_t i = 0; i < count; ++i)
+                probe[i] = read_sample(p + i * width, kind.width, kind.big, false);
+            return cheapest(probe.data(), 8 * kind.width) / width;
+        }
+        // Samples of four bytes are priced only where the byte that leads a
+        // sample is steadier, by a bit of entropy, than one of the other
+        // three: so it is with whole numbers and with floats, and seldom
+        // with text or with bytes that are packed already.
+        if (count < 16)
+            return kDear / width;
+        std::array<std::array<std::uint32_t, 256>, 4> seen{};
         for (std::size_t i = 0; i < count; ++i)
-            probe[i] = read_sample(input.data() + at + start + i * width, kind.width, kind.big, false);
-        std::uint64_t best = 32 * 64;
-        for (int channels = 1; channels <= kMaxChannels; ++channels)
-            best = std::min(best, lane_cost(probe.data(), count, std::int32_t{1} << (8 * kind.width), channels));
-        return best / width;
+            for (std::size_t j = 0; j < 4; ++j)
+                ++seen[j][p[4 * i + j]];
+        std::array<std::uint64_t, 4> entropy;
+        for (std::size_t j = 0; j < 4; ++j)
+            entropy[j] = entropy_of(seen[j], count);
+        const std::size_t lead = kind.big ? 0 : 3;
+        if (*std::max_element(entropy.begin(), entropy.end()) < entropy[lead] + 64)
+            return kDear / width;
+        // As whole numbers: the top three bytes as samples, the last byte
+        // at its entropy. As floats: their values as samples, 33 bits for
+        // each special one other than 0, and the bits left out of the
+        // others where those are not all 0; not at all when more than an
+        // eighth are special.
+        std::uint64_t spare = 0;
+        std::size_t special = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::uint32_t word = read_word(p + 4 * i, kind.big);
+            probe[i] = static_cast<std::int32_t>(word >> 8);
+            const FloatParts parts = split_float(word);
+            probe_float[i] = parts.value;
+            if (parts.special) {
+                special += word != 0;
+                spare += word != 0 ? 33 * 64 : 4;
+            } else if (parts.spare_bits > 0) {
+                spare += parts.spare != 0 ? static_cast<std::uint64_t>(parts.spare_bits + 1) * 64 : 4;
+            }
+        }
+        const std::uint64_t whole = cheapest(probe.data(), 24) + entropy[kind.big ? 3 : 0];
+        const std::uint64_t floats = special * 8 > count ? kDear : cheapest(probe_float.data(), 26) + spare / count;
+        return std::min(whole, floats) / width;
     };
     std::vector<std::uint8_t> barred(blocks + 1, 0);  // per block, and for the bytes after the last one
     std::size_t skipped = 0;
@@ -714,61 +998,77 @@ inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const
         kind_of[b] = static_cast<std::uint8_t>(state);
         state = from[b * states + state];
     }
-    // Where the samples of a kind give way to other bytes between `from` and
-    // `to`, to kChunk bytes: the cut that leaves the cheapest whole, with
-    // samples before it (`samples_first`) or after it. Where a cut changes
-    // nothing, the samples reach further.
+    // Where bytes of one kind give way to bytes of another between `from`
+    // and `to`, to kChunk bytes: the cut that leaves the cheapest whole, with
+    // `before` up to it and `after` from it on. Where a cut changes nothing,
+    // samples reach further than other bytes.
     constexpr std::size_t kChunk = 512;
-    const auto border = [&](std::size_t from, std::size_t to, const Kind& kind, bool samples_first) {
+    const auto border = [&](std::size_t from, std::size_t to, const Kind& before, const Kind& after) {
         const std::size_t chunks = std::max<std::size_t>((to - from) / kChunk, 1);
-        std::vector<std::int64_t> gain(chunks);  // what a chunk saves as samples
-        for (std::size_t i = 0; i < chunks; ++i) {
-            const std::size_t at = from + i * kChunk, bytes = i + 1 == chunks ? to - at : kChunk;
-            gain[i] = (static_cast<std::int64_t>(as_bytes(at, bytes)) - static_cast<std::int64_t>(as_samples(at, bytes, kind))) * static_cast<std::int64_t>(bytes);
-        }
-        std::size_t cut = samples_first ? 0 : chunks;
-        std::int64_t most = 0, sum = 0;
+        const auto price = [&](std::size_t at, std::size_t bytes, const Kind& kind) {
+            return static_cast<std::int64_t>(kind.width == 0 ? as_bytes(at, bytes) : as_samples(at, bytes, kind)) * static_cast<std::int64_t>(bytes);
+        };
+        std::size_t cut = 0;
+        std::int64_t most = 0, sum = 0;  // what the chunks up to the cut save as `before`
         for (std::size_t n = 1; n <= chunks; ++n) {
-            const std::size_t i = samples_first ? n - 1 : chunks - n;
-            sum += gain[i];
-            if (sum >= most) {
+            const std::size_t at = from + (n - 1) * kChunk, bytes = n == chunks ? to - at : kChunk;
+            sum += price(at, bytes, after) - price(at, bytes, before);
+            if (before.width != 0 ? sum >= most : sum > most) {
                 most = sum;
-                cut = samples_first ? n : i;
+                cut = n;
             }
         }
         return cut == chunks ? to : from + cut * kChunk;
     };
-    // Runs of blocks of one kind, their two ends looked for in the first and
-    // the last block and in the blocks beside, where those are not samples
-    // themselves.
+    // Runs of kMinBlocks blocks or more of one kind of samples. The two ends
+    // of each are looked for in its first and last block and in the blocks
+    // beside them: against the bytes there that are not samples, or against
+    // the run that follows at once.
     struct Run {
-        Stretch s;                // its width, byte order and start
-        std::uint64_t whole = 0;  // its bytes: a whole number of frames for any number of channels
+        Stretch s;                         // its width, byte order and start
+        std::uint64_t whole = 0;           // its bytes: a whole number of frames for any number of channels
+        std::size_t kind = 0, b = 0, e = 0;  // its kind and its blocks
+        std::size_t first = 0, last = 0;   // its bytes
     };
     std::vector<Run> runs;
-    std::size_t reached = 0;  // where the run before ended
     for (std::size_t b = 0, e = 0; b < blocks; b = e) {
         e = b + 1;
         while (e < blocks && kind_of[e] == kind_of[b])
             ++e;
-        const Kind& kind = kinds[kind_of[b]];
-        if (kind.width == 0 || e - b < kMinBlocks)
-            continue;
-        Run run;
+        if (kinds[kind_of[b]].width != 0 && e - b >= kMinBlocks) {
+            Run run;
+            run.kind = kind_of[b];
+            run.b = b;
+            run.e = e;
+            runs.push_back(run);
+        }
+    }
+    const Kind none;
+    for (std::size_t k = 0; k < runs.size(); ++k) {
+        Run& run = runs[k];
+        const Kind& kind = kinds[run.kind];
+        const std::size_t b = run.b, e = run.e;
+        if (k > 0 && runs[k - 1].e == b) {
+            run.first = runs[k - 1].last;
+        } else {
+            const bool room = b > 0 && kind_of[b - 1] == 0 && !barred[b - 1];
+            run.first = border((room ? b - 1 : b) * kSampleBlock, (b + 1) * kSampleBlock, none, kind);
+            if (k > 0)
+                run.first = std::max(run.first, runs[k - 1].last);
+        }
+        if (k + 1 < runs.size() && runs[k + 1].b == e) {
+            run.last = border((e - 1) * kSampleBlock, (e + 1) * kSampleBlock, kind, kinds[runs[k + 1].kind]);
+        } else {
+            const bool room = e == blocks ? !barred[blocks] : kind_of[e] == 0 && !barred[e];
+            run.last = border((e - 1) * kSampleBlock, room ? std::min(input.size(), (e + 1) * kSampleBlock) : e * kSampleBlock, kind, none);
+        }
         run.s.width = kind.width;
         run.s.big = kind.big;
         const auto width = static_cast<std::uint64_t>(kind.width);
-        const bool room_before = b > 0 && kind_of[b - 1] == 0 && !barred[b - 1];
-        const bool room_after = e == blocks ? !barred[blocks] : kind_of[e] == 0 && !barred[e];
-        const std::size_t first = std::max(reached, border((room_before ? b - 1 : b) * kSampleBlock, (b + 1) * kSampleBlock, kind, false));
-        const std::size_t last = border((e - 1) * kSampleBlock, room_after ? std::min(input.size(), (e + 1) * kSampleBlock) : e * kSampleBlock, kind, true);
-        reached = std::max(reached, last);
-        run.s.begin = first + (static_cast<std::uint64_t>(kind.phase) + width - first % width) % width;
-        if (last < run.s.begin + 2 * kSampleBlock)
-            continue;
-        run.whole = (last - run.s.begin) / (12 * width) * (12 * width);
-        runs.push_back(run);
+        run.s.begin = run.first + (static_cast<std::uint64_t>(kind.phase) + width - run.first % width) % width;
+        run.whole = run.last >= run.s.begin + 2 * kSampleBlock ? (run.last - run.s.begin) / (12 * width) * (12 * width) : 0;
     }
+    runs.erase(std::remove_if(runs.begin(), runs.end(), [](const Run& run) { return run.whole == 0; }), runs.end());
     // Whether a run is worth taking, and how: on return its stretch has its
     // sign, channels, row and frames, or no frames when it is not taken. With
     // `at_once` the codings that are tried run on threads of their own.
@@ -779,7 +1079,7 @@ inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const
         const auto count = static_cast<std::size_t>(run.whole / width);
         // Signed if the samples jump less often that way.
         std::uint64_t jumps[2] = {0, 0};
-        const std::int32_t quarter = std::int32_t{1} << (8 * s.width - 2);
+        const std::int32_t quarter = std::int32_t{1} << (value_bits(s.width, false) - 2);
         for (std::size_t k = kMaxChannels; k < count; k += 1 + count / 200000) {
             const std::uint8_t* q = data + k * static_cast<std::size_t>(s.width);
             std::int32_t near[2] = {4 * quarter, 4 * quarter};
@@ -799,43 +1099,191 @@ inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const
         if (part == 0)
             return;
         const std::uint64_t middle = (run.whole - part) / 2 / (12 * width) * (12 * width);
-        std::vector<Stretch> ways;
-        for (int channels = 1; channels <= kMaxChannels; ++channels) {
-            Stretch t = s;
-            t.channels = channels;
-            t.frames = part / (width * static_cast<std::uint64_t>(channels));
-            ways.push_back(t);
-            t.row = row_of(data, count, t, stride);
-            if (t.row != 0 && t.row <= t.frames)
-                ways.push_back(t);
+        // Samples of four bytes are tried as whole numbers and, unless
+        // more than an eighth of the part's are special ones, as floats.
+        bool floats = s.width == 4;
+        if (floats) {
+            std::size_t special = 0;
+            const auto words = static_cast<std::size_t>(part / 4);
+            for (std::size_t k = 0; k < words; ++k) {
+                const std::uint32_t word = read_word(data + middle + 4 * k, s.big);
+                special += word != 0 && split_float(word).special;
+            }
+            floats = special * 8 <= words;
         }
+        // The low bits that are 0 in every value of the part, for whole
+        // numbers and for floats, are left out of the code. They are 0 in
+        // the samples before and after the part too, as far as `first` and
+        // `last` (in samples of the run); unless that is seven eighths of
+        // the run or more, the bits stay in and the whole run is taken.
+        struct Extent {
+            int shift = 0;
+            std::size_t first = 0, last = 0;
+        };
+        Extent extent[2];
+        for (int is_float = 0; is_float < (floats ? 2 : 1); ++is_float) {
+            const auto value = [&](std::size_t k) {
+                const std::uint8_t* q = data + k * static_cast<std::size_t>(s.width);
+                return static_cast<std::uint32_t>(is_float ? split_float(read_word(q, s.big)).value : read_sample(q, s.width, s.big, false));
+            };
+            Extent& e = extent[is_float];
+            e.last = count;
+            const auto from = static_cast<std::size_t>(middle / width), to = static_cast<std::size_t>((middle + part) / width);
+            std::uint32_t low = 0;  // the low bits seen set in any value
+            for (std::size_t k = from; k < to && (low & 1) == 0; ++k)
+                low |= value(k);
+            const int zeros = low == 0 ? 0 : std::min(std::countr_zero(low), value_bits(s.width, is_float != 0) - 1);
+            if (zeros == 0)
+                continue;
+            const std::uint32_t mask = (std::uint32_t{1} << zeros) - 1;
+            std::size_t first = from, last = to;
+            while (first > 0 && (value(first - 1) & mask) == 0)
+                --first;
+            while (last < count && (value(last) & mask) == 0)
+                ++last;
+            if ((last - first) / 7 >= count / 8)
+                e = {zeros, first, last};
+        }
+        // A way to code the part: its stretch, the bytes of the part before
+        // it, and the size of its code.
+        struct Way {
+            Stretch t;
+            std::uint64_t skip = 0;
+            std::size_t size = 0;
+        };
+        std::vector<Way> ways;
+        // The sizes of the ways from `from` on; with `at_once`, each on a
+        // thread of its own.
+        const auto try_from = [&](std::size_t from) {
+            const auto size_of_code = [data, middle](const Way& w) {
+                return w.t.picture ? code_picture(data + middle + w.skip, w.t).size() : trial(data + middle + w.skip, w.t);
+            };
+            if (at_once) {
+                std::vector<std::future<std::size_t>> trials;
+                for (std::size_t k = from; k < ways.size(); ++k)
+                    trials.push_back(std::async(std::launch::async, size_of_code, ways[k]));
+                for (std::size_t k = from; k < ways.size(); ++k)
+                    ways[k].size = trials[k - from].get();
+            } else {
+                for (std::size_t k = from; k < ways.size(); ++k)
+                    ways[k].size = size_of_code(ways[k]);
+            }
+        };
+        // A code's size counted for the bytes of the whole part.
+        const auto counted = [&](const Way& w) { return (static_cast<std::uint64_t>(w.size) * part + w.t.bytes() - 1) / w.t.bytes(); };
         const auto rival = [&] { return general(input.subspan(static_cast<std::size_t>(s.begin + middle), static_cast<std::size_t>(part))); };
-        std::vector<std::size_t> sizes(ways.size());
-        std::size_t rival_size = 0;
-        if (at_once) {
-            auto packed = std::async(std::launch::async, rival);
-            std::vector<std::future<std::size_t>> trials;
-            for (const Stretch& t : ways)
-                trials.push_back(std::async(std::launch::async, [data, middle, t] { return trial(data + middle, t); }));
-            for (std::size_t k = 0; k < ways.size(); ++k)
-                sizes[k] = trials[k].get();
-            rival_size = packed.get();
-        } else {
-            for (std::size_t k = 0; k < ways.size(); ++k)
-                sizes[k] = trial(data + middle, ways[k]);
+        std::future<std::size_t> packed;
+        if (at_once)
+            packed = std::async(std::launch::async, rival);
+        // First every number of channels from the start of the part, without
+        // a row and with the row the stride gives.
+        for (int is_float = 0; is_float < (floats ? 2 : 1); ++is_float)
+            for (int channels = 1; channels <= kMaxChannels; ++channels) {
+                Way w;
+                w.t = s;
+                w.t.is_float = is_float != 0;
+                w.t.is_signed = s.is_signed || w.t.is_float;
+                w.t.shift = extent[is_float].shift;
+                w.t.channels = channels;
+                w.t.frames = part / (width * static_cast<std::uint64_t>(channels));
+                ways.push_back(w);
+                w.t.row = row_of(data, count, w.t, stride);
+                if (w.t.row != 0 && w.t.row <= w.t.frames)
+                    ways.push_back(w);
+            }
+        try_from(0);
+        const std::size_t first_ways = ways.size();
+        // Where the smallest of these codes is twice a rough size of the
+        // part as bytes or more, no other way will beat the general coder:
+        // the run is given up without trying them.
+        const std::uint64_t rough = rough_size(data + middle, static_cast<std::size_t>(part));
+        {
+            std::uint64_t smallest = ~std::uint64_t{0};
+            for (const Way& w : ways)
+                smallest = std::min(smallest, counted(w));
+            if (smallest >= 2 * rough) {
+                if (at_once)
+                    packed.wait();
+                return;
+            }
         }
-        // Samples that do not beat a rough size of the part as bytes are
-        // not taken: the general coder need not be asked.
-        const std::size_t best = static_cast<std::size_t>(std::min_element(sizes.begin(), sizes.end()) - sizes.begin());
-        if (static_cast<std::uint64_t>(sizes[best]) * 16 > rough_size(data + middle, static_cast<std::size_t>(part)) * 15)
+        // Then, for the two smallest codes of two channels or more (the
+        // smaller of each number of channels, of whole numbers or floats),
+        // the frames that start at the second sample of the part and at each
+        // one after: the samples of a frame belong together, and the part
+        // need not start with a frame.
+        {
+            std::vector<std::size_t> picked;
+            for (std::size_t k = 0; k < first_ways; ++k)
+                if (ways[k].t.channels > 1)
+                    picked.push_back(k);
+            std::sort(picked.begin(), picked.end(), [&](std::size_t x, std::size_t y) { return ways[x].size != ways[y].size ? ways[x].size < ways[y].size : x < y; });
+            std::vector<std::size_t> kept;
+            for (const std::size_t k : picked) {
+                const bool same = std::any_of(kept.begin(), kept.end(), [&](std::size_t q) {
+                    return ways[q].t.channels == ways[k].t.channels && ways[q].t.is_float == ways[k].t.is_float;
+                });
+                if (!same && kept.size() < 2)
+                    kept.push_back(k);
+            }
+            for (const std::size_t k : kept)
+                for (int turn = 1; turn < ways[k].t.channels; ++turn) {
+                    Way w = ways[k];
+                    w.skip = static_cast<std::uint64_t>(turn) * width;
+                    w.t.frames = (part - w.skip) / (width * static_cast<std::uint64_t>(w.t.channels));
+                    ways.push_back(w);
+                }
+            try_from(first_ways);
+        }
+        // Samples of one or two bytes in rows may be a picture, which the
+        // picture coder takes: it is tried on the whole rows of the part,
+        // for the two ways with a row whose sample codes are the smallest,
+        // and from each sample of the first frame on, as the coder takes
+        // the second sample of a pixel of three or four for the green one.
+        if (s.width <= 2) {
+            const std::size_t sample_ways = ways.size();
+            std::vector<std::size_t> rows;
+            for (std::size_t k = 0; k < first_ways; ++k)
+                if (ways[k].t.row != 0)
+                    rows.push_back(k);
+            std::sort(rows.begin(), rows.end(), [&](std::size_t x, std::size_t y) { return ways[x].size != ways[y].size ? ways[x].size < ways[y].size : x < y; });
+            rows.resize(std::min<std::size_t>(rows.size(), 2));
+            for (const std::size_t k : rows)
+                for (int turn = 0; turn < ways[k].t.channels; ++turn) {
+                    Way w = ways[k];
+                    w.t.picture = true;
+                    w.t.shift = 0;
+                    w.skip = static_cast<std::uint64_t>(turn) * width;
+                    w.t.frames = (part - w.skip) / (width * static_cast<std::uint64_t>(w.t.channels)) / w.t.row * w.t.row;
+                    if (w.t.frames >= 2 * static_cast<std::uint64_t>(w.t.row))
+                        ways.push_back(w);
+                }
+            try_from(sample_ways);
+        }
+        // The smallest code. Samples that do not beat a rough size of the
+        // part as bytes are not taken: the general coder need not be asked.
+        const Way& best = *std::min_element(ways.begin(), ways.end(), [&](const Way& x, const Way& y) { return counted(x) < counted(y); });
+        const std::uint64_t smallest = counted(best);
+        const std::size_t waited = at_once ? packed.get() : 0;
+        if (smallest * 16 > rough * 15)
             return;
-        if (!at_once)
-            rival_size = rival();
-        if (static_cast<std::uint64_t>(sizes[best]) * 16 > static_cast<std::uint64_t>(rival_size) * 15)
+        const std::uint64_t rival_size = at_once ? waited : rival();
+        if (smallest * 16 > rival_size * 15)
             return;
-        s.channels = ways[best].channels;
-        s.row = ways[best].row;
-        s.frames = run.whole / (width * static_cast<std::uint64_t>(s.channels));
+        // Whole frames, in step with those of the way, as far as the
+        // samples reach (those with their low bits 0, where the way leaves
+        // bits out); a picture is whole rows. The bytes before and after
+        // stay in the rest.
+        const Extent& reach = extent[best.t.shift != 0 ? (best.t.is_float ? 1 : 0) : 0];
+        const std::uint64_t unit = width * static_cast<std::uint64_t>(best.t.channels);
+        const std::uint64_t from = best.t.shift != 0 ? reach.first * width : 0, to = best.t.shift != 0 ? reach.last * width : run.whole;
+        const std::uint64_t start = middle + best.skip - (middle + best.skip - from) / unit * unit;
+        const std::uint64_t frames = (to - start) / unit;
+        const std::uint64_t begin = s.begin + start;
+        s = best.t;
+        s.begin = begin;
+        s.frames = s.picture ? frames / s.row * s.row : frames;
+        s.saved = (rival_size - smallest) * s.bytes() / part;
     };
     // One or two runs are judged one after the other, each with its trials
     // at once; more of them at once, up to eight, each with its trials one
@@ -889,12 +1337,82 @@ inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const
     return found;
 }
 
+// Whether what a stretch holds comes again in the input, far away: a general
+// coder would name such bytes by where they stood before, at next to no
+// cost, which the trial of a part does not show. The windows of 48 bytes
+// whose hash ends a set way, about one in 1024, are looked up as the input
+// is walked; true when, for some stretch, four or more of its windows and
+// at least one in 32 stand again 64 KiB or more away, or stood there before.
+inline bool come_again(std::span<const std::uint8_t> input, const std::vector<sample_detail::Stretch>& stretches)
+{
+    constexpr std::size_t kWindow = 48, kFar = std::size_t{1} << 16;
+    constexpr std::uint32_t kTimes = 0x9E3779B1u;
+    if (input.size() <= kWindow || stretches.empty())
+        return false;
+    std::uint32_t leaving = 1;  // what the byte that leaves a window was multiplied by
+    for (std::size_t i = 1; i < kWindow; ++i)
+        leaving *= kTimes;
+    std::size_t slots = 1024;
+    while (slots < input.size() / 256)
+        slots *= 2;
+    struct Seen {
+        std::uint32_t hash = 0;
+        std::uint64_t place = 0;  // the latest window with that hash, plus one; 0: none
+    };
+    std::vector<Seen> seen(slots);
+    std::vector<std::uint64_t> windows(stretches.size(), 0), again(stretches.size(), 0);
+    // The stretch that holds a place, or the number of stretches.
+    const auto stretch_of = [&](std::uint64_t place) {
+        const auto after = std::upper_bound(stretches.begin(), stretches.end(), place, [](std::uint64_t p, const sample_detail::Stretch& s) { return p < s.begin; });
+        if (after == stretches.begin() || place >= (after - 1)->begin + (after - 1)->bytes())
+            return stretches.size();
+        return static_cast<std::size_t>(after - 1 - stretches.begin());
+    };
+    std::uint32_t hash = 0, last = 1;
+    for (std::size_t i = 0; i < kWindow; ++i)
+        hash = hash * kTimes + input[i];
+    for (std::size_t p = 0;; ++p) {
+        if (hash >> 22 == 0 && hash != last) {
+            last = hash;  // one window of a run of equal ones
+            const std::size_t here = stretch_of(p);
+            if (here < stretches.size())
+                ++windows[here];
+            std::size_t slot = (hash ^ hash >> 15) * 0x85EBCA6Bu & (slots - 1);
+            while (seen[slot].place != 0 && seen[slot].hash != hash)
+                slot = (slot + 1) & (slots - 1);
+            if (seen[slot].place != 0) {
+                const auto before = static_cast<std::size_t>(seen[slot].place - 1);
+                if (p - before >= kFar && std::equal(input.begin() + static_cast<std::ptrdiff_t>(p), input.begin() + static_cast<std::ptrdiff_t>(p + kWindow),
+                                                     input.begin() + static_cast<std::ptrdiff_t>(before))) {
+                    if (here < stretches.size())
+                        ++again[here];
+                    if (const std::size_t there = stretch_of(before); there < stretches.size() && there != here)
+                        ++again[there];
+                }
+            }
+            seen[slot] = {hash, p + 1};
+        }
+        if (p + kWindow >= input.size())
+            break;
+        hash = (hash - input[p] * leaving) * kTimes + input[p + kWindow];
+    }
+    for (std::size_t k = 0; k < stretches.size(); ++k)
+        if (again[k] >= 4 && again[k] * 32 >= windows[k])
+            return true;
+    return false;
+}
+
 // An input whose arrays of samples are taken out and coded.
 struct SampleTransform {
     std::vector<sample_detail::Stretch> stretches;  // empty: nothing is taken, and the rest is empty too
     std::vector<std::uint8_t> rest;                 // the input without its stretches
-    std::vector<std::uint8_t> code;
-    std::vector<std::uint64_t> member_starts;  // the starts of the joined files, in the rest
+    std::vector<std::uint8_t> code;                   // of the stretches coded as samples, in order
+    std::vector<std::vector<std::uint8_t>> pictures;  // per stretch the code of the picture coder; empty for the others
+    std::vector<std::uint64_t> member_starts;         // the starts of the joined files, in the rest
+    // The stretches are expected to save less than a twentieth of the input,
+    // or what one of them holds comes again far away in the input: packing
+    // the input as it is may come out smaller, and the encoder does both.
+    bool doubtful = false;
 };
 
 // Takes the arrays of samples out of `input`; `skip` and `general` as for
@@ -907,17 +1425,35 @@ inline SampleTransform transform_samples(std::span<const std::uint8_t> input, co
     out.stretches = find_sample_stretches(input, skip, general);
     if (out.stretches.empty())
         return out;
+    // Stretches expected to save less than a fiftieth of the input are not
+    // worth taking; nor those that save less than a twentieth where what
+    // they hold comes again far away.
+    std::uint64_t saved = 0;
+    for (const Stretch& s : out.stretches)
+        saved += s.saved;
+    const bool again = come_again(input, out.stretches);
+    if (saved < input.size() / 50 || (again && saved < input.size() / 20)) {
+        out.stretches.clear();
+        return out;
+    }
+    out.doubtful = again || saved < input.size() / 20;
     RangeEncoder coder;
     const auto model = std::make_unique<Model>();
     std::size_t at = 0;
     for (const Stretch& s : out.stretches) {
         const auto begin = static_cast<std::size_t>(s.begin);
         out.rest.insert(out.rest.end(), input.begin() + static_cast<std::ptrdiff_t>(at), input.begin() + static_cast<std::ptrdiff_t>(begin));
-        code_stretch(coder, *model, input.data() + begin, nullptr, s);
+        out.pictures.emplace_back();
+        if (s.picture)
+            out.pictures.back() = code_picture(input.data() + begin, s);
+        else
+            code_stretch(coder, *model, input.data() + begin, nullptr, s);
         at = begin + static_cast<std::size_t>(s.bytes());
     }
     out.rest.insert(out.rest.end(), input.begin() + static_cast<std::ptrdiff_t>(at), input.end());
-    out.code = coder.finish();
+    // No code where every stretch is a picture.
+    if (std::any_of(out.stretches.begin(), out.stretches.end(), [](const Stretch& s) { return !s.picture; }))
+        out.code = coder.finish();
     // Where each joined file starts in the rest: its start less the bytes
     // taken before it. One that starts inside a stretch starts where the
     // stretch stood.
@@ -938,22 +1474,30 @@ inline void write_sample_table(std::vector<std::uint8_t>& out, const SampleTrans
     write_varint(out, t.rest.size());
     write_varint(out, t.stretches.size());
     std::uint64_t end = 0;
-    for (const sample_detail::Stretch& s : t.stretches) {
+    for (std::size_t k = 0; k < t.stretches.size(); ++k) {
+        const sample_detail::Stretch& s = t.stretches[k];
         write_varint(out, s.begin - end);
         write_varint(out, s.frames);
-        out.push_back(static_cast<std::uint8_t>((s.width - 1) | (s.big ? 4 : 0) | (s.is_signed ? 8 : 0) | (s.channels - 1) << 4));
+        out.push_back(static_cast<std::uint8_t>((s.width - 1) | (s.big ? 4 : 0) | (s.is_signed ? 8 : 0) | (s.channels - 1) << 4 | (s.picture ? 64 : 0) |
+                                                (s.is_float ? 128 : 0)));
+        out.push_back(static_cast<std::uint8_t>(s.shift));
         write_varint(out, s.row);
+        if (s.picture)
+            write_varint(out, t.pictures[k].size());
         end = s.begin + s.bytes();
     }
     write_varint(out, t.code.size());
     out.insert(out.end(), t.code.begin(), t.code.end());
+    for (const std::vector<std::uint8_t>& picture : t.pictures)
+        out.insert(out.end(), picture.begin(), picture.end());
 }
 
 // The table of the stretches of an input, as read.
 struct SampleTable {
     std::uint64_t rest_size = 0;
     std::vector<sample_detail::Stretch> stretches;
-    std::span<const std::uint8_t> code;
+    std::span<const std::uint8_t> code;                   // of the stretches coded as samples
+    std::vector<std::span<const std::uint8_t>> pictures;  // per stretch the code of the picture coder; empty for the others
 };
 
 // Reads the table at `at` of an input of `output_size` bytes and moves `at`
@@ -965,16 +1509,17 @@ inline bool read_sample_table(std::span<const std::uint8_t> packed, std::size_t&
 {
     using namespace sample_detail;
     std::uint64_t count = 0, code_size = 0;
-    // A stretch takes four bytes of the table or more.
+    // A stretch takes five bytes of the table or more.
     if (!read_varint(packed, at, t.rest_size) || t.rest_size > output_size || !read_varint(packed, at, count) || count == 0 ||
-        count > (packed.size() - at) / 4)
+        count > (packed.size() - at) / 5)
         return false;
     std::uint64_t end = 0, taken = 0;
     t.stretches.clear();
     t.stretches.reserve(static_cast<std::size_t>(count));
+    std::vector<std::uint64_t> picture_sizes;
     for (std::uint64_t k = 0; k < count; ++k) {
         Stretch s;
-        std::uint64_t gap = 0, row = 0;
+        std::uint64_t gap = 0, row = 0, picture_size = 0;
         if (!read_varint(packed, at, gap) || gap > output_size - end || !read_varint(packed, at, s.frames) || at >= packed.size())
             return false;
         const std::uint8_t flags = packed[at++];
@@ -984,18 +1529,37 @@ inline bool read_sample_table(std::span<const std::uint8_t> packed, std::size_t&
         s.is_signed = (flags & 8) != 0;
         s.channels = (flags >> 4 & 3) + 1;
         const std::uint64_t unit = static_cast<std::uint64_t>(s.width) * static_cast<std::uint64_t>(s.channels);
-        if (flags >> 6 != 0 || s.width > kMaxWidth || (s.big && s.width == 1) || s.frames == 0 || s.frames > (output_size - s.begin) / unit ||
-            !read_varint(packed, at, row) || (row != 0 && (row < kMinRow || row > kMaxRow || row > s.frames)))
+        s.picture = (flags & 64) != 0;
+        s.is_float = (flags & 128) != 0;
+        // Floats are signed samples of four bytes. A value keeps a bit or
+        // more.
+        if ((s.big && s.width == 1) || (s.is_float && (s.width != 4 || !s.is_signed)) || s.frames == 0 || s.frames > (output_size - s.begin) / unit ||
+            at >= packed.size() || packed[at] >= value_bits(s.width, s.is_float))
+            return false;
+        s.shift = packed[at++];
+        if (!read_varint(packed, at, row) || (row != 0 && (row < kMinRow || row > kMaxRow || row > s.frames)))
+            return false;
+        // A picture is whole rows of samples of one or two bytes, with all
+        // their bits.
+        if (s.picture && (s.width > 2 || s.shift != 0 || row == 0 || s.frames % row != 0 || !read_varint(packed, at, picture_size)))
             return false;
         s.row = static_cast<std::uint32_t>(row);
         end = s.begin + s.bytes();
         taken += s.bytes();
         t.stretches.push_back(s);
+        picture_sizes.push_back(picture_size);
     }
     if (output_size - taken != t.rest_size || !read_varint(packed, at, code_size) || code_size > packed.size() - at)
         return false;
     t.code = packed.subspan(at, static_cast<std::size_t>(code_size));
     at += static_cast<std::size_t>(code_size);
+    t.pictures.clear();
+    for (const std::uint64_t size : picture_sizes) {
+        if (size > packed.size() - at)
+            return false;
+        t.pictures.push_back(packed.subspan(at, static_cast<std::size_t>(size)));
+        at += static_cast<std::size_t>(size);
+    }
     return true;
 }
 
@@ -1008,18 +1572,23 @@ inline bool restore_samples(const SampleTable& t, std::span<const std::uint8_t> 
         return false;
     RangeDecoder coder(t.code);
     const auto model = std::make_unique<Model>();
+    // The code of the stretches coded as samples is empty where there are none.
+    const bool coded = std::any_of(t.stretches.begin(), t.stretches.end(), [](const Stretch& s) { return !s.picture; });
+    if (t.pictures.size() != t.stretches.size() || (!coded && !t.code.empty()))
+        return false;
     std::size_t at = 0, from = 0;
-    for (const Stretch& s : t.stretches) {
+    for (std::size_t k = 0; k < t.stretches.size(); ++k) {
+        const Stretch& s = t.stretches[k];
         const auto begin = static_cast<std::size_t>(s.begin), bytes = static_cast<std::size_t>(s.bytes());
         if (begin < at || begin - at > rest.size() - from || bytes > output.size() - begin)
             return false;
         std::copy_n(rest.begin() + static_cast<std::ptrdiff_t>(from), begin - at, output.begin() + static_cast<std::ptrdiff_t>(at));
         from += begin - at;
-        if (!code_stretch(coder, *model, nullptr, output.data() + begin, s))
+        if (s.picture ? !restore_picture(t.pictures[k], s, output.data() + begin) : !code_stretch(coder, *model, nullptr, output.data() + begin, s))
             return false;
         at = begin + bytes;
     }
-    if (coder.overrun() != 0 || rest.size() - from != output.size() - at)
+    if ((coded && coder.overrun() != 0) || rest.size() - from != output.size() - at)
         return false;
     std::copy(rest.begin() + static_cast<std::ptrdiff_t>(from), rest.end(), output.begin() + static_cast<std::ptrdiff_t>(at));
     return true;

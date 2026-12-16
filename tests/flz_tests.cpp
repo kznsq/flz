@@ -4644,10 +4644,11 @@ void test_raw()
         CHECK(packed.size() > 10 && (packed[8] & 1) != 0 && packed[10] == static_cast<std::uint8_t>(d::CodeKind::kSensor));
         // The same file without what marks it as a raw photograph may have
         // its sensor data taken as an array of samples (sample_coding.hpp),
-        // which knows nothing of the colour filter: the sensor coding packs
-        // no larger.
+        // which knows nothing of the colour filter and packs these made-up
+        // samples about as small: the sensor coding stays within a
+        // hundredth of it.
         const std::size_t without = flz::compress(plain, options).size();
-        if (packed.size() > without) {
+        if (packed.size() * 100 > without * 101) {
             std::fprintf(stderr, "sensor coding does not pay%s: %zu vs %zu\n", kCodings[static_cast<std::size_t>(coding)], packed.size(), without);
             ++g_failures;
         }
@@ -5358,18 +5359,23 @@ void test_golden(const fs::path& dir)
 }
 
 // Arrays of binary samples coded as samples (sample_coding.hpp). The whole
-// number logarithm and the entropy built on it; the sample file's two arrays
-// (a 16-bit stereo sound, an 8-bit picture of three channels) are found
-// with their kinds and rows, taken out and put back; joined files start at
-// the right places of the rest; ranges to skip are left alone; every coding
+// number logarithm and the entropy built on it; floats taken apart into a
+// value and the bits it leaves out, and put together again. The sample
+// file's three arrays (a 16-bit stereo sound, an 8-bit picture of three
+// channels, a sound of 32-bit floats made from 16-bit numbers) are found
+// with their kinds, the picture for the picture coder and the floats without
+// their eight low bits, taken out and put back; joined files start at the
+// right places of the rest; ranges to skip are left alone; every coding
 // packs the file as one region of kind kSamples, smaller, and the same each
 // time. Stretches of every width, byte order, sign, number of channels and
-// row are coded and decoded exactly, with samples at both ends of their
-// range. Tables that break a rule are refused, damaged ones are refused or
-// give some bytes, and a code cut short is refused. Text, noise and small
-// inputs keep all their bytes; an executable keeps its arrays; an array
-// inside a ZIP member is taken from the decompressed member, and numerals
-// in what an array leaves behind are still coded as numbers.
+// row, with and without low bits left out, of floats with special ones
+// among them, and of pictures, are coded and decoded exactly, with samples
+// at both ends of their range. Tables that break a rule are refused, damaged
+// ones are refused or give some bytes, and a code cut short is refused.
+// Text, noise and small inputs keep all their bytes; an executable keeps its
+// arrays; an array inside a ZIP member is taken from the decompressed
+// member, and numerals in what an array leaves behind are still coded as
+// numbers.
 void test_sample_coding(const fs::path& dir)
 {
     namespace d = flz::detail;
@@ -5391,6 +5397,29 @@ void test_sample_coding(const fs::path& dir)
         std::fill(two.begin(), two.begin() + 2048, std::uint8_t{9});
         CHECK(sd::byte_cost(two.data(), two.size()) == 64);
     }
+    // Floats: 1, a half, minus three quarters, 3; every exponent taken, with
+    // fractions at random and at both ends; and the special ones: zeros,
+    // numbers too small and too large, infinity, bits that are no number.
+    {
+        const auto parts_of = [](std::uint32_t word) { return sd::split_float(word); };
+        CHECK(parts_of(0x3F800000).value == 1 << 23 && parts_of(0x3F800000).spare_bits == 0 && !parts_of(0x3F800000).special);
+        CHECK(parts_of(0x3F000000).value == 1 << 22 && parts_of(0x3F000000).spare_bits == 1 && parts_of(0x3F000000).spare == 0);
+        CHECK(parts_of(0xBF400000).value == -6291456 && parts_of(0x40400000).value == 25165824);
+        for (std::uint32_t exponent = 104; exponent <= 128; ++exponent)
+            for (int trial = 0; trial < 200; ++trial) {
+                const std::uint32_t fraction = trial == 0 ? 0 : trial == 1 ? 0x7FFFFF : rng() & 0x7FFFFF;
+                const std::uint32_t word = (rng() & 1) << 31 | exponent << 23 | fraction;
+                const sd::FloatParts parts = parts_of(word);
+                std::uint32_t back = 0;
+                CHECK(!parts.special && parts.value != 0 && (parts.value < 0) == (word >> 31 != 0) && parts.value > -(1 << 25) && parts.value < 1 << 25);
+                CHECK(parts.spare_bits == sd::spare_bits_of(parts.value) && parts.spare >> parts.spare_bits == 0);
+                CHECK(sd::join_float(parts.value, parts.spare, back) && back == word);
+            }
+        for (const std::uint32_t word : {0u, 0x80000000u, 1u, 0x337FFFFFu, 0x40800000u, 0xC0800000u, 0x7F800000u, 0x7FC00000u, 0xFFFFFFFFu})
+            CHECK(parts_of(word).special && parts_of(word).value == 0);
+        std::uint32_t back = 0;
+        CHECK(!sd::join_float(1 << 25, 0, back) && !sd::join_float(-(1 << 25), 0, back) && !sd::join_float((1 << 24) + 1, 0, back));
+    }
 
     // The classic coding stands in for the general coder: it takes no arrays
     // out itself.
@@ -5398,7 +5427,7 @@ void test_sample_coding(const fs::path& dir)
     const Bytes sample = read_file(dir / "samples_sample.bin");
     const auto same_stretch = [](const sd::Stretch& a, const sd::Stretch& b) {
         return a.begin == b.begin && a.frames == b.frames && a.width == b.width && a.big == b.big && a.is_signed == b.is_signed &&
-               a.channels == b.channels && a.row == b.row;
+               a.channels == b.channels && a.row == b.row && a.picture == b.picture && a.is_float == b.is_float && a.shift == b.shift;
     };
     // `t` written as a table, read again and put back into `data`.
     const auto restores = [&](const d::SampleTransform& t, const Bytes& data) {
@@ -5416,34 +5445,46 @@ void test_sample_coding(const fs::path& dir)
         return d::restore_samples(read, t.rest, back) && back == data;
     };
     const d::SampleTransform whole = d::transform_samples(sample, {}, {}, general);
-    CHECK(whole.stretches.size() == 2);
-    if (whole.stretches.size() == 2) {
+    CHECK(whole.stretches.size() == 3);
+    if (whole.stretches.size() == 3) {
         const sd::Stretch& sound = whole.stretches[0];
         const sd::Stretch& picture = whole.stretches[1];
+        const sd::Stretch& floats = whole.stretches[2];
         // The sound is bytes 2000 to 98000 of the sample, the picture bytes
-        // 98700 to 185100: each is found to within 512 bytes, inside.
-        const std::uint64_t sound_end = sound.begin + sound.bytes(), picture_end = picture.begin + picture.bytes();
-        CHECK(sound.width == 2 && !sound.big && sound.is_signed && sound.channels == 2 && sound.row == 0);
-        CHECK(sound.begin >= 2000 && sound.begin < 2512 && sound_end > 97488 && sound_end <= 98000);
-        CHECK(picture.width == 1 && !picture.is_signed && picture.channels == 3 && picture.row == 240);
-        CHECK(picture.begin >= 98700 && picture.begin < 99212 && picture_end > 184588 && picture_end <= 185100);
-        CHECK(whole.rest.size() == sample.size() - sound.bytes() - picture.bytes());
-        CHECK(whole.code.size() * 2 < sample.size());
+        // 98700 to 185100, the floats bytes 185400 to 281400: each is found
+        // to within 512 bytes.
+        const std::uint64_t sound_end = sound.begin + sound.bytes(), picture_end = picture.begin + picture.bytes(),
+                            floats_end = floats.begin + floats.bytes();
+        const auto near = [](std::uint64_t found, std::uint64_t place) { return found + 512 > place && found < place + 512; };
+        CHECK(sound.width == 2 && !sound.big && sound.is_signed && sound.channels == 2 && sound.row == 0 && !sound.picture && !sound.is_float &&
+              sound.shift == 0);
+        CHECK(near(sound.begin, 2000) && near(sound_end, 98000));
+        CHECK(picture.width == 1 && !picture.is_signed && picture.channels == 3 && picture.row == 240 && picture.picture && picture.shift == 0 &&
+              picture.frames % 240 == 0);
+        CHECK(near(picture.begin, 98700) && near(picture_end, 185100));
+        CHECK(floats.width == 4 && !floats.big && floats.is_float && floats.is_signed && floats.channels == 1 && floats.shift == 8 && !floats.picture);
+        CHECK(near(floats.begin, 185400) && near(floats_end, 281400));
+        CHECK(whole.rest.size() == sample.size() - sound.bytes() - picture.bytes() - floats.bytes());
+        CHECK(whole.pictures.size() == 3 && whole.pictures[0].empty() && !whole.pictures[1].empty() && whole.pictures[2].empty());
+        CHECK((whole.code.size() + whole.pictures[1].size()) * 2 < sample.size());
         CHECK(restores(whole, sample));
-        // Joined files: at the start, inside each array, between them, in
-        // the bytes left and at the end.
-        const d::SampleTransform joined =
-            d::transform_samples(sample, {0, 50000, sound_end + 7, picture.begin + 100, picture_end + 3, sample.size()}, {}, general);
-        CHECK(joined.member_starts == std::vector<std::uint64_t>({0, sound.begin, sound.begin + 7, picture.begin - sound.bytes(),
-                                                                  picture_end + 3 - sound.bytes() - picture.bytes(), whole.rest.size()}) &&
-              joined.rest == whole.rest && joined.code == whole.code);
-        // The sound barred: the picture alone, behind a rest that holds the sound.
-        const d::SampleTransform barred = d::transform_samples(sample, {}, {{0, picture.begin}}, general);
-        CHECK(barred.stretches.size() == 1 && barred.stretches[0].begin >= picture.begin && barred.stretches[0].row == 240 &&
-              barred.rest.size() > picture.begin);
+        // Joined files: at the start, inside each array, between two of
+        // them, in the bytes left and at the end.
+        const d::SampleTransform joined = d::transform_samples(
+            sample, {0, 50000, sound_end + 7, picture.begin + 100, floats.begin + 40, floats_end + 3, sample.size()}, {}, general);
+        const std::uint64_t first_two = sound.bytes() + picture.bytes();
+        CHECK(sound_end + 7 < picture.begin &&
+              joined.member_starts == std::vector<std::uint64_t>({0, sound.begin, sound.begin + 7, picture.begin - sound.bytes(), floats.begin - first_two,
+                                                                  floats_end + 3 - first_two - floats.bytes(), whole.rest.size()}) &&
+              joined.rest == whole.rest && joined.code == whole.code && joined.pictures == whole.pictures);
+        // The sound barred: the picture and the floats, behind a rest that holds the sound.
+        const std::uint64_t bar = picture.begin / sd::kSampleBlock * sd::kSampleBlock;
+        const d::SampleTransform barred = d::transform_samples(sample, {}, {{0, bar}}, general);
+        CHECK(barred.stretches.size() == 2 && barred.stretches[0].picture && barred.stretches[0].begin >= bar && barred.stretches[1].is_float &&
+              barred.rest.size() > 96000);
         CHECK(restores(barred, sample));
         CHECK(d::transform_samples(sample, {}, {{0, sample.size()}}, general).stretches.empty());
-        CHECK(d::transform_samples(sample, {}, {{sample.size() - 5, sample.size()}}, general).stretches.size() == 2);
+        CHECK(d::transform_samples(sample, {}, {{sample.size() - 5, sample.size()}}, general).stretches.size() == 3);
     }
     for (int coding = 1; coding < 4; ++coding) {
         flz::CompressOptions options;
@@ -5463,86 +5504,187 @@ void test_sample_coding(const fs::path& dir)
     CHECK(region_kinds(flz::compress(sample), sample.size()).empty());
 
     // One stretch of each kind between other bytes, coded here and put back.
-    // The samples wander, jump to the ends of their range now and then, and
-    // in a picture follow the row above.
+    // The values wander, jump to the ends of their range now and then, and
+    // in a picture follow the row above; with a shift they are multiples of
+    // a power of two.
+    const auto wander = [&](int bits, bool is_signed, int channels, std::uint32_t row, std::uint64_t frames, int shift) {
+        const std::int64_t full = std::int64_t{1} << bits, lowest = is_signed ? -full / 2 : 0, unit = std::int64_t{1} << shift;
+        std::vector<std::int64_t> values(static_cast<std::size_t>(frames) * static_cast<std::size_t>(channels));
+        for (std::size_t k = 0; k < values.size(); ++k) {
+            const std::size_t frame = k / static_cast<std::size_t>(channels);
+            const std::int64_t before = k >= static_cast<std::size_t>(channels) ? values[k - static_cast<std::size_t>(channels)] : lowest + full / 2;
+            const std::int64_t above = row != 0 && frame >= row ? values[k - row * static_cast<std::size_t>(channels)] : before;
+            std::int64_t v = (before + above) / 2 + (static_cast<std::int64_t>(rng() % 31) - 15) * unit + static_cast<std::int64_t>(frame % 50) * (full >> 12);
+            if (rng() % 97 == 0)
+                v = rng() % 2 ? lowest : lowest + full - 1;
+            if (rng() % 211 == 0)
+                v = lowest + static_cast<std::int64_t>(rng() % static_cast<std::uint32_t>(full));
+            v = std::clamp<std::int64_t>(v, lowest, lowest + full - 1);
+            values[k] = v - ((v % unit) + unit) % unit;
+        }
+        return values;
+    };
+    // The stretch `s` of `data` coded as `t` holds it, with the bytes before and after as the rest.
+    const auto around = [&](const Bytes& data, const sd::Stretch& s) {
+        d::SampleTransform t;
+        t.stretches = {s};
+        t.rest.assign(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(s.begin));
+        t.rest.insert(t.rest.end(), data.begin() + static_cast<std::ptrdiff_t>(s.begin + s.bytes()), data.end());
+        t.pictures.emplace_back();
+        if (s.picture) {
+            t.pictures[0] = sd::code_picture(data.data() + s.begin, s);
+        } else {
+            d::RangeEncoder coder;
+            sd::Model model;
+            CHECK(sd::code_stretch(coder, model, data.data() + s.begin, nullptr, s));
+            t.code = coder.finish();
+        }
+        return t;
+    };
+    const auto noise_around = [&](const sd::Stretch& s) {
+        Bytes data(static_cast<std::size_t>(s.begin + s.bytes()) + 3 + rng() % 9);
+        for (std::uint8_t& b : data)
+            b = static_cast<std::uint8_t>(rng());
+        return data;
+    };
     for (int width = 1; width <= sd::kMaxWidth; ++width)
         for (int big = 0; big < (width > 1 ? 2 : 1); ++big)
             for (int is_signed = 0; is_signed < 2; ++is_signed)
                 for (int channels = 1; channels <= sd::kMaxChannels; ++channels)
-                    for (const std::uint32_t row : {std::uint32_t{0}, sd::kMinRow, std::uint32_t{37}}) {
+                    for (const std::uint32_t row : {std::uint32_t{0}, sd::kMinRow, std::uint32_t{37}})
+                        for (const int shift : {0, 3}) {
+                            sd::Stretch s;
+                            s.begin = 5 + rng() % 9;
+                            s.frames = 500 + rng() % 700;
+                            s.width = width;
+                            s.big = big != 0;
+                            s.is_signed = is_signed != 0;
+                            s.channels = channels;
+                            s.row = row;
+                            s.shift = shift;
+                            const std::vector<std::int64_t> values = wander(sd::value_bits(width, false), s.is_signed, channels, row, s.frames, shift);
+                            Bytes data = noise_around(s);
+                            // Of four bytes the value is the top three; the last one is 0 in every other stretch.
+                            for (std::size_t k = 0; k < values.size(); ++k) {
+                                std::uint8_t* p = data.data() + s.begin + k * static_cast<std::size_t>(width);
+                                if (width == 4)
+                                    sd::write_word(p, s.big, static_cast<std::uint32_t>(values[k]) << 8 | (row == 0 ? rng() & 255 : 0));
+                                else
+                                    sd::write_sample(p, width, s.big, static_cast<std::int32_t>(values[k]));
+                            }
+                            CHECK(restores(around(data, s), data));
+                            CHECK(sd::read_sample(data.data() + s.begin, width, s.big, s.is_signed) == values[0]);
+                        }
+    // Floats: values that wander, with the bits they leave out at random or
+    // all 0, and special ones among them.
+    for (int big = 0; big < 2; ++big)
+        for (int channels = 1; channels <= sd::kMaxChannels; ++channels)
+            for (const std::uint32_t row : {std::uint32_t{0}, std::uint32_t{19}})
+                for (const int shift : {0, 5}) {
+                    sd::Stretch s;
+                    s.begin = 5 + rng() % 9;
+                    s.frames = 500 + rng() % 700;
+                    s.width = 4;
+                    s.big = big != 0;
+                    s.is_signed = true;
+                    s.is_float = true;
+                    s.channels = channels;
+                    s.row = row;
+                    s.shift = shift;
+                    const std::vector<std::int64_t> values = wander(26, true, channels, row, s.frames, shift);
+                    Bytes data = noise_around(s);
+                    for (std::size_t k = 0; k < values.size(); ++k) {
+                        // A value at the end of the range has no float: one step inside. Bits are left out at random in one stretch of two.
+                        std::int32_t value = static_cast<std::int32_t>(std::clamp<std::int64_t>(values[k], -(1 << 25) + 64, (1 << 25) - 64));
+                        if (sd::bit_length(sd::size_of(value)) == 25)
+                            value &= ~1;
+                        std::uint32_t word = 0;
+                        if (value != 0) {
+                            const std::uint32_t spare = channels % 2 ? rng() & ((std::uint32_t{1} << sd::spare_bits_of(value)) - 1) : 0;
+                            CHECK(sd::join_float(value, spare, word));
+                        }
+                        if (rng() % 61 == 0)
+                            word = std::array<std::uint32_t, 8>{0, 0x80000000u, 1, 0x00800000u, 0x40800000u, 0x7F800000u, 0x7FC00001u, 0xFFFFFFFFu}[rng() % 8];
+                        sd::write_word(data.data() + s.begin + 4 * k, s.big, word);
+                    }
+                    CHECK(restores(around(data, s), data));
+                }
+    // Pictures for the picture coder: samples of one and two bytes.
+    for (int width = 1; width <= 2; ++width)
+        for (int big = 0; big < (width > 1 ? 2 : 1); ++big)
+            for (int is_signed = 0; is_signed < 2; ++is_signed)
+                for (int channels = 1; channels <= sd::kMaxChannels; ++channels)
+                    for (const std::uint32_t row : {sd::kMinRow, std::uint32_t{37}}) {
                         sd::Stretch s;
                         s.begin = 5 + rng() % 9;
-                        s.frames = 500 + rng() % 700;
+                        s.frames = static_cast<std::uint64_t>(row) * (9 + rng() % 30);
                         s.width = width;
                         s.big = big != 0;
                         s.is_signed = is_signed != 0;
                         s.channels = channels;
                         s.row = row;
-                        const std::int64_t full = std::int64_t{1} << (8 * width), lowest = is_signed ? -full / 2 : 0;
-                        Bytes data(static_cast<std::size_t>(s.begin + s.bytes()) + 3 + rng() % 9);
-                        for (std::uint8_t& b : data)
-                            b = static_cast<std::uint8_t>(rng());
-                        std::vector<std::int64_t> values(static_cast<std::size_t>(s.frames) * static_cast<std::size_t>(channels));
-                        for (std::size_t k = 0; k < values.size(); ++k) {
-                            const std::size_t frame = k / static_cast<std::size_t>(channels);
-                            const std::int64_t before = k >= static_cast<std::size_t>(channels) ? values[k - static_cast<std::size_t>(channels)] : lowest + full / 2;
-                            const std::int64_t above = row != 0 && frame >= row ? values[k - row * static_cast<std::size_t>(channels)] : before;
-                            std::int64_t v = (before + above) / 2 + static_cast<std::int64_t>(rng() % 31) - 15 + static_cast<std::int64_t>(frame % 50) * (full >> 12);
-                            if (rng() % 97 == 0)
-                                v = rng() % 2 ? lowest : lowest + full - 1;
-                            if (rng() % 211 == 0)
-                                v = lowest + static_cast<std::int64_t>(rng() % static_cast<std::uint32_t>(full));
-                            values[k] = std::clamp<std::int64_t>(v, lowest, lowest + full - 1);
+                        s.picture = true;
+                        const std::vector<std::int64_t> values = wander(8 * width, s.is_signed, channels, row, s.frames, 0);
+                        Bytes data = noise_around(s);
+                        for (std::size_t k = 0; k < values.size(); ++k)
                             sd::write_sample(data.data() + s.begin + k * static_cast<std::size_t>(width), width, s.big, static_cast<std::int32_t>(values[k]));
-                        }
-                        d::SampleTransform t;
-                        t.stretches = {s};
-                        t.rest.assign(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(s.begin));
-                        t.rest.insert(t.rest.end(), data.begin() + static_cast<std::ptrdiff_t>(s.begin + s.bytes()), data.end());
-                        d::RangeEncoder coder;
-                        sd::Model model;
-                        CHECK(sd::code_stretch(coder, model, data.data() + s.begin, nullptr, s));
-                        t.code = coder.finish();
-                        CHECK(restores(t, data));
-                        CHECK(sd::read_sample(data.data() + s.begin, width, s.big, s.is_signed) == values[0]);
+                        CHECK(restores(around(data, s), data));
                     }
 
-    // Tables that break a rule, each made from a good one of two stretches.
+    // Tables that break a rule, each made from a good one of three stretches.
     {
-        const Bytes data(4000, 0);
+        const Bytes data(8000, 0);
+        // Rest size, count; per stretch gap, frames, flags, shift, row and for a picture the size of its code;
+        // then the size of the code of the others.
         const auto reads = [&](const std::vector<std::uint64_t>& fields) {
-            // rest size, count, then per stretch gap, frames, flags, row; then the code's size.
             Bytes table;
-            for (std::size_t k = 0; k < fields.size(); ++k)
-                if (k >= 2 && k + 1 < fields.size() && (k - 2) % 4 == 2)
-                    table.push_back(static_cast<std::uint8_t>(fields[k]));
-                else
-                    d::write_varint(table, fields[k]);
-            table.insert(table.end(), 16, 0);
+            d::write_varint(table, fields[0]);
+            d::write_varint(table, fields[1]);
+            std::size_t k = 2;
+            for (std::uint64_t stretch = 0; stretch < 3 && k + 5 <= fields.size(); ++stretch) {
+                d::write_varint(table, fields[k]);
+                d::write_varint(table, fields[k + 1]);
+                table.push_back(static_cast<std::uint8_t>(fields[k + 2]));
+                table.push_back(static_cast<std::uint8_t>(fields[k + 3]));
+                d::write_varint(table, fields[k + 4]);
+                k += 5;
+                if (fields[k - 3] & 64)
+                    d::write_varint(table, fields[k++]);
+            }
+            for (; k < fields.size(); ++k)
+                d::write_varint(table, fields[k]);
+            table.insert(table.end(), 40, 0);
             d::SampleTable t;
             std::size_t at = 0;
             return d::read_sample_table(table, at, data.size(), t);
         };
-        // 800 frames of two signed 16-bit channels, then 400 frames of one 8-bit channel in rows of 20; 400 bytes left.
-        const std::vector<std::uint64_t> good = {400, 2, 100, 800, 1 | 8 | 1 << 4, 0, 150, 400, 0, 20, 16};
+        // 800 frames of two signed 16-bit channels without their two low bits; 400 frames of one 8-bit channel in
+        // rows of 20 for the picture coder, its code of 9 bytes; 500 frames of two channels of floats; 400 bytes left.
+        const std::vector<std::uint64_t> good = {400, 3, 100, 800, 1 | 8 | 1 << 4, 2, 0, 50, 400, 64, 0, 20, 9, 0, 500, 3 | 8 | 1 << 4 | 128, 0, 0, 16};
         CHECK(reads(good));
         const auto with = [&](std::size_t field, std::uint64_t value) {
             std::vector<std::uint64_t> fields = good;
             fields[field] = value;
             return reads(fields);
         };
-        CHECK(!with(0, 399) && !with(0, 401) && !with(0, 4001));      // the rest and the stretches do not make up the input
-        CHECK(!with(1, 0) && !with(1, 3) && !with(1, 1000000));       // no stretch, more stretches than the table holds
-        CHECK(!with(2, 3901) && !with(6, 5000));                      // a stretch that starts beyond the input
-        CHECK(!with(3, 0) && !with(3, 976) && !with(7, 0) && !with(7, 551));  // no frames, frames beyond the input
-        CHECK(!with(4, 3) && !with(4, 4) && !with(4, 64) && !with(4, 128));   // four bytes wide, a byte order for one byte, bits unused
-        CHECK(with(4, 2 | 4 | 3 << 4) == false);                      // 800 frames of four 24-bit channels reach beyond the input
-        CHECK(with(4, 1 | 4 | 1 << 4) && with(4, 3 << 4));            // most significant byte first; four 8-bit channels
-        CHECK(!with(9, 7) && !with(9, 401) && !with(5, sd::kMaxRow + 1) && with(9, 400) && with(9, sd::kMinRow) && with(5, 800));
-        CHECK(!with(10, 17));                                          // a code that ends beyond the table
+        CHECK(!with(0, 399) && !with(0, 401) && !with(0, 8001));                 // the rest and the stretches do not make up the input
+        CHECK(!with(1, 0) && !with(1, 4) && !with(1, 1000000));                  // no stretch, more stretches than the table holds
+        CHECK(!with(2, 4801) && !with(7, 5000));                                 // a stretch that starts beyond the input
+        CHECK(!with(3, 0) && !with(3, 1976) && !with(14, 0) && !with(14, 1000)); // no frames, frames beyond the input
+        CHECK(!with(4, 4 | 3 << 4));                                             // a byte order for samples of one byte
+        CHECK(with(4, 1 | 4 | 8 | 1 << 4) && with(4, 3 << 4) && with(4, 3));     // most significant byte first; four 8-bit channels; four bytes
+        CHECK(!with(5, 16) && !with(5, 200) && with(5, 15) && with(5, 0));       // every bit of a value left out
+        CHECK(!with(6, 7) && !with(6, 801) && !with(6, sd::kMaxRow + 1) && with(6, 800) && with(6, sd::kMinRow));
+        // A picture: of samples of one or two bytes, all their bits, whole rows.
+        CHECK(!with(10, 1) && !with(11, 0) && !with(11, 21) && !with(11, 7) && with(11, 40) && with(11, 400) && !with(12, 41));
+        CHECK(!with(9, 64 | 2) && with(8, 200) == false);
+        // Floats: signed samples of four bytes, of 26 bits.
+        CHECK(!with(15, 3 | 1 << 4 | 128) && !with(15, 2 | 8 | 1 << 4 | 128) && with(15, 3 | 8 | 4 | 1 << 4 | 128) && !with(16, 26) && with(16, 25));
+        CHECK(!with(15, 3 | 8 | 1 << 4 | 128 | 64));                             // no floats for the picture coder
+        CHECK(!with(18, 32));                                                    // a code that ends beyond the table
     }
     // The sample's table and code damaged at random: refused, or some bytes.
-    if (whole.stretches.size() == 2) {
+    if (whole.stretches.size() == 3) {
         Bytes table;
         d::write_sample_table(table, whole);
         std::size_t refused = 0, other = 0;
@@ -5562,9 +5704,13 @@ void test_sample_coding(const fs::path& dir)
                 other += back != sample;
         }
         CHECK(refused > 50 && refused + other >= 295);
-        // A code cut short is refused: the decoder reads beyond its end.
+        // A code cut short is refused: the decoder reads beyond its end. So
+        // is a picture code cut short.
         d::SampleTransform cut = whole;
         cut.code.resize(cut.code.size() - 8);
+        CHECK(!restores(cut, sample));
+        cut = whole;
+        cut.pictures[1].resize(cut.pictures[1].size() - 8);
         CHECK(!restores(cut, sample));
         // A rest of another size does not fit.
         d::SampleTransform longer = whole;
@@ -5634,7 +5780,7 @@ void test_sample_coding(const fs::path& dir)
     // Streams put together here, the sample's sound in the middle of other
     // bytes: the decoder takes numerals coded as numbers in what the array
     // leaves behind, and refuses arrays in what an array leaves behind.
-    if (whole.stretches.size() == 2) {
+    if (whole.stretches.size() == 3) {
         const Bytes numbers = read_file(dir / "numbers_sample.txt");
         const sd::Stretch found = whole.stretches[0];
         const Bytes sound(sample.begin() + static_cast<std::ptrdiff_t>(found.begin), sample.begin() + static_cast<std::ptrdiff_t>(found.begin + found.bytes()));

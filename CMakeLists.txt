@@ -47,9 +47,10 @@ if(BUILD_TESTING)
            COMMAND ${CMAKE_COMMAND} -DFLZ=$<TARGET_FILE:flz_cli> -DDATA=${CMAKE_CURRENT_SOURCE_DIR}/tests/data
                    -DWORK=${CMAKE_CURRENT_BINARY_DIR}/command_line_test -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/command_line.cmake)
   # The codings that promise the same output on every machine compute in
-  # whole numbers only.
+  # whole numbers only: those of samples and of numbers, and the picture
+  # coder that the sample coding hands pictures to.
   add_test(NAME flz_integer_only
            COMMAND ${CMAKE_COMMAND}
-                   -DFILES=${CMAKE_CURRENT_SOURCE_DIR}/src/sample_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/number_coding.hpp
+                   -DFILES=${CMAKE_CURRENT_SOURCE_DIR}/src/sample_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/number_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/image_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/pixel_network.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/sensor_coding.hpp
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/integer_only.cmake)
 endif()

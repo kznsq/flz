@@ -378,20 +378,22 @@ mode but `-1`, with no further option.
   a sample of a sound lies near the line through the samples before it, a
   pixel near the pixels beside and above it. FLZ finds these runs by itself,
   in any file and inside the members of ZIP files, without reading a format:
-  it prices each part of the file as bytes and as numbers of 1, 2 or 3 bytes
-  in either byte order, and follows the cheapest reading through the file.
-  It works out the number of channels and the length of a picture's row by
-  trying, then predicts every number from its neighbours (the ones before,
-  the one above, the other channels, and two weighted sums that learn as
-  they go) and codes only how far the number is from the best prediction. A
-  run is taken only where that code, tried on a part of it, is clearly
-  smaller than what the coding asked for makes of the same part, so other
-  files pack as before. All of it is computed in whole numbers, so every
-  machine writes the same archive. Sound of 16 and 24 bits packs to a
-  quarter of what it took before and smaller than FLAC at its strongest
-  (17.8% against 19.5% on seven files); 16-bit photographs pack 28% smaller,
-  8-bit pictures 17 to 22% smaller. Such files also pack several times
-  faster than before, and unpack at 10 to 20 MB a second.
+  it prices each part of the file as bytes and as numbers of 1 to 4 bytes in
+  either byte order, and follows the cheapest reading through the file. It
+  works out the number of channels, where a frame starts and the length of a
+  picture's row by trying, then predicts every number from its neighbours
+  (the ones before, the one above, the other channels, and two weighted sums
+  that learn as they go) and codes only how far the number is from the best
+  prediction. Numbers of four bytes are taken as whole numbers or as floats,
+  whichever packs smaller: a float is taken apart by its bits into a whole
+  number of small steps and the few bits those steps leave out. Low bits
+  that are 0 in every number (a 16-bit sound stored in 24 bits, or turned
+  into floats) are left out. A run of 8-bit or 16-bit numbers in rows is
+  also tried as a picture, with the model that codes the pixels of PNG
+  files, and the smaller code is kept. A run is taken only where its code,
+  tried on a part of it, is clearly smaller than what the coding asked for
+  makes of the same part, so other files pack as before. All of it is
+  computed in whole numbers, so every machine writes the same archive.
 
 ## Archives of directories
 

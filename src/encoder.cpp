@@ -4376,6 +4376,10 @@ std::vector<std::uint8_t> encode_numbers(std::span<const std::uint8_t> input, co
 // photograph, which have codings of their own that need the file whole, nor
 // from an input in which no array is found whose code, tried on a part of
 // it, is clearly smaller than what the coding asked for makes of that part.
+// Nothing is taken either where the arrays are expected to save very
+// little; where they are expected to save little, or what they hold comes
+// again far away in the input, the input is packed as it is too and the
+// smaller stream is kept.
 std::vector<std::uint8_t> encode_samples(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways)
 {
     if (may_transform(input, options) && input.size() >= sample_detail::kMinBlocks * sample_detail::kSampleBlock) {
@@ -4405,6 +4409,13 @@ std::vector<std::uint8_t> encode_samples(std::span<const std::uint8_t> input, co
         const GeneralSize general = [&](std::span<const std::uint8_t> part) { return encode_input(part, quiet, both_ways).size(); };
         SampleTransform samples = transform_samples(input, options.member_starts, skip, general);
         if (!samples.stretches.empty()) {
+            // Where taking the arrays out may not pay, the input is packed
+            // as it is too, on a thread of its own, and the smaller is kept.
+            CompressOptions as_it_is = options;
+            as_it_is.progress = {};
+            std::future<std::vector<std::uint8_t>> whole;
+            if (samples.doubtful)
+                whole = std::async(std::launch::async, [&] { return encode_numbers(input, as_it_is, both_ways); });
             std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
             write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kSamples}});
             write_sample_table(out, samples);
@@ -4413,6 +4424,11 @@ std::vector<std::uint8_t> encode_samples(std::span<const std::uint8_t> input, co
                 inner.member_starts = std::move(samples.member_starts);
                 const std::vector<std::uint8_t> packed = encode_numbers(samples.rest, inner, both_ways);
                 out.insert(out.end(), packed.begin(), packed.end());
+            }
+            if (whole.valid()) {
+                std::vector<std::uint8_t> other = whole.get();
+                if (other.size() <= out.size())
+                    return other;
             }
             return out;
         }

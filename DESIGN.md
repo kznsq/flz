@@ -234,33 +234,44 @@ Uncompressed sound and pictures, and other arrays of binary numbers of a
 fixed width, are taken out of the input and coded as samples (kind 22,
 below), whatever file format holds them: WAV, AIFF, BMP, TIFF, PPM, arrays
 saved as they are, archives of such files. No format is read. The arrays are
-found by what the bytes cost as bytes and as numbers of 1, 2 or 3 bytes; the
-number of channels and the row of a picture are found by coding a part each
-way. Each sample is predicted from its neighbours (the samples before it, the
-one above it in a picture, the other channels, and two weighted sums that
-learn as they go), and only its distance from the best prediction is coded,
-all in whole numbers. An array is taken only where its code, tried on a part
-of it, is at most 15/16 of what the coding asked for makes of the same part;
-nothing is taken from executables and raw photographs, which have codings of
-their own. On 28 files of 123 MB every file unpacked byte for byte and none
-packed larger. With no option, seven sound files of 16 and 24 bits pack to
-17.8% of their size, where FLZ packed them to 72.3% before and FLAC at its
-strongest packs them to 19.5%; two 16-bit photographs to 44.7% (62.3% before,
-45.4% as PNG files through the picture model); eight pictures and graphics
-of 8 bits to 24.9% (31.4% before; the picture model reaches 21.6% on them as
-PNG files); two arrays of half floats to 24.8% (39.0% before); a tar file of
-sound, pictures, text and a program to 25.5% (60.0% before). The nine files
-in which no array is taken (text, a program, a PDF document, a JPEG image,
-noise, two 3D models, a nearly silent sound, a picture of stars) pack to the
-bytes they packed to before. With context models the 19 files with arrays
-pack to 30.8% against 43.1% before. Packing the 28 files took 16.5 s where it
-took 57.6 s before, as the samples no longer go through the general coder
-(the two photographs, 42 MB: 3.2 s against 27.1 s); a candidate that is not
-taken costs a few tenths of a second. Unpacking took 7.2 s against 0.9 s:
-every sample is predicted again, at 10 to 20 MB a second. Of 39 other files
-of 189 MB (text, programs, fonts, images, documents, application assets, 3D
-models) 38 pack to the bytes they packed to before and one 3D model packs 4%
-smaller; packing them all took a ninth longer.
+found by what the bytes cost as bytes and as numbers of 1 to 4 bytes; the
+number of channels, the start of a frame and the row of a picture are found
+by coding a part each way. Each sample is predicted from its neighbours (the
+samples before it, the one above it in a picture, the other channels, and two
+weighted sums that learn as they go), and only its distance from the best
+prediction is coded, all in whole numbers. Numbers of four bytes are taken as
+whole numbers or as floats, which are read by their bits as a whole number of
+small steps and the bits those steps leave out; low bits that are 0 in every
+number are left out; samples of one or two bytes in rows are also tried as a
+picture, with the coder of PNG pixels, and the smaller code is kept. An array
+is taken only where its code, tried on a part of it, is at most 15/16 of what
+the coding asked for makes of the same part; nothing is taken from
+executables and raw photographs, which have codings of their own. On 33 files
+of 150 MB every file unpacked byte for byte and none packed larger. With no
+option, seven sound files of 16 and 24 bits pack to 17.6% of their size,
+where FLZ packed them to 72.3% before and FLAC at its strongest packs them to
+19.5%; a sound of 32-bit floats made from 16-bit numbers to 9.9% (44.5%
+before), one of floats after resampling to 45.3% (83.4%), one of 24 bits
+stored in 32 to 8.0% (46.8%); two 16-bit photographs to 44.9% (62.3% before,
+45.4% as PNG files); eight pictures and graphics of 8 bits to 22.2% (31.4%
+before, 21.6% as PNG files); two arrays of half floats to 23.7% (39.0%
+before); a picture of 32-bit floats to 51.0% (66.7%); a tar file of sound,
+pictures, text and a program to 24.7% (60.0% before). The ten files in which
+no array is taken (text, a program, a PDF document, a JPEG image, noise, two
+3D models, a nearly silent sound, a picture of stars, a sound of floats that
+are 16-bit numbers times one factor, which the general coder packs better)
+pack to the bytes they packed to before. With context models the 33 files
+pack to 30.5% against 43.6% before. Packing them took 22.0 s where it took
+64.2 s before, as the samples no longer go through the general coder (the two
+photographs, 42 MB: 2.8 s against 23.9 s); a candidate that is not taken
+costs a few tenths of a second. Unpacking took 5.4 s against 1.2 s: every
+sample is predicted again, at 10 to 30 MB a second. Of 39 other files of 189
+MB (text, programs, fonts, images, documents, application assets, 3D models)
+38 pack to the bytes they packed to before and one 3D model packs 21%
+smaller, through its tables of floats and of 16-bit numbers; packing them
+all took 62 s against 48 s, most of the difference in two asset catalogues
+whose many embedded arrays are tried and then left, as they come again
+elsewhere in the file.
 
 ## Archives of directories
 
@@ -1422,13 +1433,19 @@ input without its stretches); a varint with the number of stretches (one or
 more); per stretch a varint with the bytes of the rest between the end of the
 stretch before (the start of the input for the first) and this one, a varint
 with its frames (one or more), a byte (bits 0–1: the bytes of a sample less
-one, 0 to 2; bit 2: the most significant byte of a sample comes first, never
+one, 0 to 3; bit 2: the most significant byte of a sample comes first, never
 set for samples of one byte; bit 3: the samples are signed; bits 4–5: the
-channels less one; bits 6–7: 0) and a varint with its row (0, or 8 to 131072
-frames and no more than the stretch has); then a varint with the size of the
-code, and the code. A stretch is its frames times its channels samples, the
-channels taking turns; the stretches lie in order and with the rest they make
-up the input exactly. Then, unless the rest is empty, a whole packed stream,
+channels less one; bit 6: the stretch is a picture, coded by the picture
+coder; bit 7: the samples are floats, set only for signed samples of four
+bytes that are no picture), a byte with the number of low bits left out of
+every value (fewer than a value has bits; 0 for a picture), a varint with its
+row (0, or 8 to 131072 frames and no more than the stretch has), and for a
+picture (samples of one or two bytes, a row, a whole number of rows) a varint
+with the size of its code; then a varint with the size of the code of the
+stretches that are no pictures, and that code (empty when all are pictures);
+then the codes of the pictures, in order. A stretch is its frames times its
+channels samples, the channels taking turns; the stretches lie in order and
+with the rest they make up the input exactly. Then, unless the rest is empty, a whole packed stream,
 with its own byte 0, that unpacks to the rest; it may be a stream of kind 21,
 but it never holds a region of kind 18, 19, 20 or 22 itself, while the stream
 inside a kind 18 or kind 20 region may be of kind 22. The decoder unpacks the
@@ -1436,8 +1453,33 @@ rest and walks the stretches: the bytes of the rest before a stretch go to the
 output as they are, then the samples of the stretch are read from the code and
 written.
 
-Everything is computed in whole numbers. A sample of *b* bits (8, 16 or 24) is
-a number from 0 to 2^*b* − 1, or from −2^(*b*−1) to 2^(*b*−1) − 1 if signed.
+A picture is coded by the image coder, as the pixels of a PNG image are
+(above): its row is the image's width, its rows the height, its channels the
+samples of a pixel, of 8 or 16 bits; signed samples are counted from the
+lowest one, so that all run from 0; pictures of 8 bits are coded with the
+pixel networks. The rest of this section is about the other stretches.
+
+Everything is computed in whole numbers. What is predicted and coded is the
+value of a sample, of *b* bits. For samples of one, two or three bytes it is
+the sample: a number from 0 to 2^*b* − 1, or from −2^(*b*−1) to 2^(*b*−1) − 1
+if signed, with *b* = 8, 16 or 24. For whole numbers of four bytes it is the
+top three bytes, with *b* = 24; the last byte follows the value in the code,
+through a tree of eight adaptive bits, the most significant first. For floats
+it is a signed number of *b* = 26 bits, read from the float's bits (its sign,
+its exponent field *e* of 8 bits and its fraction of 23 bits): with *e* from
+104 to 128, the fraction with a 1 put in front of it, 24 bits, shifted right
+by 127 − *e* (left by 1 for *e* = 128), negative if the sign is set, which is
+the float in steps of 2^−23 rounded towards 0; the 127 − *e* bits shifted out
+follow the value in the code: an adaptive bit that says whether any of them is
+set, chosen by their number and by whether the sample before in the channel
+had none set and was no special one, then, if so, the bits as they are. The
+decoder finds 127 − *e* again as 24 less the bit length of the value's size.
+Every other float has the value 0 and is a special one: an adaptive bit,
+chosen by the same, says whether its 32 bits are all 0, and if not they
+follow as they are. A value of 2^25 in size, or an odd one of 2^24 and more,
+belongs to no float and makes the stream invalid. Where the stretch leaves
+*s* low bits out, they are 0 in every value, the value is counted without
+them and has *b* − *s* bits; all that follows speaks of that shorter value.
 The code is one stream of the range coder of the context models for all
 stretches, in order. Each of its adaptive bits is a pair of 16-bit counts that
 start at 32768, a fast one and a slow one: the probability of a 1, in 4096ths,
@@ -1517,28 +1559,54 @@ of the size of what its prediction missed, brought around the circle.
 *The encoder's choices.* Where the stretches lie is the encoder's choice
 alone. It judges the input in blocks of 16384 bytes, each by its first 4096
 bytes. A block is priced as bytes, at 7/8 of their entropy and at most 7 bits
-each, and as samples of each of eleven kinds: 1, 2 or 3 bytes wide, either
+each, and as samples of each of nineteen kinds: 1 to 4 bytes wide, either
 byte order, and each remainder that the place of a sample leaves when divided
 by the width. The price of a kind is, for the best of 1 to 4 channels, per
-channel the cheapest of three plain predictions (the sample before in the
+channel the cheapest of three plain predictions (the value before in the
 channel, the line through the two before, the curve through the three before)
-at the sizes of its misses plus the entropy of those sizes, with a 64th more
-for each byte a sample is narrower than three. The cheapest way through the
-blocks, where changing the kind costs two bits per byte of a block, gives the
-runs of one kind; a run of four blocks or more is a candidate, and its two
-ends are looked for 512 bytes at a time around its first and last block. Its
-samples are signed if they jump by more than a quarter of their range less
-often read that way. Its stride is the distance, up to 131072 samples, at
-which samples are nearest to each other again, if that is within a bit of the
-nearest samples. A part of 256 to 512 KiB from the middle of the run is then
-coded each way, with 1 to 4 channels, and with the row that the stride gives
-for that number of channels and without it, and the smallest code decides;
-meanwhile the same part is packed by the coding asked for, as an input of its
+at the sizes of its misses plus the entropy of those sizes, counted without
+the low bits that are 0 in every value of the block, with a 64th more for
+each byte a sample is narrower than four. Samples of four bytes are priced as
+whole numbers (their values, and the last byte at its entropy) and as floats
+(their values, the bits left out where those are not all 0, and 33 bits for
+each special one other than 0, unless more than an eighth are special), the
+cheaper of the two, and only where the byte that leads a sample has a bit
+less entropy than another of its four. The cheapest way through the blocks,
+where changing the kind costs two bits per byte of a block, gives the runs of
+one kind; a run of four blocks or more is a candidate, and its two ends are
+looked for 512 bytes at a time around its first and last block, against the
+bytes beside it or against the run that follows at once. Its samples are
+signed if they jump by more than a quarter of their range less often read
+that way. Its stride is the distance, up to 131072 samples, at which samples
+are nearest to each other again, if that is within a bit of the nearest
+samples. A part of 256 to 512 KiB from the middle of the run is then coded
+each way and the smallest code decides: with 1 to 4 channels, and with the
+row that the stride gives for that number of channels and without it; for the
+two smallest of those with two channels or more, with frames that start at
+each sample of the part after the first, as the part need not start with a
+frame; samples of four bytes both as whole numbers and, unless more than an
+eighth of the part's are special, as floats; and for samples of one or two
+bytes, by the picture coder, for the two ways with a row whose codes are the
+smallest, from each sample of a pixel on, as that coder takes the second
+sample of a pixel of three or four for the green one. The low bits that are 0
+in every value of the part are left out, and the stretch then reaches as far
+as they are 0 before and after the part, if that is seven eighths of the run
+or more; else they stay in. Meanwhile the same part is packed by the coding asked for, as an input of its
 own, and the run is taken only if its code is at most 15/16 of that, and of a
 rough size of the part as bytes (three bytes for every repeat of four bytes or
 more, the entropy of the bytes between), which spares the packing where the
 samples clearly lose. Of the runs of each width the four longest are judged
-first, and the others only if one of those is taken. Nothing
+first, and the others only if one of those is taken. A part shows nothing of
+bytes that come again far away in the input, which a general coder names by
+where they stood before at next to no cost. The encoder therefore looks up
+about one window of 48 bytes in 1024 as it walks the input, and says that
+what a stretch holds comes again when four or more of its windows, and at
+least one in 32, stand again 64 KiB or more away. Nothing is taken where the
+stretches are expected (from their parts) to save less than a fiftieth of
+the input, or less than a twentieth while what one of them holds comes again;
+and where they are expected to save less than a twentieth, or what one holds
+comes again, the input is packed as it is too, on a thread of its own, and
+the smaller stream is kept. Nothing
 is taken from an input, or from a joined file, in which machine code or
 sensor data is found: those have codings of their own that read the file's
 headers. The entropies are computed in whole numbers too, from a logarithm to
