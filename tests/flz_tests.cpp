@@ -37,6 +37,7 @@
 #include "deflate_coding.hpp"
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
+#include "number_coding.hpp"
 #include "zip_coding.hpp"
 #include "png_coding.hpp"
 #include "raw_filter.hpp"
@@ -1472,7 +1473,17 @@ void test_xml()
         options.byte_codes = coding == 2;
         const Bytes packed = flz::compress(doc, options);
         CHECK(flz::decompress(packed) == doc);
-        CHECK(packed.size() > 9 && (packed[8] & 1) != 0 && packed[10] == static_cast<std::uint8_t>(d::CodeKind::kXml));
+        // The document's many numbers are taken out first and coded as
+        // numbers (number_coding.hpp); what is left takes the transform.
+        std::size_t stream = 8;
+        if (packed.size() > 11 && packed[9] == 1 && packed[10] == static_cast<std::uint8_t>(d::CodeKind::kNumbers)) {
+            std::vector<d::CodeRegion> regions;
+            d::NumberTable table;
+            std::size_t at = 9;
+            CHECK(d::read_code_regions(packed, at, doc.size(), regions) && d::read_number_table(packed, at, doc.size(), table));
+            stream = at;
+        }
+        CHECK(packed.size() > stream + 2 && (packed[stream] & 1) != 0 && packed[stream + 2] == static_cast<std::uint8_t>(d::CodeKind::kXml));
         if (packed.size() >= flz::compress(plain, options).size()) {
             std::fprintf(stderr, "XML transform does not pay%s\n", kCodings[static_cast<std::size_t>(coding)]);
             ++g_failures;
@@ -4400,6 +4411,215 @@ void test_zip_coding(const fs::path& dir)
     }
 }
 
+// Numbers coded as numbers (number_coding.hpp): the sample text of a colour
+// table, a table of readings, a log and a mesh; numerals written every way;
+// joined files; more numerals than one model takes; damaged codes.
+void test_number_coding(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    namespace nd = flz::detail::number_detail;
+    std::mt19937 rng(401);
+    const auto text = [](const std::string& s) { return Bytes(s.begin(), s.end()); };
+    // The numerals of `data` taken out and put back; the number taken.
+    const auto round_trip = [](const Bytes& data, const std::vector<std::uint64_t>& starts) {
+        const d::NumberTransform t = d::transform_numbers(data, starts);
+        if (t.numerals == 0)
+            return std::uint64_t{0};
+        Bytes table;
+        d::write_number_table(table, t);
+        d::NumberTable read;
+        std::size_t at = 0;
+        Bytes back(data.size());
+        CHECK(d::read_number_table(table, at, data.size(), read) && at == table.size() && read.numerals == t.numerals && read.mark == t.mark &&
+              read.skeleton_size == t.skeleton.size());
+        CHECK(d::restore_numbers(read, t.skeleton, back) && back == data);
+        CHECK(static_cast<std::uint64_t>(std::count(t.skeleton.begin(), t.skeleton.end(), t.mark)) == t.numerals);
+        return t.numerals;
+    };
+    const Bytes sample = read_file(dir / "numbers_sample.txt");
+    CHECK(round_trip(sample, {}) > 10000);
+    {
+        // The code of the numerals is a small part of what the digits took.
+        const d::NumberTransform t = d::transform_numbers(sample, {});
+        CHECK(t.code.size() * 10 < sample.size() - t.skeleton.size());
+        CHECK(std::none_of(t.skeleton.begin(), t.skeleton.end(), nd::is_digit));
+    }
+    // An input that uses every byte value keeps its numerals in the text.
+    Bytes every_byte = sample;
+    for (int b = 0; b < 256; ++b)
+        every_byte.push_back(static_cast<std::uint8_t>(b));
+    CHECK(d::transform_numbers(every_byte, {}).numerals == 0);
+    for (int coding = 1; coding < 4; ++coding) {
+        flz::CompressOptions options;
+        options.context_model = coding == 1;
+        options.byte_codes = coding == 2;
+        options.token_cells = coding == 3;
+        const Bytes packed = flz::compress(sample, options);
+        CHECK(flz::decompress(packed) == sample);
+        CHECK(region_kinds(packed, sample.size()) == std::vector<d::CodeKind>{d::CodeKind::kNumbers});
+        CHECK(flz::compress(sample, options) == packed);
+        const Bytes as_text = flz::compress(every_byte, options);
+        CHECK(flz::decompress(as_text) == every_byte);
+        if (packed.size() * 2 >= as_text.size()) {
+            std::fprintf(stderr, "number coding does not pay%s: %zu vs %zu\n", kCodings[static_cast<std::size_t>(coding)], packed.size(), as_text.size());
+            ++g_failures;
+        }
+    }
+    CHECK(flz::decompress(flz::compress(sample)) == sample);
+    CHECK(region_kinds(flz::compress(sample), sample.size()).empty());
+
+    // Numerals written every way, each text repeated until it holds enough
+    // of them: signs, zeros in front, no digit before the point, more digits
+    // than one numeral holds, points in a row, exponents, hexadecimal words
+    // and base64 runs that stay text, dates and times, lines ending both
+    // ways, one long line.
+    const std::vector<std::string> pieces = {
+        "+1 -1 +-1 -+1 --1 ++1 -0 +0 0 -0.0 +.5 -.5 .5 5. 5.. ..5 1.2.3.4 1..2 - + . -. +.\n",
+        "007 0007 00 000 0.0 0.00 00.50 0.5 .50 100 0100 -007 +007 -00.50\n",
+        "123456789012345678901234567890.123456789012345678901234567890 99999999999999999999999 0.000000000000000000000001\n",
+        "18446744073709551616 999999999999999999 -999999999999999999 1000000000000000000 12345678901234567.89 123456789012345678.9\n",
+        "1.5e-3 2E+10 -3.234632000000000063e-01 6.02e23 1e5 1e-5 1E+5 e5 e-5\n",
+        "deadbeef 0x1F 1a5 27d 396 c68e22c387 4d4d4d ff 00ff00 abc123 123abc x86_64 utf8 3f2a11ee-9c4d\n",
+        "iVBORw0KGgoAAAANSUhEUgAABAAAAAQACAMAAABI+Pnx8YTzmO/08YCm7+lI/f1///Z4//j/dvic/+j/ 12 34\n",
+        "2026-12-15 10:05:09\r\n2026-12-15 10:05:10\r\n2026-12-16 00:00:00\r\n1999-01-01 23:59:59\r\n",
+    };
+    for (const std::string& piece : pieces) {
+        std::string repeated;
+        for (int k = 0; k < 40; ++k)
+            repeated += piece;
+        const Bytes data = text(repeated);
+        CHECK(round_trip(data, {}) >= nd::kMinNumerals);
+        CHECK(flz::decompress(flz::compress(data)) == data);
+    }
+    // Numerals at random: whole numbers and fractions of every length, runs
+    // that rise by a fixed step, grids, values on a 16-bit grid, repeats.
+    for (int trial = 0; trial < 40; ++trial) {
+        std::string s;
+        const int kind = trial % 5;
+        const std::size_t columns = 1 + rng() % 6;
+        const char separator = ",; \t/"[rng() % 5];
+        std::vector<std::int64_t> row(columns, 0), step(columns, 1);
+        for (std::size_t c = 0; c < columns; ++c) {
+            row[c] = static_cast<std::int64_t>(rng() % 100000) - 50000;
+            step[c] = static_cast<std::int64_t>(rng() % 200) - 100;
+        }
+        const std::size_t rows = 200 + rng() % 600;
+        for (std::size_t r = 0; r < rows; ++r) {
+            for (std::size_t c = 0; c < columns; ++c) {
+                char buffer[64];
+                switch (kind) {
+                    case 0:  // steps
+                        row[c] += step[c];
+                        std::snprintf(buffer, sizeof buffer, "%lld", static_cast<long long>(row[c]));
+                        break;
+                    case 1:  // fractions with a fixed number of digits, drifting
+                        row[c] += static_cast<std::int64_t>(rng() % 21) - 10;
+                        std::snprintf(buffer, sizeof buffer, "%lld.%03u", static_cast<long long>(row[c] / 1000), static_cast<unsigned>((row[c] < 0 ? -row[c] : row[c]) % 1000));
+                        break;
+                    case 2:  // a grid of 16-bit values, row by row
+                        std::snprintf(buffer, sizeof buffer, "0.%06u",
+                                      static_cast<unsigned>(((r % 17 * 3000 + r / 17 * 211 + c * 977) % 65536 * 1000000ull + 32767) / 65535 % 1000000));
+                        break;
+                    case 3:  // any number of digits
+                        std::snprintf(buffer, sizeof buffer, "%llu", static_cast<unsigned long long>(rng()) << (rng() % 30) >> (rng() % 40));
+                        break;
+                    default:  // a few values that repeat
+                        std::snprintf(buffer, sizeof buffer, "%u.%u", static_cast<unsigned>(rng() % 7), static_cast<unsigned>(rng() % 3) * 25);
+                        break;
+                }
+                s += buffer;
+                s += c + 1 < columns ? separator : '\n';
+            }
+        }
+        const Bytes data = text(s);
+        CHECK(round_trip(data, {}) >= rows * columns);
+        if (trial < 10) {
+            flz::CompressOptions options;
+            options.context_model = trial % 2 == 0;
+            options.byte_codes = trial % 2 != 0;
+            const Bytes packed = flz::compress(data, options);
+            CHECK(flz::decompress(packed) == data);
+        }
+    }
+    // Joined files: no numeral runs from one into the next, a file of few
+    // digits keeps them, and the starts move into the skeleton.
+    {
+        std::string table, prose;
+        for (int i = 0; i < 300; ++i)
+            table += std::to_string(1000 + i * 3) + "," + std::to_string(i % 7) + (i < 299 ? "\n" : ",77");
+        for (int i = 0; i < 200; ++i)
+            prose += "The amber jars stay on shelf " + std::to_string(i % 9) + " until the evening. ";
+        Bytes joined = text(table);
+        const std::uint64_t second = joined.size();
+        const Bytes more = text("42," + table);
+        joined.insert(joined.end(), more.begin(), more.end());
+        const std::uint64_t third = joined.size();
+        const Bytes words = text(prose);
+        joined.insert(joined.end(), words.begin(), words.end());
+        const std::vector<std::uint64_t> starts = {0, second, third};
+        const d::NumberTransform t = d::transform_numbers(joined, starts);
+        CHECK(t.numerals == 601 + 602 && t.member_starts.size() == 3 && t.member_starts[0] == 0);
+        if (t.member_starts.size() == 3) {
+            const auto s1 = static_cast<std::size_t>(t.member_starts[1]), s2 = static_cast<std::size_t>(t.member_starts[2]);
+            CHECK(s1 >= 2 && t.skeleton[s1 - 1] == t.mark && t.skeleton[s1] == t.mark && t.skeleton[s1 + 1] == ',');
+            CHECK(t.skeleton.size() - s2 == words.size() && std::equal(words.begin(), words.end(), t.skeleton.begin() + static_cast<std::ptrdiff_t>(s2)));
+        }
+        CHECK(round_trip(joined, starts) == 601 + 602);
+        // As one file, the two tables meet in one numeral, and the words give up theirs too.
+        CHECK(round_trip(joined, {}) == 601 + 602 - 1 + 200);
+    }
+    // More numerals than one model takes.
+    {
+        std::string s;
+        s.reserve(40u << 20);
+        for (std::size_t i = 0; i < nd::kModelNumerals / 3 + 1000; ++i)
+            s += std::to_string(i) + " " + std::to_string(i % 1000 * 7) + "." + std::to_string(i % 10) + " " + std::to_string((i * 2654435761u) % 97) + "\n";
+        CHECK(round_trip(text(s), {}) > nd::kModelNumerals);
+    }
+    // A damaged code or skeleton is refused or gives other bytes, never a
+    // fault.
+    {
+        const d::NumberTransform t = d::transform_numbers(sample, {});
+        Bytes back(sample.size());
+        std::size_t refused = 0;
+        for (int trial = 0; trial < 3000; ++trial) {
+            Bytes code = t.code, skeleton = t.skeleton;
+            d::NumberTable table{skeleton.size(), t.numerals, t.mark, {}};
+            switch (trial % 5) {
+                case 0:
+                    for (int k = 0; k < 1 + trial % 4; ++k)
+                        code[rng() % code.size()] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+                    break;
+                case 1: code.resize(rng() % code.size()); break;
+                case 2:
+                    for (std::uint8_t& b : code)
+                        b = static_cast<std::uint8_t>(rng());
+                    break;
+                case 3:  // a mark more or less, or another byte
+                    skeleton[rng() % skeleton.size()] = trial % 2 ? t.mark : static_cast<std::uint8_t>(rng());
+                    table.numerals = static_cast<std::uint64_t>(std::count(skeleton.begin(), skeleton.end(), t.mark));
+                    break;
+                default: table.numerals += 1 + rng() % 3; break;
+            }
+            table.code = code;
+            refused += !d::restore_numbers(table, skeleton, back);
+        }
+        CHECK(refused > 1000);
+        Bytes table;
+        d::write_number_table(table, t);
+        for (int trial = 0; trial < 2000; ++trial) {
+            Bytes bad = table;
+            bad[rng() % 16] = static_cast<std::uint8_t>(rng());
+            if (trial % 3 == 0)
+                bad.resize(rng() % bad.size());
+            d::NumberTable read;
+            std::size_t at = 0;
+            if (d::read_number_table(bad, at, sample.size(), read) && read.skeleton_size == t.skeleton.size())
+                (void)d::restore_numbers(read, t.skeleton, back);
+        }
+    }
+}
+
 void test_raw()
 {
     namespace d = flz::detail;
@@ -5101,6 +5321,13 @@ void test_golden(const fs::path& dir)
         CHECK(flz::decompress(packed) == zip);
         CHECK(region_kinds(packed, zip.size()) == std::vector<flz::detail::CodeKind>{flz::detail::CodeKind::kZip});
     }
+    // And of a text that is largely numbers, its numerals coded as numbers.
+    for (const char* archive : {"numbers_m3y.flz", "numbers_m3x.flz"}) {
+        const Bytes packed = read_file(dir / archive);
+        const Bytes numbers = read_file(dir / "numbers_sample.txt");
+        CHECK(flz::decompress(packed) == numbers);
+        CHECK(region_kinds(packed, numbers.size()) == std::vector<flz::detail::CodeKind>{flz::detail::CodeKind::kNumbers});
+    }
     // And of raw files whose sensor data a camera codec holds: lossless JPEG
     // tiles two by two, column by column, with low bits 0; Nikon's lossy data
     // with a split; packed data with padded rows; Olympus's data; Sony's
@@ -5148,7 +5375,7 @@ void test_corrupt_input(const fs::path& dir)
                              "raw_nikon_m3x.flz", "raw_packed_m3y.flz", "raw_olympus_m3x.flz", "raw_sony_m3x.flz",
                              "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz", "jpeg_progressive_m3x.flz", "png_pillow_m3x.flz",
                              "png_rgb16_m3y.flz", "png_pillow_net_m3x.flz", "png_rgba_net_m3x.flz", "pdf_m3y.flz", "pdf_m3x.flz",
-                             "video_m3y.flz", "video_m3x.flz", "zip_m3y.flz", "zip_m3x.flz"})
+                             "video_m3y.flz", "video_m3x.flz", "zip_m3y.flz", "zip_m3x.flz", "numbers_m3y.flz", "numbers_m3x.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
     // with limits that are reached.
@@ -5701,6 +5928,7 @@ int main(int argc, char* argv[])
         {"cabac engine", [](const fs::path&) { test_cabac_engine(); }},
         {"video coding", test_video_coding},
         {"zip coding", test_zip_coding},
+        {"number coding", test_number_coding},
         {"raw", [](const fs::path&) { test_raw(); }},
         {"lossless jpeg", [](const fs::path&) { test_lossless_jpeg(); }},
         {"raw codecs", [](const fs::path&) { test_raw_codecs(); }},

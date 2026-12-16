@@ -211,6 +211,25 @@ extensions 19%, Office documents and books 13%. Packing took 3.3 times as long
 and unpacking 2.8 times as long, one program start per file counted; 4 files
 packed larger than before, by 3 KB in all.
 
+Text that is largely numbers has its numerals taken out and coded as numbers
+(kind 21, below): tables such as CSV files, logs, colour tables, 3D models
+written as text. A text coder takes a numeral digit by digit, though the
+numerals of such a text follow each other arithmetically. Each numeral is
+predicted from the numerals that stood in the same place of a line before it
+and from those just before it, by a plane through its neighbours in a table
+or a grid, and only its distance from the prediction is coded; a numeral that
+repeats an earlier one is named by a guess or by how lately it was used. The
+input is packed both ways at once, with and without its numerals, and the
+smaller is kept, so no input packs larger. On 22 such files of 55 MB (colour
+tables, tables, a log, 3D models written as text, a package index), every file
+unpacked byte for byte. With no option they pack to 6.7% of their size, where
+FLZ packed them to 10.0% before and xz `-9e` to 9.3%: colour tables 54% smaller
+than before, a log 41%, 3D models 40%, tables 28%; with context models, 6.7%
+against 9.3% before. Packing took 1.1 to 1.3 times as long and unpacking 1.3 to
+1.4 times as long. The 290 colour tables of one application (274 MB of
+decimals) pack as one archive to 24.2 MB, where they took 51.8 MB before, and
+unpack in half the time.
+
 ## Archives of directories
 
 `flz dir` packs a whole directory into `dir.flza`; `flz dir.flza` unpacks it
@@ -586,7 +605,7 @@ JPEG image, 16 = camera data kept as it is, 17 = a PNG image's data, 18 = the
 whole input with the zlib streams of its PDF documents decompressed, 19 = the
 whole input with the slice data of its H.264 videos coded by a model, 20 = the
 whole input with the deflate members of its ZIP and gzip files decompressed,
-below),
+21 = the whole input with its numerals coded as numbers, below),
 its distance from the end of the region before (from the start of the data for
 the first) and its size. 64-bit Arm regions start and end on multiples of 4.
 Positions below are offsets in the whole unpacked data.
@@ -1114,7 +1133,8 @@ four bytes, most significant first, if bit 1; a varint with the size of the
 deflate code and the code (as for PNG images, above), without its first two
 bytes if bit 2. Then a whole packed stream, with its own byte 0, that unpacks
 to the transformed input; it is never itself a stream of byte 0 = 17 whose
-table's one region is of kind 18, 19 or 20. The decoder unpacks the transformed
+table's one region is of kind 18, 19 or 20, though it may be one of kind 21.
+The decoder unpacks the transformed
 input, writes each stream's deflate data from its decompressed bytes and its
 code, on all cores, the longest first, and puts the input together: the bytes
 kept, then per stream its zlib header, its deflate data and its check.
@@ -1154,7 +1174,7 @@ more, at most the number of entries), per segment a varint with the number of
 entries it holds (the entries in order, all of them) and a varint with the
 size of its code, then the codes. Then a whole packed stream, with its own
 byte 0, that unpacks to the reduced input; it is never itself a stream of byte
-0 = 17 whose table's one region is of kind 18, 19 or 20.
+0 = 17 whose table's one region is of kind 18, 19, 20 or 21.
 
 The decoder unpacks the reduced input, reads the parameter sets of the entries
 from it in order to know those in force at the start of each segment, and
@@ -1218,9 +1238,9 @@ the other bits 0); a varint with the size of the deflate code and the code (as
 for PNG images, above), without its first two bytes if bit 0. Then a whole
 packed stream, with its own byte 0, that unpacks to the transformed input; it
 may be a stream of kind 18, so that the PDF documents inside ZIP and gzip files
-have their streams decompressed too, or of kind 20 again, for members inside
-members, as long as at most three streams of kind 20 nest, but never one of
-kind 19. The decoder unpacks the transformed input, writes each member's
+have their streams decompressed too, of kind 21, or of kind 20 again, for
+members inside members, as long as at most three streams of kind 20 nest, but
+never one of kind 19. The decoder unpacks the transformed input, writes each member's
 deflate data from its decompressed bytes and its code, on all cores, the
 longest first, and puts the input together: the bytes kept, then per member
 its deflate data and, with bit 1, its trailer.
@@ -1257,6 +1277,110 @@ decompressed members mix XML, text and other data, and which way packs them
 smaller varies from file to file. The classic coding never transforms ZIP or
 gzip files, and no coding looks for members in an input whose H.264 video it
 takes (kind 19).
+
+**Numbers (kind 21).** Byte 0 is 17 (byte codes and code regions) whatever the
+coding, and the table holds one region of kind 21, the whole unpacked data.
+The table of the numerals follows: a varint with the size of the skeleton
+(the input with one byte, the mark, in place of every numeral taken); the
+mark, a byte value the input does not use; a varint with the number of
+numerals taken (one or more, as many as the skeleton has marks); a varint with
+the size of their code, and the code. Then a whole packed stream, with its own
+byte 0, that unpacks to the skeleton; it never holds a region of kind 18, 19,
+20 or 21 itself, while the stream inside a kind 18 or kind 20 region may be of
+kind 21. The decoder unpacks the skeleton and walks it: the bytes between
+marks go to the output as they are, and for every mark the next numeral is
+read from the code and written as text.
+
+A numeral is an optional sign (`-` or `+`), digits, and optionally a point
+and more digits, of at most 18 digits in all. It is coded as a value (its
+digits as one whole number, with its sign), the number of digits after its
+point, and how it is written: the number of digits before the point (more
+than the value needs when zeros fill them up, none in `.5`) and whether a plus
+sign stands. The code is one stream of the range coder of the context models,
+its bits adaptive (the counters of the PNG and deflate codes, with a limit of
+30) or plain. Everything is computed in whole numbers; values with different
+numbers of digits after the point are brought to the same number first,
+rounding halves away from zero.
+
+*Lanes.* The model keeps a record, a lane, for each of four roles of a
+numeral, found by hashing what the skeleton shows before its mark: the first
+12 bytes of its line up to the line's first mark, with its place in the line
+(the byte before the mark, and how often that byte stood in the line before
+it); the place alone; the bytes since the mark before, up to 16; the byte
+before alone. A lane holds its last value and number of digits after the
+point, its last step (the last value less the one before), the distances of
+its last value from the three numerals before that one, how its numerals are
+written, the outcomes of its last guesses, and a score for each of 31
+predictions: 64 times the bit length of the prediction's miss, averaged with
+a weight of a quarter for the newest. A lane of the second role that has been
+used 32 times gets a history of its last 32,768 values (at most 64 lanes do).
+
+*Predictions.* Per lane, its last value, and its last value plus its last
+step; each of the 12 numerals before; each of the nearest 3 of them plus the
+distance it had from the last value of the lane named first below (in a
+table, the plane through the left, upper and upper-left neighbours); for a
+lane with a history, once a row length is found for it, the value a row
+back, the plane through that value, the value before it and the value before
+the last one, and with a layer length the block through the layer; and 0.
+The lane named first is the one with the lowest score of any prediction, and
+its number of digits after the point is the one all predictions are made
+with. The best prediction is the one with the lowest sum of scores over the
+lanes found, and the second best the next that offers another value. A
+history is searched when it holds 64 values, then each time it has doubled,
+and from 65,536 on every 65,536 values: among its newest 16,898 values, the
+row length from 2 to 8,192 whose plane predictions miss by the fewest bits
+over the newest 512, if that is a quarter of a bit per value fewer than for
+the last value and for the last value plus the last step; then the layer
+length, greater than the row length, whose block predictions miss by a
+quarter of a bit fewer again. The same search looks for a hidden grid: the
+smallest of 63, 64, 127, 128 and so on up to 2^20 of which 63 in 64 of the
+newest 512 values (below 2,048 in size) are whole multiples of its inverse,
+rounded half to even to the 3 to 9 digits after the point they are written
+with, as a table of 16-bit numbers saved as decimals has them; a grid counts
+only if its step is at least 4 units of the last digit. On a grid, the best two predictions move
+to the nearest multiple.
+
+*Coding a numeral.* First the exact guesses, each one bit, until one is
+right: the numeral at the place where an earlier run of numerals goes on
+(the place after the last time the four numerals before stood together; the
+run is followed until it has missed four numerals in a row, and gives way
+after a miss to another place the four numerals point at); the numeral that
+followed the two numerals before the last time; the best prediction; the
+numeral that followed the numeral before; the second best prediction. A guess
+that offers the same value as an earlier one is not asked. If none is right,
+one bit says whether the value is named by its rank among the values used
+lately (0 for the latest; its bit length through a tree, one bit under the
+leading one, the rest plain) or by its distance from the best prediction:
+first whether the number of digits after the point is the expected one (if
+not, it follows through a tree), then, on a grid and with a value on it, one
+bit saying so, after which the distance is counted in multiples; the sign of
+the distance, its bit length through a tree chosen by the score of the
+prediction, its two bits under the leading one and the rest plain. Then how
+the numeral is written: for a value of 0 whether a minus sign stands,
+otherwise for a value that is not negative whether a plus sign does, and
+whether it has the expected number of digits before the point (that of the
+place the same value was found at, or the lane's); if not, the number
+follows through a tree. The model starts afresh every 4,194,304 numerals.
+[src/number_coding.hpp](src/number_coding.hpp) has the contexts of every bit.
+
+The encoder decides alone which numerals it takes, as the decoder only puts
+one numeral in for every mark. It takes them from an input that has an unused
+byte value, per joined file only where at least one byte in ten is a digit,
+and only if 64 or more are taken. Digits stay in the text in words of six or
+more hexadecimal digits with a letter among them (hashes, colours; not in
+digits, one `e` and more digits, a number with an exponent, whose two parts
+are two numerals) and in runs of 32 or more letters, digits, `+` and `/` with
+four or more letters (base64 data, long names). No numeral runs across the
+start of a joined file. The mark is the first unused byte of `~`, `` ` ``,
+`^`, `|`, `@`, `$`, `#`, then of the control bytes from 127 down without tab
+and line ends, then of the bytes from 255 down, so that the skeleton of a
+text is still text. The skeleton is coded as any other input, on one thread,
+while the input as it is is coded on another, and the smaller of the two
+streams is kept. Only where four ninths or more of the skeleton are marks, as
+in a table of nothing but numbers, the automatic coding codes it with byte
+codes: it is the same few bytes over and over, each a token of its own, which
+byte codes pack as small as token cells do and unpack in far less memory. The classic coding never takes numerals out, and no coding
+does in an input whose H.264 video it takes (kind 19).
 
 The encoder takes the regions from the input's own headers: the sections that
 hold instructions in 64-bit Mach-O images (also inside universal binaries), the
@@ -1313,8 +1437,9 @@ transforms are defined by [src/code_filter.hpp](src/code_filter.hpp) and
 [src/png_coding.hpp](src/png_coding.hpp),
 [src/deflate_coding.hpp](src/deflate_coding.hpp) and
 [src/image_coding.hpp](src/image_coding.hpp), the PDF streams by
-[src/pdf_coding.hpp](src/pdf_coding.hpp), and the ZIP and gzip members by
-[src/zip_coding.hpp](src/zip_coding.hpp).
+[src/pdf_coding.hpp](src/pdf_coding.hpp), the ZIP and gzip members by
+[src/zip_coding.hpp](src/zip_coding.hpp), and the numerals of kind 21 by
+[src/number_coding.hpp](src/number_coding.hpp).
 
 ## Notes
 

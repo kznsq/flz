@@ -45,6 +45,7 @@
 #include "code_filter.hpp"
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
+#include "number_coding.hpp"
 #include "video_coding.hpp"
 #include "zip_coding.hpp"
 #include "png_coding.hpp"
@@ -4329,6 +4330,42 @@ bool may_transform(std::span<const std::uint8_t> input, const CompressOptions& o
            options.level <= kMaxLevel && input.size() <= kMaxInputSize;
 }
 
+// The packed stream of `input`, as encode_stream makes it once the zlib
+// streams of PDF documents are decompressed; `both_ways` as for encode_input.
+// Text that is largely numbers (number_coding.hpp) is packed two ways at
+// once: as it is, and as the stream of the input with its numerals taken
+// out, after the table that holds their code. The smaller is kept: numerals
+// that follow no arithmetic pack better as text.
+std::vector<std::uint8_t> encode_numbers(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways)
+{
+    if (may_transform(input, options)) {
+        NumberTransform numbers = transform_numbers(input, options.member_starts);
+        if (numbers.numerals != 0) {
+            CompressOptions quiet = options;
+            quiet.progress = {};
+            auto as_text = std::async(std::launch::async, [&] { return encode_input(input, quiet, both_ways); });
+            CompressOptions inner = options;
+            inner.member_starts = std::move(numbers.member_starts);
+            // What is left of a table of nothing but numbers is the same few
+            // bytes over and over, each a token of its own: byte codes pack
+            // it as small as token cells do, and unpack it in far less memory.
+            if (inner.token_cells && numbers.numerals * 9 >= numbers.skeleton.size() * 4) {
+                inner.token_cells = false;
+                inner.context_model = false;
+                inner.byte_codes = true;
+            }
+            const std::vector<std::uint8_t> packed = encode_input(numbers.skeleton, inner, both_ways);
+            std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+            write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kNumbers}});
+            write_number_table(out, numbers);
+            out.insert(out.end(), packed.begin(), packed.end());
+            std::vector<std::uint8_t> text = as_text.get();
+            return out.size() < text.size() ? out : text;
+        }
+    }
+    return encode_input(input, options, both_ways);
+}
+
 // The packed stream of `input`, as encode_stream makes it once the deflate
 // members of ZIP and gzip files are decompressed; `both_ways` as for
 // encode_input.
@@ -4347,7 +4384,7 @@ std::vector<std::uint8_t> encode_documents(std::span<const std::uint8_t> input, 
         if (!pdf.streams.empty()) {
             CompressOptions inner = options;
             inner.member_starts = std::move(pdf.member_starts);
-            const std::vector<std::uint8_t> packed = encode_input(pdf.transformed, inner, both_ways);
+            const std::vector<std::uint8_t> packed = encode_numbers(pdf.transformed, inner, both_ways);
             std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
             write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kPdf}});
             write_pdf_table(out, pdf);
@@ -4355,7 +4392,7 @@ std::vector<std::uint8_t> encode_documents(std::span<const std::uint8_t> input, 
             return out;
         }
     }
-    return encode_input(input, options, both_ways);
+    return encode_numbers(input, options, both_ways);
 }
 
 // ZIP and gzip files (zip_coding.hpp): the stream of the input with the

@@ -8,6 +8,7 @@
 #include "code_filter.hpp"
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
+#include "number_coding.hpp"
 #include "video_coding.hpp"
 #include "zip_coding.hpp"
 #include "png_coding.hpp"
@@ -516,6 +517,13 @@ bool is_video_table(std::span<const std::uint8_t> packed, std::size_t at)
     return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kVideo);
 }
 
+// Whether the region table at `at` is that of an input whose numerals are
+// coded as numbers: one region, of kind kNumbers.
+bool is_number_table(std::span<const std::uint8_t> packed, std::size_t at)
+{
+    return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kNumbers);
+}
+
 // Whether `inner`, the packed stream inside a transform, opens with the table
 // of a transform itself: of PDF documents, of an H.264 video or of ZIP members.
 bool holds_transform(std::span<const std::uint8_t> inner)
@@ -524,10 +532,39 @@ bool holds_transform(std::span<const std::uint8_t> inner)
            (is_pdf_table(inner, 1) || is_video_table(inner, 1) || is_zip_table(inner, 1));
 }
 
+// Whether `inner`, the packed stream inside a transform, opens with the table
+// of numerals coded as numbers.
+bool holds_numbers(std::span<const std::uint8_t> inner)
+{
+    return inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && is_number_table(inner, 1);
+}
+
+// Unpacks into `output` an input whose numerals were taken out and coded as
+// numbers (number_coding.hpp): the region table at `at` (its one region must
+// cover the whole output), the table with the code of the numerals, then the
+// packed stream of the input without them, which never holds the table of a
+// transform itself.
+void decode_numbers(std::span<const std::uint8_t> packed, std::size_t at, std::span<std::uint8_t> output)
+{
+    std::vector<CodeRegion> regions;
+    NumberTable table;
+    if (!read_code_regions(packed, at, output.size(), regions) || regions.size() != 1 || regions[0].kind != CodeKind::kNumbers ||
+        regions[0].offset != 0 || regions[0].size != output.size() || !read_number_table(packed, at, output.size(), table))
+        corrupt("bad number table");
+    const std::span<const std::uint8_t> inner = packed.subspan(at);
+    if (holds_transform(inner) || holds_numbers(inner))
+        corrupt("bad number table");
+    std::vector<std::uint8_t> skeleton(static_cast<std::size_t>(table.skeleton_size));
+    decode_stream(inner, skeleton);
+    if (!restore_numbers(table, skeleton, output))
+        corrupt("numbers do not fit the input");
+}
+
 // Unpacks into `output` an input whose PDF zlib streams were decompressed in
 // place (pdf_coding.hpp): the region table at `at` (its one region must cover
 // the whole output), the table of the streams, then the packed stream of the
-// transformed input, which never holds the table of a transform itself.
+// transformed input, which may hold the table of numerals coded as numbers
+// but never that of PDF documents, of an H.264 video or of ZIP members.
 void decode_pdf(std::span<const std::uint8_t> packed, std::size_t at, std::span<std::uint8_t> output)
 {
     std::vector<CodeRegion> regions;
@@ -549,7 +586,7 @@ void decode_pdf(std::span<const std::uint8_t> packed, std::size_t at, std::span<
 // (video_coding.hpp): the region table at `at` (its one region must cover the
 // whole output), the video table with the codes of the segments, then the
 // packed stream of the reduced input, which never holds the table of a
-// transform itself.
+// transform itself, nor that of numerals coded as numbers.
 void decode_video(std::span<const std::uint8_t> packed, std::size_t at, std::span<std::uint8_t> output)
 {
     std::vector<CodeRegion> regions;
@@ -558,7 +595,7 @@ void decode_video(std::span<const std::uint8_t> packed, std::size_t at, std::spa
         regions[0].offset != 0 || regions[0].size != output.size() || !read_video_table(packed, at, output.size(), table))
         corrupt("bad video table");
     const std::span<const std::uint8_t> inner = packed.subspan(at);
-    if (holds_transform(inner))
+    if (holds_transform(inner) || holds_numbers(inner))
         corrupt("bad video table");
     std::vector<std::uint8_t> reduced(static_cast<std::size_t>(table.reduced_size));
     decode_stream(inner, reduced);
@@ -570,9 +607,9 @@ void decode_video(std::span<const std::uint8_t> packed, std::size_t at, std::spa
 // decompressed in place (zip_coding.hpp): the region table at `at` (its one
 // region must cover the whole output), the table of the members, then the
 // packed stream of the transformed input, which may hold the table of PDF
-// documents, or that of members again while fewer than kMaxZipLayers
-// transforms nest (`layer` of them do around this one), but never that of an
-// H.264 video.
+// documents, that of numerals coded as numbers, or that of members again
+// while fewer than kMaxZipLayers transforms nest (`layer` of them do around
+// this one), but never that of an H.264 video.
 void decode_zip(std::span<const std::uint8_t> packed, std::size_t at, std::span<std::uint8_t> output, int layer)
 {
     std::vector<CodeRegion> regions;
@@ -673,6 +710,12 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                 decode_pdf(packed, start, output);
                 return;
             }
+            if (is_number_table(packed, start)) {
+                if (header_flags != (kByteCodes | kCodeRegions))
+                    corrupt("bad number table");
+                decode_numbers(packed, start, output);
+                return;
+            }
             if (is_source_table(packed, start)) {
                 std::vector<std::uint8_t> text(source_text_size(packed, start, output.size()));
                 decode_coded(static_cast<std::uint8_t>(header_flags & ~kCodeRegions), packed.subspan(start), text);
@@ -684,7 +727,7 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                 std::any_of(regions.begin(), regions.end(),
                             [](const CodeRegion& r) {
                                 return r.kind == CodeKind::kSource || r.kind == CodeKind::kPdf || r.kind == CodeKind::kVideo ||
-                                       r.kind == CodeKind::kZip;
+                                       r.kind == CodeKind::kZip || r.kind == CodeKind::kNumbers;
                             }))
                 corrupt("bad code region table");
             header_flags &= static_cast<std::uint8_t>(~kCodeRegions);

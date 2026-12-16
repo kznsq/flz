@@ -98,7 +98,14 @@
 // kCodeRegions; the table of the members follows, then a whole packed stream
 // of the transformed input, which may hold a kPdf region, or a kZip region
 // again as long as at most kMaxZipLayers kZip regions nest, but never a
-// kVideo region.
+// kVideo region. A region of kind kNumbers (an input whose numerals are taken
+// out and coded as numbers, number_coding.hpp) is again the only region,
+// covering the whole unpacked data, under byte 0 = kByteCodes | kCodeRegions;
+// the table with the code of the numerals follows, then a whole packed
+// stream of the input without them, which never holds a region of kind kPdf,
+// kVideo, kZip or kNumbers itself. The packed stream inside a kPdf or kZip
+// region may hold a kNumbers region; the one inside a kVideo region never
+// does.
 #pragma once
 
 #include <array>

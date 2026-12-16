@@ -5,7 +5,8 @@ compression, by Andrii Frolov aka kznsq.
 
 FLZ packs any file or folder. It looks at what it is packing and codes each
 kind of data with a model made for it: text as words, source code with its
-indents predicted, executables as instructions, XML as markup. It even
+indents predicted, executables as instructions, XML as markup, the numbers of
+tables, logs and colour tables as numbers. It even
 shrinks files that are already compressed: ZIP and gzip files (and the Office
 documents, Java and Android packages built on ZIP) and PDF documents through
 what their compressed parts hold, H.264 videos through the decisions of their
@@ -36,8 +37,9 @@ each of them from the start.
 (smallest); the default is 3.
 
 **Models for each kind of data**: executables, XML, program source, raw
-photographs, JPEG and PNG images, PDF documents, H.264 videos and ZIP and gzip
-files, described [below](#models-for-each-kind-of-data).
+photographs, JPEG and PNG images, PDF documents, H.264 videos, ZIP and gzip
+files and text that is largely numbers, described
+[below](#models-for-each-kind-of-data).
 
 **Archives of directories**: `flz dir` packs a whole directory into one file.
 
@@ -349,6 +351,24 @@ mode but `-1`, with no further option.
   deflate shrank it; encrypted members, members that deflate only stored as
   they were, and members written by an encoder so unlike zlib that the
   corrections would not pay are left as they are.
+- **Numbers in text**. Tables (CSV files and the like), logs, colour tables
+  and 3D models written as text are mostly numbers. Every compressor takes a
+  number digit by digit, as if it were a word, though such numbers follow
+  each other by arithmetic: the next time stamp is the last one plus a step,
+  and a value of a colour table lies on the plane through its neighbours. FLZ
+  takes every number out of such a text and codes it as a number. It lines
+  the numbers up by itself, by their place in a line and the text in front of
+  them, whatever the format. It predicts each one from the number above it,
+  from that number plus the last step, from the numbers just before it, or,
+  in a table or a grid, from the plane through its neighbours, and codes only
+  how far the number is from the best prediction. A number that simply
+  repeats an earlier one is named by a short guess. Values on a hidden coarse
+  grid, such as the 16-bit steps of a colour table saved as decimals, are
+  counted in steps of that grid. The text without its numbers is packed as
+  any other text. Hashes, base64 data and other digits that are no numbers
+  stay in the text. FLZ packs such a text both ways at once, with and
+  without its numbers taken out, and keeps the smaller, so no file packs
+  larger than before.
 
 ## Archives of directories
 
@@ -357,7 +377,8 @@ mode but `-1`, with no further option.
 data), and each kind is packed as one stream, so a repeat between two files is
 found as easily as a repeat within one file, while every executable, raw
 photograph, JPEG and PNG image, PDF document, H.264 video and ZIP or gzip file
-still gets its own model.
+still gets its own model, and the numbers of text files are coded as numbers
+where a tenth or more of a file is digits.
 Neural network weights shipped twice, once as 32-bit numbers and once rounded
 to 16 bits, are found by their content, and for the 32-bit copy only the bits
 that the rounding dropped are coded. Unpacking decodes several pieces at once
@@ -490,6 +511,18 @@ Measured on other files (details in [DESIGN.md](DESIGN.md)):
   several times the bytes, coded as text, programs and pictures, and each
   member's deflate data is written again. 4 files pack larger than before,
   by 3 KB in all.
+- On 22 files that are largely numbers (55 MB: colour tables, tables such as
+  CSV files, a system log, 3D models written as text, a package index), every
+  file unpacked byte for byte, and none packs larger than before. With no
+  option they pack to 6.7% of their size, where FLZ packed them to 10.0%
+  before taking their numbers out and xz `-9e` packs them to 9.3%. Against
+  FLZ before: colour tables 54% smaller, the log 41%, 3D models 40%, tables
+  28%; text whose numbers follow no arithmetic (sizes, hashes, long random
+  values) packs as before. With `-x` they pack to 6.7% against 9.3% before.
+  Packing takes 1.1 to 1.3 times as long and unpacking 1.3 to 1.4 times as
+  long. A folder of 290 colour tables (274 MB of text) packs to 24.2 MB,
+  where it took 51.8 MB before, and unpacks in half the time, though in 1.7
+  times the memory, since each piece of an archive has its own number model.
 
 ### How it was measured
 
