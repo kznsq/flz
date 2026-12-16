@@ -38,6 +38,7 @@
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
 #include "number_coding.hpp"
+#include "sample_coding.hpp"
 #include "zip_coding.hpp"
 #include "png_coding.hpp"
 #include "raw_filter.hpp"
@@ -4641,8 +4642,12 @@ void test_raw()
         if (coding == 0)
             continue;
         CHECK(packed.size() > 10 && (packed[8] & 1) != 0 && packed[10] == static_cast<std::uint8_t>(d::CodeKind::kSensor));
+        // The same file without what marks it as a raw photograph may have
+        // its sensor data taken as an array of samples (sample_coding.hpp),
+        // which knows nothing of the colour filter: the sensor coding packs
+        // no larger.
         const std::size_t without = flz::compress(plain, options).size();
-        if (packed.size() * 100 >= without * 98) {
+        if (packed.size() > without) {
             std::fprintf(stderr, "sensor coding does not pay%s: %zu vs %zu\n", kCodings[static_cast<std::size_t>(coding)], packed.size(), without);
             ++g_failures;
         }
@@ -4709,8 +4714,12 @@ void test_raw()
             CHECK(packed.size() > 10 && (packed[8] & 1) != 0 && packed[10] == static_cast<std::uint8_t>(d::CodeKind::kSensor));
             if (coding == 1) {
                 sizes[0] = packed.size();
-                if (packed.size() * 100 >= flz::compress(plain, options).size() * 98) {
-                    std::fprintf(stderr, "sensor coding of X-Trans does not pay\n");
+                // The same data without what marks it as a raw photograph
+                // packs about as small on these made-up samples: the sensor
+                // coding stays within a hundredth of it.
+                const std::size_t without = flz::compress(plain, options).size();
+                if (packed.size() * 100 > without * 101) {
+                    std::fprintf(stderr, "sensor coding of X-Trans does not pay: %zu vs %zu\n", packed.size(), without);
                     ++g_failures;
                 }
             }
@@ -5328,6 +5337,13 @@ void test_golden(const fs::path& dir)
         CHECK(flz::decompress(packed) == numbers);
         CHECK(region_kinds(packed, numbers.size()) == std::vector<flz::detail::CodeKind>{flz::detail::CodeKind::kNumbers});
     }
+    // And of a file with arrays of binary samples, coded as samples.
+    for (const char* archive : {"samples_m3y.flz", "samples_m3x.flz"}) {
+        const Bytes packed = read_file(dir / archive);
+        const Bytes samples = read_file(dir / "samples_sample.bin");
+        CHECK(flz::decompress(packed) == samples);
+        CHECK(region_kinds(packed, samples.size()) == std::vector<flz::detail::CodeKind>{flz::detail::CodeKind::kSamples});
+    }
     // And of raw files whose sensor data a camera codec holds: lossless JPEG
     // tiles two by two, column by column, with low bits 0; Nikon's lossy data
     // with a split; packed data with padded rows; Olympus's data; Sony's
@@ -5339,6 +5355,327 @@ void test_golden(const fs::path& dir)
     CHECK(flz::decompress(read_file(dir / "raw_sony_m3x.flz")) == generated_codec_raw(small_codec_raw(CodecRaw::kSony)));
     CHECK(flz::decompress(read_file(dir / "raw_panasonic_m3x.flz")) == generated_codec_raw(small_codec_raw(CodecRaw::kPanasonic)));
     CHECK(flz::decompress(read_file(dir / "raw_phase_one_m3x.flz")) == generated_codec_raw(small_codec_raw(CodecRaw::kPhaseOne)));
+}
+
+// Arrays of binary samples coded as samples (sample_coding.hpp). The whole
+// number logarithm and the entropy built on it; the sample file's two arrays
+// (a 16-bit stereo sound, an 8-bit picture of three channels) are found
+// with their kinds and rows, taken out and put back; joined files start at
+// the right places of the rest; ranges to skip are left alone; every coding
+// packs the file as one region of kind kSamples, smaller, and the same each
+// time. Stretches of every width, byte order, sign, number of channels and
+// row are coded and decoded exactly, with samples at both ends of their
+// range. Tables that break a rule are refused, damaged ones are refused or
+// give some bytes, and a code cut short is refused. Text, noise and small
+// inputs keep all their bytes; an executable keeps its arrays; an array
+// inside a ZIP member is taken from the decompressed member, and numerals
+// in what an array leaves behind are still coded as numbers.
+void test_sample_coding(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    namespace sd = flz::detail::sample_detail;
+    std::mt19937 rng(501);
+    for (std::uint32_t n = 0; n < 32; ++n)
+        CHECK(sd::log2_16(std::uint32_t{1} << n) == n << 16);
+    CHECK(sd::log2_16(3) == 103872 && sd::log2_16(10) == 217705 && sd::log2_16(1000) == 653117 && sd::log2_16(0xFFFFFFFFu) == 2097151);
+    for (std::uint32_t x = 1; x < 70000; ++x)
+        CHECK(sd::log2_16(x) <= sd::log2_16(x + 1));
+    {
+        Bytes every;
+        for (int k = 0; k < 4096; ++k)
+            every.push_back(static_cast<std::uint8_t>(k));
+        CHECK(sd::byte_cost(every.data(), every.size()) == 8 * 64);
+        const Bytes one(4096, 7);
+        CHECK(sd::byte_cost(one.data(), one.size()) == 0);
+        Bytes two = one;
+        std::fill(two.begin(), two.begin() + 2048, std::uint8_t{9});
+        CHECK(sd::byte_cost(two.data(), two.size()) == 64);
+    }
+
+    // The classic coding stands in for the general coder: it takes no arrays
+    // out itself.
+    const d::GeneralSize general = [](std::span<const std::uint8_t> part) { return flz::compress(part).size(); };
+    const Bytes sample = read_file(dir / "samples_sample.bin");
+    const auto same_stretch = [](const sd::Stretch& a, const sd::Stretch& b) {
+        return a.begin == b.begin && a.frames == b.frames && a.width == b.width && a.big == b.big && a.is_signed == b.is_signed &&
+               a.channels == b.channels && a.row == b.row;
+    };
+    // `t` written as a table, read again and put back into `data`.
+    const auto restores = [&](const d::SampleTransform& t, const Bytes& data) {
+        Bytes table;
+        d::write_sample_table(table, t);
+        d::SampleTable read;
+        std::size_t at = 0;
+        if (!d::read_sample_table(table, at, data.size(), read) || at != table.size() || read.rest_size != t.rest.size() ||
+            read.stretches.size() != t.stretches.size())
+            return false;
+        for (std::size_t k = 0; k < t.stretches.size(); ++k)
+            if (!same_stretch(read.stretches[k], t.stretches[k]))
+                return false;
+        Bytes back(data.size());
+        return d::restore_samples(read, t.rest, back) && back == data;
+    };
+    const d::SampleTransform whole = d::transform_samples(sample, {}, {}, general);
+    CHECK(whole.stretches.size() == 2);
+    if (whole.stretches.size() == 2) {
+        const sd::Stretch& sound = whole.stretches[0];
+        const sd::Stretch& picture = whole.stretches[1];
+        // The sound is bytes 2000 to 98000 of the sample, the picture bytes
+        // 98700 to 185100: each is found to within 512 bytes, inside.
+        const std::uint64_t sound_end = sound.begin + sound.bytes(), picture_end = picture.begin + picture.bytes();
+        CHECK(sound.width == 2 && !sound.big && sound.is_signed && sound.channels == 2 && sound.row == 0);
+        CHECK(sound.begin >= 2000 && sound.begin < 2512 && sound_end > 97488 && sound_end <= 98000);
+        CHECK(picture.width == 1 && !picture.is_signed && picture.channels == 3 && picture.row == 240);
+        CHECK(picture.begin >= 98700 && picture.begin < 99212 && picture_end > 184588 && picture_end <= 185100);
+        CHECK(whole.rest.size() == sample.size() - sound.bytes() - picture.bytes());
+        CHECK(whole.code.size() * 2 < sample.size());
+        CHECK(restores(whole, sample));
+        // Joined files: at the start, inside each array, between them, in
+        // the bytes left and at the end.
+        const d::SampleTransform joined =
+            d::transform_samples(sample, {0, 50000, sound_end + 7, picture.begin + 100, picture_end + 3, sample.size()}, {}, general);
+        CHECK(joined.member_starts == std::vector<std::uint64_t>({0, sound.begin, sound.begin + 7, picture.begin - sound.bytes(),
+                                                                  picture_end + 3 - sound.bytes() - picture.bytes(), whole.rest.size()}) &&
+              joined.rest == whole.rest && joined.code == whole.code);
+        // The sound barred: the picture alone, behind a rest that holds the sound.
+        const d::SampleTransform barred = d::transform_samples(sample, {}, {{0, picture.begin}}, general);
+        CHECK(barred.stretches.size() == 1 && barred.stretches[0].begin >= picture.begin && barred.stretches[0].row == 240 &&
+              barred.rest.size() > picture.begin);
+        CHECK(restores(barred, sample));
+        CHECK(d::transform_samples(sample, {}, {{0, sample.size()}}, general).stretches.empty());
+        CHECK(d::transform_samples(sample, {}, {{sample.size() - 5, sample.size()}}, general).stretches.size() == 2);
+    }
+    for (int coding = 1; coding < 4; ++coding) {
+        flz::CompressOptions options;
+        options.context_model = coding == 1;
+        options.byte_codes = coding == 2;
+        options.token_cells = coding == 3;
+        const Bytes packed = flz::compress(sample, options);
+        CHECK(flz::decompress(packed) == sample);
+        CHECK(region_kinds(packed, sample.size()) == std::vector<d::CodeKind>{d::CodeKind::kSamples});
+        CHECK(flz::compress(sample, options) == packed);
+        if (packed.size() * 2 >= sample.size()) {
+            std::fprintf(stderr, "sample coding does not pay%s: %zu of %zu\n", kCodings[static_cast<std::size_t>(coding)], packed.size(), sample.size());
+            ++g_failures;
+        }
+    }
+    CHECK(flz::decompress(flz::compress(sample)) == sample);
+    CHECK(region_kinds(flz::compress(sample), sample.size()).empty());
+
+    // One stretch of each kind between other bytes, coded here and put back.
+    // The samples wander, jump to the ends of their range now and then, and
+    // in a picture follow the row above.
+    for (int width = 1; width <= sd::kMaxWidth; ++width)
+        for (int big = 0; big < (width > 1 ? 2 : 1); ++big)
+            for (int is_signed = 0; is_signed < 2; ++is_signed)
+                for (int channels = 1; channels <= sd::kMaxChannels; ++channels)
+                    for (const std::uint32_t row : {std::uint32_t{0}, sd::kMinRow, std::uint32_t{37}}) {
+                        sd::Stretch s;
+                        s.begin = 5 + rng() % 9;
+                        s.frames = 500 + rng() % 700;
+                        s.width = width;
+                        s.big = big != 0;
+                        s.is_signed = is_signed != 0;
+                        s.channels = channels;
+                        s.row = row;
+                        const std::int64_t full = std::int64_t{1} << (8 * width), lowest = is_signed ? -full / 2 : 0;
+                        Bytes data(static_cast<std::size_t>(s.begin + s.bytes()) + 3 + rng() % 9);
+                        for (std::uint8_t& b : data)
+                            b = static_cast<std::uint8_t>(rng());
+                        std::vector<std::int64_t> values(static_cast<std::size_t>(s.frames) * static_cast<std::size_t>(channels));
+                        for (std::size_t k = 0; k < values.size(); ++k) {
+                            const std::size_t frame = k / static_cast<std::size_t>(channels);
+                            const std::int64_t before = k >= static_cast<std::size_t>(channels) ? values[k - static_cast<std::size_t>(channels)] : lowest + full / 2;
+                            const std::int64_t above = row != 0 && frame >= row ? values[k - row * static_cast<std::size_t>(channels)] : before;
+                            std::int64_t v = (before + above) / 2 + static_cast<std::int64_t>(rng() % 31) - 15 + static_cast<std::int64_t>(frame % 50) * (full >> 12);
+                            if (rng() % 97 == 0)
+                                v = rng() % 2 ? lowest : lowest + full - 1;
+                            if (rng() % 211 == 0)
+                                v = lowest + static_cast<std::int64_t>(rng() % static_cast<std::uint32_t>(full));
+                            values[k] = std::clamp<std::int64_t>(v, lowest, lowest + full - 1);
+                            sd::write_sample(data.data() + s.begin + k * static_cast<std::size_t>(width), width, s.big, static_cast<std::int32_t>(values[k]));
+                        }
+                        d::SampleTransform t;
+                        t.stretches = {s};
+                        t.rest.assign(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(s.begin));
+                        t.rest.insert(t.rest.end(), data.begin() + static_cast<std::ptrdiff_t>(s.begin + s.bytes()), data.end());
+                        d::RangeEncoder coder;
+                        sd::Model model;
+                        CHECK(sd::code_stretch(coder, model, data.data() + s.begin, nullptr, s));
+                        t.code = coder.finish();
+                        CHECK(restores(t, data));
+                        CHECK(sd::read_sample(data.data() + s.begin, width, s.big, s.is_signed) == values[0]);
+                    }
+
+    // Tables that break a rule, each made from a good one of two stretches.
+    {
+        const Bytes data(4000, 0);
+        const auto reads = [&](const std::vector<std::uint64_t>& fields) {
+            // rest size, count, then per stretch gap, frames, flags, row; then the code's size.
+            Bytes table;
+            for (std::size_t k = 0; k < fields.size(); ++k)
+                if (k >= 2 && k + 1 < fields.size() && (k - 2) % 4 == 2)
+                    table.push_back(static_cast<std::uint8_t>(fields[k]));
+                else
+                    d::write_varint(table, fields[k]);
+            table.insert(table.end(), 16, 0);
+            d::SampleTable t;
+            std::size_t at = 0;
+            return d::read_sample_table(table, at, data.size(), t);
+        };
+        // 800 frames of two signed 16-bit channels, then 400 frames of one 8-bit channel in rows of 20; 400 bytes left.
+        const std::vector<std::uint64_t> good = {400, 2, 100, 800, 1 | 8 | 1 << 4, 0, 150, 400, 0, 20, 16};
+        CHECK(reads(good));
+        const auto with = [&](std::size_t field, std::uint64_t value) {
+            std::vector<std::uint64_t> fields = good;
+            fields[field] = value;
+            return reads(fields);
+        };
+        CHECK(!with(0, 399) && !with(0, 401) && !with(0, 4001));      // the rest and the stretches do not make up the input
+        CHECK(!with(1, 0) && !with(1, 3) && !with(1, 1000000));       // no stretch, more stretches than the table holds
+        CHECK(!with(2, 3901) && !with(6, 5000));                      // a stretch that starts beyond the input
+        CHECK(!with(3, 0) && !with(3, 976) && !with(7, 0) && !with(7, 551));  // no frames, frames beyond the input
+        CHECK(!with(4, 3) && !with(4, 4) && !with(4, 64) && !with(4, 128));   // four bytes wide, a byte order for one byte, bits unused
+        CHECK(with(4, 2 | 4 | 3 << 4) == false);                      // 800 frames of four 24-bit channels reach beyond the input
+        CHECK(with(4, 1 | 4 | 1 << 4) && with(4, 3 << 4));            // most significant byte first; four 8-bit channels
+        CHECK(!with(9, 7) && !with(9, 401) && !with(5, sd::kMaxRow + 1) && with(9, 400) && with(9, sd::kMinRow) && with(5, 800));
+        CHECK(!with(10, 17));                                          // a code that ends beyond the table
+    }
+    // The sample's table and code damaged at random: refused, or some bytes.
+    if (whole.stretches.size() == 2) {
+        Bytes table;
+        d::write_sample_table(table, whole);
+        std::size_t refused = 0, other = 0;
+        for (int trial = 0; trial < 300; ++trial) {
+            Bytes bad = table;
+            const std::size_t at = trial < 100 ? static_cast<std::size_t>(trial) % 24 : rng() % bad.size();
+            if (trial % 3 == 2)
+                bad.resize(std::max<std::size_t>(at, 1));
+            else
+                bad[at] ^= static_cast<std::uint8_t>(1 + rng() % 255);
+            d::SampleTable read;
+            std::size_t end = 0;
+            Bytes back(sample.size());
+            if (!d::read_sample_table(bad, end, sample.size(), read) || read.rest_size != whole.rest.size() || !d::restore_samples(read, whole.rest, back))
+                ++refused;
+            else
+                other += back != sample;
+        }
+        CHECK(refused > 50 && refused + other >= 295);
+        // A code cut short is refused: the decoder reads beyond its end.
+        d::SampleTransform cut = whole;
+        cut.code.resize(cut.code.size() - 8);
+        CHECK(!restores(cut, sample));
+        // A rest of another size does not fit.
+        d::SampleTransform longer = whole;
+        longer.rest.push_back(0);
+        Bytes good_table;
+        d::write_sample_table(good_table, whole);
+        d::SampleTable read;
+        std::size_t end = 0;
+        Bytes back(sample.size());
+        CHECK(d::read_sample_table(good_table, end, sample.size(), read) && !d::restore_samples(read, longer.rest, back));
+    }
+
+    // Inputs without arrays keep all their bytes: text, noise, an input
+    // shorter than the shortest stretch.
+    const Bytes text = generated_text(300000, 502);
+    Bytes random_bytes(300000);
+    for (std::uint8_t& b : random_bytes)
+        b = static_cast<std::uint8_t>(rng());
+    const Bytes noise = random_bytes;
+    const Bytes brief(sample.begin(), sample.begin() + 60000);
+    for (const Bytes* input : {&text, &noise, &brief})
+        CHECK(d::transform_samples(*input, {}, {}, general).stretches.empty());
+    flz::CompressOptions byte_codes;
+    byte_codes.byte_codes = true;
+    for (const Bytes* input : {&text, &noise, &brief}) {
+        const Bytes packed = flz::compress(*input, byte_codes);
+        const std::vector<d::CodeKind> kinds = region_kinds(packed, input->size());
+        CHECK(flz::decompress(packed) == *input && std::find(kinds.begin(), kinds.end(), d::CodeKind::kSamples) == kinds.end());
+    }
+    // An executable keeps its own coding, arrays and all.
+    {
+        Bytes program = tricky_code_elf(true, 503);
+        program.insert(program.end(), sample.begin(), sample.end());
+        const Bytes packed = flz::compress(program, byte_codes);
+        const std::vector<d::CodeKind> kinds = region_kinds(packed, program.size());
+        CHECK(flz::decompress(packed) == program && !kinds.empty() && std::find(kinds.begin(), kinds.end(), d::CodeKind::kSamples) == kinds.end());
+    }
+    // The sample as a deflated member of a ZIP file: taken from the member
+    // decompressed.
+    {
+        namespace dd = flz::detail::deflate_detail;
+        std::vector<std::size_t> offsets;
+        const Bytes zip = zip_file({{"sample.bin", sample, deflate_stream(sample, {6, 8, 15, dd::kDefault}, 0, 16383, rng)}}, offsets);
+        const Bytes packed = flz::compress(zip, byte_codes);
+        CHECK(flz::decompress(packed) == zip);
+        std::vector<d::CodeRegion> regions;
+        std::vector<d::ZipEntry> entries;
+        std::uint64_t transformed = 0;
+        std::size_t at = 9;
+        CHECK(d::read_code_regions(packed, at, zip.size(), regions) && regions.size() == 1 && regions[0].kind == d::CodeKind::kZip &&
+              d::read_zip_table(packed, at, zip.size(), transformed, entries) && at + 2 < packed.size() &&
+              packed[at] == (d::kByteCodes | d::kCodeRegions));
+        if (at + 2 < packed.size()) {
+            std::size_t inner = at + 1;
+            regions.clear();
+            CHECK(d::read_code_regions(packed, inner, transformed, regions) && regions.size() == 1 && regions[0].kind == d::CodeKind::kSamples);
+        }
+    }
+    // A text of numbers after the sample: the arrays are taken all the same.
+    {
+        Bytes mixed = sample;
+        const Bytes numbers = read_file(dir / "numbers_sample.txt");
+        mixed.insert(mixed.end(), numbers.begin(), numbers.end());
+        const Bytes packed = flz::compress(mixed, byte_codes);
+        CHECK(flz::decompress(packed) == mixed && region_kinds(packed, mixed.size()) == std::vector<d::CodeKind>{d::CodeKind::kSamples});
+    }
+    // Streams put together here, the sample's sound in the middle of other
+    // bytes: the decoder takes numerals coded as numbers in what the array
+    // leaves behind, and refuses arrays in what an array leaves behind.
+    if (whole.stretches.size() == 2) {
+        const Bytes numbers = read_file(dir / "numbers_sample.txt");
+        const sd::Stretch found = whole.stretches[0];
+        const Bytes sound(sample.begin() + static_cast<std::ptrdiff_t>(found.begin), sample.begin() + static_cast<std::ptrdiff_t>(found.begin + found.bytes()));
+        const auto with_sound = [&](const Bytes& rest, std::size_t at) {
+            Bytes all(rest.begin(), rest.begin() + static_cast<std::ptrdiff_t>(at));
+            all.insert(all.end(), sound.begin(), sound.end());
+            all.insert(all.end(), rest.begin() + static_cast<std::ptrdiff_t>(at), rest.end());
+            return all;
+        };
+        const auto stream_of = [&](const Bytes& rest, std::size_t at) {
+            d::SampleTransform t;
+            sd::Stretch s = found;
+            s.begin = at;
+            t.stretches = {s};
+            t.rest = rest;
+            d::RangeEncoder coder;
+            sd::Model model;
+            sd::code_stretch(coder, model, sound.data(), nullptr, s);
+            t.code = coder.finish();
+            Bytes stream{static_cast<std::uint8_t>(d::kByteCodes | d::kCodeRegions)};
+            d::write_code_regions(stream, {d::CodeRegion{0, rest.size() + sound.size(), d::CodeKind::kSamples}});
+            d::write_sample_table(stream, t);
+            const Bytes inner = flz::compress(rest, byte_codes);
+            stream.insert(stream.end(), inner.begin() + 8, inner.end());
+            return stream;
+        };
+        CHECK(region_kinds(flz::compress(numbers, byte_codes), numbers.size()) == std::vector<d::CodeKind>{d::CodeKind::kNumbers});
+        const Bytes mixed = with_sound(numbers, 40000);
+        Bytes back(mixed.size());
+        flz::decode_stream(stream_of(numbers, 40000), back);
+        CHECK(back == mixed);
+        CHECK(region_kinds(flz::compress(sample, byte_codes), sample.size()) == std::vector<d::CodeKind>{d::CodeKind::kSamples});
+        Bytes twice(sample.size() + sound.size());
+        bool threw = false;
+        try {
+            flz::decode_stream(stream_of(sample, 1000), twice);
+        } catch (const flz::Error&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
 }
 
 void test_arguments()
@@ -5375,7 +5712,8 @@ void test_corrupt_input(const fs::path& dir)
                              "raw_nikon_m3x.flz", "raw_packed_m3y.flz", "raw_olympus_m3x.flz", "raw_sony_m3x.flz",
                              "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz", "jpeg_progressive_m3x.flz", "png_pillow_m3x.flz",
                              "png_rgb16_m3y.flz", "png_pillow_net_m3x.flz", "png_rgba_net_m3x.flz", "pdf_m3y.flz", "pdf_m3x.flz",
-                             "video_m3y.flz", "video_m3x.flz", "zip_m3y.flz", "zip_m3x.flz", "numbers_m3y.flz", "numbers_m3x.flz"})
+                             "video_m3y.flz", "video_m3x.flz", "zip_m3y.flz", "zip_m3x.flz", "numbers_m3y.flz", "numbers_m3x.flz",
+                             "samples_m3y.flz", "samples_m3x.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
     // with limits that are reached.
@@ -5929,6 +6267,7 @@ int main(int argc, char* argv[])
         {"video coding", test_video_coding},
         {"zip coding", test_zip_coding},
         {"number coding", test_number_coding},
+        {"sample coding", test_sample_coding},
         {"raw", [](const fs::path&) { test_raw(); }},
         {"lossless jpeg", [](const fs::path&) { test_lossless_jpeg(); }},
         {"raw codecs", [](const fs::path&) { test_raw_codecs(); }},

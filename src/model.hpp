@@ -1053,6 +1053,20 @@ public:
         model.update(flag);
     }
 
+    // Codes the low `count` bits of `value` (at most 16) as they are, in one
+    // step, and returns them; the decoder's plain() has the same shape.
+    std::uint32_t plain(std::uint32_t value, int count)
+    {
+        value &= (std::uint32_t{1} << count) - 1;
+        range_ >>= count;
+        low_ += static_cast<std::uint64_t>(value) * range_;
+        while (range_ < kTop) {
+            range_ <<= 8;
+            shift_low();
+        }
+        return value;
+    }
+
     std::vector<std::uint8_t> finish()
     {
         for (int i = 0; i < 5; ++i)
@@ -1133,6 +1147,21 @@ public:
         const int flag = decode(model.p());
         model.update(flag);
         return flag;
+    }
+
+    // Decodes `count` bits (at most 16) coded as they are; the first
+    // argument is ignored (see RangeEncoder::plain). Damaged data may hold a
+    // value beyond those bits: it reads as the largest.
+    std::uint32_t plain(std::uint32_t, int count)
+    {
+        range_ >>= count;
+        const std::uint32_t value = std::min(code_ / range_, (std::uint32_t{1} << count) - 1);
+        code_ -= value * range_;
+        while (range_ < kTop) {
+            range_ <<= 8;
+            code_ = code_ << 8 | next();
+        }
+        return value;
     }
 
     // Bytes read beyond the end of the data (each read as 0).

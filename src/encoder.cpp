@@ -46,6 +46,7 @@
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
 #include "number_coding.hpp"
+#include "sample_coding.hpp"
 #include "video_coding.hpp"
 #include "zip_coding.hpp"
 #include "png_coding.hpp"
@@ -4330,8 +4331,8 @@ bool may_transform(std::span<const std::uint8_t> input, const CompressOptions& o
            options.level <= kMaxLevel && input.size() <= kMaxInputSize;
 }
 
-// The packed stream of `input`, as encode_stream makes it once the zlib
-// streams of PDF documents are decompressed; `both_ways` as for encode_input.
+// The packed stream of `input`, as encode_stream makes it once its arrays
+// of binary samples are taken out; `both_ways` as for encode_input.
 // Text that is largely numbers (number_coding.hpp) is packed two ways at
 // once: as it is, and as the stream of the input with its numerals taken
 // out, after the table that holds their code. The smaller is kept: numerals
@@ -4366,6 +4367,59 @@ std::vector<std::uint8_t> encode_numbers(std::span<const std::uint8_t> input, co
     return encode_input(input, options, both_ways);
 }
 
+// The packed stream of `input`, as encode_stream makes it once the zlib
+// streams of PDF documents are decompressed; `both_ways` as for encode_input.
+// Arrays of binary samples (sample_coding.hpp: uncompressed sound and
+// pictures, tables of numbers of a fixed width) are taken out and coded as
+// samples: the stream is that of the input without them, after the table
+// that holds their code. Nothing is taken from an executable or a raw
+// photograph, which have codings of their own that need the file whole, nor
+// from an input in which no array is found whose code, tried on a part of
+// it, is clearly smaller than what the coding asked for makes of that part.
+std::vector<std::uint8_t> encode_samples(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways)
+{
+    if (may_transform(input, options) && input.size() >= sample_detail::kMinBlocks * sample_detail::kSampleBlock) {
+        // The joined files (or the whole input) that hold machine code or
+        // sensor data.
+        std::vector<SampleRange> skip;
+        {
+            std::vector<std::uint64_t> places;
+            for (const CodeRegion& r : regions_of(input, options.member_starts))
+                places.push_back(r.offset);
+            for (const SensorRegion& r : sensor_regions_of(input, options.member_starts))
+                places.push_back(r.offset);
+            std::sort(places.begin(), places.end());
+            const std::vector<std::uint64_t>& starts = options.member_starts;
+            for (const std::uint64_t place : places) {
+                const auto after = std::upper_bound(starts.begin(), starts.end(), place);
+                const SampleRange file{after == starts.begin() ? 0 : *(after - 1), after == starts.end() ? input.size() : *after};
+                if (skip.empty() || skip.back().end <= file.begin)
+                    skip.push_back(file);
+                else
+                    skip.back().end = std::max(skip.back().end, file.end);
+            }
+        }
+        CompressOptions quiet = options;
+        quiet.progress = {};
+        quiet.member_starts.clear();
+        const GeneralSize general = [&](std::span<const std::uint8_t> part) { return encode_input(part, quiet, both_ways).size(); };
+        SampleTransform samples = transform_samples(input, options.member_starts, skip, general);
+        if (!samples.stretches.empty()) {
+            std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+            write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kSamples}});
+            write_sample_table(out, samples);
+            if (!samples.rest.empty()) {
+                CompressOptions inner = options;
+                inner.member_starts = std::move(samples.member_starts);
+                const std::vector<std::uint8_t> packed = encode_numbers(samples.rest, inner, both_ways);
+                out.insert(out.end(), packed.begin(), packed.end());
+            }
+            return out;
+        }
+    }
+    return encode_numbers(input, options, both_ways);
+}
+
 // The packed stream of `input`, as encode_stream makes it once the deflate
 // members of ZIP and gzip files are decompressed; `both_ways` as for
 // encode_input.
@@ -4384,7 +4438,7 @@ std::vector<std::uint8_t> encode_documents(std::span<const std::uint8_t> input, 
         if (!pdf.streams.empty()) {
             CompressOptions inner = options;
             inner.member_starts = std::move(pdf.member_starts);
-            const std::vector<std::uint8_t> packed = encode_numbers(pdf.transformed, inner, both_ways);
+            const std::vector<std::uint8_t> packed = encode_samples(pdf.transformed, inner, both_ways);
             std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
             write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kPdf}});
             write_pdf_table(out, pdf);
@@ -4392,7 +4446,7 @@ std::vector<std::uint8_t> encode_documents(std::span<const std::uint8_t> input, 
             return out;
         }
     }
-    return encode_numbers(input, options, both_ways);
+    return encode_samples(input, options, both_ways);
 }
 
 // ZIP and gzip files (zip_coding.hpp): the stream of the input with the

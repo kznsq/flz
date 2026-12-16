@@ -84,6 +84,7 @@ enum class CodeKind : std::uint8_t {
     kVideo = 19,   // an input whose H.264 slice data is coded by a model (video_coding.hpp), the only region
     kZip = 20,     // an input whose ZIP and gzip deflate members are decompressed in place (zip_coding.hpp), the only region
     kNumbers = 21, // an input whose numerals are taken out and coded as numbers (number_coding.hpp), the only region
+    kSamples = 22, // an input whose arrays of binary samples are taken out and coded as samples (sample_coding.hpp), the only region
 };
 
 // Kinds of regions that come only with each other: parts of photographs and images.
@@ -1105,7 +1106,7 @@ inline bool read_code_regions(std::span<const std::uint8_t> in, std::size_t& at,
             return false;
         const std::uint8_t kind = in[at++];
         std::uint64_t gap = 0, length = 0;
-        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kNumbers) ||
+        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kSamples) ||
             !read_varint(in, at, gap) || !read_varint(in, at, length) || length == 0 || gap > size - end ||
             length > size - end - gap)
             return false;

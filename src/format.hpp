@@ -103,9 +103,15 @@
 // covering the whole unpacked data, under byte 0 = kByteCodes | kCodeRegions;
 // the table with the code of the numerals follows, then a whole packed
 // stream of the input without them, which never holds a region of kind kPdf,
-// kVideo, kZip or kNumbers itself. The packed stream inside a kPdf or kZip
-// region may hold a kNumbers region; the one inside a kVideo region never
-// does.
+// kVideo, kZip, kNumbers or kSamples itself. A region of kind kSamples (an
+// input whose arrays of binary samples are taken out and coded as samples,
+// sample_coding.hpp) is again the only region, covering the whole unpacked
+// data, under byte 0 = kByteCodes | kCodeRegions; the table with the
+// stretches and their code follows, then, unless nothing is left of the
+// input, a whole packed stream of the input without the arrays, which may
+// hold a kNumbers region but never one of kind kPdf, kVideo, kZip or kSamples
+// itself. The packed stream inside a kPdf or kZip region may hold a kSamples
+// or a kNumbers region; the one inside a kVideo region never does.
 #pragma once
 
 #include <array>

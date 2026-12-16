@@ -230,6 +230,38 @@ against 9.3% before. Packing took 1.1 to 1.3 times as long and unpacking 1.3 to
 decimals) pack as one archive to 24.2 MB, where they took 51.8 MB before, and
 unpack in half the time.
 
+Uncompressed sound and pictures, and other arrays of binary numbers of a
+fixed width, are taken out of the input and coded as samples (kind 22,
+below), whatever file format holds them: WAV, AIFF, BMP, TIFF, PPM, arrays
+saved as they are, archives of such files. No format is read. The arrays are
+found by what the bytes cost as bytes and as numbers of 1, 2 or 3 bytes; the
+number of channels and the row of a picture are found by coding a part each
+way. Each sample is predicted from its neighbours (the samples before it, the
+one above it in a picture, the other channels, and two weighted sums that
+learn as they go), and only its distance from the best prediction is coded,
+all in whole numbers. An array is taken only where its code, tried on a part
+of it, is at most 15/16 of what the coding asked for makes of the same part;
+nothing is taken from executables and raw photographs, which have codings of
+their own. On 28 files of 123 MB every file unpacked byte for byte and none
+packed larger. With no option, seven sound files of 16 and 24 bits pack to
+17.8% of their size, where FLZ packed them to 72.3% before and FLAC at its
+strongest packs them to 19.5%; two 16-bit photographs to 44.7% (62.3% before,
+45.4% as PNG files through the picture model); eight pictures and graphics
+of 8 bits to 24.9% (31.4% before; the picture model reaches 21.6% on them as
+PNG files); two arrays of half floats to 24.8% (39.0% before); a tar file of
+sound, pictures, text and a program to 25.5% (60.0% before). The nine files
+in which no array is taken (text, a program, a PDF document, a JPEG image,
+noise, two 3D models, a nearly silent sound, a picture of stars) pack to the
+bytes they packed to before. With context models the 19 files with arrays
+pack to 30.8% against 43.1% before. Packing the 28 files took 16.5 s where it
+took 57.6 s before, as the samples no longer go through the general coder
+(the two photographs, 42 MB: 3.2 s against 27.1 s); a candidate that is not
+taken costs a few tenths of a second. Unpacking took 7.2 s against 0.9 s:
+every sample is predicted again, at 10 to 20 MB a second. Of 39 other files
+of 189 MB (text, programs, fonts, images, documents, application assets, 3D
+models) 38 pack to the bytes they packed to before and one 3D model packs 4%
+smaller; packing them all took a ninth longer.
+
 ## Archives of directories
 
 `flz dir` packs a whole directory into `dir.flza`; `flz dir.flza` unpacks it
@@ -605,7 +637,8 @@ JPEG image, 16 = camera data kept as it is, 17 = a PNG image's data, 18 = the
 whole input with the zlib streams of its PDF documents decompressed, 19 = the
 whole input with the slice data of its H.264 videos coded by a model, 20 = the
 whole input with the deflate members of its ZIP and gzip files decompressed,
-21 = the whole input with its numerals coded as numbers, below),
+21 = the whole input with its numerals coded as numbers, 22 = the whole input
+with its arrays of binary samples coded as samples, below),
 its distance from the end of the region before (from the start of the data for
 the first) and its size. 64-bit Arm regions start and end on multiples of 4.
 Positions below are offsets in the whole unpacked data.
@@ -1133,8 +1166,8 @@ four bytes, most significant first, if bit 1; a varint with the size of the
 deflate code and the code (as for PNG images, above), without its first two
 bytes if bit 2. Then a whole packed stream, with its own byte 0, that unpacks
 to the transformed input; it is never itself a stream of byte 0 = 17 whose
-table's one region is of kind 18, 19 or 20, though it may be one of kind 21.
-The decoder unpacks the transformed
+table's one region is of kind 18, 19 or 20, though it may be one of kind 21
+or 22. The decoder unpacks the transformed
 input, writes each stream's deflate data from its decompressed bytes and its
 code, on all cores, the longest first, and puts the input together: the bytes
 kept, then per stream its zlib header, its deflate data and its check.
@@ -1174,7 +1207,7 @@ more, at most the number of entries), per segment a varint with the number of
 entries it holds (the entries in order, all of them) and a varint with the
 size of its code, then the codes. Then a whole packed stream, with its own
 byte 0, that unpacks to the reduced input; it is never itself a stream of byte
-0 = 17 whose table's one region is of kind 18, 19, 20 or 21.
+0 = 17 whose table's one region is of kind 18, 19, 20, 21 or 22.
 
 The decoder unpacks the reduced input, reads the parameter sets of the entries
 from it in order to know those in force at the start of each segment, and
@@ -1238,7 +1271,7 @@ the other bits 0); a varint with the size of the deflate code and the code (as
 for PNG images, above), without its first two bytes if bit 0. Then a whole
 packed stream, with its own byte 0, that unpacks to the transformed input; it
 may be a stream of kind 18, so that the PDF documents inside ZIP and gzip files
-have their streams decompressed too, of kind 21, or of kind 20 again, for
+have their streams decompressed too, of kind 21 or 22, or of kind 20 again, for
 members inside members, as long as at most three streams of kind 20 nest, but
 never one of kind 19. The decoder unpacks the transformed input, writes each member's
 deflate data from its decompressed bytes and its code, on all cores, the
@@ -1286,8 +1319,8 @@ mark, a byte value the input does not use; a varint with the number of
 numerals taken (one or more, as many as the skeleton has marks); a varint with
 the size of their code, and the code. Then a whole packed stream, with its own
 byte 0, that unpacks to the skeleton; it never holds a region of kind 18, 19,
-20 or 21 itself, while the stream inside a kind 18 or kind 20 region may be of
-kind 21. The decoder unpacks the skeleton and walks it: the bytes between
+20, 21 or 22 itself, while the stream inside a kind 18, 20 or 22 region may be
+of kind 21. The decoder unpacks the skeleton and walks it: the bytes between
 marks go to the output as they are, and for every mark the next numeral is
 read from the code and written as text.
 
@@ -1381,6 +1414,137 @@ in a table of nothing but numbers, the automatic coding codes it with byte
 codes: it is the same few bytes over and over, each a token of its own, which
 byte codes pack as small as token cells do and unpack in far less memory. The classic coding never takes numerals out, and no coding
 does in an input whose H.264 video it takes (kind 19).
+
+**Samples (kind 22).** Byte 0 is 17 (byte codes and code regions) whatever the
+coding, and the table holds one region of kind 22, the whole unpacked data.
+The table of the stretches follows: a varint with the size of the rest (the
+input without its stretches); a varint with the number of stretches (one or
+more); per stretch a varint with the bytes of the rest between the end of the
+stretch before (the start of the input for the first) and this one, a varint
+with its frames (one or more), a byte (bits 0–1: the bytes of a sample less
+one, 0 to 2; bit 2: the most significant byte of a sample comes first, never
+set for samples of one byte; bit 3: the samples are signed; bits 4–5: the
+channels less one; bits 6–7: 0) and a varint with its row (0, or 8 to 131072
+frames and no more than the stretch has); then a varint with the size of the
+code, and the code. A stretch is its frames times its channels samples, the
+channels taking turns; the stretches lie in order and with the rest they make
+up the input exactly. Then, unless the rest is empty, a whole packed stream,
+with its own byte 0, that unpacks to the rest; it may be a stream of kind 21,
+but it never holds a region of kind 18, 19, 20 or 22 itself, while the stream
+inside a kind 18 or kind 20 region may be of kind 22. The decoder unpacks the
+rest and walks the stretches: the bytes of the rest before a stretch go to the
+output as they are, then the samples of the stretch are read from the code and
+written.
+
+Everything is computed in whole numbers. A sample of *b* bits (8, 16 or 24) is
+a number from 0 to 2^*b* − 1, or from −2^(*b*−1) to 2^(*b*−1) − 1 if signed.
+The code is one stream of the range coder of the context models for all
+stretches, in order. Each of its adaptive bits is a pair of 16-bit counts that
+start at 32768, a fast one and a slow one: the probability of a 1, in 4096ths,
+is their sum divided by 32, kept from 1 to 4095; after a 1 the fast count
+grows by a 16th and the slow one by a 128th of what it lacks to 65535, after a
+0 they shrink by a 16th and a 128th of themselves (all rounded down). Plain
+bits, up to 16 at once, are coded in one step: the coder's range is shifted
+right by their number, and its low end grows by their value times that range.
+The adaptive bits are kept from stretch to stretch; everything else below
+starts afresh with each stretch.
+
+*Predictions.* Per channel the coder keeps the samples so far, the step of
+each frame (its sample less the sample of the frame before, the first frame's
+step counting as 0 wherever steps are read) and, per prediction, a score that
+starts at 512. With *a*, *b* and *d* the samples one, two and three frames
+back in the channel (0 before the start), the twelve predictions of a sample
+are: 0: *a*; 1: 2*a* − *b*; 2: 3*a* − 3*b* + *d*; 8: *a* plus the first
+weighted sum; 10: that plus the second weighted sum; 11: 0. In a stretch with
+a row of *r* frames, from frame *r* + 1 on (the first frame being frame 0),
+with *n* the sample a row back and *w* the one a frame before that: 3: *n*; 4: the plane *a* + *n* −
+*w*; 5: the median, which is the smaller of *a* and *n* if *w* is at least
+both, the larger if *w* is at most both, else the plane; 6: (*a* + *n*) / 2,
+rounded towards 0; 7: the median, plus, in every channel but the first, the
+sample of the channel before at this frame less that channel's own median
+there (kept inside the sample's range); 9: in every channel but the first,
+the sample of the channel before at this frame plus *a* less that channel's
+sample a frame back, else *a*. Elsewhere: 3: (*a* + *b*) / 2, rounded towards
+0; 4, 5, 6 and 9: *a*; 7: *a* plus the step the channel before took at this
+frame, in the first channel and at the first frame 2*a* − *b*. Each prediction is kept inside the sample's range, and
+the one with the lowest score is used, the first of them if several share it.
+
+*Weighted sums.* The first sum has up to 52 inputs, in this order: the steps
+of the channel one frame back, two frames back and so on, 32 of them, or 8 in
+a stretch with a row; if the stretch has more than one channel, 8 steps of the
+neighbouring channel: the channel before, at this frame and the 7 frames
+before it, or for the first channel the last channel, at the 8 frames before
+this one; and in a stretch with a row of *r* frames, from frame *r* + 1 on,
+the 11 steps of the channel from 5 frames before the frame a row back
+to 5 frames after it, then *a* less the sample a row and a frame back. The
+second sum has 16 inputs: what the first sum missed at the last 16 frames of
+the channel. A sum is its inputs times their weights, added up, divided by
+65536 and rounded down, kept within 4·2^*b* either side of 0. The weights are
+whole numbers and start at 0, but the first weight of the first sum at 65536.
+After a sample, with *e* the sample less *a*, less the first sum (within
+4·2^*b* either side of 0), every weight of the first sum grows by *e* times
+its input divided by 2^*k* and rounded down, where *k* is the bit length of 1
+plus the sum of the squares of its inputs, less 12 (for a negative *k*, times
+2^−*k*), and is kept within 2^22 either side of 0; *e* is what the first sum
+missed at this frame. The weights of the second sum move the same way by *e*
+less the second sum.
+
+*The miss.* The miss is the sample less the prediction used, brought around
+the circle of 2^*b* values into −2^(*b*−1) to 2^(*b*−1) − 1; the decoder adds
+it to the prediction and brings the sum around the circle into the sample's
+range. Its size is its bit length, 0 to *b*, coded through a tree of five
+adaptive bits, the most significant first, in a context of three numbers: the
+misses around, as the smaller of 53 and their half logarithm (0 for 0, 1 for
+1, and for larger numbers twice the bit length less 2, plus the bit under the
+leading one); the smaller of 25 and the bit length of the size of the miss a
+frame back; and the smaller of 7 and half the bit length (rounded down) of the
+size of the miss of the channel before at this frame (0 in the first channel).
+The misses around are, in a stretch with a row of *r* frames and from frame
+*r* + 1 on, twice the size of the miss a frame back, plus twice
+that of the miss a row back, plus those of the misses a frame before and a
+frame after that one, the whole times 8 and divided by 3 (rounded down);
+elsewhere the channel's mean, which starts at 0 and after every sample loses
+a 16th of itself (rounded down) and gains the size of the miss. A size of 1
+or more is followed by the sign (1 for a negative miss), an adaptive bit
+chosen by the sign of the miss coded before in the channel and by that of the
+miss of the channel before at this frame (each positive, negative or 0); then
+by the bits under the leading one, from the top: the first an adaptive bit
+chosen by the size, the second one chosen by the size and the first, the rest
+plain. A size above *b* makes the stream invalid. After the sample, every
+score loses an 8th of itself (rounded down) and gains 8 times the bit length
+of the size of what its prediction missed, brought around the circle.
+
+*The encoder's choices.* Where the stretches lie is the encoder's choice
+alone. It judges the input in blocks of 16384 bytes, each by its first 4096
+bytes. A block is priced as bytes, at 7/8 of their entropy and at most 7 bits
+each, and as samples of each of eleven kinds: 1, 2 or 3 bytes wide, either
+byte order, and each remainder that the place of a sample leaves when divided
+by the width. The price of a kind is, for the best of 1 to 4 channels, per
+channel the cheapest of three plain predictions (the sample before in the
+channel, the line through the two before, the curve through the three before)
+at the sizes of its misses plus the entropy of those sizes, with a 64th more
+for each byte a sample is narrower than three. The cheapest way through the
+blocks, where changing the kind costs two bits per byte of a block, gives the
+runs of one kind; a run of four blocks or more is a candidate, and its two
+ends are looked for 512 bytes at a time around its first and last block. Its
+samples are signed if they jump by more than a quarter of their range less
+often read that way. Its stride is the distance, up to 131072 samples, at
+which samples are nearest to each other again, if that is within a bit of the
+nearest samples. A part of 256 to 512 KiB from the middle of the run is then
+coded each way, with 1 to 4 channels, and with the row that the stride gives
+for that number of channels and without it, and the smallest code decides;
+meanwhile the same part is packed by the coding asked for, as an input of its
+own, and the run is taken only if its code is at most 15/16 of that, and of a
+rough size of the part as bytes (three bytes for every repeat of four bytes or
+more, the entropy of the bytes between), which spares the packing where the
+samples clearly lose. Of the runs of each width the four longest are judged
+first, and the others only if one of those is taken. Nothing
+is taken from an input, or from a joined file, in which machine code or
+sensor data is found: those have codings of their own that read the file's
+headers. The entropies are computed in whole numbers too, from a logarithm to
+base 2 in 65536ths found by squaring, so that the same input gives the same
+stretches on every machine. The classic coding never takes arrays out, and no
+coding does in an input whose H.264 video it takes (kind 19).
 
 The encoder takes the regions from the input's own headers: the sections that
 hold instructions in 64-bit Mach-O images (also inside universal binaries), the

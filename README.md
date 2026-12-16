@@ -6,7 +6,8 @@ compression, by Andrii Frolov aka kznsq.
 FLZ packs any file or folder. It looks at what it is packing and codes each
 kind of data with a model made for it: text as words, source code with its
 indents predicted, executables as instructions, XML as markup, the numbers of
-tables, logs and colour tables as numbers. It even
+tables, logs and colour tables as numbers, uncompressed sound and pictures as
+samples. It even
 shrinks files that are already compressed: ZIP and gzip files (and the Office
 documents, Java and Android packages built on ZIP) and PDF documents through
 what their compressed parts hold, H.264 videos through the decisions of their
@@ -38,7 +39,8 @@ each of them from the start.
 
 **Models for each kind of data**: executables, XML, program source, raw
 photographs, JPEG and PNG images, PDF documents, H.264 videos, ZIP and gzip
-files and text that is largely numbers, described
+files, text that is largely numbers and uncompressed sound and pictures,
+described
 [below](#models-for-each-kind-of-data).
 
 **Archives of directories**: `flz dir` packs a whole directory into one file.
@@ -369,6 +371,27 @@ mode but `-1`, with no further option.
   stay in the text. FLZ packs such a text both ways at once, with and
   without its numbers taken out, and keeps the smaller, so no file packs
   larger than before.
+- **Uncompressed sound, pictures and other arrays of numbers**. A WAV or AIFF
+  sound, a BMP, TIFF or PPM picture, an array saved by a program: each is
+  mostly one long run of binary numbers of a fixed width. Every general
+  compressor takes such numbers byte by byte, though they follow each other:
+  a sample of a sound lies near the line through the samples before it, a
+  pixel near the pixels beside and above it. FLZ finds these runs by itself,
+  in any file and inside the members of ZIP files, without reading a format:
+  it prices each part of the file as bytes and as numbers of 1, 2 or 3 bytes
+  in either byte order, and follows the cheapest reading through the file.
+  It works out the number of channels and the length of a picture's row by
+  trying, then predicts every number from its neighbours (the ones before,
+  the one above, the other channels, and two weighted sums that learn as
+  they go) and codes only how far the number is from the best prediction. A
+  run is taken only where that code, tried on a part of it, is clearly
+  smaller than what the coding asked for makes of the same part, so other
+  files pack as before. All of it is computed in whole numbers, so every
+  machine writes the same archive. Sound of 16 and 24 bits packs to a
+  quarter of what it took before and smaller than FLAC at its strongest
+  (17.8% against 19.5% on seven files); 16-bit photographs pack 28% smaller,
+  8-bit pictures 17 to 22% smaller. Such files also pack several times
+  faster than before, and unpack at 10 to 20 MB a second.
 
 ## Archives of directories
 
