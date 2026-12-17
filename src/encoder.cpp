@@ -40,7 +40,9 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <memory>
 #include <optional>
+#include <string_view>
 
 #include "code_filter.hpp"
 #include "jpeg_coding.hpp"
@@ -3972,6 +3974,192 @@ bool hardly_shrinks(std::span<const std::uint8_t> data)
     return encode_unfiltered(sample, fast).size() * 100 >= sample.size() * 97;
 }
 
+// The time an input still has to unpack in, for the coding that unpacks no
+// slower than xz (CompressOptions::xz_speed): nanoseconds as unpack_time.hpp
+// estimates them, beyond what byte codes take for all of it. The coders that
+// take more are used as far as it reaches and take their time off it.
+// How much time there is takes work to estimate, so it is found out when a
+// coder first asks. Copies go separate ways from the same start.
+class Pace {
+public:
+    Pace() = default;  // none: byte codes only
+    // For `input`, with `before` left over by inputs unpacked before it.
+    Pace(std::span<const std::uint8_t> input, std::int64_t before) : start_(std::make_shared<Start>()), before_(before) { start_->input = input; }
+
+    std::int64_t left() const
+    {
+        if (!start_)
+            return 0;
+        std::call_once(start_->once, [&] { start_->time = time_beyond_byte_codes(start_->input, 0); start_->known = true; });
+        return start_->time + before_ - used_;
+    }
+    // The same for an input that byte codes are known to pack to `packed` bytes, if nobody asked before.
+    std::int64_t left_for(std::uint64_t packed) const
+    {
+        if (!start_)
+            return 0;
+        return start_->known ? left() : time_beyond_byte_codes(start_->input, packed) + before_ - used_;
+    }
+    void take(std::int64_t time) { used_ += time; }
+    // Whether inputs before this one left time over: some coders never fit
+    // into the time of their own input.
+    bool has_more() const { return before_ > 0; }
+
+private:
+    struct Start {
+        std::span<const std::uint8_t> input;
+        std::once_flag once;
+        std::int64_t time = 0;
+        std::atomic<bool> known{false};
+    };
+    static std::int64_t time_beyond_byte_codes(std::span<const std::uint8_t> input, std::uint64_t packed);
+
+    std::shared_ptr<Start> start_;
+    std::int64_t before_ = 0, used_ = 0;
+};
+
+// Whether the bytes of `what` stand anywhere in `input`.
+bool holds(std::span<const std::uint8_t> input, std::string_view what)
+{
+    return std::string_view(reinterpret_cast<const char*>(input.data()), input.size()).find(what) != std::string_view::npos;
+}
+
+// Whether a block of data looks random, as compressed data does: its bytes
+// have an entropy of kLooksRandom 64ths of a bit or more, and so have their
+// distances from the bytes 1 to 4, 6 and 8 before (a picture or sound may
+// take all values alike, but its neighbours lie close), and they hold next
+// to no repeats. A general coder hardly shrinks such data, and xz stores it
+// as it is, for the most part.
+bool looks_random(std::span<const std::uint8_t> block)
+{
+    constexpr std::uint64_t kLooksRandom = 509;
+    if (sample_detail::byte_cost(block.data(), block.size()) < kLooksRandom)
+        return false;
+    for (const std::size_t back : {1u, 2u, 3u, 4u, 6u, 8u}) {
+        std::array<std::uint32_t, 256> count{};
+        for (std::size_t i = back; i < block.size(); ++i)
+            ++count[static_cast<std::uint8_t>(block[i] - block[i - back])];
+        if (sample_detail::entropy_of(count, block.size() - back) < kLooksRandom)
+            return false;
+    }
+    return sample_detail::rough_size(block.data(), block.size()) * 64 >= block.size() * 63;
+}
+
+// The blocks of 64 KiB of `input` that look random, as runs of neighbouring
+// ones, without those that touch a range of `taken` (in order).
+std::vector<SampleRange> random_runs(std::span<const std::uint8_t> input, const std::vector<SampleRange>& taken = {})
+{
+    constexpr std::size_t kBlock = std::size_t{1} << 16;
+    std::vector<SampleRange> runs;
+    std::size_t next = 0;
+    for (std::size_t at = 0; at + kBlock <= input.size(); at += kBlock) {
+        while (next < taken.size() && taken[next].end <= at)
+            ++next;
+        if ((next < taken.size() && taken[next].begin < at + kBlock) || !looks_random(input.subspan(at, kBlock)))
+            continue;
+        if (!runs.empty() && runs.back().end == at)
+            runs.back().end = at + kBlock;
+        else
+            runs.push_back({at, at + kBlock});
+    }
+    return runs;
+}
+
+// Work that unpacks on several cores: all of it, and its largest part that
+// stays on one.
+struct Load {
+    std::int64_t all = 0, largest = 0;
+    std::int64_t time() const { return unpack_time::spread(all, largest); }
+    Load operator+(const Load& other) const { return {all + other.all, std::max(largest, other.largest)}; }
+};
+
+// What writing deflate data again takes, for the replay of its code and the
+// bytes it decompresses into: the levels that search lazily are coded in
+// pieces where there are many bytes.
+Load replay_load(const deflate_detail::Replay& replay, std::uint64_t decoded)
+{
+    const std::int64_t each = unpack_time::kReplayed[std::min<std::size_t>(replay.level, 9)];
+    const bool pieces = deflate_detail::ZlibReplay::starts_anywhere(replay) && decoded >= 2 * deflate_detail::kPieceBytes;
+    return {static_cast<std::int64_t>(decoded) * each, static_cast<std::int64_t>(pieces ? 2 * deflate_detail::kPieceBytes : decoded) * each};
+}
+
+// Leaves the regions only whose coders fit into `pace`, those that are
+// expected to save the most for their time first, and takes their time off it.
+void keep_in_pace(std::span<const std::uint8_t> input, std::vector<SensorRegion>& sensor, std::vector<JpegRegion>& jpegs, std::vector<PngRegion>& pngs, Pace& pace)
+{
+    struct Choice {
+        int list = 0;
+        std::size_t index = 0;
+        Load load;
+        std::int64_t saves = 0;
+        std::int64_t gained = 0;  // the time of byte codes for its bytes
+        std::int64_t time() const { return std::max<std::int64_t>(load.time() - gained, 0); }
+    };
+    std::vector<Choice> choices;
+    for (std::size_t i = 0; i < sensor.size(); ++i) {
+        const SensorRegion& r = sensor[i];
+        if (r.stored != 0)
+            continue;
+        const std::int64_t samples = static_cast<std::int64_t>(std::uint64_t{r.layout.width} * r.layout.height);
+        sensor[i].layout.quick = quick_takes(r.layout);
+        const std::uint64_t band = sensor[i].layout.quick ? sensor_detail::kQuickBandSamples : sensor_detail::kBandSamples;
+        const auto bands = static_cast<std::int64_t>(std::max<std::uint64_t>(static_cast<std::uint64_t>(samples) / band, 1));
+        const std::int64_t all = samples * (sensor[i].layout.quick ? unpack_time::kQuickSample + unpack_time::kMosaicExtra : unpack_time::kSensorSample);
+        // Data the camera compressed is compressed again on one core.
+        const std::int64_t again = r.codec ? samples * unpack_time::kCameraSample[std::min<std::size_t>(static_cast<std::size_t>(r.codec->params.codec), 7)]
+                                  : r.fuji ? samples * unpack_time::kCameraSample[0]
+                                           : 0;
+        choices.push_back({0, i, {all + again * unpack_time::kCores, all / bands + again}, static_cast<std::int64_t>(r.size / (r.fuji || r.codec ? 8 : 3)),
+                           unpack_time::byte_codes(r.size / 4 * 3, r.size)});
+    }
+    for (std::size_t i = 0; i < jpegs.size(); ++i) {
+        const std::int64_t all = static_cast<std::int64_t>(jpegs[i].size) * unpack_time::kJpegByte;
+        choices.push_back({1, i, {all, std::min<std::int64_t>(all, unpack_time::kJpegByte << 21)}, static_cast<std::int64_t>(jpegs[i].size / 5),
+                           unpack_time::byte_codes(jpegs[i].size, jpegs[i].size)});
+    }
+    for (std::size_t i = 0; i < pngs.size(); ++i) {
+        const PngRegion& g = pngs[i];
+        png_detail::Png png;
+        png.width = g.header.width;
+        png.height = g.header.height;
+        png.depth = g.header.depth;
+        png.colour = g.header.colour;
+        if (!png_detail::set_layout(png) || g.size < 10)
+            continue;
+        // The level its zlib header names; the last of each group.
+        constexpr std::array<std::uint8_t, 4> kLevel = {1, 5, 6, 9};
+        deflate_detail::Replay replay;
+        replay.level = kLevel[static_cast<std::size_t>(input[static_cast<std::size_t>(g.offset) + 9] >> 6)];
+        const std::uint64_t raw = std::uint64_t{png.height} * (png.row_bytes + 1);
+        const auto samples = static_cast<std::int64_t>(std::uint64_t{png.width} * png.height * png.channels);
+        const auto bands = static_cast<std::int64_t>(image_detail::band_starts({png.width, png.height, png.channels, png.depth}, true).size());
+        const Load pixels{samples * unpack_time::kQuickSample, samples * unpack_time::kQuickSample / bands};
+        const std::int64_t time = pixels.time() + replay_load(replay, raw).time() + static_cast<std::int64_t>(raw) * unpack_time::kPngByte;
+        choices.push_back({2, i, {time * unpack_time::kCores, time}, static_cast<std::int64_t>(g.size / 3), 0});
+    }
+    std::stable_sort(choices.begin(), choices.end(), [](const Choice& a, const Choice& b) { return a.saves / 16 * (b.time() / 1024 + 1) > b.saves / 16 * (a.time() / 1024 + 1); });
+    std::array<std::vector<char>, 3> kept{std::vector<char>(sensor.size(), 0), std::vector<char>(jpegs.size(), 0), std::vector<char>(pngs.size(), 0)};
+    Load load;
+    std::int64_t gained = 0;
+    for (const Choice& c : choices)
+        if ((load + c.load).time() - gained - c.gained <= pace.left()) {
+            load = load + c.load;
+            gained += c.gained;
+            kept[static_cast<std::size_t>(c.list)][c.index] = 1;
+        }
+    pace.take(load.time() - gained);
+    const auto leave = [](auto& list, const std::vector<char>& keep) {
+        std::size_t to = 0;
+        for (std::size_t i = 0; i < list.size(); ++i)
+            if (keep[i])
+                list[to++] = list[i];
+        list.resize(to);
+    };
+    leave(sensor, kept[0]);
+    leave(jpegs, kept[1]);
+    leave(pngs, kept[2]);
+}
+
 // The code of a sensor region's samples, or nothing when its model does not
 // take the region or its code does not save enough (see encode_photo); a
 // codec's region is cut to where its data ends.
@@ -4025,7 +4213,8 @@ std::vector<std::uint8_t> code_sensor(SensorRegion& r, std::span<const std::uint
 // shrinks, and Canon's CR3 data, is kept as it is, so that coding the rest
 // does not spend time on it.
 std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, const std::vector<SensorRegion>& found,
-                                       const std::vector<JpegRegion>& jpegs, const std::vector<PngRegion>& pngs, const CompressOptions& options)
+                                       const std::vector<JpegRegion>& jpegs, const std::vector<PngRegion>& pngs, const CompressOptions& options,
+                                       bool quick = false)
 {
     struct Coded {
         CodeRegion region;
@@ -4053,7 +4242,7 @@ std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, cons
                 const PngRegion& g = pngs[i - first_png];
                 std::vector<std::uint8_t> code;
                 try {
-                    code = encode_png(input.subspan(static_cast<std::size_t>(g.offset), static_cast<std::size_t>(g.size)), g.header);
+                    code = encode_png(input.subspan(static_cast<std::size_t>(g.offset), static_cast<std::size_t>(g.size)), g.header, quick);
                 } catch (const std::bad_alloc&) {
                     code.clear();
                 }
@@ -4076,7 +4265,7 @@ std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, cons
             std::vector<std::uint8_t> code = r.stored != 0 ? std::vector<std::uint8_t>{} : code_sensor(r, data);
             if (code.empty()) {
                 r.size = full;
-                if (full >= raw_detail::kMinStoredBytes && (r.stored == 2 || hardly_shrinks(data))) {
+                if (r.stored == 3 || (full >= raw_detail::kMinStoredBytes && (r.stored == 2 || hardly_shrinks(data)))) {
                     code.assign(data.begin(), data.end());
                     stored[i] = 1;
                 }
@@ -4102,6 +4291,8 @@ std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, cons
     for (const Coded& c : coded)
         table_regions.push_back(c.region);
     std::vector<std::uint8_t> packed = encode_unfiltered(split_regions(input, table_regions), options);
+    if (packed.empty())  // the regions are the whole input
+        packed.push_back(options.context_model ? kModelled : kByteCodes);
     std::vector<std::uint8_t> table;
     write_code_regions(table, table_regions);
     for (const Coded& c : coded) {
@@ -4116,7 +4307,8 @@ std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, cons
         write_varint(table, l.width);
         table.push_back(static_cast<std::uint8_t>((l.big_endian ? kSensorBigEndian : 0) |
                                                   (l.pattern ? kSensorPattern : l.green_diagonal ? kSensorGreenDiagonal : 0) |
-                                                  (fuji ? kSensorFuji : 0) | (codec ? kSensorCodec : 0)));
+                                                  (fuji ? kSensorFuji : 0) | (codec ? kSensorCodec : 0) |
+                                                  (l.quick ? kSensorQuick : 0)));
         if (l.pattern) {
             table.push_back(static_cast<std::uint8_t>(l.period));
             table.insert(table.end(), l.colours.begin(), l.colours.begin() + l.period * l.period);
@@ -4143,8 +4335,10 @@ std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, cons
 
 // The packed stream of `input`, as encode_stream makes it once the zlib
 // streams of PDF documents are decompressed. With `both_ways`, text is coded
-// both ways at every level, as at the highest.
-std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways = false)
+// both ways at every level, as at the highest. With `pace`, here and in the
+// functions below, byte codes are asked for, and other coders take part as
+// far as it reaches.
+std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways = false, Pace* pace = nullptr)
 {
     if (options.token_cells) {
         // Token cells are for text that is long enough for its tokens to
@@ -4198,11 +4392,11 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
         // start of each one, JPEG images anywhere.
         std::vector<CodeRegion> regions = regions_of(input, options.member_starts);
         {
-            const std::vector<SensorRegion> sensor = sensor_regions_of(input, options.member_starts);
+            std::vector<SensorRegion> sensor = sensor_regions_of(input, options.member_starts);
             std::vector<PngRegion> png_taken;
             for (const SensorRegion& r : sensor)
                 png_taken.push_back({r.offset, r.size});
-            const std::vector<PngRegion> pngs = find_png_regions(input, png_taken);
+            std::vector<PngRegion> pngs = find_png_regions(input, png_taken);
             // JPEG images outside the sensor data and the PNG image data, in order.
             std::vector<JpegRegion> taken;
             for (const PngRegion& r : png_taken)
@@ -4210,9 +4404,45 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
             for (const PngRegion& r : pngs)
                 taken.push_back({r.offset, r.size});
             std::sort(taken.begin(), taken.end(), [](const JpegRegion& a, const JpegRegion& b) { return a.offset < b.offset; });
-            const std::vector<JpegRegion> jpegs = find_jpeg_regions(input, taken);
+            std::vector<JpegRegion> jpegs = find_jpeg_regions(input, taken);
+            if (pace != nullptr) {
+                if (!regions.empty() && sensor.empty()) {
+                    jpegs.clear();
+                    pngs.clear();
+                }
+                keep_in_pace(input, sensor, jpegs, pngs, *pace);
+                // What looks random is kept as it is, which xz does too: byte
+                // codes would take time to save next to nothing. Not where it
+                // comes again elsewhere in the input.
+                if (regions.empty()) {
+                    std::vector<SampleRange> places;
+                    for (const SensorRegion& r : sensor)
+                        places.push_back({r.offset, r.offset + r.size});
+                    for (const JpegRegion& r : jpegs)
+                        places.push_back({r.offset, r.offset + r.size});
+                    for (const PngRegion& r : pngs)
+                        places.push_back({r.offset, r.offset + r.size});
+                    std::sort(places.begin(), places.end(), [](const SampleRange& a, const SampleRange& b) { return a.begin < b.begin; });
+                    const std::vector<SampleRange> runs = random_runs(input, places);
+                    std::vector<sample_detail::Stretch> bytes;
+                    for (const SampleRange& r : runs) {
+                        sample_detail::Stretch b;
+                        b.begin = r.begin;
+                        b.frames = r.end - r.begin;
+                        bytes.push_back(b);
+                    }
+                    if (!come_again(input, bytes))
+                        for (const SampleRange& r : runs) {
+                            SensorRegion kept;
+                            kept.offset = r.begin;
+                            kept.size = r.end - r.begin;
+                            kept.stored = 3;
+                            sensor.push_back(kept);
+                        }
+                }
+            }
             if (!sensor.empty() || ((!jpegs.empty() || !pngs.empty()) && regions.empty())) {
-                std::vector<std::uint8_t> packed = encode_photo(input, sensor, jpegs, pngs, options);
+                std::vector<std::uint8_t> packed = encode_photo(input, sensor, jpegs, pngs, options, pace != nullptr);
                 if (!packed.empty())
                     return packed;
             }
@@ -4337,14 +4567,17 @@ bool may_transform(std::span<const std::uint8_t> input, const CompressOptions& o
 // once: as it is, and as the stream of the input with its numerals taken
 // out, after the table that holds their code. The smaller is kept: numerals
 // that follow no arithmetic pack better as text.
-std::vector<std::uint8_t> encode_numbers(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways)
+std::vector<std::uint8_t> encode_numbers(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
 {
-    if (may_transform(input, options)) {
+    if (may_transform(input, options) && (pace == nullptr || pace->has_more())) {
         NumberTransform numbers = transform_numbers(input, options.member_starts);
-        if (numbers.numerals != 0) {
+        const std::int64_t time = static_cast<std::int64_t>(numbers.numerals) * unpack_time::kNumeral;
+        if (numbers.numerals != 0 && (pace == nullptr || time <= pace->left())) {
             CompressOptions quiet = options;
             quiet.progress = {};
-            auto as_text = std::async(std::launch::async, [&] { return encode_input(input, quiet, both_ways); });
+            Pace text_pace = pace != nullptr ? *pace : Pace{}, own_pace = text_pace;
+            own_pace.take(time);
+            auto as_text = std::async(std::launch::async, [&] { return encode_input(input, quiet, both_ways, pace != nullptr ? &text_pace : nullptr); });
             CompressOptions inner = options;
             inner.member_starts = std::move(numbers.member_starts);
             // What is left of a table of nothing but numbers is the same few
@@ -4355,16 +4588,18 @@ std::vector<std::uint8_t> encode_numbers(std::span<const std::uint8_t> input, co
                 inner.context_model = false;
                 inner.byte_codes = true;
             }
-            const std::vector<std::uint8_t> packed = encode_input(numbers.skeleton, inner, both_ways);
+            const std::vector<std::uint8_t> packed = encode_input(numbers.skeleton, inner, both_ways, pace != nullptr ? &own_pace : nullptr);
             std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
             write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kNumbers}});
             write_number_table(out, numbers);
             out.insert(out.end(), packed.begin(), packed.end());
             std::vector<std::uint8_t> text = as_text.get();
+            if (pace != nullptr)
+                *pace = out.size() < text.size() ? own_pace : text_pace;
             return out.size() < text.size() ? out : text;
         }
     }
-    return encode_input(input, options, both_ways);
+    return encode_input(input, options, both_ways, pace);
 }
 
 // The packed stream of `input`, as encode_stream makes it once the zlib
@@ -4380,7 +4615,7 @@ std::vector<std::uint8_t> encode_numbers(std::span<const std::uint8_t> input, co
 // little; where they are expected to save little, or what they hold comes
 // again far away in the input, the input is packed as it is too and the
 // smaller stream is kept.
-std::vector<std::uint8_t> encode_samples(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways)
+std::vector<std::uint8_t> encode_samples(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
 {
     if (may_transform(input, options) && input.size() >= sample_detail::kMinBlocks * sample_detail::kSampleBlock) {
         // The joined files (or the whole input) that hold machine code or
@@ -4406,8 +4641,15 @@ std::vector<std::uint8_t> encode_samples(std::span<const std::uint8_t> input, co
         CompressOptions quiet = options;
         quiet.progress = {};
         quiet.member_starts.clear();
-        const GeneralSize general = [&](std::span<const std::uint8_t> part) { return encode_input(part, quiet, both_ways).size(); };
-        SampleTransform samples = transform_samples(input, options.member_starts, skip, general);
+        const GeneralSize general = [&](std::span<const std::uint8_t> part) {
+            Pace none;
+            return encode_input(part, quiet, both_ways, pace != nullptr ? &none : nullptr).size();
+        };
+        Pace as_is_pace = pace != nullptr ? *pace : Pace{};
+        const TimeLeft time_left = [&] { return pace->left(); };
+        SampleTransform samples = transform_samples(input, options.member_starts, skip, general, pace != nullptr ? &time_left : nullptr);
+        if (pace != nullptr)
+            pace->take(samples.time);
         if (!samples.stretches.empty()) {
             // Where taking the arrays out may not pay, the input is packed
             // as it is too, on a thread of its own, and the smaller is kept.
@@ -4415,14 +4657,14 @@ std::vector<std::uint8_t> encode_samples(std::span<const std::uint8_t> input, co
             as_it_is.progress = {};
             std::future<std::vector<std::uint8_t>> whole;
             if (samples.doubtful)
-                whole = std::async(std::launch::async, [&] { return encode_numbers(input, as_it_is, both_ways); });
+                whole = std::async(std::launch::async, [&] { return encode_numbers(input, as_it_is, both_ways, pace != nullptr ? &as_is_pace : nullptr); });
             std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
             write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kSamples}});
             write_sample_table(out, samples);
             if (!samples.rest.empty()) {
                 CompressOptions inner = options;
                 inner.member_starts = std::move(samples.member_starts);
-                const std::vector<std::uint8_t> packed = encode_numbers(samples.rest, inner, both_ways);
+                const std::vector<std::uint8_t> packed = encode_numbers(samples.rest, inner, both_ways, pace);
                 out.insert(out.end(), packed.begin(), packed.end());
             }
             if (whole.valid()) {
@@ -4433,13 +4675,29 @@ std::vector<std::uint8_t> encode_samples(std::span<const std::uint8_t> input, co
             return out;
         }
     }
-    return encode_numbers(input, options, both_ways);
+    return encode_numbers(input, options, both_ways, pace);
+}
+
+// Takes off `pace` what writing the deflate data of `streams` again takes,
+// and unpacking `more` bytes more; false, and nothing is taken, when it does
+// not reach.
+template <class Stream>
+bool take_replays(const std::vector<Stream>& streams, std::size_t more, Pace& pace)
+{
+    Load load;
+    for (const Stream& s : streams)
+        load = load + replay_load(deflate_replay(s.code), s.decoded);
+    const std::int64_t time = load.time() + unpack_time::byte_codes(0, more);
+    if (time > pace.left())
+        return false;
+    pace.take(time);
+    return true;
 }
 
 // The packed stream of `input`, as encode_stream makes it once the deflate
 // members of ZIP and gzip files are decompressed; `both_ways` as for
 // encode_input.
-std::vector<std::uint8_t> encode_documents(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways)
+std::vector<std::uint8_t> encode_documents(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
 {
     // PDF documents (pdf_coding.hpp): the stream of the input with its zlib
     // streams decompressed in place, after the table that writes them again.
@@ -4447,25 +4705,35 @@ std::vector<std::uint8_t> encode_documents(std::span<const std::uint8_t> input, 
     // codings leave as they are the streams that decompress into 8 times
     // their size or more, which pack much more slowly decompressed for
     // little gain.
-    if (may_transform(input, options)) {
+    if (may_transform(input, options) && (pace == nullptr || (holds(input, "%PDF-") && pace->left() > 0))) {
         constexpr std::size_t kMaxRatio = 8;
         const bool models = options.context_model && !options.token_cells;
         PdfTransform pdf = transform_pdf(input, options.member_starts, models ? SIZE_MAX : kMaxRatio);
+        Pace as_it_is = pace != nullptr ? *pace : Pace{};
+        if (pace != nullptr && !take_replays(pdf.streams, pdf.transformed.size() - std::min(pdf.transformed.size(), input.size()), *pace))
+            pdf.streams.clear();
         if (!pdf.streams.empty()) {
             CompressOptions inner = options;
             inner.member_starts = std::move(pdf.member_starts);
             // The decompressed streams of a document are text here and
             // other data there: what is text is coded both ways, as in the
             // decompressed members of ZIP files.
-            const std::vector<std::uint8_t> packed = encode_samples(pdf.transformed, inner, true);
+            const std::vector<std::uint8_t> packed = encode_samples(pdf.transformed, inner, true, pace);
             std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
             write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kPdf}});
             write_pdf_table(out, pdf);
             out.insert(out.end(), packed.begin(), packed.end());
+            if (pace != nullptr) {
+                std::vector<std::uint8_t> other = encode_samples(input, options, both_ways, &as_it_is);
+                if (other.size() <= out.size()) {
+                    *pace = as_it_is;
+                    return other;
+                }
+            }
             return out;
         }
     }
-    return encode_samples(input, options, both_ways);
+    return encode_samples(input, options, both_ways, pace);
 }
 
 // ZIP and gzip files (zip_coding.hpp): the stream of the input with the
@@ -4478,44 +4746,134 @@ std::vector<std::uint8_t> encode_documents(std::span<const std::uint8_t> input, 
 // taken, however much it decompresses into: unlike a PDF stream, a member is
 // mostly whole files that a general compressor packed.
 std::vector<std::uint8_t> encode_members(std::span<const std::uint8_t> input, const CompressOptions& options, const std::vector<ZipRange>* within,
-                                         int layer)
+                                         int layer, Pace* pace = nullptr)
 {
-    if (layer < zip_detail::kMaxZipLayers && may_transform(input, options)) {
+    if (layer < zip_detail::kMaxZipLayers && may_transform(input, options) &&
+        (pace == nullptr || ((holds(input, "PK\x03\x04") || holds(input, "\x1F\x8B\x08")) && pace->left() > 0))) {
         ZipTransform zip = transform_zip(input, options.member_starts, within);
+        Pace as_it_is = pace != nullptr ? *pace : Pace{};
+        if (pace != nullptr && !take_replays(zip.members, zip.transformed.size() - std::min(zip.transformed.size(), input.size()), *pace))
+            zip.members.clear();
         if (!zip.members.empty()) {
             CompressOptions inner = options;
             inner.member_starts = std::move(zip.member_starts);
-            const std::vector<std::uint8_t> packed = encode_members(zip.transformed, inner, &zip.decompressed, layer + 1);
+            const std::vector<std::uint8_t> packed = encode_members(zip.transformed, inner, &zip.decompressed, layer + 1, pace);
             std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
             write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kZip}});
             write_zip_table(out, zip);
             out.insert(out.end(), packed.begin(), packed.end());
+            if (pace != nullptr) {
+                std::vector<std::uint8_t> other = encode_documents(input, options, layer > 0, &as_it_is);
+                if (other.size() <= out.size()) {
+                    *pace = as_it_is;
+                    return other;
+                }
+            }
             return out;
         }
     }
-    return encode_documents(input, options, layer > 0);
+    return encode_documents(input, options, layer > 0, pace);
+}
+
+// The packed stream of `input` with the slices of its H.264 videos coded by
+// their model (video_coding.hpp): the input without their slice data, after
+// the table that holds the code of their decisions. Nothing when it holds
+// none.
+std::vector<std::uint8_t> encode_video(std::span<const std::uint8_t> input, const CompressOptions& options, Pace* pace = nullptr)
+{
+    VideoTransform video = transform_video(input, options.member_starts, video_detail::segment_bytes_for(input.size()));
+    if (video.entries.empty())
+        return {};
+    if (pace != nullptr) {
+        const auto slices = static_cast<std::int64_t>(input.size() - video.reduced.size());
+        const Load load{slices * unpack_time::kVideoByte,
+                        std::min(slices, static_cast<std::int64_t>(video_detail::segment_bytes_for(input.size()))) * unpack_time::kVideoByte};
+        if (load.time() > pace->left())
+            return {};
+        pace->take(load.time());
+    }
+    CompressOptions inner = options;
+    const VideoPlaces places(video);
+    for (std::uint64_t& s : inner.member_starts)
+        s = places.reduced(static_cast<std::size_t>(s));
+    const std::vector<std::uint8_t> packed = encode_input(video.reduced, inner, false, pace);
+    std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+    write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kVideo}});
+    write_video_table(out, video);
+    out.insert(out.end(), packed.begin(), packed.end());
+    return out;
+}
+
+// About how small a general coder packs `input`, for an estimate of xz's
+// time: byte codes at the lowest level pack it, or four parts of a large
+// input, less a tenth, which the higher levels and xz save beyond.
+std::uint64_t packed_estimate(std::span<const std::uint8_t> input)
+{
+    constexpr std::size_t kPart = std::size_t{1} << 21, kParts = 4;
+    CompressOptions fast;
+    fast.level = kMinLevel;
+    fast.byte_codes = true;
+    if (input.size() <= kPart * kParts)
+        return encode_unfiltered(input, fast).size() * std::uint64_t{9} / 10;
+    std::vector<std::future<std::size_t>> parts;
+    for (std::size_t k = 0; k < kParts; ++k)
+        parts.push_back(std::async(std::launch::async, [&, k] {
+            return encode_unfiltered(input.subspan((input.size() - kPart) / (kParts - 1) * k, kPart), fast).size();
+        }));
+    std::uint64_t packed = 0;
+    for (std::future<std::size_t>& p : parts)
+        packed += p.get();
+    return packed * 9 / 10 * (input.size() / 1024) / (kPart * kParts / 1024);
+}
+
+// xz's estimated time for `input`, less what byte codes take for all of it
+// when they pack it to `packed` bytes (0: to be estimated). A twentieth of
+// xz's time stays unused, as the estimates are not exact.
+std::int64_t Pace::time_beyond_byte_codes(std::span<const std::uint8_t> input, std::uint64_t packed)
+{
+    std::uint64_t stored = 0;
+    for (const SampleRange& r : random_runs(input))
+        stored += r.end - r.begin;
+    packed = std::max(packed != 0 ? packed : packed_estimate(input), stored);
+    return unpack_time::xz(input.size(), packed, stored) * 19 / 20 - unpack_time::byte_codes(packed, input.size());
+}
+
+// The packed stream of `input` that unpacks no slower than xz does
+// (CompressOptions::xz_speed): how small a general coder packs it says how
+// long xz would unpack, and what byte codes leave of that time goes to the
+// other coders.
+std::vector<std::uint8_t> encode_at_xz_speed(std::span<const std::uint8_t> input, const CompressOptions& options)
+{
+    CompressOptions codes = options;
+    codes.xz_speed = codes.token_cells = codes.context_model = false;
+    codes.byte_codes = true;
+    codes.spare_time = nullptr;
+    if (!may_transform(input, codes) || input.empty())
+        return encode_input(input, codes);
+    Pace pace(input, options.spare_time != nullptr ? *options.spare_time : 0);
+    std::vector<std::uint8_t> out;
+    // Videos never fit into the time of their own file. Coding their slices
+    // takes much longer than finding that they do not fit, so they are tried
+    // only where half the input would.
+    if (pace.has_more() && static_cast<std::int64_t>(input.size() / 2) * unpack_time::kVideoByte / unpack_time::kCores <= pace.left())
+        out = encode_video(input, codes, &pace);
+    if (out.empty())
+        out = encode_members(input, codes, nullptr, 0, &pace);
+    if (options.spare_time != nullptr)
+        *options.spare_time = std::max<std::int64_t>(pace.left_for(out.size()), 0);
+    return out;
 }
 
 }  // namespace
 
 std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, const CompressOptions& options)
 {
-    // H.264 video (video_coding.hpp): the input without the slice data of its
-    // CABAC slices, after the table that holds the code of their decisions.
+    if (options.xz_speed)
+        return encode_at_xz_speed(input, options);
     if (may_transform(input, options)) {
-        VideoTransform video = transform_video(input, options.member_starts, video_detail::segment_bytes_for(input.size()));
-        if (!video.entries.empty()) {
-            CompressOptions inner = options;
-            const VideoPlaces places(video);
-            for (std::uint64_t& s : inner.member_starts)
-                s = places.reduced(static_cast<std::size_t>(s));
-            const std::vector<std::uint8_t> packed = encode_input(video.reduced, inner);
-            std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
-            write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kVideo}});
-            write_video_table(out, video);
-            out.insert(out.end(), packed.begin(), packed.end());
-            return out;
-        }
+        std::vector<std::uint8_t> video = encode_video(input, options);
+        if (!video.empty())
+            return video;
     }
     return encode_members(input, options, nullptr, 0);
 }

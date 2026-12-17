@@ -5616,6 +5616,335 @@ void test_golden(const fs::path& dir)
     CHECK(flz::decompress(read_file(dir / "raw_phase_one_m3x.flz")) == generated_codec_raw(small_codec_raw(CodecRaw::kPhaseOne)));
 }
 
+// The quick picture coder (quick_picture.hpp): pictures of one to four
+// channels and mosaics, of 2 to 16 bits, of every shape down to one pixel,
+// smooth, noisy, flat and with extreme steps, come back exactly; their rows
+// come in order. Codes read with another layout or damaged are refused or
+// give some samples, all within their range.
+void test_quick_pictures()
+{
+    namespace d = flz::detail;
+    namespace qd = flz::detail::quick_detail;
+    std::mt19937 rng(701);
+    // The solver: numbers with exponents, and weights that make each group's add up.
+    {
+        const auto value = [](qd::Number x) { return x.e >= 0 ? x.m * (std::int64_t{1} << x.e) : x.m / (std::int64_t{1} << -x.e); };
+        CHECK(value(qd::number(12345)) == 12345 && value(qd::number(-7)) == -7 && qd::number(0).m == 0);
+        CHECK(value(qd::number(1000) * qd::number(-1000)) == -1000000);
+        CHECK(value(qd::number(1 << 20) / qd::number(1 << 8)) == 1 << 12);
+        CHECK(value(qd::number(5) - qd::number(8)) == -3 && value(qd::number(5) - qd::number(0)) == 5 && value(qd::number(0) - qd::number(5)) == -5);
+        CHECK(value(qd::number(std::int64_t{1} << 60) - qd::number(1)) == std::int64_t{1} << 60);
+    }
+    enum Kind { kSmooth, kNoise, kFlat, kSteps, kKinds };
+    const auto samples_of = [&](const d::QuickLayout& l, int kind) {
+        const std::int32_t range = std::int32_t{1} << l.bits, half = range / 2;
+        std::vector<std::int16_t> s;
+        for (std::uint32_t y = 0; y < l.height; ++y)
+            for (std::uint32_t x = 0; x < l.width; ++x)
+                for (int c = 0; c < l.channels; ++c) {
+                    std::int64_t v = 0;
+                    if (kind == kSmooth)
+                        v = (std::int64_t{x} * (3 + c) + y * 5) * range / 2048 + (l.mosaic ? static_cast<std::int64_t>((y & 1) * 2 + static_cast<std::uint32_t>(c)) * range / 16 : 0) +
+                            static_cast<std::int64_t>(rng() % static_cast<std::uint32_t>(range / 64 + 1));
+                    else if (kind == kNoise)
+                        v = rng() % static_cast<std::uint32_t>(range);
+                    else if (kind == kFlat)
+                        v = 1;
+                    else
+                        v = (x / 7 + y / 5) % 2 == 0 ? 0 : range - 1;
+                    s.push_back(static_cast<std::int16_t>(v % range - half));
+                }
+        return s;
+    };
+    const auto code_of = [&](const std::vector<std::int16_t>& s, const d::QuickLayout& l) {
+        const std::size_t line = std::size_t{l.width} * static_cast<std::size_t>(l.channels);
+        return d::encode_quick(l, [&](std::size_t y, std::int16_t* row) { std::copy_n(s.begin() + static_cast<std::ptrdiff_t>(y * line), line, row); });
+    };
+    const auto decodes = [&](std::span<const std::uint8_t> code, const d::QuickLayout& l, std::vector<std::int16_t>& out) {
+        const std::size_t line = std::size_t{l.width} * static_cast<std::size_t>(l.channels);
+        out.clear();
+        std::size_t rows = 0;
+        const bool good = d::decode_quick(code, l, [&](std::size_t y, const std::int16_t* row) {
+            CHECK(y == rows++);
+            out.insert(out.end(), row, row + line);
+        });
+        const std::int32_t half = std::int32_t{1} << (l.bits - 1);
+        CHECK(std::all_of(out.begin(), out.end(), [&](std::int16_t v) { return v >= -half && v < half; }));
+        return good;
+    };
+    std::vector<d::QuickLayout> layouts;
+    for (const int channels : {1, 2, 3, 4})
+        for (const int bits : {2, 5, 8, 12, 16}) {
+            layouts.push_back({97, 61, channels, bits});
+            if (channels == 2)
+                layouts.push_back({97, 62, 2, bits, true});
+        }
+    for (const std::uint32_t w : {1u, 2u, 3u, 40u})
+        for (const std::uint32_t h : {1u, 2u, 3u, 4u}) {
+            layouts.push_back({w, h, 3, 8});
+            layouts.push_back({w, h, 1, 16});
+            layouts.push_back({w, h, 2, 14, true});
+        }
+    std::vector<std::int16_t> back;
+    for (const d::QuickLayout& l : layouts)
+        for (int kind = 0; kind < kKinds; ++kind) {
+            CHECK(d::quick_takes(l));
+            const std::vector<std::int16_t> s = samples_of(l, kind);
+            const Bytes code = code_of(s, l);
+            if (!decodes(code, l, back) || back != s) {
+                std::fprintf(stderr, "quick coder does not restore %ux%u, %d channels, %d bits, mosaic %d, kind %d\n", l.width, l.height, l.channels, l.bits, l.mosaic, kind);
+                ++g_failures;
+                continue;
+            }
+            if (l.width < 90)
+                continue;
+            const std::size_t plain = s.size() * static_cast<std::size_t>(l.bits) / 8;
+            if (kind == kNoise)
+                CHECK(code.size() < plain + plain / 10 + 700);
+            else if (l.bits >= 8)
+                CHECK(code.size() < plain * 3 / 4 + 600);
+            // Another layout, code after the end, a code cut short, bits changed.
+            d::QuickLayout other = l;
+            other.height += 1;
+            CHECK(!decodes(code, other, back));
+            other = l;
+            other.channels = l.channels % 4 + 1;
+            other.mosaic = false;
+            CHECK(!decodes(code, other, back) || back != s);
+            Bytes longer = code;
+            longer.push_back(0);
+            CHECK(!decodes(longer, l, back));
+            for (int trial = 0; trial < 12; ++trial) {
+                Bytes bad = code;
+                if (trial % 3 == 0) {
+                    bad.resize(rng() % bad.size());
+                    CHECK(!decodes(bad, l, back));
+                    continue;
+                }
+                for (int n = 0; n < 3; ++n)
+                    bad[rng() % (trial % 3 == 1 ? std::min<std::size_t>(bad.size(), 200) : bad.size())] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+                (void)decodes(bad, l, back);
+            }
+        }
+    CHECK(!d::quick_takes(d::QuickLayout{0, 5, 3, 8}) && !d::quick_takes(d::QuickLayout{5, 5, 5, 8}) && !d::quick_takes(d::QuickLayout{5, 5, 3, 17}) &&
+          !d::quick_takes(d::QuickLayout{5, 5, 3, 8, true}) && !d::quick_takes(d::QuickLayout{5, 5, 1, 1}));
+    // The mosaic shape is what makes sensor data small: as a picture of two
+    // channels the same samples pack worse.
+    {
+        d::QuickLayout l{200, 160, 2, 12, true};
+        const std::vector<std::int16_t> s = samples_of(l, kSmooth);
+        const std::size_t mosaic = code_of(s, l).size();
+        l.mosaic = false;
+        CHECK(mosaic < code_of(s, l).size());
+    }
+}
+
+// The coding that unpacks no slower than xz (CompressOptions::xz_speed):
+// what it makes of every kind of input comes back, always the same bytes;
+// uncompressed pictures go to the quick coder, sound to the sample coder,
+// Bayer sensor data to the quick coder's mosaics; random data is kept as it
+// is; time left over by inputs before lets slower coders in. Its archives in
+// tests/data unpack and are made again byte for byte.
+void test_xz_speed(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    std::mt19937 rng(711);
+    flz::CompressOptions options;
+    options.xz_speed = true;
+    const auto comes_back = [&](const Bytes& data, const char* what) {
+        const Bytes packed = flz::compress(data, options);
+        if (flz::decompress(packed) != data) {
+            std::fprintf(stderr, "xz speed: %s does not come back\n", what);
+            ++g_failures;
+        }
+        return packed;
+    };
+    // The stretches of a stream whose arrays are taken out.
+    const auto stretches_of = [](const Bytes& packed, std::size_t size) {
+        d::SampleTable table;
+        const std::vector<d::CodeKind> kinds = region_kinds(packed, size);
+        if (kinds == std::vector<d::CodeKind>{d::CodeKind::kSamples}) {
+            // After the container's sizes: byte 0, one region (its gap, size and kind).
+            std::size_t at = 9;
+            std::uint64_t unused = 0;
+            CHECK(d::read_varint(packed, at, unused));
+            at += 1;
+            CHECK(d::read_varint(packed, at, unused) && d::read_varint(packed, at, unused));
+            CHECK(d::read_sample_table(packed, at, size, table));
+        }
+        return table.stretches;
+    };
+    for (const std::size_t size : {0u, 1u, 7u, 300u, 70000u}) {
+        Bytes noise(size);
+        for (std::uint8_t& b : noise)
+            b = static_cast<std::uint8_t>(rng());
+        (void)comes_back(noise, "short noise");
+        (void)comes_back(Bytes(size, 5), "one byte again and again");
+    }
+    // Random data of whole blocks, and among text: kept as it is; not where
+    // it comes again, which byte codes find.
+    {
+        Bytes noise(1 << 20);
+        for (std::uint8_t& b : noise)
+            b = static_cast<std::uint8_t>(rng());
+        const Bytes packed = comes_back(noise, "noise");
+        CHECK(packed.size() > noise.size() && packed.size() < noise.size() + 64);
+        CHECK(region_kinds(packed, noise.size()) == std::vector<d::CodeKind>{d::CodeKind::kStored});
+        Bytes mixed = generated_text(200000, 712);
+        mixed.insert(mixed.end(), noise.begin(), noise.end());
+        CHECK(region_kinds(comes_back(mixed, "text and noise"), mixed.size()) == std::vector<d::CodeKind>{d::CodeKind::kStored});
+        Bytes twice = noise;
+        twice.insert(twice.end(), noise.begin(), noise.end());
+        CHECK(comes_back(twice, "noise twice").size() < noise.size() + noise.size() / 50);
+    }
+    // Text goes to byte codes, the same bytes as with those asked for.
+    {
+        const Bytes text = read_file(dir / "sample.txt");
+        flz::CompressOptions codes;
+        codes.byte_codes = true;
+        CHECK(flz::compress(text, options) == flz::compress(text, codes));
+    }
+    // Pictures of 8 and 16 bits and sound, each behind a header, and all of
+    // them joined.
+    const auto picture = [&](std::uint32_t width, std::uint32_t height, int bytes) {
+        Bytes b = generated_text(90, 713), spots(65521);
+        for (std::uint8_t& s : spots)
+            s = static_cast<std::uint8_t>(rng() % 24);
+        for (std::uint32_t y = 0; y < height; ++y)
+            for (std::uint32_t x = 0; x < width; ++x) {
+                const std::uint32_t grain = spots[(y / 4 * 331 + x / 3) % spots.size()];  // the same in every channel of a pixel
+                for (std::uint32_t c = 0; c < 3; ++c) {
+                    const std::uint32_t far = ((x > 250 ? x - 250 : 250 - x) * (x > 250 ? x - 250 : 250 - x) + (y > 180 ? y - 180 : 180 - y) * (y > 180 ? y - 180 : 180 - y)) / 5000;
+                    const std::uint32_t v = 15 + 60 * c + far + grain + rng() % 2 + (x / 40 % 3 == 1 && y / 30 % 4 == 2 ? 50 : 0);
+                    if (bytes == 1) {
+                        b.push_back(static_cast<std::uint8_t>(v));
+                    } else {
+                        const std::uint32_t w = v * 200 + rng() % 90;
+                        b.push_back(static_cast<std::uint8_t>(w));
+                        b.push_back(static_cast<std::uint8_t>(w >> 8));
+                    }
+                }
+            }
+        return b;
+    };
+    Bytes sound_made = generated_text(44, 714);
+    for (std::int32_t k = 0, level = 0, step = 0; k < 400000; ++k) {
+        step += static_cast<std::int32_t>(rng() % 41) - 20 - level / 400;
+        step = std::clamp(step, -300, 300);
+        level = std::clamp(level + step, -30000, 30000);
+        sound_made.push_back(static_cast<std::uint8_t>(level));
+        sound_made.push_back(static_cast<std::uint8_t>(level >> 8));
+    }
+    const Bytes sound = std::move(sound_made);
+    const Bytes eight = picture(700, 500, 1), sixteen = picture(500, 400, 2);
+    Bytes joined;
+    const Bytes between = generated_text(60000, 716);
+    for (const Bytes* part : {&eight, &between, &sound, &between, &sixteen})
+        joined.insert(joined.end(), part->begin(), part->end());
+    const Bytes all = std::move(joined);
+    const std::vector<std::pair<const Bytes*, const char*>> arrays = {{&eight, "a picture of 8 bits"}, {&sixteen, "a picture of 16 bits"}, {&sound, "sound"}, {&all, "all joined"}};
+    for (const auto& [data, what] : arrays) {
+        const Bytes packed = comes_back(*data, what);
+        CHECK(packed == flz::compress(*data, options));
+        const std::vector<d::sample_detail::Stretch> stretches = stretches_of(packed, data->size());
+        const auto quick = std::count_if(stretches.begin(), stretches.end(), [](const auto& s) { return s.quick(); });
+        const auto lanes = std::count_if(stretches.begin(), stretches.end(), [](const auto& s) { return !s.picture; });
+        const bool right = data == &sound ? quick == 0 && lanes > 0 : data == &all ? quick >= 2 && lanes > 0 : quick > 0 && lanes == 0;
+        if (!right) {
+            std::fprintf(stderr, "xz speed: %s has %zu stretches, %td of them quick\n", what, stretches.size(), quick);
+            ++g_failures;
+        }
+        CHECK(std::none_of(stretches.begin(), stretches.end(), [](const auto& s) { return s.picture && !s.own; }));
+        // Damaged tables and codes are refused or give some bytes.
+        for (int trial = 0; trial < 40; ++trial) {
+            Bytes bad = packed;
+            for (int n = 0; n < 2; ++n)
+                bad[8 + rng() % (trial % 2 == 0 ? std::min<std::size_t>(bad.size() - 8, 300) : bad.size() - 8)] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+            try {
+                (void)flz::decompress(bad);
+            } catch (const flz::Error&) {
+            }
+        }
+    }
+    // Raw photographs: Bayer data plain, packed and compressed by the camera.
+    for (const CodecRaw kind : {CodecRaw::kSony, CodecRaw::kPanasonic})
+        (void)comes_back(generated_codec_raw(small_codec_raw(kind)), "a raw photograph compressed by the camera");
+    const Bytes raw = generated_raw(small_raw());
+    const Bytes packed_raw = comes_back(raw, "a raw photograph");
+    CHECK(region_kinds(packed_raw, raw.size()) == std::vector<d::CodeKind>{d::CodeKind::kSensor});
+    (void)comes_back(generated_raf(small_raf(), true, false), "an X-Trans photograph");
+    for (const char* name : {"sample.bin", "pdf_sample.pdf", "zip_sample.zip", "png_zlib6f_rgba.png", "progressive_libjpeg.jpg", "video_x264.mp4", "numbers_sample.txt", "samples_sample.bin"})
+        (void)comes_back(read_file(dir / name), name);
+    // Sensor data by the quick coder, whatever the time: plain, with an odd
+    // number of rows, of few bits; other layouts are not taken.
+    for (const auto& [width, height, top] : {std::tuple{256u, 200u, 16383u}, std::tuple{64u, 31u, 4095u}, std::tuple{2u, 1u, 65535u}, std::tuple{1400u, 1601u, 1023u}}) {
+        d::SensorLayout layout;
+        layout.width = width;
+        layout.height = height;
+        layout.quick = true;
+        CHECK(d::quick_takes(layout));
+        std::vector<std::uint16_t> samples, back;
+        for (std::uint32_t y = 0; y < height; ++y)
+            for (std::uint32_t x = 0; x < width; ++x)
+                samples.push_back(static_cast<std::uint16_t>(((x / 2 + y / 2) * 3 + (x & 1) * 200 + (y & 1) * 90 + rng() % 16) % (top + 1)));
+        const Bytes code = d::encode_samples(samples, layout);
+        CHECK(d::decode_samples(code, layout, back) && back == samples);
+        CHECK(!d::decode_samples(Bytes(code.begin(), code.end() - 1), layout, back));
+        Bytes bad = code;
+        bad[0] = 1;
+        CHECK(!d::decode_samples(bad, layout, back));
+        bad[0] = 17;
+        CHECK(!d::decode_samples(bad, layout, back));
+        layout.width += 1;
+        CHECK(!d::quick_takes(layout) && !d::decode_samples(code, layout, back));
+        layout.width -= 1;
+        layout.pattern = true;
+        CHECK(!d::quick_takes(layout));
+    }
+    // A PNG file's pixels by the quick coder, 8 bits and 16.
+    for (const char* name : {"png_zlib1_rgb.png", "png_zlib6_rgb16.png", "png_zlib9_gray.png", "png_zlib6f_rgba.png"}) {
+        const Bytes file = read_file(dir / name);
+        const std::vector<d::PngRegion> found = d::find_png_regions(file, {});
+        CHECK(found.size() == 1);
+        if (found.size() != 1)
+            continue;
+        const std::span<const std::uint8_t> region = std::span(file).subspan(found[0].offset, found[0].size);
+        const Bytes code = d::encode_png(region, found[0].header, true);
+        Bytes back(region.size());
+        CHECK(!code.empty() && d::decode_png(code, back) && std::equal(back.begin(), back.end(), region.begin()));
+        // The flags byte follows the size (varints), the depth and the colour type.
+        std::size_t at = 0;
+        std::uint64_t unused = 0;
+        CHECK(d::read_varint(code, at, unused) && d::read_varint(code, at, unused) && (code[at + 2] & 56) == 32);
+        for (const std::uint8_t flag : {std::uint8_t{8}, std::uint8_t{16}, std::uint8_t{64}}) {
+            Bytes bad = code;
+            bad[at + 2] |= flag;
+            CHECK(!d::decode_png(bad, back));
+        }
+    }
+    // Time left over by an input before: text leaves some, a PNG file uses it.
+    {
+        std::int64_t time = 0;
+        flz::CompressOptions sharing = options;
+        sharing.spare_time = &time;
+        const Bytes text = generated_text(3000000, 715), png = read_file(dir / "png_imageio_rgb.png");
+        CHECK(flz::decompress(flz::compress(text, sharing)) == text);
+        CHECK(time > 0);
+        const std::int64_t before = time;
+        const Bytes alone = flz::compress(png, options), helped = flz::compress(png, sharing);
+        CHECK(flz::decompress(helped) == png && flz::decompress(alone) == png);
+        CHECK(helped.size() < alone.size() && time < before);
+        time = 0;
+        CHECK(flz::compress(png, sharing) == alone);
+    }
+    for (const auto& [archive, data] : {std::pair{"samples_speed.flz", read_file(dir / "samples_sample.bin")}, std::pair{"raw_speed.flz", raw}}) {
+        const Bytes made = flz::compress(data, options);
+        const Bytes golden = read_file(dir / archive);
+        CHECK(flz::decompress(golden) == data);
+        CHECK(made == golden);
+    }
+}
+
 // Arrays of binary samples coded as samples (sample_coding.hpp). The whole
 // number logarithm and the entropy built on it; floats taken apart into a
 // value and the bits it leaves out, and put together again. The sample
@@ -5981,8 +6310,10 @@ void test_sample_coding(const fs::path& dir)
         CHECK(with(4, 1 | 4 | 8 | 1 << 4) && with(4, 3 << 4) && with(4, 3));     // most significant byte first; four 8-bit channels; four bytes
         CHECK(!with(5, 16) && !with(5, 63) && with(5, 15) && with(5, 0));        // every bit of a value left out
         // A code of its own (128), and following another (64): only after a stretch of the same kind with a
-        // code of its own, never for a picture.
-        CHECK(!with(5, 2 | 64) && !with(5, 2 | 64 | 128) && !with(10, 128) && !with(10, 64 | 128) && !with(16, 64 | 128));
+        // code of its own, never for a picture. A picture with a code of its own is the quick coder's, which takes
+        // samples of two bits or more.
+        CHECK(!with(5, 2 | 64) && !with(5, 2 | 64 | 128) && !with(10, 64 | 128) && !with(16, 64 | 128));
+        CHECK(with(10, 128) && with(10, 128 | 6) && !with(10, 128 | 7) && !with(10, 6));
         CHECK(!with(6, 7) && !with(6, 801) && !with(6, sd::kMaxRow + 1) && with(6, 800) && with(6, sd::kMinRow));
         // A picture: of samples of one or two bytes, all their bits, whole rows.
         CHECK(!with(10, 1) && !with(11, 0) && !with(11, 21) && !with(11, 7) && with(11, 40) && with(11, 400) && !with(12, 41));
@@ -6168,7 +6499,8 @@ void test_corrupt_input(const fs::path& dir)
                              "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz", "jpeg_progressive_m3x.flz", "png_pillow_m3x.flz",
                              "png_rgb16_m3y.flz", "png_pillow_net_m3x.flz", "png_rgba_net_m3x.flz", "pdf_m3y.flz", "pdf_m3x.flz",
                              "video_m3y.flz", "video_m3x.flz", "zip_m3y.flz", "zip_m3x.flz", "numbers_m3y.flz", "numbers_m3x.flz",
-                             "samples_m3y.flz", "samples_m3x.flz", "samples_shared_m3y.flz", "samples_shared_m3x.flz"})
+                             "samples_m3y.flz", "samples_m3x.flz", "samples_shared_m3y.flz", "samples_shared_m3x.flz", "samples_speed.flz",
+                             "raw_speed.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
     // with limits that are reached.
@@ -6506,14 +6838,18 @@ void test_archive()
     ::utimensat(AT_FDCWD, (src / "empty folder").c_str(), times, 0);
 
     // Small pieces: files span pieces and executables are aligned in them.
-    for (bool smallest : {false, true}) {
+    // The third round packs to unpack as fast as xz.
+    for (const int round : {0, 1, 2}) {
+        const bool smallest = round == 1;
         flz_archive::PackOptions options;
+        options.xz_speed = round == 2;
         options.piece_size = 64 * 1024;
         options.slow_piece_size = 16 * 1024;
         options.smallest = smallest;
-        const fs::path archive = base / (smallest ? "small_x.flza" : "small.flza");
+        const std::string suffix = round == 0 ? "" : round == 1 ? "_x" : "_s";
+        const fs::path archive = base / ("small" + suffix + ".flza");
         flz_archive::pack_directory(src, archive, options);
-        const fs::path out = base / (smallest ? "out_x" : "out");
+        const fs::path out = base / ("out" + suffix);
         flz_archive::unpack_archive(archive, out);
         CHECK(same_tree(src, out));
         CHECK(!unpack_fails(archive));
@@ -6724,7 +7060,9 @@ int main(int argc, char* argv[])
         {"video coding", test_video_coding},
         {"zip coding", test_zip_coding},
         {"number coding", test_number_coding},
+        {"quick pictures", [](const fs::path&) { test_quick_pictures(); }},
         {"sample coding", test_sample_coding},
+        {"xz speed", test_xz_speed},
         {"raw", [](const fs::path&) { test_raw(); }},
         {"lossless jpeg", [](const fs::path&) { test_lossless_jpeg(); }},
         {"raw codecs", [](const fs::path&) { test_raw_codecs(); }},

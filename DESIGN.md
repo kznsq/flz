@@ -273,6 +273,36 @@ all took 62 s against 48 s, most of the difference in two asset catalogues
 whose many embedded arrays are tried and then left, as they come again
 elsewhere in the file.
 
+### As fast to unpack as xz
+
+With `-s` (the library's `xz_speed`) an input is packed as small as it gets
+while it unpacks no slower than xz unpacks the same input, on a computer with
+four cores or more. Nothing is timed while packing, so an input always packs to
+the same bytes. Measured on files of every kind, xz takes 28 ns for every
+packed byte and 1.6 ns for every unpacked one, whatever the data, and byte codes
+take 7 ns and 1 ns; so byte codes leave three quarters of xz's time, and that
+goes to the coders that save the most for theirs. [src/unpack_time.hpp](src/unpack_time.hpp)
+holds these numbers and those of every other coder. How small xz would pack the
+input is estimated from byte codes at the lowest level over parts of it; blocks
+whose bytes look random count as stored by xz, and are stored here too.
+
+Most of the coders that learn while they unpack are too slow for this: the
+picture coder takes 160 ns for a sample where xz takes 10 to 20. A quick
+picture coder ([src/quick_picture.hpp](src/quick_picture.hpp)) takes their
+place: the weights of a linear prediction and static tables for how far it
+misses are found while packing and stand at the start of each piece, so
+unpacking a sample takes 10 to 15 ns on one core. It codes uncompressed
+pictures, the pixels of PNG images and the sensor data of raw photographs with
+Bayer filters. Pictures of 8 bits come out 0 to 16% larger than by the
+adaptive coder with its networks, 16-bit photographs 2 to 3% smaller, and
+Bayer data 0 to 7% larger than by its own model. Sound and other arrays keep the sample
+coder, cut into more pieces.
+
+When several inputs are unpacked one after the other, as the files of an
+archive, time that one leaves over goes to the next. Text leaves much, and lets
+the coders of PNG, JPEG, ZIP and PDF files and of numbers in, which never fit
+into the time of their own files: xz only copies compressed data.
+
 ## Archives of directories
 
 `flz dir` packs a whole directory into `dir.flza`; `flz dir.flza` unpacks it
@@ -904,7 +934,8 @@ are big-endian, else little-endian; bit 1 set, Bayer: the green cells are those
 whose row and column add up to an even number, else to an odd one; bit 2 set: a
 pattern, and bit 1 clear; bit 3 set: Fujifilm's compressed data, and bit 0
 clear; bit 4 set: data a camera packed or compressed otherwise, below, and bits
-0 and 3 clear; the other bits 0), with bit 2 a byte *n* and *n*² bytes with the
+0 and 3 clear; bit 5 set: the samples are coded by the quick picture coder,
+below, bit 2 clear and the width even; the other bits 0), with bit 2 a byte *n* and *n*² bytes with the
 colours of the pattern row by row from the region's first sample (0 red, 1
 green, 2 blue), with bit 3 the 16 bytes of the compressed data's header and the
 colours that place its samples (36 for X-Trans, 6 rows of 6; 4 for Bayer), with
@@ -972,6 +1003,13 @@ prediction in half octaves (the top 12 of 32) and a bucket of the residuals at
 those neighbours. Samples in the first two rows of a band, the first four
 columns or the last three are predicted by the nearest sample of the same
 colour to the left, else above, else 0, with a fixed bucket.
+
+With bit 5 the region's code is that of the quick picture coder, defined with
+kind 22, for a mosaic: a byte with the bits of a sample (2 to 16, the samples
+counted from the middle of that range), then for each band but the last a
+varint with the size of its code, then the codes. The bands are ⌊*s* / 2^20⌋
+(at least 1, at most 64) of as many rows each as it takes to share the height
+out, rounded up to an even number.
 
 A pattern is coded the same way with other sub-predictions, made per place in
 the pattern from the nearest samples of the same colour already coded (up to
@@ -1063,7 +1101,8 @@ flags byte (bit 0: the IDAT chunks' CRCs follow, 4 bytes each, since they are
 not those of the chunks; bit 1: the zlib stream's Adler-32 follows, 4 bytes,
 for the same reason; bit 2: the chunks' lengths are listed one by one; bit 3:
 the pixels are coded with the pixel networks, set for every 8-bit image and
-never for a 16-bit one; bit 4: the pixels are coded in small bands, below; the
+never for a 16-bit one; bit 4: the pixels are coded in small bands, below;
+bit 5: they are coded by the quick picture coder, with bits 3 and 4 clear; the
 other bits 0); a varint with the number of IDAT chunks, then as varints
 either the length of every chunk (bit 2) or, when there are two chunks or
 more, the length each chunk but the last has and then the last one's; the
@@ -1465,8 +1504,10 @@ set for samples of one byte; bit 3: the samples are signed; bits 4–5: the
 channels less one; bit 6: the stretch is a picture, coded by the picture
 coder; bit 7: the samples are floats, set only for signed samples of four
 bytes that are no picture), a byte (bits 0–5: the number of low bits left out
-of every value, fewer than a value has bits and 0 for a picture; bit 7: the
-stretch, no picture, has a code of its own; bit 6, only with bit 7: the
+of every value, fewer than a value has bits, 0 for a picture of the picture
+coder, and two fewer at least for one of the quick coder; bit 7: the stretch
+has a code of its own, and a picture is the quick coder's; bit 6, only with
+bit 7 and no picture: the
 stretch follows the latest stretch before it that has a code of its own and
 follows none itself, which must be of the same width, byte order, sign,
 channels, row and left-out bits, floats or not), a varint with its row (0, or
@@ -1489,7 +1530,31 @@ A picture is coded by the image coder, as the pixels of a PNG image are
 (above): its row is the image's width, its rows the height, its channels the
 samples of a pixel, of 8 or 16 bits; signed samples are counted from the
 lowest one, so that all run from 0; pictures of 8 bits are coded with the
-pixel networks. The rest of this section is about the other stretches.
+pixel networks.
+
+A picture with bit 7 is coded by the quick picture coder;
+[src/quick_picture.hpp](src/quick_picture.hpp) is the definition. Its samples
+are the values without their left-out low bits, counted from the middle of
+their range. In short: the code holds a varint with the size of the head, the
+head, a varint with the number of 16-bit words of the tokens' code, the first
+state of that code (4 bytes), the words, and the plain bits, least significant
+first. The head holds, through the range coder with adaptive bits, for every
+channel the weights of the neighbours of a sample (6 for the first channel
+coded, 11 for the second, 15 for the others; whole numbers of 1/4096 whose
+sizes add up to 8 at most) and for every channel 16 tables with the frequencies
+of 42 tokens, which add up to 4096. A sample is the weighted sum of its
+neighbours, kept within the range, plus a distance; the distances 0, −1, 1, −2
+and so on are numbered from 0, numbers below 16 are tokens of their own, larger
+ones share a token with those of the same bit length and the same bit below the
+leading one, and the bits left are plain. Tokens are read from an asymmetric
+numeral system with a state of 32 bits, through the table that the tokens of
+the neighbours choose. A mosaic has two columns for channels and four sets of
+weights and tables, one for each place in a cell of two by two samples; its 14
+neighbours are those of the same colour two columns and two rows away and those
+of the other colours next to the sample. The encoder finds the weights by least
+squares, in whole numbers too.
+
+The rest of this section is about the other stretches.
 
 Everything is computed in whole numbers. What is predicted and coded is the
 value of a sample, of *b* bits. For samples of one, two or three bytes it is
@@ -1715,7 +1780,8 @@ transforms are defined by [src/code_filter.hpp](src/code_filter.hpp) and
 [src/image_coding.hpp](src/image_coding.hpp), the PDF streams by
 [src/pdf_coding.hpp](src/pdf_coding.hpp), the ZIP and gzip members by
 [src/zip_coding.hpp](src/zip_coding.hpp), and the numerals of kind 21 by
-[src/number_coding.hpp](src/number_coding.hpp).
+[src/number_coding.hpp](src/number_coding.hpp). The pictures and mosaics of the
+quick coder are defined by [src/quick_picture.hpp](src/quick_picture.hpp).
 
 ## Notes
 

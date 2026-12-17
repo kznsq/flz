@@ -34,7 +34,9 @@
 //
 // A stretch of samples of one or two bytes in rows may instead be coded by
 // the picture coder (image_coding.hpp), as the pixels of a PNG file are:
-// whole rows, a frame for a pixel.
+// whole rows, a frame for a pixel. Where unpacking has to be fast, the quick
+// picture coder (quick_picture.hpp) takes such rows, and only so many arrays
+// are taken as unpack in the time there is (unpack_time.hpp).
 //
 // Finding (the encoder's choice alone; the decoder only reads stretches).
 // The input is judged in blocks of kSampleBlock bytes, each by its first
@@ -112,7 +114,7 @@
 // byte comes first; bit 3: signed; bits 4-5: the channels less one; bit 6:
 // coded by the picture coder; bit 7: floats), a byte (bits 0-5: the number
 // of low bits left out of every value; bit 7: the stretch has a code of its
-// own; bit 6: it follows the latest stretch before it that has a code of its
+// own, and a picture is the quick coder's; bit 6: it follows the latest stretch before it that has a code of its
 // own and follows none, which is of the same kind), a varint with its row,
 // and for a picture or a stretch with a code of its own a varint with the
 // size of that code; a varint with the size of the code the other stretches
@@ -138,6 +140,8 @@
 #include "code_filter.hpp"
 #include "image_coding.hpp"
 #include "model.hpp"
+#include "quick_picture.hpp"
+#include "unpack_time.hpp"
 
 namespace flz::detail {
 
@@ -178,8 +182,12 @@ struct Stretch {
     int shift = 0;          // the low bits of every value that are 0 and left out of the code
     bool own = false;       // no picture, and its code is its own: one that no other stretch's samples run through
     bool follows = false;   // with a code of its own: starts from what the stretch it follows had learned at its end
-    std::uint64_t saved = 0;  // for the encoder only: the bytes its code is expected to save against the general coder
+    std::uint64_t saved = 0;    // for the encoder only: the bytes its code is expected to save against the general coder
+    std::uint64_t general = 0;  // and the bytes that coder is expected to make of it
 
+    // Coded by the quick picture coder (quick_picture.hpp): a picture with
+    // a code of its own in the table.
+    bool quick() const { return picture && own; }
     std::uint64_t bytes() const { return frames * static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(channels); }
 };
 
@@ -824,6 +832,48 @@ inline bool restore_picture(std::span<const std::uint8_t> code, const Stretch& s
     return true;
 }
 
+// How the quick picture coder sees a stretch of whole rows: the low bits
+// left out are no part of its samples.
+inline QuickLayout quick_layout(const Stretch& s)
+{
+    return {s.row, static_cast<std::uint32_t>(s.frames / s.row), s.channels, 8 * s.width - s.shift};
+}
+
+// The code the quick picture coder makes of a stretch of whole rows at `data`.
+inline std::vector<std::uint8_t> code_quick_picture(const std::uint8_t* data, const Stretch& s)
+{
+    const std::size_t line = static_cast<std::size_t>(s.row) * static_cast<std::size_t>(s.channels), width = static_cast<std::size_t>(s.width);
+    const std::int32_t half = std::int32_t{1} << (8 * s.width - 1 - s.shift), lowest = s.is_signed ? -(half * (std::int32_t{1} << s.shift)) : 0;
+    return encode_quick(quick_layout(s), [&](std::size_t y, std::int16_t* row) {
+        const std::uint8_t* from = data + y * line * width;
+        if (s.width == 1 && s.shift == 0 && !s.is_signed) {
+            for (std::size_t i = 0; i < line; ++i)
+                row[i] = static_cast<std::int16_t>(from[i] - 128);
+            return;
+        }
+        for (std::size_t i = 0; i < line; ++i)
+            row[i] = static_cast<std::int16_t>(((read_sample(from + i * width, s.width, s.big, s.is_signed) - lowest) >> s.shift) - half);
+    });
+}
+
+// Writes at `target` the stretch whose quick code is given; false when the
+// code does not fit it.
+inline bool restore_quick_picture(std::span<const std::uint8_t> code, const Stretch& s, std::uint8_t* target)
+{
+    const std::size_t line = static_cast<std::size_t>(s.row) * static_cast<std::size_t>(s.channels), width = static_cast<std::size_t>(s.width);
+    const std::int32_t half = std::int32_t{1} << (8 * s.width - 1 - s.shift), lowest = s.is_signed ? -(half * (std::int32_t{1} << s.shift)) : 0;
+    return decode_quick(code, quick_layout(s), [&](std::size_t y, const std::int16_t* row) {
+        std::uint8_t* to = target + y * line * width;
+        if (s.width == 1 && s.shift == 0 && !s.is_signed) {
+            for (std::size_t i = 0; i < line; ++i)
+                to[i] = static_cast<std::uint8_t>(row[i] + 128);
+            return;
+        }
+        for (std::size_t i = 0; i < line; ++i)
+            write_sample(to + i * width, s.width, s.big, (row[i] + half) * (std::int32_t{1} << s.shift) + lowest);
+    });
+}
+
 // A rough size, in bytes, of what a general coder makes of `bytes` bytes (at
 // most 2^24): each repeat of four bytes or more, found through a table of
 // the last place of every four bytes, costs three bytes, and the bytes
@@ -880,11 +930,17 @@ struct SampleRange {
 // The size in bytes of what the general coder makes of some bytes.
 using GeneralSize = std::function<std::size_t(std::span<const std::uint8_t>)>;
 
+// The time there is to unpack the arrays in, in nanoseconds (unpack_time.hpp).
+using TimeLeft = std::function<std::int64_t()>;
+
 // The stretches of samples of `input` worth coding as samples, in order:
 // none inside the ranges of `skip` (in increasing order), and each one's
-// trial code at most 15/16 of what `general` makes of the same bytes.
+// trial code at most 15/16 of what `general` makes of the same bytes. With
+// `quick`, pictures are tried with the quick picture coder, not with the
+// adaptive one, and rows of samples go to it unless the sample coder makes
+// them a tenth smaller or more.
 inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const std::uint8_t> input, const std::vector<SampleRange>& skip,
-                                                                 const GeneralSize& general)
+                                                                 const GeneralSize& general, bool quick = false)
 {
     using namespace sample_detail;
     std::vector<Stretch> found;
@@ -1179,7 +1235,9 @@ inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const
         // thread of its own.
         const auto try_from = [&](std::size_t from) {
             const auto size_of_code = [data, middle](const Way& w) {
-                return w.t.picture ? code_picture(data + middle + w.skip, w.t).size() : trial(data + middle + w.skip, w.t);
+                return w.t.quick()     ? code_quick_picture(data + middle + w.skip, w.t).size()
+                       : w.t.picture ? code_picture(data + middle + w.skip, w.t).size()
+                                     : trial(data + middle + w.skip, w.t);
             };
             if (at_once) {
                 std::vector<std::future<std::size_t>> trials;
@@ -1275,7 +1333,8 @@ inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const
                 for (int turn = 0; turn < ways[k].t.channels; ++turn) {
                     Way w = ways[k];
                     w.t.picture = true;
-                    w.t.shift = 0;
+                    w.t.own = quick;
+                    w.t.shift = quick ? std::min(w.t.shift, 8 * s.width - 2) : 0;
                     w.skip = static_cast<std::uint64_t>(turn) * width;
                     w.t.frames = (part - w.skip) / (width * static_cast<std::uint64_t>(w.t.channels)) / w.t.row * w.t.row;
                     if (w.t.frames >= 2 * static_cast<std::uint64_t>(w.t.row))
@@ -1285,7 +1344,11 @@ inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const
         }
         // The smallest code. Samples that do not beat a rough size of the
         // part as bytes are not taken: the general coder need not be asked.
-        const Way& best = *std::min_element(ways.begin(), ways.end(), [&](const Way& x, const Way& y) { return counted(x) < counted(y); });
+        const auto smaller = [&](const Way& x, const Way& y) { return counted(x) < counted(y); };
+        const auto rank = [&](const Way& x, const Way& y) { return x.t.quick() != y.t.quick() ? x.t.quick() : smaller(x, y); };
+        const Way& least = *std::min_element(ways.begin(), ways.end(), smaller);
+        const Way& quickest = *std::min_element(ways.begin(), ways.end(), rank);
+        const Way& best = quickest.t.quick() && counted(quickest) * 9 <= counted(least) * 10 ? quickest : least;
         const std::uint64_t smallest = counted(best);
         const std::size_t waited = at_once ? packed.get() : 0;
         if (smallest * 16 > rough * 15)
@@ -1307,6 +1370,7 @@ inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const
         s.begin = begin;
         s.frames = s.picture ? frames / s.row * s.row : frames;
         s.saved = (rival_size - smallest) * s.bytes() / part;
+        s.general = rival_size * s.bytes() / part;
     };
     // One or two runs are judged one after the other, each with its trials
     // at once; more of them at once, up to eight, each with its trials one
@@ -1436,16 +1500,90 @@ struct SampleTransform {
     // or what one of them holds comes again far away in the input: packing
     // the input as it is may come out smaller, and the encoder does both.
     bool doubtful = false;
+    std::int64_t time = 0;  // with a limited time: what the stretches take of it
 };
 
+namespace sample_detail {
+
+// The pieces a stretch is cut into: how many, of how many frames each (the
+// last may hold fewer, or up to half as many more). With `quick` an array is
+// cut in kCores pieces or more if it can be, so that it unpacks on as many
+// cores; a quick picture's pieces hold 32 rows or more, as its first row,
+// which has none above, packs worse.
+struct Cut {
+    std::uint64_t count = 1, each = 0;
+};
+inline Cut cut_of(const Stretch& s, bool quick)
+{
+    constexpr std::uint64_t kPiece = std::uint64_t{1} << 20, kLeastPiece = std::uint64_t{1} << 17, kLeastPicture = std::uint64_t{1} << 18;
+    const std::uint64_t unit = static_cast<std::uint64_t>(s.width) * static_cast<std::uint64_t>(s.channels), line = s.row ? s.row : 1;
+    std::uint64_t piece = kPiece;
+    if (s.quick())
+        piece = std::max(std::clamp(s.bytes() / static_cast<std::uint64_t>(unpack_time::kCores), kLeastPicture, kPiece), 32 * line * unit);
+    else if (quick)
+        piece = std::clamp(s.bytes() / static_cast<std::uint64_t>(unpack_time::kCores), kLeastPiece, kPiece);
+    Cut cut;
+    cut.count = std::max<std::uint64_t>((s.bytes() + piece / 2) / piece, 1);
+    cut.each = ((s.frames + cut.count - 1) / cut.count + line - 1) / line * line;
+    return cut;
+}
+
+// Keeps of `stretches` those that unpack in the time `spare`, the ones that
+// save the most for their time first, and returns the time they take. The
+// time the general coder would need for them counts as gained.
+inline std::int64_t keep_in_time(std::vector<Stretch>& stretches, std::int64_t spare)
+{
+    struct Work {
+        std::size_t index = 0;
+        std::int64_t all = 0, largest = 0, gained = 0;
+    };
+    std::vector<Work> works;
+    for (std::size_t k = 0; k < stretches.size(); ++k) {
+        const Stretch& s = stretches[k];
+        const auto sample = s.quick() ? unpack_time::kQuickSample : s.is_float ? unpack_time::kFloatSample : unpack_time::kLaneSample;
+        Work w;
+        w.index = k;
+        w.all = static_cast<std::int64_t>(s.frames) * s.channels * sample;
+        w.largest = static_cast<std::int64_t>(std::min(cut_of(s, true).each, s.frames)) * s.channels * sample;
+        w.gained = unpack_time::byte_codes(s.general, s.bytes());
+        works.push_back(w);
+    }
+    std::stable_sort(works.begin(), works.end(), [&](const Work& x, const Work& y) {
+        // Bytes saved for the time, compared without dividing.
+        return stretches[x.index].saved / 16 * static_cast<std::uint64_t>(y.all / 1024 + 1) > stretches[y.index].saved / 16 * static_cast<std::uint64_t>(x.all / 1024 + 1);
+    });
+    std::vector<char> kept(stretches.size(), 0);
+    std::int64_t all = 0, largest = 0, gained = 0;
+    for (const Work& w : works) {
+        const std::int64_t needed = unpack_time::spread(all + w.all, std::max(largest, w.largest)) - gained - w.gained;
+        if (needed > spare)
+            continue;
+        kept[w.index] = 1;
+        all += w.all;
+        largest = std::max(largest, w.largest);
+        gained += w.gained;
+    }
+    std::vector<Stretch> left;
+    for (std::size_t k = 0; k < stretches.size(); ++k)
+        if (kept[k])
+            left.push_back(stretches[k]);
+    stretches = std::move(left);
+    return unpack_time::spread(all, largest) - gained;
+}
+
+}  // namespace sample_detail
+
 // Takes the arrays of samples out of `input`; `skip` and `general` as for
-// find_sample_stretches, `member_starts` as in CompressOptions.
+// find_sample_stretches, `member_starts` as in CompressOptions. With `spare`,
+// which is asked when there are any, those only that unpack in so much time
+// (unpack_time.hpp), pictures by the quick picture coder.
 inline SampleTransform transform_samples(std::span<const std::uint8_t> input, const std::vector<std::uint64_t>& member_starts,
-                                         const std::vector<SampleRange>& skip, const GeneralSize& general)
+                                         const std::vector<SampleRange>& skip, const GeneralSize& general, const TimeLeft* spare = nullptr)
 {
     using namespace sample_detail;
     SampleTransform out;
-    out.stretches = find_sample_stretches(input, skip, general);
+    out.stretches = find_sample_stretches(input, skip, general, spare != nullptr);
+    const std::int64_t time = spare != nullptr && !out.stretches.empty() ? keep_in_time(out.stretches, (*spare)()) : 0;
     if (out.stretches.empty())
         return out;
     // Stretches expected to save less than a fiftieth of the input are not
@@ -1460,18 +1598,17 @@ inline SampleTransform transform_samples(std::span<const std::uint8_t> input, co
         return out;
     }
     out.doubtful = again || saved < input.size() / 20;
+    out.time = time;
     // Each array is cut into pieces of about kPiece bytes, of whole frames
     // and, where it has rows, whole rows, every piece a stretch with a code
     // of its own: the pieces are coded here, and decoded later, on all
     // threads at once. A piece after the first starts from what the first
     // had learned at its end, which costs far less than starting afresh. A
     // picture's pieces are pictures of their own.
-    constexpr std::uint64_t kPiece = std::uint64_t{1} << 20;
     std::vector<Stretch> pieces;
     for (const Stretch& s : out.stretches) {
         const std::uint64_t unit = static_cast<std::uint64_t>(s.width) * static_cast<std::uint64_t>(s.channels), line = s.row ? s.row : 1;
-        const std::uint64_t count = std::max<std::uint64_t>((s.bytes() + kPiece / 2) / kPiece, 1);
-        const std::uint64_t each = ((s.frames + count - 1) / count + line - 1) / line * line;
+        const std::uint64_t each = cut_of(s, spare != nullptr).each;
         for (std::uint64_t at = 0; at < s.frames;) {
             // What would be left for a last piece of less than half the others goes with this one.
             const std::uint64_t left = s.frames - at;
@@ -1479,7 +1616,7 @@ inline SampleTransform transform_samples(std::span<const std::uint8_t> input, co
             Stretch piece = s;
             piece.begin = s.begin + at * unit;
             piece.frames = frames;
-            piece.own = !s.picture;
+            piece.own = !s.picture || s.quick();
             piece.follows = !s.picture && at != 0;
             pieces.push_back(piece);
             at += frames;
@@ -1513,7 +1650,7 @@ inline SampleTransform transform_samples(std::span<const std::uint8_t> input, co
         const std::size_t k = first[i];
         const Stretch& s = out.stretches[k];
         if (s.picture) {
-            out.codes[k] = code_picture(input.data() + s.begin, s);
+            out.codes[k] = s.quick() ? code_quick_picture(input.data() + s.begin, s) : code_picture(input.data() + s.begin, s);
             return;
         }
         RangeEncoder coder;
@@ -1621,8 +1758,9 @@ inline bool read_sample_table(std::span<const std::uint8_t> packed, std::size_t&
             return false;
         s.row = static_cast<std::uint32_t>(row);
         // A stretch follows one of the same kind, the latest that has a
-        // code of its own and follows no other; a picture does neither.
-        if ((s.own && s.picture) || (s.follows && !s.own))
+        // code of its own and follows no other; a picture does neither. A
+        // picture marked as having its own code is the quick coder's.
+        if (s.follows && (!s.own || s.picture))
             return false;
         if (s.follows) {
             if (leads == 0)
@@ -1633,11 +1771,11 @@ inline bool read_sample_table(std::span<const std::uint8_t> packed, std::size_t&
                 return false;
         }
         t.leader.push_back(s.follows ? leads - 1 : 0);
-        if (s.own && !s.follows)
+        if (s.own && !s.follows && !s.picture)
             leads = t.stretches.size() + 1;
         // A picture is whole rows of samples of one or two bytes, with all
-        // their bits.
-        if (s.picture && (s.width > 2 || s.shift != 0 || row == 0 || s.frames % row != 0))
+        // their bits; the quick coder takes samples of two bits or more.
+        if (s.picture && (s.width > 2 || (s.shift != 0 && !s.own) || s.shift > 8 * s.width - 2 || row == 0 || s.frames % row != 0))
             return false;
         if ((s.picture || s.own) && !read_varint(packed, at, size))
             return false;
@@ -1713,7 +1851,7 @@ inline bool restore_samples(const SampleTable& t, std::span<const std::uint8_t> 
         const std::size_t k = first[i];
         const Stretch& s = t.stretches[k];
         if (s.picture) {
-            if (!restore_picture(t.codes[k], s, output.data() + s.begin))
+            if (!(s.quick() ? restore_quick_picture(t.codes[k], s, output.data() + s.begin) : restore_picture(t.codes[k], s, output.data() + s.begin)))
                 good = false;
             return;
         }

@@ -16,7 +16,8 @@
 // Adler-32 follows, 4 bytes, for the same reason; 4: the chunks' lengths are
 // listed one by one; 8: the pixels are coded with the pixel networks, set for
 // every 8-bit image; 16: the pixels are coded in small bands, set for the
-// images that get more bands so); a varint with
+// images that get more bands so; 32: the pixels are coded by the quick
+// picture coder, with neither of the two before); a varint with
 // the number of IDAT chunks, then their
 // lengths: all of them (flag 4), or the length every chunk but the last has
 // (when there are two or more) and the last one's, as varints; the CRCs and
@@ -24,7 +25,9 @@
 // the number of bytes after the zlib stream in the IDAT data and those bytes;
 // a varint with the size of the deflate code (deflate_coding.hpp) and that
 // code; a varint with the size of the rows' filter types code and that code;
-// then the pixels' code (image_coding.hpp).
+// then the pixels' code (image_coding.hpp); or the quick picture coder's: the
+// rows in as many bands as small bands would be, for each band but the last
+// a varint with the size of its code, then the codes (quick_picture.hpp).
 #pragma once
 
 #include <algorithm>
@@ -38,6 +41,7 @@
 #include "deflate_coding.hpp"
 #include "image_coding.hpp"
 #include "model.hpp"
+#include "quick_picture.hpp"
 
 namespace flz::detail {
 
@@ -301,10 +305,69 @@ inline std::vector<PngRegion> find_png_regions(std::span<const std::uint8_t> dat
     return found;
 }
 
+namespace png_detail {
+
+// The pixels' code by the quick picture coder.
+inline std::vector<std::uint8_t> encode_quick_bands(std::span<const std::uint16_t> samples, const ImageLayout& layout)
+{
+    const std::vector<std::uint32_t> starts = image_detail::band_starts(layout, true);
+    const std::size_t line = std::size_t{layout.width} * layout.channels;
+    const std::int32_t half = std::int32_t{1} << (layout.depth - 1);
+    std::vector<std::vector<std::uint8_t>> codes(starts.size());
+    sensor_detail::for_each_band(starts.size(), [&](std::size_t i) {
+        const std::uint32_t end = i + 1 < starts.size() ? starts[i + 1] : layout.height;
+        codes[i] = encode_quick({layout.width, end - starts[i], layout.channels, layout.depth}, [&](std::size_t y, std::int16_t* row) {
+            const std::uint16_t* from = samples.data() + (starts[i] + y) * line;
+            for (std::size_t k = 0; k < line; ++k)
+                row[k] = static_cast<std::int16_t>(from[k] - half);
+        });
+    });
+    std::vector<std::uint8_t> out;
+    for (std::size_t i = 0; i + 1 < codes.size(); ++i)
+        write_varint(out, codes[i].size());
+    for (const std::vector<std::uint8_t>& code : codes)
+        out.insert(out.end(), code.begin(), code.end());
+    return out;
+}
+
+// Decodes a code of encode_quick_bands into `samples`; false when it does not fit.
+inline bool decode_quick_bands(std::span<const std::uint8_t> code, const ImageLayout& layout, std::span<std::uint16_t> samples)
+{
+    const std::vector<std::uint32_t> starts = image_detail::band_starts(layout, true);
+    const std::size_t line = std::size_t{layout.width} * layout.channels;
+    const std::int32_t half = std::int32_t{1} << (layout.depth - 1);
+    std::size_t at = 0;
+    std::vector<std::uint64_t> sizes(starts.size() - 1);
+    for (std::uint64_t& s : sizes)
+        if (!read_varint(code, at, s) || s > code.size())
+            return false;
+    std::vector<std::span<const std::uint8_t>> codes;
+    for (const std::uint64_t s : sizes) {
+        if (s > code.size() - at)
+            return false;
+        codes.push_back(code.subspan(at, static_cast<std::size_t>(s)));
+        at += static_cast<std::size_t>(s);
+    }
+    codes.push_back(code.subspan(at));
+    std::atomic<bool> good{true};
+    sensor_detail::for_each_band(starts.size(), [&](std::size_t i) {
+        const std::uint32_t end = i + 1 < starts.size() ? starts[i + 1] : layout.height;
+        if (!decode_quick(codes[i], {layout.width, end - starts[i], layout.channels, layout.depth}, [&](std::size_t y, const std::int16_t* row) {
+                std::uint16_t* to = samples.data() + (starts[i] + y) * line;
+                for (std::size_t k = 0; k < line; ++k)
+                    to[k] = static_cast<std::uint16_t>(row[k] + half);
+            }))
+            good = false;
+    });
+    return good;
+}
+
+}  // namespace png_detail
+
 // The code of a PNG region `data` (see the top of this file) of an image with
 // the header `header`, or nothing when it is not one this coder takes or
-// writes back exactly.
-inline std::vector<std::uint8_t> encode_png(std::span<const std::uint8_t> data, const PngHeader& header)
+// writes back exactly. With `quick`, by the quick picture coder.
+inline std::vector<std::uint8_t> encode_png(std::span<const std::uint8_t> data, const PngHeader& header, bool quick = false)
 {
     using namespace png_detail;
     Png png;
@@ -368,15 +431,15 @@ inline std::vector<std::uint8_t> encode_png(std::span<const std::uint8_t> data, 
         code_filters(coder, model, f);
         filter_code = coder.finish();
     }
-    const bool network = png.depth == 8;
-    const bool small_bands = takes_small_bands(layout);
-    const std::vector<std::uint8_t> image_code = encode_image(samples, layout, network, small_bands);
+    const bool network = png.depth == 8 && !quick;
+    const bool small_bands = takes_small_bands(layout) && !quick;
+    const std::vector<std::uint8_t> image_code = quick ? encode_quick_bands(samples, layout) : encode_image(samples, layout, network, small_bands);
     std::vector<std::uint8_t> out;
     write_varint(out, png.width);
     write_varint(out, png.height);
     out.push_back(png.depth);
     out.push_back(png.colour);
-    out.push_back(static_cast<std::uint8_t>((crcs_kept ? 1 : 0) | (adler_kept ? 2 : 0) | (listed ? 4 : 0) | (network ? 8 : 0) | (small_bands ? 16 : 0)));
+    out.push_back(static_cast<std::uint8_t>((crcs_kept ? 1 : 0) | (adler_kept ? 2 : 0) | (listed ? 4 : 0) | (network ? 8 : 0) | (small_bands ? 16 : 0) | (quick ? 32 : 0)));
     write_varint(out, lengths.size());
     if (listed)
         for (const std::uint32_t l : lengths)
@@ -419,7 +482,8 @@ inline bool decode_png(std::span<const std::uint8_t> code, std::span<std::uint8_
     png.colour = code[at + 1];
     const std::uint8_t flags = code[at + 2];
     at += 3;
-    if (flags > 31 || !set_layout(png) || ((flags & 8) && png.depth != 8))
+    const bool quick = (flags & 32) != 0;
+    if (flags > 63 || !set_layout(png) || ((flags & 8) && png.depth != 8) || (quick && (flags & 24) != 0))
         return false;
     // The IDAT chunks' lengths: 12 bytes of each chunk are its length, type
     // and CRC.
@@ -485,7 +549,7 @@ inline bool decode_png(std::span<const std::uint8_t> code, std::span<std::uint8_
         return false;
     const ImageLayout layout{png.width, png.height, png.channels, png.depth};
     std::vector<std::uint16_t> samples(static_cast<std::size_t>(pixel_count) * png.channels);
-    if (!decode_image(code.subspan(at), layout, samples, (flags & 8) != 0, (flags & 16) != 0))
+    if (!(quick ? decode_quick_bands(code.subspan(at), layout, samples) : decode_image(code.subspan(at), layout, samples, (flags & 8) != 0, (flags & 16) != 0)))
         return false;
     std::vector<std::uint8_t> filters(png.height, 0);
     {

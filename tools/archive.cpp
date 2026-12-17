@@ -564,8 +564,9 @@ private:
 
 class PieceWriter {
 public:
-    PieceWriter(Stream& stream, Output& out, const PackOptions& options)
-        : stream_(stream), out_(out), options_(options),
+    // `spare_time`: see CompressOptions, over all pieces of the archive.
+    PieceWriter(Stream& stream, Output& out, const PackOptions& options, std::int64_t& spare_time)
+        : stream_(stream), out_(out), options_(options), spare_time_(spare_time),
           limit_(stream.kind != Kind::kCode && (stream.coding & (kContextModel | kTokenCells)) != 0 ? options.slow_piece_size
                                                                                                    : options.piece_size)
     {
@@ -616,6 +617,8 @@ public:
         o.context_model = (stream_.coding & kContextModel) != 0;
         o.byte_codes = (stream_.coding & kByteCodes) != 0;
         o.token_cells = (stream_.coding & kTokenCells) != 0;
+        o.xz_speed = options_.xz_speed;
+        o.spare_time = options_.xz_speed ? &spare_time_ : nullptr;
         if (stream_.kind == Kind::kCode || stream_.kind == Kind::kRaw)
             o.member_starts = starts_;
         Bytes packed = flz::compress(buffer_, o);
@@ -648,6 +651,7 @@ private:
     Stream& stream_;
     Output& out_;
     const PackOptions& options_;
+    std::int64_t& spare_time_;
     std::uint64_t limit_;
     Bytes buffer_;
     std::vector<std::uint64_t> starts_;
@@ -797,7 +801,15 @@ void pack_directory(const fs::path& dir, const fs::path& archive, const PackOpti
     Output out(temp);
     const std::uint8_t header[kHeaderSize] = {'F', 'L', 'Z', 'A', kVersion, 0, 0, 0};
     out.write(header);
-    for (std::size_t k = 0; k < kKinds; ++k) {
+    // Where unpacking is to take no longer than xz, files compressed before
+    // come last: they leave no time over, and may use what the others do.
+    std::array<std::size_t, kKinds> order{};
+    for (std::size_t k = 0; k < kKinds; ++k)
+        order[k] = k;
+    if (options.xz_speed)
+        std::stable_partition(order.begin(), order.end(), [](std::size_t k) { return static_cast<Kind>(k) != Kind::kMedia; });
+    std::int64_t spare_time = 0;
+    for (const std::size_t k : order) {
         auto& list = groups[k];
         if (list.empty())
             continue;
@@ -812,11 +824,11 @@ void pack_directory(const fs::path& dir, const fs::path& archive, const PackOpti
         s.level = static_cast<std::uint8_t>(options.level);
         switch (s.kind) {
             case Kind::kCode: s.coding = options.smallest ? kContextModel : kByteCodes; s.alignment = kCodeAlignment; break;
-            case Kind::kText: s.coding = options.smallest ? kContextModel : kTokenCells; break;
+            case Kind::kText: s.coding = options.smallest ? kContextModel : options.xz_speed ? kByteCodes : kTokenCells; break;
             case Kind::kSmall: s.coding = options.smallest ? kContextModel : kByteCodes; break;
             case Kind::kMedia: case Kind::kLarge: case Kind::kRaw: s.coding = kByteCodes; break;
         }
-        PieceWriter pieces(s, out, options);
+        PieceWriter pieces(s, out, options, spare_time);
         for (const auto& group : list) {
             std::uint64_t bytes = 0;
             for (std::uint32_t e : group)

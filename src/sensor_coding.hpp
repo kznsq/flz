@@ -27,6 +27,11 @@
 //
 // Stream: a varint with the number of bands, a varint per band with the size
 // of its range code, then the range codes in band order.
+//
+// With SensorLayout::quick the samples are coded by the quick picture coder
+// instead (quick_picture.hpp), as a mosaic: a byte with the bits of a sample,
+// for each band but the last a varint with the size of its code, then the
+// codes. The bands are of two rows or more and of about kQuickBandSamples.
 #pragma once
 
 #include <algorithm>
@@ -43,6 +48,7 @@
 
 #include "code_filter.hpp"
 #include "model.hpp"
+#include "quick_picture.hpp"
 
 namespace flz::detail {
 
@@ -53,11 +59,14 @@ namespace flz::detail {
 // clear; its header and placing pattern follow. With kSensorCodec the region
 // holds data packed or compressed otherwise (raw_codecs.hpp), kSensorBigEndian
 // and kSensorFuji are clear, and the codec's byte and its parameters follow.
+// With kSensorQuick the samples are coded by the quick picture coder, and
+// kSensorPattern is clear and the width even.
 inline constexpr std::uint8_t kSensorBigEndian = 1;
 inline constexpr std::uint8_t kSensorGreenDiagonal = 2;
 inline constexpr std::uint8_t kSensorPattern = 4;
 inline constexpr std::uint8_t kSensorFuji = 8;
 inline constexpr std::uint8_t kSensorCodec = 16;
+inline constexpr std::uint8_t kSensorQuick = 32;
 inline constexpr std::uint32_t kMinPeriod = 2, kMaxPeriod = 8;
 
 struct SensorLayout {
@@ -68,7 +77,15 @@ struct SensorLayout {
     bool pattern = false;         // another pattern: `period` and `colours` say which
     std::uint32_t period = 2;
     std::array<std::uint8_t, kMaxPeriod * kMaxPeriod> colours{};  // row by row: 0 red, 1 green, 2 blue
+    bool quick = false;           // coded by the quick picture coder
 };
+
+// Whether the quick picture coder takes a sensor's samples: cells of two by
+// two colours.
+inline bool quick_takes(const SensorLayout& layout)
+{
+    return !layout.pattern && layout.width % 2 == 0 && layout.width / 2 <= UINT32_MAX / 4;
+}
 
 namespace sensor_detail {
 
@@ -642,10 +659,90 @@ inline void align_layout(std::span<const std::uint8_t> data, SensorLayout& layou
     align_layout(sensor_detail::read_samples(data, layout.big_endian), layout);
 }
 
+namespace sensor_detail {
+
+inline constexpr std::uint64_t kQuickBandSamples = std::uint64_t{1} << 20;
+
+inline std::vector<std::uint64_t> quick_band_starts(const SensorLayout& layout)
+{
+    const std::uint64_t bands = std::clamp<std::uint64_t>(layout.width * layout.height / kQuickBandSamples, 1, kMaxBands);
+    const std::uint64_t rows = std::max<std::uint64_t>((layout.height + bands - 1) / bands, 1);
+    std::vector<std::uint64_t> starts;
+    for (std::uint64_t y = 0; y < layout.height; y += (rows + 1) / 2 * 2)
+        starts.push_back(y);
+    return starts;
+}
+
+inline std::vector<std::uint8_t> encode_quick_samples(const std::vector<std::uint16_t>& samples, const SensorLayout& layout)
+{
+    const std::vector<std::uint64_t> starts = quick_band_starts(layout);
+    const auto width = static_cast<std::size_t>(layout.width);
+    std::uint16_t all = 0;
+    for (const std::uint16_t v : samples)
+        all |= v;
+    const int bits = std::max(std::bit_width(static_cast<unsigned>(all)), 2);
+    const std::int32_t half = std::int32_t{1} << (bits - 1);
+    std::vector<std::vector<std::uint8_t>> codes(starts.size());
+    for_each_band(starts.size(), [&](std::size_t i) {
+        const std::uint64_t end = i + 1 < starts.size() ? starts[i + 1] : layout.height;
+        codes[i] = encode_quick({static_cast<std::uint32_t>(width / 2), static_cast<std::uint32_t>(end - starts[i]), 2, bits, true}, [&](std::size_t y, std::int16_t* row) {
+            const std::uint16_t* from = samples.data() + (static_cast<std::size_t>(starts[i]) + y) * width;
+            for (std::size_t k = 0; k < width; ++k)
+                row[k] = static_cast<std::int16_t>(from[k] - half);
+        });
+    });
+    std::vector<std::uint8_t> out{static_cast<std::uint8_t>(bits)};
+    for (std::size_t i = 0; i + 1 < codes.size(); ++i)
+        write_varint(out, codes[i].size());
+    for (const std::vector<std::uint8_t>& code : codes)
+        out.insert(out.end(), code.begin(), code.end());
+    return out;
+}
+
+inline bool decode_quick_samples(std::span<const std::uint8_t> packed, const SensorLayout& layout, std::vector<std::uint16_t>& samples)
+{
+    if (!quick_takes(layout) || packed.empty() || packed[0] < 2 || packed[0] > 16)
+        return false;
+    const int bits = packed[0];
+    const std::int32_t half = std::int32_t{1} << (bits - 1);
+    const std::vector<std::uint64_t> starts = quick_band_starts(layout);
+    std::size_t at = 1;
+    std::vector<std::uint64_t> sizes(starts.size() - 1);
+    for (std::uint64_t& s : sizes)
+        if (!read_varint(packed, at, s) || s > packed.size())
+            return false;
+    std::vector<std::span<const std::uint8_t>> codes;
+    for (const std::uint64_t s : sizes) {
+        if (s > packed.size() - at)
+            return false;
+        codes.push_back(packed.subspan(at, static_cast<std::size_t>(s)));
+        at += static_cast<std::size_t>(s);
+    }
+    codes.push_back(packed.subspan(at));
+    const auto width = static_cast<std::size_t>(layout.width);
+    samples.assign(width * static_cast<std::size_t>(layout.height), 0);
+    std::atomic<bool> good{true};
+    for_each_band(starts.size(), [&](std::size_t i) {
+        const std::uint64_t end = i + 1 < starts.size() ? starts[i + 1] : layout.height;
+        if (!decode_quick(codes[i], {static_cast<std::uint32_t>(width / 2), static_cast<std::uint32_t>(end - starts[i]), 2, bits, true},
+                          [&](std::size_t y, const std::int16_t* row) {
+                              std::uint16_t* to = samples.data() + (static_cast<std::size_t>(starts[i]) + y) * width;
+                              for (std::size_t k = 0; k < width; ++k)
+                                  to[k] = static_cast<std::uint16_t>(row[k] + half);
+                          }))
+            good = false;
+    });
+    return good;
+}
+
+}  // namespace sensor_detail
+
 // Codes layout.width * layout.height samples.
 inline std::vector<std::uint8_t> encode_samples(std::vector<std::uint16_t> samples, const SensorLayout& layout)
 {
     using namespace sensor_detail;
+    if (layout.quick)
+        return encode_quick_samples(samples, layout);
     const std::vector<std::uint64_t> starts = band_starts(layout.width, layout.height, period_of(layout));
     std::vector<std::vector<std::uint8_t>> bands(starts.size());
     for_each_band(starts.size(), [&](std::size_t i) {
@@ -674,6 +771,8 @@ inline std::vector<std::uint8_t> encode_sensor(std::span<const std::uint8_t> dat
 inline bool decode_samples(std::span<const std::uint8_t> packed, const SensorLayout& layout, std::vector<std::uint16_t>& samples)
 {
     using namespace sensor_detail;
+    if (layout.quick)
+        return decode_quick_samples(packed, layout, samples);
     const std::vector<std::uint64_t> starts = band_starts(layout.width, layout.height, period_of(layout));
     std::size_t at = 0;
     std::uint64_t count = 0;

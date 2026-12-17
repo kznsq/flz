@@ -24,10 +24,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <span>
 #include <utility>
 #include <vector>
+
+#include "sensor_coding.hpp"
 
 namespace flz::detail {
 
@@ -115,6 +118,9 @@ inline bool encode_block(const std::array<std::uint16_t, kBlockSamples>& s, std:
 // Where sample i of block k of a row lies: its column.
 inline std::size_t column_of(std::size_t k, std::size_t i) { return k / 2 * 32 + (k & 1) + 2 * i; }
 
+// Rows that are read or written on one thread: no block needs another.
+inline constexpr std::uint64_t kBandRows = 64;
+
 }  // namespace sony_detail
 
 // The samples of Sony's compressed data `data` (width x height, width a
@@ -134,23 +140,36 @@ inline bool decode_sony(std::span<const std::uint8_t> data, std::uint64_t width,
     kept.clear();
     kept_bytes.clear();
     const std::size_t blocks = static_cast<std::size_t>(width / kBlockBytes);
-    for (std::uint64_t y = 0; y < height; ++y)
-        for (std::size_t k = 0; k < blocks; ++k) {
-            const std::uint8_t* b = data.data() + y * width + k * kBlockBytes;
-            const std::array<std::uint16_t, kBlockSamples> s = decode_block(b);
-            for (std::size_t i = 0; i < kBlockSamples; ++i)
-                out[static_cast<std::size_t>(y * width) + column_of(k, i)] = s[i];
-            std::array<std::uint8_t, kBlockBytes> again{};
-            if (encode_block(s, again.data()) && std::equal(again.begin(), again.end(), b))
-                continue;
-            const std::uint32_t at_high = std::uint32_t{b[2]} >> 6 | (std::uint32_t{b[3]} & 3) << 2, at_low = std::uint32_t{b[3]} >> 2 & 15;
-            if (encode_block(s, at_high, at_low, again.data()) && std::equal(again.begin(), again.end(), b)) {
-                named.emplace_back(y * blocks + k, static_cast<std::uint8_t>(at_high << 4 | at_low));
-                continue;
+    struct Lists {
+        std::vector<std::pair<std::uint64_t, std::uint8_t>> named;
+        std::vector<std::uint64_t> kept;
+        std::vector<std::uint8_t> bytes;
+    };
+    std::vector<Lists> lists(static_cast<std::size_t>((height + kBandRows - 1) / kBandRows));
+    sensor_detail::for_each_band(lists.size(), [&](std::size_t band) {
+        for (std::uint64_t y = band * kBandRows; y < std::min((band + 1) * kBandRows, height); ++y)
+            for (std::size_t k = 0; k < blocks; ++k) {
+                const std::uint8_t* b = data.data() + y * width + k * kBlockBytes;
+                const std::array<std::uint16_t, kBlockSamples> s = decode_block(b);
+                for (std::size_t i = 0; i < kBlockSamples; ++i)
+                    out[static_cast<std::size_t>(y * width) + column_of(k, i)] = s[i];
+                std::array<std::uint8_t, kBlockBytes> again{};
+                if (encode_block(s, again.data()) && std::equal(again.begin(), again.end(), b))
+                    continue;
+                const std::uint32_t at_high = std::uint32_t{b[2]} >> 6 | (std::uint32_t{b[3]} & 3) << 2, at_low = std::uint32_t{b[3]} >> 2 & 15;
+                if (encode_block(s, at_high, at_low, again.data()) && std::equal(again.begin(), again.end(), b)) {
+                    lists[band].named.emplace_back(y * blocks + k, static_cast<std::uint8_t>(at_high << 4 | at_low));
+                    continue;
+                }
+                lists[band].kept.push_back(y * blocks + k);
+                lists[band].bytes.insert(lists[band].bytes.end(), b, b + kBlockBytes);
             }
-            kept.push_back(y * blocks + k);
-            kept_bytes.insert(kept_bytes.end(), b, b + kBlockBytes);
-        }
+    });
+    for (const Lists& l : lists) {
+        named.insert(named.end(), l.named.begin(), l.named.end());
+        kept.insert(kept.end(), l.kept.begin(), l.kept.end());
+        kept_bytes.insert(kept_bytes.end(), l.bytes.begin(), l.bytes.end());
+    }
     return true;
 }
 
@@ -165,30 +184,43 @@ inline bool encode_sony(const std::vector<std::uint16_t>& samples, std::uint64_t
         kept_bytes.size() != kept.size() * kBlockBytes)
         return false;
     const std::size_t blocks = static_cast<std::size_t>(width / kBlockBytes);
-    std::size_t next_named = 0, next_kept = 0;
-    for (std::uint64_t y = 0; y < height; ++y)
-        for (std::size_t k = 0; k < blocks; ++k) {
-            const std::uint64_t n = y * blocks + k;
-            std::uint8_t* b = out.data() + y * width + k * kBlockBytes;
-            if (next_kept < kept.size() && kept[next_kept] == n) {
-                std::copy(kept_bytes.begin() + static_cast<std::ptrdiff_t>(next_kept * kBlockBytes),
-                          kept_bytes.begin() + static_cast<std::ptrdiff_t>((next_kept + 1) * kBlockBytes), b);
-                ++next_kept;
-                continue;
+    // Where the blocks from number n on begin in the lists, which are in order.
+    const auto named_from = [&](std::uint64_t n) {
+        return static_cast<std::size_t>(std::lower_bound(named.begin(), named.end(), n, [](const auto& e, std::uint64_t v) { return e.first < v; }) - named.begin());
+    };
+    const auto kept_from = [&](std::uint64_t n) { return static_cast<std::size_t>(std::lower_bound(kept.begin(), kept.end(), n) - kept.begin()); };
+    if (named_from(height * blocks) != named.size() || kept_from(height * blocks) != kept.size())
+        return false;
+    std::atomic<bool> good{true};
+    sensor_detail::for_each_band(static_cast<std::size_t>((height + kBandRows - 1) / kBandRows), [&](std::size_t band) {
+        const std::uint64_t end = std::min((band + 1) * kBandRows, height);
+        std::size_t next_named = named_from(band * kBandRows * blocks), next_kept = kept_from(band * kBandRows * blocks);
+        for (std::uint64_t y = band * kBandRows; y < end; ++y)
+            for (std::size_t k = 0; k < blocks; ++k) {
+                const std::uint64_t n = y * blocks + k;
+                std::uint8_t* b = out.data() + y * width + k * kBlockBytes;
+                if (next_kept < kept.size() && kept[next_kept] == n) {
+                    std::copy(kept_bytes.begin() + static_cast<std::ptrdiff_t>(next_kept * kBlockBytes),
+                              kept_bytes.begin() + static_cast<std::ptrdiff_t>((next_kept + 1) * kBlockBytes), b);
+                    ++next_kept;
+                    continue;
+                }
+                std::array<std::uint16_t, kBlockSamples> s{};
+                for (std::size_t i = 0; i < kBlockSamples; ++i)
+                    s[i] = samples[static_cast<std::size_t>(y * width) + column_of(k, i)];
+                if (next_named < named.size() && named[next_named].first == n) {
+                    const std::uint8_t places = named[next_named++].second;
+                    if (!encode_block(s, places >> 4, places & 15u, b))
+                        good = false;
+                    continue;
+                }
+                if (!encode_block(s, b))
+                    good = false;
             }
-            std::array<std::uint16_t, kBlockSamples> s{};
-            for (std::size_t i = 0; i < kBlockSamples; ++i)
-                s[i] = samples[static_cast<std::size_t>(y * width) + column_of(k, i)];
-            if (next_named < named.size() && named[next_named].first == n) {
-                const std::uint8_t places = named[next_named++].second;
-                if (!encode_block(s, places >> 4, places & 15u, b))
-                    return false;
-                continue;
-            }
-            if (!encode_block(s, b))
-                return false;
-        }
-    return next_named == named.size() && next_kept == kept.size();
+        if (next_named != named_from(end * blocks) || next_kept != kept_from(end * blocks))
+        good = false;
+    });
+    return good;
 }
 
 }  // namespace flz::detail

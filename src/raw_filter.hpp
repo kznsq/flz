@@ -51,7 +51,8 @@ struct SensorRegion {
     std::optional<CodecSource> codec;  // set when they are packed or compressed otherwise (raw_codecs.hpp)
     // Camera data no coder here takes: 1, kept as it is when it hardly
     // shrinks; 2, kept as it is (Canon's CR3 data, which shrinks little
-    // whatever the model).
+    // whatever the model). 3: bytes of any input that look random, kept as
+    // they are however few (for the encoder that keeps to a time).
     std::uint8_t stored = 0;
 };
 

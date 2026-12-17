@@ -60,6 +60,11 @@ run(0 -1 "${WORK}/text.txt" "${WORK}/text_1.flz")
 check_coding(text_1.flz 24 0 "the FLZ 1.0 format")
 check_unpacks(text_1.flz "${WORK}/text.txt")
 
+# As fast to unpack as xz: byte codes for text.
+run(0 -s "${WORK}/text.txt" "${WORK}/text_s.flz")
+check_coding(text_s.flz 24 16 "byte codes")
+check_unpacks(text_s.flz "${WORK}/text.txt")
+
 # The last option that picks a coding counts.
 run(0 -1 -z "${WORK}/text.txt" "${WORK}/text_z.flz")
 check_coding(text_z.flz 254 24 "words")

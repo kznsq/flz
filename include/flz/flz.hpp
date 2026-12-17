@@ -48,6 +48,20 @@ struct CompressOptions {
     // asked for. Takes precedence over context_model and byte_codes. FLZ 1.0
     // cannot read such streams (header flags 8 and 16 together).
     bool token_cells = false;
+    // Code the input as small as it gets while unpacking no slower than xz
+    // unpacks the same input, on a computer with four cores or more: byte
+    // codes for all that is coded as bytes, and in the time they leave over
+    // the coders that save the most for theirs - a quick one for uncompressed
+    // pictures, those for sound and other arrays, for the sensor data of raw
+    // photographs, for numbers in text, for JPEG and PNG images, PDF, ZIP and
+    // gzip files and videos where they fit. How long unpacking takes is
+    // estimated, never timed: an input always packs to the same bytes. Takes
+    // precedence over the three codings above.
+    bool xz_speed = false;
+    // With xz_speed, for inputs that are unpacked one after the other: the
+    // time those before left over, in the estimate's nanoseconds. This input
+    // may use it too, and leaves here what is left then.
+    std::int64_t* spare_time = nullptr;
     // For an input made of several files joined together: the offset at which
     // each file starts, in increasing order. With context_model or
     // byte_codes, the machine code of an executable is recognized at each of

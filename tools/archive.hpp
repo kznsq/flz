@@ -69,6 +69,8 @@ struct PackOptions {
     // Context models for code, text and small binary data: smaller, much
     // slower to unpack. Otherwise byte codes, and token cells for text.
     bool smallest = false;
+    // Every kind packed to unpack no slower than xz would unpack it (CompressOptions::xz_speed).
+    bool xz_speed = false;
     std::uint64_t piece_size = kPieceSize;           // byte-coded streams
     std::uint64_t slow_piece_size = kSlowPieceSize;  // text and small binary data with context models or token cells
     std::function<void(const std::string&)> report;  // progress lines, or none

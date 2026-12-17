@@ -1,0 +1,61 @@
+// How long unpacking takes, estimated from what is packed: what the coding
+// that unpacks no slower than xz (CompressOptions::xz_speed) goes by. Nothing
+// is timed, so an input always packs to the same bytes.
+//
+// The times are nanoseconds of one performance core of an Apple M3 Pro,
+// measured on files of every kind; only their proportions matter, and they
+// are much the same on other machines. xz 5.8 unpacks on one core, about
+// 28 ns for every packed byte and 1.6 ns for every unpacked one; data that it
+// stores as it is, such as JPEG images, it only copies. FLZ's coders work on
+// several cores where what they unpack lies in several parts; kCores are
+// counted on.
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+namespace flz::detail::unpack_time {
+
+inline constexpr std::int64_t kCores = 4;
+
+// Of xz, per byte, in hundredths.
+inline constexpr std::int64_t kXzPacked = 2810, kXzUnpacked = 156, kXzStored = 150;
+// Of byte codes, per byte, in hundredths.
+inline constexpr std::int64_t kCodesPacked = 690, kCodesUnpacked = 97;
+// Of the other coders, on one core.
+inline constexpr std::int64_t kLaneSample = 90;      // an array's sample (sample_coding.hpp)
+inline constexpr std::int64_t kFloatSample = 105;    // one of its floats
+inline constexpr std::int64_t kQuickSample = 13;     // a quick picture's sample (quick_picture.hpp)
+inline constexpr std::int64_t kNumeral = 350;        // a numeral of a text (number_coding.hpp)
+inline constexpr std::int64_t kMosaicExtra = 3;       // and a raw photograph's beyond that
+inline constexpr std::int64_t kSensorSample = 190;   // a raw photograph's sample by its own model (sensor_coding.hpp)
+// Such a sample compressed again as the camera did, as a region takes on all
+// cores: Fujifilm's way, then the codecs of raw_codecs.hpp by number.
+inline constexpr std::int64_t kCameraSample[8] = {12, 4, 8, 14, 13, 8, 10, 12};
+inline constexpr std::int64_t kJpegByte = 210;       // a byte of a JPEG image (jpeg_coding.hpp)
+inline constexpr std::int64_t kVideoByte = 570;      // a byte of slice data (video_coding.hpp)
+inline constexpr std::int64_t kPngByte = 3;          // a byte of a PNG file's rows, for its filters and checks
+// Deflate data written again, per decompressed byte, by the level of the
+// replay (deflate_coding.hpp).
+inline constexpr std::int64_t kReplayed[10] = {4, 5, 6, 8, 18, 25, 35, 60, 120, 160};
+
+// Work of `total` on one core, whose largest part that stays on one core is
+// `largest`, spread over the cores.
+constexpr std::int64_t spread(std::int64_t total, std::int64_t largest) { return std::max(total / kCores, largest); }
+
+constexpr std::int64_t byte_codes(std::uint64_t packed, std::uint64_t unpacked)
+{
+    return (static_cast<std::int64_t>(packed) * kCodesPacked + static_cast<std::int64_t>(unpacked) * kCodesUnpacked) / 100;
+}
+
+// xz's time for an input of `size` bytes, `stored` of them in blocks that
+// look random, that byte codes pack to `packed` bytes: xz packs about as well.
+constexpr std::int64_t xz(std::uint64_t size, std::uint64_t packed, std::uint64_t stored)
+{
+    const std::uint64_t coded = packed > stored ? packed - stored : 0;
+    return (static_cast<std::int64_t>(coded) * kXzPacked + static_cast<std::int64_t>(size - stored) * kXzUnpacked + static_cast<std::int64_t>(stored) * kXzStored) / 100;
+}
+
+}  // namespace flz::detail::unpack_time

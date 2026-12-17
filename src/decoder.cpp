@@ -806,13 +806,15 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                     const std::uint8_t bits = packed[start++];
                     const bool fuji = (bits & kSensorFuji) != 0, codec = (bits & kSensorCodec) != 0;
                     const bool plain = !fuji && !codec;
-                    if ((bits & ~(kSensorBigEndian | kSensorGreenDiagonal | kSensorPattern | kSensorFuji | kSensorCodec)) != 0 ||
+                    if ((bits & ~(kSensorBigEndian | kSensorGreenDiagonal | kSensorPattern | kSensorFuji | kSensorCodec | kSensorQuick)) != 0 ||
+                        ((bits & kSensorQuick) != 0 && ((bits & kSensorPattern) != 0 || width % 2 != 0)) ||
                         (bits & (kSensorGreenDiagonal | kSensorPattern)) == (kSensorGreenDiagonal | kSensorPattern) ||
                         (fuji && codec) || (!plain && (bits & kSensorBigEndian) != 0) ||
                         (plain && (width > r.size / 2 || r.size % (2 * width) != 0)))
                         corrupt("bad sensor region");
                     SensorLayout layout{width, plain ? r.size / 2 / width : 0, (bits & kSensorBigEndian) != 0,
                                         (bits & kSensorGreenDiagonal) != 0};
+                    layout.quick = (bits & kSensorQuick) != 0;
                     if ((bits & kSensorPattern) != 0) {
                         layout.pattern = true;
                         layout.period = start < packed.size() ? packed[start++] : 0;
