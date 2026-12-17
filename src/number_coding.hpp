@@ -410,15 +410,28 @@ struct Ring {
         std::uint64_t best = std::min(last, line) * 256 / w0;
         best = best > 64 ? best - 64 : 0;  // a row must gain a quarter of a bit
         const std::size_t limit = std::min(kMaxRow, span / 2);
+        // The sum over the newest `w` values of the bit lengths of
+        // a[j] - a[j + back], or a part of it that passes `bound`.
+        const auto cost = [&bits](const std::vector<std::uint64_t>& a, std::size_t back, std::size_t w, std::uint64_t bound) {
+            std::uint64_t sum = 0;
+            const std::uint64_t* x = a.data();
+            const std::uint64_t* y = a.data() + back;
+            std::size_t i = 0;
+            for (; i + 8 <= w && sum <= bound; i += 8)
+                for (std::size_t j = i; j < i + 8; ++j)
+                    sum += bits(x[j] - y[j]);
+            for (; i < w && sum <= bound; ++i)
+                sum += bits(x[i] - y[i]);
+            return sum;
+        };
+        std::vector<std::uint64_t> steps(span - 1);  // each value less the one before it
+        for (std::size_t i = 0; i + 1 < span; ++i)
+            steps[i] = v[i] - v[i + 1];
         for (std::size_t r = 2; r <= limit; ++r) {
             const std::size_t w = std::min(kWindow, span - r - 1);
             if (w < 32)
                 break;
-            const std::uint64_t bound = best * w / 256;
-            std::uint64_t sum = 0;
-            for (std::size_t i = 0; i < w && sum <= bound; i += 8)
-                for (std::size_t j = i; j < std::min(i + 8, w); ++j)
-                    sum += bits(v[j] - v[j + 1] - v[j + r] + v[j + r + 1]);
+            const std::uint64_t sum = cost(steps, r, w, best * w / 256);
             if (sum * 256 / w < best) {
                 best = sum * 256 / w;
                 row = r;
@@ -427,17 +440,17 @@ struct Ring {
         if (row == 0)
             return;
         best = best > 64 ? best - 64 : 0;
+        // The steps less those a row back; a layer is looked for among them.
+        std::vector<std::uint64_t> bends(steps.size() - row);
+        for (std::size_t i = 0; i < bends.size(); ++i)
+            bends[i] = steps[i] - steps[i + row];
         for (std::size_t l = row + 1; l <= limit; ++l) {
             if (span < l + row + 2)
                 break;
             const std::size_t w = std::min(kWindow, span - l - row - 1);
             if (w < 32)
                 break;
-            const std::uint64_t bound = best * w / 256;
-            std::uint64_t sum = 0;
-            for (std::size_t i = 0; i < w && sum <= bound; i += 8)
-                for (std::size_t j = i; j < std::min(i + 8, w); ++j)
-                    sum += bits(v[j] - v[j + 1] - v[j + row] + v[j + row + 1] - v[j + l] + v[j + l + 1] + v[j + l + row] - v[j + l + row + 1]);
+            const std::uint64_t sum = cost(bends, l, w, best * w / 256);
             if (sum * 256 / w < best) {
                 best = sum * 256 / w;
                 layer = l;

@@ -75,8 +75,28 @@ inline constexpr std::size_t kNeighbourContexts = std::size_t{4} * 8 * 8 * 4;
 inline constexpr std::size_t kSpreadContexts = std::size_t{4} * 8 * 8 * kFirstBuckets;
 inline constexpr std::size_t kSteps = 18;        // unary steps of a residual's bit width
 inline constexpr std::size_t kMantissaNodes = 8;  // the first three bits below the leading one
-inline constexpr std::uint64_t kBandSamples = std::uint64_t{1} << 21;  // samples per band, at least
+inline constexpr std::uint64_t kBandSamples = std::uint64_t{1} << 21;       // samples per band, at least
 inline constexpr std::uint64_t kMaxBands = 64;
+// Small bands, for images of fewer than kSmallBandImage samples, which would
+// get under four bands otherwise.
+inline constexpr std::uint64_t kSmallBandSamples = std::uint64_t{1} << 19;
+inline constexpr std::uint64_t kMaxSmallBands = 12;
+inline constexpr std::uint64_t kSmallBandImage = std::uint64_t{1} << 23;
+
+// The weight of a sub-prediction whose errors nearby sum to `error` (1 or
+// more): 2^40 / error^2, from a table for the small errors that nearly all
+// are.
+inline constexpr std::array<std::int64_t, 1024> kWeight = [] {
+    std::array<std::int64_t, 1024> w{};
+    for (std::size_t e = 1; e < w.size(); ++e)
+        w[e] = (std::int64_t{1} << 40) / static_cast<std::int64_t>(e * e);
+    return w;
+}();
+
+inline std::int64_t weight_of(std::int64_t error)
+{
+    return error < static_cast<std::int64_t>(kWeight.size()) ? kWeight[static_cast<std::size_t>(error)] : (std::int64_t{1} << 40) / (error * error);
+}
 
 inline int activity_bucket(std::uint32_t a)
 {
@@ -220,7 +240,7 @@ public:
                             const std::vector<std::uint16_t>& e = errors_[i];
                             const std::int64_t error = 1 + (x > 0 ? e[left] : 0) +
                                                        (has_top ? e[top] + ((e[top_left] + e[top_right]) >> 1) : 0);
-                            const std::int64_t weight = (std::int64_t{1} << 40) / (error * error);
+                            const std::int64_t weight = weight_of(error);
                             sum += weight * p[i];
                             total += weight;
                         }
@@ -351,6 +371,9 @@ public:
                 }
             }
         }
+        // The table belongs to the band; a coder that follows this one (a
+        // copy of it) makes its own.
+        seen_ = {};
         return true;
     }
 
@@ -465,11 +488,16 @@ private:
     std::vector<std::uint16_t> residuals_;                          // magnitude of each residual, two rows
 };
 
-// The first row of each band.
-inline std::vector<std::uint32_t> band_starts(const ImageLayout& layout)
+// The first row of each band: bands of at least kBandSamples samples, at
+// most kMaxBands; or, with `small_bands`, of at least kSmallBandSamples, at
+// most kMaxSmallBands. Small bands after the first follow the first: their
+// models start as the first band left them (a copy of its coder), which
+// keeps the cost of many bands in a small image low.
+inline std::vector<std::uint32_t> band_starts(const ImageLayout& layout, bool small_bands)
 {
     const std::uint64_t samples = std::uint64_t{layout.width} * layout.height * layout.channels;
-    const std::uint64_t bands = std::clamp<std::uint64_t>(samples / kBandSamples, 1, std::min<std::uint64_t>(kMaxBands, layout.height));
+    const std::uint64_t bands = std::clamp<std::uint64_t>(samples / (small_bands ? kSmallBandSamples : kBandSamples), 1,
+                                                          std::min<std::uint64_t>(small_bands ? kMaxSmallBands : kMaxBands, layout.height));
     std::vector<std::uint32_t> starts;
     for (std::uint64_t i = 0; i < bands; ++i)
         starts.push_back(static_cast<std::uint32_t>(layout.height * i / bands));
@@ -478,22 +506,37 @@ inline std::vector<std::uint32_t> band_starts(const ImageLayout& layout)
 
 }  // namespace image_detail
 
+// Whether small bands give an image more bands: one of two bands or more and
+// of fewer than kSmallBandImage samples.
+inline bool takes_small_bands(const ImageLayout& layout)
+{
+    const std::uint64_t samples = std::uint64_t{layout.width} * layout.height * layout.channels;
+    return samples < image_detail::kSmallBandImage && image_detail::band_starts(layout, true).size() > 1;
+}
+
 // The code of an image's samples (layout.width * layout.height *
 // layout.channels of them, pixel by pixel); `network`: with the pixel
-// networks (decode with the same choice).
-inline std::vector<std::uint8_t> encode_image(std::span<const std::uint16_t> samples, const ImageLayout& layout, bool network)
+// networks; `small_bands`: in more and smaller bands that follow the first,
+// which unpack faster on many threads (decode with the same choices).
+inline std::vector<std::uint8_t> encode_image(std::span<const std::uint16_t> samples, const ImageLayout& layout, bool network, bool small_bands = false)
 {
     using namespace image_detail;
-    const std::vector<std::uint32_t> starts = band_starts(layout);
+    const std::vector<std::uint32_t> starts = band_starts(layout, small_bands);
     const std::size_t stride = std::size_t{layout.width} * layout.channels;
     std::vector<std::vector<std::uint8_t>> bands(starts.size());
-    sensor_detail::for_each_band(starts.size(), [&](std::size_t i) {
+    const auto code_band = [&](std::size_t i, ImageCoder band) {
         const std::uint32_t end = i + 1 < starts.size() ? starts[i + 1] : layout.height;
         RangeEncoder coder;
-        ImageCoder band(layout, network);
         (void)band.code(coder, const_cast<std::uint16_t*>(samples.data()) + starts[i] * stride, end - starts[i]);
         bands[i] = coder.finish();
-    });
+        return band;
+    };
+    if (small_bands) {
+        const ImageCoder first = code_band(0, ImageCoder(layout, network));
+        sensor_detail::for_each_band(starts.size() - 1, [&](std::size_t i) { (void)code_band(i + 1, first); });
+    } else {
+        sensor_detail::for_each_band(starts.size(), [&](std::size_t i) { (void)code_band(i, ImageCoder(layout, network)); });
+    }
     std::vector<std::uint8_t> out;
     write_varint(out, bands.size());
     for (const std::vector<std::uint8_t>& b : bands)
@@ -503,12 +546,13 @@ inline std::vector<std::uint8_t> encode_image(std::span<const std::uint16_t> sam
     return out;
 }
 
-// Decodes a code of encode_image made with the same `network` choice into
-// `samples`; false when it does not fit.
-inline bool decode_image(std::span<const std::uint8_t> code, const ImageLayout& layout, std::span<std::uint16_t> samples, bool network)
+// Decodes a code of encode_image made with the same `network` and
+// `small_bands` choices into `samples`; false when it does not fit.
+inline bool decode_image(std::span<const std::uint8_t> code, const ImageLayout& layout, std::span<std::uint16_t> samples, bool network,
+                         bool small_bands = false)
 {
     using namespace image_detail;
-    const std::vector<std::uint32_t> starts = band_starts(layout);
+    const std::vector<std::uint32_t> starts = band_starts(layout, small_bands);
     const std::size_t stride = std::size_t{layout.width} * layout.channels;
     if (samples.size() != stride * layout.height)
         return false;
@@ -530,13 +574,20 @@ inline bool decode_image(std::span<const std::uint8_t> code, const ImageLayout& 
     if (at != code.size())
         return false;
     std::atomic<bool> good{true};
-    sensor_detail::for_each_band(starts.size(), [&](std::size_t i) {
+    const auto code_band = [&](std::size_t i, ImageCoder band) {
         const std::uint32_t end = i + 1 < starts.size() ? starts[i + 1] : layout.height;
         RangeDecoder coder(codes[i]);
-        ImageCoder band(layout, network);
         if (!band.code(coder, samples.data() + starts[i] * stride, end - starts[i]) || coder.overrun() != 0)
             good = false;
-    });
+        return band;
+    };
+    if (small_bands) {
+        const ImageCoder first = code_band(0, ImageCoder(layout, network));
+        if (good)
+            sensor_detail::for_each_band(starts.size() - 1, [&](std::size_t i) { (void)code_band(i + 1, first); });
+    } else {
+        sensor_detail::for_each_band(starts.size(), [&](std::size_t i) { (void)code_band(i, ImageCoder(layout, network)); });
+    }
     return good;
 }
 

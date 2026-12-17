@@ -4503,9 +4503,7 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
     // H.264 video (video_coding.hpp): the input without the slice data of its
     // CABAC slices, after the table that holds the code of their decisions.
     if (may_transform(input, options)) {
-        // Segments of a sixth of the input, within 1 to 4 MiB: a short
-        // video is coded and unpacked on several threads too.
-        VideoTransform video = transform_video(input, options.member_starts, std::clamp<std::uint64_t>(input.size() / 6, std::uint64_t{1} << 20, video_detail::kSegmentBytes));
+        VideoTransform video = transform_video(input, options.member_starts, video_detail::segment_bytes_for(input.size()));
         if (!video.entries.empty()) {
             CompressOptions inner = options;
             const VideoPlaces places(video);

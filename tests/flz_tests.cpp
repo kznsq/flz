@@ -3425,6 +3425,262 @@ Bytes zlib_stream(const Bytes& raw, flz::detail::deflate_detail::Replay r, std::
     return out;
 }
 
+// Long deflate streams of the levels that search lazily are coded in pieces
+// of about half a megabyte of decompressed bytes: they come back whole, also
+// with tokens no replay predicts, the pieces cost next to nothing over one
+// code, and a stream of a fast level stays in one code. Damaged codes are
+// refused or give some bytes; tables of pieces that do not fit are refused.
+void test_deflate_pieces()
+{
+    namespace d = flz::detail;
+    namespace dd = flz::detail::deflate_detail;
+    std::mt19937 rng(601);
+    // Rows of a picture, then words: 1.8 MB.
+    Bytes raw;
+    for (std::size_t y = 0; y < 900; ++y)
+        for (std::size_t x = 0; x < 1000; ++x)
+            raw.push_back(static_cast<std::uint8_t>((x * 3 + y * 5) / 7 + (rng() % 5 == 0 ? rng() % 9 : 0)));
+    const Bytes text = generated_text(900000, 602);
+    raw.insert(raw.end(), text.begin(), text.end());
+    struct Case {
+        dd::Replay replay;
+        std::uint32_t odds;
+        bool pieces;
+    };
+    const std::vector<Case> cases = {{{6, 8, 15, dd::kDefault}, 0, true},
+                                     {{9, 9, 15, dd::kDefault}, 0, true},
+                                     {{4, 8, 15, dd::kFiltered}, 50, true},
+                                     {{1, 8, 15, dd::kDefault}, 0, false}};
+    Bytes fast_code;
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        const Case& k = cases[i];
+        const Bytes stream = deflate_stream(raw, k.replay, k.odds, 16383, rng);
+        if (stream.empty())
+            continue;
+        Bytes back_raw, back;
+        std::size_t size = 0;
+        const Bytes code = d::encode_deflate(stream, k.replay.window, 2, back_raw, size, raw.size());
+        if (code.size() < 3 || size != stream.size() || back_raw != raw || !d::decode_deflate(code, raw, back) || back != stream) {
+            std::fprintf(stderr, "deflate coder does not restore long stream %zu (code %zu)\n", i, code.size());
+            ++g_failures;
+            continue;
+        }
+        if (((code[0] & dd::kInPieces) != 0) != k.pieces) {
+            std::fprintf(stderr, "deflate stream %zu: in pieces %d, replay level %d strategy %d\n", i, (code[0] & dd::kInPieces) != 0,
+                         d::deflate_replay(code).level, d::deflate_replay(code).strategy);
+            ++g_failures;
+        }
+        if (!k.pieces) {
+            fast_code = code;
+            continue;
+        }
+        // The number of pieces, and the size against one code of the stream.
+        std::size_t at = 2;
+        std::uint64_t pieces = 0;
+        CHECK(d::read_varint(code, at, pieces) && pieces >= 2 && pieces <= raw.size() / dd::kPieceBytes);
+        dd::Stream parsed;
+        Bytes parsed_raw;
+        CHECK(dd::parse(stream, parsed, parsed_raw, raw.size()));
+        d::RangeEncoder whole;
+        CHECK(dd::code_stream(whole, d::deflate_replay(code), raw, parsed));
+        const std::size_t one = whole.finish().size();
+        if (code.size() > one + one / 20 + 64 * pieces) {
+            std::fprintf(stderr, "deflate stream %zu in %llu pieces costs %zu, in one code %zu\n", i, static_cast<unsigned long long>(pieces), code.size(), one);
+            ++g_failures;
+        }
+        if (k.odds == 0)
+            CHECK(code.size() * 100 <= stream.size());
+        // A piece that does not start where the code says, a table cut
+        // short, a number of pieces that cannot be.
+        {
+            Bytes bad = code;
+            bad[at] ^= 1;  // the first piece's length
+            Bytes out;
+            CHECK(!d::decode_deflate(bad, raw, out) || out != stream);
+            out.clear();
+            CHECK(!d::decode_deflate(Bytes(code.begin(), code.begin() + static_cast<std::ptrdiff_t>(at)), raw, out));
+            for (const std::uint8_t count : {std::uint8_t{0}, std::uint8_t{1}}) {
+                out.clear();
+                CHECK(!d::decode_deflate(Bytes{code[0], code[1], count}, raw, out));
+            }
+            bad = code;
+            bad[0] |= 0x80;
+            out.clear();
+            CHECK(!d::decode_deflate(bad, raw, out));
+            // Other decompressed bytes: the code does not fit, or gives another stream.
+            Bytes other = raw;
+            other[other.size() / 2] ^= 0x55;
+            out.clear();
+            CHECK(!d::decode_deflate(code, other, out) || out != stream);
+        }
+        for (int trial = 0; trial < 30; ++trial) {
+            Bytes bad = code;
+            if (trial % 3 == 0)
+                bad.resize(rng() % bad.size());
+            else
+                for (int n = 0; n < 3; ++n)
+                    bad[rng() % (trial % 3 == 1 ? std::min<std::size_t>(bad.size(), 16) : bad.size())] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+            Bytes out;
+            (void)d::decode_deflate(bad, raw, out);
+        }
+    }
+    // A fast level cannot be in pieces.
+    if (!fast_code.empty()) {
+        fast_code[0] |= dd::kInPieces;
+        Bytes out;
+        CHECK(!d::decode_deflate(fast_code, raw, out));
+    }
+}
+
+// A PNG file of a drawn picture of `width` by `height` RGB pixels, its rows
+// filtered with every filter type in turn and its image data a zlib stream
+// of level 6 in one IDAT chunk.
+Bytes generated_png(std::uint32_t width, std::uint32_t height, std::uint32_t seed)
+{
+    namespace pd = flz::detail::png_detail;
+    std::mt19937 rng(seed);
+    pd::Png png;
+    png.width = width;
+    png.height = height;
+    png.depth = 8;
+    png.colour = 2;
+    CHECK(pd::set_layout(png));
+    Bytes pixels, filters, raw;
+    for (std::uint32_t y = 0; y < height; ++y) {
+        filters.push_back(static_cast<std::uint8_t>(y % 5));
+        for (std::uint32_t x = 0; x < width; ++x) {
+            // Slopes, a tile that repeats, and a little noise.
+            const std::uint32_t tile = ((x / 8) % 7 == 3 && (y / 8) % 5 == 2) ? 40 : 0, noise = rng() % 16 == 0 ? rng() % 4 : 0;
+            pixels.push_back(static_cast<std::uint8_t>((x + 2 * y) / 9 + tile + noise));
+            pixels.push_back(static_cast<std::uint8_t>(200 - (x * 3 + y) / 16 + noise));
+            pixels.push_back(static_cast<std::uint8_t>((x * y) / 4096 + tile));
+        }
+    }
+    pd::filter(pixels, png, filters, raw);
+    Bytes file(pd::kSignature.begin(), pd::kSignature.end());
+    const auto chunk = [&](const char* type, const Bytes& body) {
+        Bytes c;
+        pd::put_be32(c, static_cast<std::uint32_t>(body.size()));
+        c.insert(c.end(), type, type + 4);
+        c.insert(c.end(), body.begin(), body.end());
+        pd::put_be32(c, pd::crc32(0, std::span(c).subspan(4)));
+        file.insert(file.end(), c.begin(), c.end());
+    };
+    Bytes header;
+    pd::put_be32(header, width);
+    pd::put_be32(header, height);
+    header.insert(header.end(), {8, 2, 0, 0, 0});
+    chunk("IHDR", header);
+    chunk("IDAT", zlib_stream(raw, {6, 8, 15, flz::detail::deflate_detail::kDefault}, 0, rng));
+    chunk("IEND", {});
+    return file;
+}
+
+// Small bands (image_coding.hpp): an image of one to eight million samples
+// is coded in up to twelve bands that follow the first, and comes back; the
+// bands cost little; a code read with the other choice of bands is refused.
+// A PNG file of such an image is coded with small bands and its image data
+// in pieces; the archive of it in tests/data unpacks and is made again byte
+// for byte.
+void test_small_bands(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    CHECK(!d::takes_small_bands({100, 100, 3, 8}));
+    CHECK(!d::takes_small_bands({700, 400, 1, 8}));
+    CHECK(d::takes_small_bands({800, 600, 3, 8}));
+    CHECK(d::takes_small_bands({1400, 1400, 3, 8}));
+    CHECK(!d::takes_small_bands({2000, 1500, 3, 8}));
+    CHECK(d::image_detail::band_starts({800, 600, 3, 8}, true).size() == 2);
+    CHECK(d::image_detail::band_starts({1400, 1400, 3, 8}, true).size() == 11);
+    CHECK(d::image_detail::band_starts({1700, 1600, 3, 8}, true).size() == 12);
+    CHECK(d::image_detail::band_starts({4000, 3, 1, 8}, true).size() == 1);
+    CHECK(d::image_detail::band_starts({1400, 1400, 3, 8}, false).size() == 2);
+    std::mt19937 rng(611);
+    struct Case {
+        d::ImageLayout layout;
+        bool network;
+    };
+    for (const Case& k : {Case{{800, 450, 3, 8}, true}, Case{{1000, 560, 3, 8}, false}, Case{{900, 400, 3, 16}, false}, Case{{1300, 900, 1, 8}, true}}) {
+        const d::ImageLayout& layout = k.layout;
+        const std::uint32_t top = layout.depth == 16 ? 65535 : 255, scale = layout.depth == 16 ? 97 : 1;
+        std::vector<std::uint16_t> samples;
+        for (std::uint32_t y = 0; y < layout.height; ++y)
+            for (std::uint32_t x = 0; x < layout.width; ++x)
+                for (std::uint32_t c = 0; c < layout.channels; ++c) {
+                    const std::uint32_t tile = ((x / 8) % 7 == 3 && (y / 8) % 5 == 2) ? 40 : 0;
+                    samples.push_back(static_cast<std::uint16_t>((((x * (c + 1) + 2 * y) / 9 + tile + rng() % 6) * scale) & top));
+                }
+        const Bytes small = d::encode_image(samples, layout, k.network, true), large = d::encode_image(samples, layout, k.network, false);
+        std::vector<std::uint16_t> back(samples.size());
+        CHECK(d::decode_image(small, layout, back, k.network, true) && back == samples);
+        std::fill(back.begin(), back.end(), 0);
+        CHECK(d::decode_image(large, layout, back, k.network, false) && back == samples);
+        CHECK(!d::decode_image(small, layout, back, k.network, false));
+        CHECK(!d::decode_image(large, layout, back, k.network, true));
+        std::uint64_t bands = 0;
+        std::size_t at = 0;
+        CHECK(d::read_varint(small, at, bands) && bands == d::image_detail::band_starts(layout, true).size() && bands >= 2);
+        if (small.size() > large.size() + large.size() / 100 + 64) {
+            std::fprintf(stderr, "small bands cost %zu bytes, large ones %zu\n", small.size(), large.size());
+            ++g_failures;
+        }
+        for (int trial = 0; trial < 6; ++trial) {
+            Bytes bad = small;
+            if (trial % 2 == 0)
+                bad.resize(rng() % bad.size());
+            else
+                for (int n = 0; n < 3; ++n)
+                    bad[rng() % bad.size()] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+            (void)d::decode_image(bad, layout, back, k.network, true);
+        }
+    }
+    // A PNG file: the flag for small bands in its code, its image data in pieces.
+    const Bytes png = generated_png(800, 600, 612);
+    const std::vector<d::PngRegion> found = d::find_png_regions(png, {});
+    CHECK(found.size() == 1);
+    if (found.size() == 1) {
+        const std::span<const std::uint8_t> region = std::span(png).subspan(found[0].offset, found[0].size);
+        const Bytes code = d::encode_png(region, found[0].header);
+        Bytes back(region.size());
+        CHECK(!code.empty() && d::decode_png(code, back) && std::equal(back.begin(), back.end(), region.begin()));
+        std::size_t at = 0;
+        std::uint64_t width = 0, height = 0;
+        CHECK(d::read_varint(code, at, width) && d::read_varint(code, at, height) && width == 800 && height == 600);
+        if (code.size() > at + 2) {
+            CHECK((code[at + 2] & 16) != 0);
+            // The same code without the flag names other bands: refused.
+            Bytes bad = code;
+            bad[at + 2] = static_cast<std::uint8_t>(bad[at + 2] & ~16);
+            CHECK(!d::decode_png(bad, back));
+            bad[at + 2] |= 32;
+            CHECK(!d::decode_png(bad, back));
+        }
+        for (int trial = 0; trial < 20; ++trial) {
+            Bytes bad = code;
+            if (trial % 2 == 0)
+                bad.resize(rng() % bad.size());
+            else
+                for (int n = 0; n < 3; ++n)
+                    bad[rng() % bad.size()] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+            (void)d::decode_png(bad, back);
+        }
+    }
+    for (const bool byte_codes : {true, false}) {
+        flz::CompressOptions options;
+        options.byte_codes = byte_codes;
+        options.context_model = !byte_codes;
+        const Bytes packed = flz::compress(png, options);
+        CHECK(flz::decompress(packed) == png);
+        CHECK(region_kinds(packed, png.size()) == std::vector<d::CodeKind>{d::CodeKind::kPng});
+        CHECK(packed.size() * 2 < png.size());
+        if (byte_codes) {
+            const Bytes golden = read_file(dir / "png_pieces_m3y.flz");
+            CHECK(flz::decompress(golden) == png);
+            CHECK(packed == golden);
+        }
+    }
+}
+
 // The bytes with every "%PDF-" changed to "%PDX-": coded with no stream decompressed.
 Bytes without_pdf_marker(Bytes v)
 {
@@ -6461,6 +6717,8 @@ int main(int argc, char* argv[])
         {"deflate coding", [](const fs::path&) { test_deflate_coding(); }},
         {"pixel network", [](const fs::path&) { test_pixel_network(); }},
         {"png coding", test_png_coding},
+        {"deflate pieces", [](const fs::path&) { test_deflate_pieces(); }},
+        {"small bands", test_small_bands},
         {"pdf coding", test_pdf_coding},
         {"cabac engine", [](const fs::path&) { test_cabac_engine(); }},
         {"video coding", test_video_coding},

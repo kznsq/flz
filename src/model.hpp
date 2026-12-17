@@ -153,12 +153,13 @@ class Counters {
 public:
     // The slots start on a 64-byte boundary, so aligned blocks of 16 slots
     // each fill one cache line.
-    Counters(std::size_t size, std::uint32_t limit) : slots_(size + 15, kInitial), limit_(limit)
+    Counters(std::size_t size, std::uint32_t limit) : slots_(size + 15, kInitial), limit_(limit) { align(); }
+    // A copy holds the same slots at an aligned place of its own.
+    Counters(const Counters& other) : slots_(other.slots_.size(), kInitial), limit_(other.limit_)
     {
-        const auto misalignment = reinterpret_cast<std::uintptr_t>(slots_.data()) % 64;
-        data_ = slots_.data() + (64 - misalignment) % 64 / sizeof(std::uint32_t);
+        align();
+        std::copy(other.data_, other.data_ + (other.slots_.size() - 15), data_);
     }
-    Counters(const Counters&) = delete;
     Counters& operator=(const Counters&) = delete;
 
     int p(std::size_t i) const { return static_cast<int>(data_[i] >> 20); }
@@ -193,6 +194,12 @@ public:
     }
 
 private:
+    void align()
+    {
+        const auto misalignment = reinterpret_cast<std::uintptr_t>(slots_.data()) % 64;
+        data_ = slots_.data() + (64 - misalignment) % 64 / sizeof(std::uint32_t);
+    }
+
     static constexpr std::uint32_t kInitial = std::uint32_t{1} << 31;  // probability 1/2, count 0
     static constexpr std::array<std::int32_t, 1024> kRate = [] {
         std::array<std::int32_t, 1024> r{};

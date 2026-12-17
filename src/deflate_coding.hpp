@@ -23,19 +23,31 @@
 // whether its header writes them as zlib does, else the lengths and the
 // header themselves. All of it through the range coder of model.hpp, with
 // adaptive bit models.
+//
+// A long stream whose replay searches lazily (levels 4 to 9, where the search
+// takes most of the time) is coded in pieces: runs of whole blocks of about
+// kPieceBytes decompressed bytes each, every piece with a range code and
+// models of its own, so that the pieces are coded and written back on all
+// threads. The replay of a piece starts as zlib stands after a match that
+// ends where the piece begins: the window before the piece in the hash
+// chains and no match pending. The encoder and the decoder start it the same
+// way, so the code stays exact wherever the pieces are cut.
 #pragma once
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <vector>
 
 #include "code_filter.hpp"
 #include "model.hpp"
+#include "sensor_coding.hpp"
 
 namespace flz::detail {
 
@@ -750,6 +762,24 @@ public:
 
     std::size_t position() const { return at_; }
 
+    // Whether a replay with these parameters can start in the middle of a
+    // stream (start_at): one that searches lazily, which keeps every position
+    // in its chains and nothing else after a match.
+    static bool starts_anywhere(Replay r)
+    {
+        return kLevels[r.level].lazy_search && (r.strategy == kDefault || r.strategy == kFiltered);
+    }
+
+    // Moves a new replay to `position`, as zlib stands after a match that
+    // ends there: the window before it in the chains, no match pending.
+    void start_at(std::size_t position)
+    {
+        at_ = position;
+        const std::size_t n = raw_.size();
+        for (std::size_t p = position > wsize_ ? position - wsize_ : 0; p < position && n - p >= kMinMatch; ++p)
+            insert(p);
+    }
+
     Token predict()
     {
         if (predicted_)
@@ -879,8 +909,20 @@ private:
     std::uint32_t match_length(std::size_t from, std::size_t at) const
     {
         const std::size_t limit = std::min<std::size_t>(kMaxMatch, raw_.size() - at);
+        const std::uint8_t* a = raw_.data() + from;
+        const std::uint8_t* b = raw_.data() + at;
         std::size_t l = 0;
-        while (l < limit && raw_[from + l] == raw_[at + l])
+        // Eight bytes at a time; `from` is before `at`, so both reads stay
+        // inside the data.
+        for (; l + 8 <= limit; l += 8) {
+            std::uint64_t x = 0, y = 0;
+            std::memcpy(&x, a + l, 8);
+            std::memcpy(&y, b + l, 8);
+            if (x != y)
+                return static_cast<std::uint32_t>(
+                    l + static_cast<std::size_t>(std::endian::native == std::endian::little ? std::countr_zero(x ^ y) : std::countl_zero(x ^ y)) / 8);
+        }
+        while (l < limit && a[l] == b[l])
             ++l;
         return static_cast<std::uint32_t>(l);
     }
@@ -1021,15 +1063,15 @@ inline std::size_t length_bucket(std::uint32_t length)
 
 // Codes `count` tokens against the replay: encoding, those of `tokens` from
 // `first`; decoding, appended to `tokens` (with `to_end`, as many as cover
-// the rest of the data). `at` follows the data; false when a decoded token
-// does not fit.
+// the data up to `end`). `at` follows the data; false when a decoded token
+// does not fit before `end`.
 template <class Coder>
-bool code_tokens(Coder& c, Models& m, ZlibReplay& replay, std::span<const std::uint8_t> raw, std::vector<Token>& tokens, std::size_t first,
-                 std::size_t count, std::size_t& at, bool to_end = false)
+bool code_tokens(Coder& c, Models& m, ZlibReplay& replay, std::size_t end, std::vector<Token>& tokens, std::size_t first, std::size_t count,
+                 std::size_t& at, bool to_end = false)
 {
     constexpr bool kEncodes = Coder::kEncodes;
     int last_hit = 1;
-    for (std::size_t i = 0; !kEncodes && to_end ? at < raw.size() : i < count; ++i) {
+    for (std::size_t i = 0; !kEncodes && to_end ? at < end : i < count; ++i) {
         const Token predicted = replay.predict();
         const Token actual = kEncodes ? tokens[first + i] : Token{};
         const std::size_t pb = length_bucket(predicted.length);
@@ -1041,7 +1083,7 @@ bool code_tokens(Coder& c, Models& m, ZlibReplay& replay, std::span<const std::u
                 std::uint32_t length = predicted.length;
                 if (predicted.length == 0 || !m.bit(c, Models::kSameLength + pb, kEncodes ? actual.length == predicted.length : 0))
                     length = 3 + m.tree(c, Models::kLength + pb * 256, 8, kEncodes ? actual.length - 3u : 0);
-                if (length > kMaxMatch || length > raw.size() - at)
+                if (length > kMaxMatch || length > end - at)
                     return false;
                 t.length = static_cast<std::uint16_t>(length);
                 // The distance: its rank among the chain's positions that
@@ -1082,7 +1124,7 @@ bool code_tokens(Coder& c, Models& m, ZlibReplay& replay, std::span<const std::u
                     return false;
             }
         }
-        if (t.length == 0 && at >= raw.size())
+        if (t.length == 0 && at >= end)
             return false;
         if (!kEncodes)
             tokens.push_back(t);
@@ -1191,25 +1233,30 @@ bool code_header(Coder& c, Models& m, Block& b, const Block& zlib)
     return given == b.lengths;
 }
 
-// Codes a whole stream given its decompressed bytes: the number of blocks;
-// per block its type, its size (a stored block's always, another's when it
-// is not the last, against the size before), its tokens and, for a block
-// with codes of its own, its code lengths and header; then the bits after
-// the last block. Decoding fills `stream`; false when the code does not fit.
+// Codes the blocks of a stream that decompress into the bytes of `raw` from
+// `begin` to `end` (a whole stream, or one piece of it), given all of `raw`:
+// the number of blocks; per block its type, its size (a stored block's
+// always, another's when it is not the last of them, against the size
+// before), its tokens and, for a block with codes of its own, its code
+// lengths and header; with `tail`, then the bits after the stream's last
+// block. `stream` holds these blocks and their tokens only; decoding fills
+// it. False when the code does not fit.
 template <class Coder>
-bool code_stream(Coder& c, Replay r, std::span<const std::uint8_t> raw, Stream& stream)
+bool code_blocks(Coder& c, Replay r, std::span<const std::uint8_t> raw, std::size_t begin, std::size_t end, bool tail, Stream& stream)
 {
     constexpr bool kEncodes = Coder::kEncodes;
     Models m;
     ZlibReplay replay(raw, r);
+    if (begin != 0)
+        replay.start_at(begin);
     const std::size_t count = m.number(c, Models::kBlockCount, kEncodes ? static_cast<std::uint32_t>(stream.blocks.size()) : 1);
     if (!kEncodes) {
-        if (count > raw.size() + 1)
+        if (count > end - begin + 1)
             return false;
         stream.blocks.assign(count, Block{});
         stream.tokens.clear();
     }
-    std::size_t at = 0, token = 0;
+    std::size_t at = begin, token = 0;
     std::uint32_t previous_size = (std::uint32_t{1} << (r.memory + 6)) - 1;  // zlib's block
     std::uint8_t previous_type = 2;
     for (std::size_t bi = 0; bi < count; ++bi) {
@@ -1222,7 +1269,7 @@ bool code_stream(Coder& c, Replay r, std::span<const std::uint8_t> raw, Stream& 
         if (b.type == 0) {
             b.pad = static_cast<std::uint8_t>(m.tree(c, Models::kPad, 7, kEncodes ? b.pad : 0));
             b.size = m.number(c, Models::kStoredSize, kEncodes ? b.size + 1 : 1) - 1;
-            if (b.size > 65535 || b.size > raw.size() - at)
+            if (b.size > 65535 || b.size > end - at)
                 return false;
             // The replay goes along the stored bytes as along literals.
             for (std::uint32_t i = 0; i < b.size; ++i) {
@@ -1242,7 +1289,7 @@ bool code_stream(Coder& c, Replay r, std::span<const std::uint8_t> raw, Stream& 
             previous_size = b.size;
         }
         const std::size_t start = at, first = token;
-        if (!code_tokens(c, m, replay, raw, stream.tokens, first, b.size, at, last))
+        if (!code_tokens(c, m, replay, end, stream.tokens, first, b.size, at, last))
             return false;
         if (!kEncodes)
             b.size = static_cast<std::uint32_t>(stream.tokens.size() - first);
@@ -1256,8 +1303,71 @@ bool code_stream(Coder& c, Replay r, std::span<const std::uint8_t> raw, Stream& 
             fixed_lengths(b.lengths);
         }
     }
-    stream.tail = static_cast<std::uint8_t>(m.tree(c, Models::kTail, 7, kEncodes ? stream.tail : 0));
-    return at == raw.size();
+    if (tail)
+        stream.tail = static_cast<std::uint8_t>(m.tree(c, Models::kTail, 7, kEncodes ? stream.tail : 0));
+    return at == end;
+}
+
+// Codes a whole stream in one code.
+template <class Coder>
+bool code_stream(Coder& c, Replay r, std::span<const std::uint8_t> raw, Stream& stream)
+{
+    return code_blocks(c, r, raw, 0, raw.size(), true, stream);
+}
+
+// Decompressed bytes in a piece, about; a stream of less than two pieces is
+// coded whole.
+inline constexpr std::size_t kPieceBytes = std::size_t{1} << 19;
+// In the first byte of a code: the stream is coded in pieces.
+inline constexpr std::uint8_t kInPieces = 0x40;
+
+// One piece of a stream: its blocks and tokens, and where its decompressed
+// bytes begin.
+struct Piece {
+    Stream stream;
+    std::size_t begin = 0;
+};
+
+// Cuts `stream` into pieces for a code with replay `r`: at the first block
+// boundary kPieceBytes or more after the cut before, as long as half a piece
+// or more is left. One piece (the stream itself is not copied then: the
+// result is empty) when the replay cannot start in the middle or the stream
+// is short.
+inline std::vector<Piece> cut_in_pieces(const Stream& stream, std::size_t raw_size, Replay r)
+{
+    std::vector<Piece> pieces;
+    if (!ZlibReplay::starts_anywhere(r) || raw_size < 2 * kPieceBytes)
+        return pieces;
+    std::vector<std::size_t> blocks{0}, tokens{0}, begins{0};
+    std::size_t at = 0, token = 0;
+    for (std::size_t bi = 0; bi < stream.blocks.size(); ++bi) {
+        if (at - begins.back() >= kPieceBytes && raw_size - at >= kPieceBytes / 2) {
+            blocks.push_back(bi);
+            tokens.push_back(token);
+            begins.push_back(at);
+        }
+        const Block& b = stream.blocks[bi];
+        if (b.type == 0)
+            at += b.size;
+        else
+            for (std::uint32_t i = 0; i < b.size; ++i)
+                at += std::max<std::size_t>(stream.tokens[token + i].length, 1);
+        token += b.size;
+    }
+    if (blocks.size() < 2)
+        return pieces;
+    pieces.resize(blocks.size());
+    for (std::size_t i = 0; i < pieces.size(); ++i) {
+        const bool last = i + 1 == pieces.size();
+        const std::size_t block_end = last ? stream.blocks.size() : blocks[i + 1], token_end = last ? stream.tokens.size() : tokens[i + 1];
+        pieces[i].begin = begins[i];
+        pieces[i].stream.blocks.assign(stream.blocks.begin() + static_cast<std::ptrdiff_t>(blocks[i]),
+                                       stream.blocks.begin() + static_cast<std::ptrdiff_t>(block_end));
+        pieces[i].stream.tokens.assign(stream.tokens.begin() + static_cast<std::ptrdiff_t>(tokens[i]),
+                                       stream.tokens.begin() + static_cast<std::ptrdiff_t>(token_end));
+    }
+    pieces.back().stream.tail = stream.tail;
+    return pieces;
 }
 
 // How many of the first tokens of `stream`, at most `limit`, decompress into
@@ -1281,7 +1391,7 @@ inline std::size_t replay_cost(const Stream& stream, std::span<const std::uint8_
     ZlibReplay replay(raw, r);
     std::size_t at = 0;
     std::vector<Token> tokens(stream.tokens.begin(), stream.tokens.begin() + static_cast<std::ptrdiff_t>(std::min(limit, stream.tokens.size())));
-    (void)code_tokens(coder, m, replay, raw, tokens, 0, tokens.size(), at);
+    (void)code_tokens(coder, m, replay, raw.size(), tokens, 0, tokens.size(), at);
     return coder.finish().size();
 }
 
@@ -1303,45 +1413,89 @@ inline std::vector<Replay> replays(std::uint8_t window, int hint)
 
 }  // namespace deflate_detail
 
-// Writes the deflate stream of a code of encode_deflate after the bytes in
-// `out`, given its decompressed bytes; false when the code does not fit them.
-inline bool decode_deflate(std::span<const std::uint8_t> code, std::span<const std::uint8_t> raw, std::vector<std::uint8_t>& out)
-{
-    using namespace deflate_detail;
-    if (code.size() < 2)
-        return false;
-    Replay r;
-    r.level = code[0] & 15;
-    r.strategy = static_cast<std::uint8_t>(code[0] >> 4);
-    r.memory = code[1] & 15;
-    r.window = static_cast<std::uint8_t>(code[1] >> 4);
-    if (r.level < 1 || r.level > 9 || r.strategy > kRunLength || r.memory < 1 || r.memory > 9 || r.window < 8 || r.window > 15)
-        return false;
-    RangeDecoder coder(code.subspan(2));
-    Stream stream;
-    if (!code_stream(coder, r, raw, stream) || coder.overrun() != 0)
-        return false;
-    return write(stream, raw, out);
-}
-
-
 // The replay a code of encode_deflate names.
 inline deflate_detail::Replay deflate_replay(std::span<const std::uint8_t> code)
 {
     deflate_detail::Replay r;
     r.level = code[0] & 15;
-    r.strategy = static_cast<std::uint8_t>(code[0] >> 4);
+    r.strategy = static_cast<std::uint8_t>((code[0] >> 4) & 3);
     r.memory = code[1] & 15;
     r.window = static_cast<std::uint8_t>(code[1] >> 4);
     return r;
+}
+
+// Writes the deflate stream of a code of encode_deflate after the bytes in
+// `out`, given its decompressed bytes; false when the code does not fit them.
+inline bool decode_deflate(std::span<const std::uint8_t> code, std::span<const std::uint8_t> raw, std::vector<std::uint8_t>& out)
+{
+    using namespace deflate_detail;
+    if (code.size() < 2 || (code[0] & 0x80) != 0)
+        return false;
+    const Replay r = deflate_replay(code);
+    if (r.level < 1 || r.level > 9 || r.memory < 1 || r.memory > 9 || r.window < 8 || r.window > 15)
+        return false;
+    Stream stream;
+    if ((code[0] & kInPieces) == 0) {
+        RangeDecoder coder(code.subspan(2));
+        if (!code_stream(coder, r, raw, stream) || coder.overrun() != 0)
+            return false;
+        return write(stream, raw, out);
+    }
+    // The pieces: where each begins in the decompressed bytes, the sizes of
+    // their codes (the last takes the rest), the codes.
+    if (!ZlibReplay::starts_anywhere(r))
+        return false;
+    std::size_t at = 2;
+    std::uint64_t count = 0;
+    if (!read_varint(code, at, count) || count < 2 || count > raw.size() || count > code.size())
+        return false;
+    std::vector<Piece> pieces(static_cast<std::size_t>(count));
+    for (std::size_t i = 1; i < pieces.size(); ++i) {
+        std::uint64_t step = 0;
+        if (!read_varint(code, at, step) || step == 0 || step > raw.size() - pieces[i - 1].begin)
+            return false;
+        pieces[i].begin = pieces[i - 1].begin + static_cast<std::size_t>(step);
+    }
+    std::vector<std::uint64_t> sizes(pieces.size() - 1);
+    for (std::uint64_t& size : sizes)
+        if (!read_varint(code, at, size) || size > code.size())
+            return false;
+    std::vector<std::span<const std::uint8_t>> codes;
+    for (const std::uint64_t size : sizes) {
+        if (size > code.size() - at)
+            return false;
+        codes.push_back(code.subspan(at, static_cast<std::size_t>(size)));
+        at += static_cast<std::size_t>(size);
+    }
+    codes.push_back(code.subspan(at));
+    std::atomic<bool> good{true};
+    sensor_detail::for_each_band(pieces.size(), [&](std::size_t i) {
+        const bool last = i + 1 == pieces.size();
+        RangeDecoder coder(codes[i]);
+        if (!code_blocks(coder, r, raw, pieces[i].begin, last ? raw.size() : pieces[i + 1].begin, last, pieces[i].stream) || coder.overrun() != 0)
+            good = false;
+    });
+    if (!good)
+        return false;
+    stream.tail = pieces.back().stream.tail;
+    for (Piece& piece : pieces) {
+        stream.tokens.insert(stream.tokens.end(), piece.stream.tokens.begin(), piece.stream.tokens.end());
+        std::move(piece.stream.blocks.begin(), piece.stream.blocks.end(), std::back_inserter(stream.blocks));
+        piece.stream = Stream{};
+    }
+    return write(stream, raw, out);
 }
 
 // The code of the deflate stream at the start of `data`, made with zlib's
 // window of 2^`window` bytes (8 to 15) and level hint `hint` (0 to 3, from a
 // zlib header); its decompressed bytes go to `raw` (at most `max_raw`), the
 // bytes it takes to `size`. Empty when it is not a stream this coder takes
-// or writes back exactly. The code: a byte with the replay's level and
-// strategy, a byte with its hash size and window, then the range code.
+// or writes back exactly. The code: a byte with the replay's level (4 bits)
+// and strategy (2 bits) and whether the stream is in pieces (kInPieces), a
+// byte with its hash size and window, then the range code; or, in pieces: a
+// varint with their number, for every piece after the first a varint with
+// the decompressed bytes of the piece before, for every piece but the last
+// a varint with the size of its range code, then the range codes.
 // The replays in `first` with this window are tried before the others (those
 // that other streams of the same document took, say): the one whose code of
 // the first tokens is smallest, when that code is small, is taken without
@@ -1359,13 +1513,36 @@ inline std::vector<std::uint8_t> encode_deflate(std::span<const std::uint8_t> da
     // The code of the whole stream with replay `r`; empty when the stream
     // does not fit it.
     const auto code_with = [&](const Replay& r) {
-        RangeEncoder coder;
         std::vector<std::uint8_t> code;
-        if (!code_stream(coder, r, raw, stream))
+        std::vector<Piece> pieces = cut_in_pieces(stream, raw.size(), r);
+        if (pieces.empty()) {
+            RangeEncoder coder;
+            if (!code_stream(coder, r, raw, stream))
+                return code;
+            code = {static_cast<std::uint8_t>(r.level | r.strategy << 4), static_cast<std::uint8_t>(r.memory | r.window << 4)};
+            const std::vector<std::uint8_t> body = coder.finish();
+            code.insert(code.end(), body.begin(), body.end());
             return code;
-        code = {static_cast<std::uint8_t>(r.level | r.strategy << 4), static_cast<std::uint8_t>(r.memory | r.window << 4)};
-        const std::vector<std::uint8_t> body = coder.finish();
-        code.insert(code.end(), body.begin(), body.end());
+        }
+        std::vector<std::vector<std::uint8_t>> codes(pieces.size());
+        std::atomic<bool> good{true};
+        sensor_detail::for_each_band(pieces.size(), [&](std::size_t i) {
+            const bool last = i + 1 == pieces.size();
+            RangeEncoder coder;
+            if (!code_blocks(coder, r, raw, pieces[i].begin, last ? raw.size() : pieces[i + 1].begin, last, pieces[i].stream))
+                good = false;
+            codes[i] = coder.finish();
+        });
+        if (!good)
+            return code;
+        code = {static_cast<std::uint8_t>(r.level | r.strategy << 4 | kInPieces), static_cast<std::uint8_t>(r.memory | r.window << 4)};
+        write_varint(code, pieces.size());
+        for (std::size_t i = 1; i < pieces.size(); ++i)
+            write_varint(code, pieces[i].begin - pieces[i - 1].begin);
+        for (std::size_t i = 0; i + 1 < pieces.size(); ++i)
+            write_varint(code, codes[i].size());
+        for (const std::vector<std::uint8_t>& piece : codes)
+            code.insert(code.end(), piece.begin(), piece.end());
         return code;
     };
     // The trials take up to 8,192 tokens (65,536 for the longer ones), but

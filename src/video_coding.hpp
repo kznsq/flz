@@ -48,9 +48,12 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <future>
+#include <memory>
+#include <new>
 #include <span>
 #include <thread>
 #include <utility>
@@ -76,6 +79,18 @@ inline constexpr std::uint64_t kSegmentBytes = std::uint64_t{4} << 20;
 
 // Segments coded at once: each holds a history of up to 128 MiB.
 inline constexpr std::size_t kMaxSegmentThreads = 6;
+
+// The slice data per segment for an input of `size` bytes: the input shared
+// evenly among whole rounds of the segment threads, so that no thread waits
+// for a last segment, in segments of about kSegmentBytes when it is long and
+// of kMinSegmentBytes or more when it is short.
+inline constexpr std::uint64_t kMinSegmentBytes = std::uint64_t{1} << 20;
+constexpr std::uint64_t segment_bytes_for(std::uint64_t size)
+{
+    const std::uint64_t round = kMaxSegmentThreads * kSegmentBytes;
+    const std::uint64_t segments = kMaxSegmentThreads * std::max<std::uint64_t>((size + round / 2) / round, 1);
+    return std::max((size + segments - 1) / segments, kMinSegmentBytes);
+}
 
 // The least slice data worth a transform.
 inline constexpr std::uint64_t kMinSliceBytes = 4096;
@@ -370,6 +385,27 @@ inline constexpr std::array<std::int16_t, 128> kCabacStretch = [] {
     return r;
 }();
 
+// `size` zeros in pages the system hands out as they are first touched, so
+// that a history longer than a segment needs takes memory only for its used
+// part.
+template <class T>
+class ZeroPages {
+public:
+    explicit ZeroPages(std::size_t size) : data_(static_cast<T*>(std::calloc(size, sizeof(T))))
+    {
+        if (data_ == nullptr)
+            throw std::bad_alloc();
+    }
+    T& operator[](std::size_t i) { return data_.get()[i]; }
+    const T& operator[](std::size_t i) const { return data_.get()[i]; }
+
+private:
+    struct Free {
+        void operator()(T* p) const { std::free(p); }
+    };
+    std::unique_ptr<T, Free> data_;
+};
+
 class DecisionModel {
 public:
     explicit DecisionModel(int history_bits)
@@ -387,8 +423,8 @@ public:
           apm_(std::size_t{kContexts} * 33),
           ord_count_(kContexts, 0),
           ord_stamp_(kContexts, 0),
-          ring_(std::size_t{1} << history_bits, 0),
-          anchors_(std::size_t{1} << kAnchorTableBits, 0)
+          ring_(std::size_t{1} << history_bits),
+          anchors_(std::size_t{1} << kAnchorTableBits)
     {
         for (std::size_t s = 0; s < weights_.size(); s += kInputs + 1)
             weights_[s + kInputs] = 0;
@@ -444,7 +480,7 @@ public:
         return predict(1024 + ((last_ctx_ & 127) << 4 | run));
     }
 
-    void update(int bit)
+    FLZ_ALWAYS_INLINE void update(int bit)
     {
         if (short_path_) {
             learn(*long_counter_, bit, 1023);
@@ -457,9 +493,11 @@ public:
         } else {
             const int err = ((bit << kProbabilityBits) - p_mix_) * kMixRate;
             std::int32_t* w = &weights_[set_];
+            // Inputs stay within 2047 and errors within 2^16 in size, so the
+            // products fit 32 bits.
             for (int i = 0; i < kInputs; ++i)
-                w[i] += static_cast<std::int32_t>((std::int64_t{x_[i]} * err) >> 16);
-            w[kInputs] += static_cast<std::int32_t>((std::int64_t{256} * err) >> 16);
+                w[i] += (x_[i] * err) >> 16;
+            w[kInputs] += (256 * err) >> 16;
             const int target = bit != 0 ? 65535 : 0;
             apm_[apm_i_] = static_cast<std::uint16_t>(apm_[apm_i_] + (((target - apm_[apm_i_]) * (128 - apm_w_)) >> 13));
             apm_[apm_i_ + 1] = static_cast<std::uint16_t>(apm_[apm_i_ + 1] + (((target - apm_[apm_i_ + 1]) * apm_w_) >> 13));
@@ -549,7 +587,7 @@ private:
         int len = 0, misses = 0;
         bool active = false;
         int expected = -1;
-        void predict(const std::vector<std::uint16_t>& ring, std::uint64_t mask, int ctx)
+        void predict(const ZeroPages<std::uint16_t>& ring, std::uint64_t mask, int ctx)
         {
             expected = -1;
             if (!active)
@@ -577,7 +615,7 @@ private:
         }
     };
 
-    int predict(int ctx)
+    FLZ_ALWAYS_INLINE int predict(int ctx)
     {
         ctx_ = ctx;
         // Inside a long repeat only the match counts: one counter by the
@@ -653,8 +691,8 @@ private:
     std::vector<std::uint16_t> apm_;
     std::vector<std::uint16_t> ord_count_;
     std::vector<std::uint32_t> ord_stamp_;
-    std::vector<std::uint16_t> ring_;
-    std::vector<std::uint32_t> anchors_;
+    ZeroPages<std::uint16_t> ring_;
+    ZeroPages<std::uint32_t> anchors_;
     std::vector<std::uint64_t> col_start_[3];
     std::uint32_t term_[3];
     std::uint32_t pcm_[256];

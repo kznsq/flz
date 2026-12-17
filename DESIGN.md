@@ -177,7 +177,7 @@ slices coded by a model of the arithmetic coder's decisions (kind 19, below):
 the decisions repeat where the picture repeats, from frame to frame and from
 key frame to key frame, though CABAC's changing state hides the repeat from any
 coding of the bytes. Unpacking decodes the decisions and writes the slice data
-again with the standard's CABAC encoder, segments of 1 to 4 MiB side by side.
+again with the standard's CABAC encoder, segments of 1 to 6 MiB side by side.
 
 PDF documents in any input have the compressed streams that FLZ can write
 again exactly decompressed in place (kind 18, below), and the input so
@@ -1063,7 +1063,8 @@ flags byte (bit 0: the IDAT chunks' CRCs follow, 4 bytes each, since they are
 not those of the chunks; bit 1: the zlib stream's Adler-32 follows, 4 bytes,
 for the same reason; bit 2: the chunks' lengths are listed one by one; bit 3:
 the pixels are coded with the pixel networks, set for every 8-bit image and
-never for a 16-bit one; the other bits 0); a varint with the number of IDAT chunks, then as varints
+never for a 16-bit one; bit 4: the pixels are coded in small bands, below; the
+other bits 0); a varint with the number of IDAT chunks, then as varints
 either the length of every chunk (bit 2) or, when there are two chunks or
 more, the length each chunk but the last has and then the last one's; the
 CRCs and the Adler-32 the flags call for; the zlib header's two bytes; a
@@ -1076,11 +1077,26 @@ and the bytes after it, and cuts the IDAT data into chunks of those lengths,
 each with its type and CRC. The encoder takes only chunks whose data comes
 back exactly so.
 
-The deflate code is a byte with the replay's level (1 to 9) and, above it, its
-strategy (0 default, 1 filtered, 2 Huffman codes only, 3 run lengths), a byte
-with zlib's memory level (8 or 9) and, above it, the window's bits (8 to 15,
-from the zlib header), then a range code;
-[src/deflate_coding.hpp](src/deflate_coding.hpp) is the definition. The replay
+The deflate code is a byte with the replay's level (1 to 9, four bits), its
+strategy (0 default, 1 filtered, 2 Huffman codes only, 3 run lengths, two bits)
+and bit 6 for a stream in pieces (bit 7 is 0), a byte with zlib's memory level
+(8 or 9) and, above it, the window's bits (8 to 15, from the zlib header), then
+a range code, or the pieces;
+[src/deflate_coding.hpp](src/deflate_coding.hpp) is the definition.
+
+A stream in pieces has a varint with their number (two or more), for every
+piece after the first a varint with the decompressed bytes of the piece before
+it, for every piece but the last a varint with the size of its range code, then
+the range codes. A piece is a run of whole deflate blocks, coded with fresh
+models as a stream of its own, the last one with the bits after the last block;
+its replay starts with the window before the piece in the hash chains and no
+match pending, which is how zlib stands after a match that ends there. That is
+all a replay needs at the levels that search lazily (4 to 9, default and
+filtered strategy), the slow ones and the only ones that may be in pieces. The
+encoder cuts at the first block boundary 512 KiB or more after the cut before.
+Pieces are coded and unpacked on all threads, and cost some ten bytes each.
+
+ The replay
 is zlib's encoder with these settings: its hash of three bytes and chains of
 the earlier positions with the same hash, its chain, lazy, good and nice
 lengths, its lazy matching, its block size and the Huffman trees it builds.
@@ -1114,7 +1130,11 @@ in the context of the one before. The pixels' code is a varint with the number
 of bands, a varint per band with the size of its range code, then those range
 codes: *b* = ⌊*S* / 2^21⌋ bands for *S* samples (at least 1, at most 64 and
 the number of rows), band *i* starting at row ⌊*H* · *i* / *b*⌋ of *H*, each
-coded on its own, from fresh models, pixel by pixel, the green channel first
+coded on its own, from fresh models, or, with small bands, *b* = ⌊*S* / 2^19⌋
+(at most 12) with every band after the first starting from the models as the
+first left them; the encoder takes small bands for images of 2^20 to 2^23
+samples, which unpack two to three times as fast for up to 0.5% more. A band
+is coded pixel by pixel, the green channel first
 in a colour image; [src/image_coding.hpp](src/image_coding.hpp) is the
 definition. In short: each sample is predicted by 12 sub-predictions (the
 neighbours left, above, above left and above right, gradients and means of
@@ -1263,9 +1283,10 @@ progressive frame in 4:0:0, 4:2:0 or 4:2:2, its slice header is read, and its
 macroblock layer is followed to the end; the encoder writes the standard CABAC
 bytes of its decisions alongside and takes out as many of the slice data's bytes
 as they reproduce. Segments start at a frame start once the segment before holds
-a sixth of the input in slice data, at least 1 MiB and at most 4 MiB (a size
-the decoder does not depend on: with 192 MiB, a video of 27 MB packed 0.03%
-smaller at most and unpacked four times as slowly); the history holds 24 decisions per byte of the longest
+its share of slice data: the input divided by six, or by a multiple of six that
+brings the share near 4 MiB, at least 1 MiB (a size the decoder does not depend
+on: with 192 MiB, a video of 27 MB packed 0.03% smaller at most and unpacked
+five times as slowly); the history holds 24 decisions per byte of the longest
 group of pictures (from one IDR picture to the next), within its limits. Videos
 with less than 4 KiB of slice data are left as they are. The classic coding never
 transforms video.
