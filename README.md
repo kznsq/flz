@@ -378,6 +378,12 @@ mode but `-1`, with no further option.
   model that knows the letters on both sides and the font. The Polish novel
   of the Silesia corpus, a PDF file set by TeX, packs 22% smaller with
   `-x -m4` (742 KB, where paq8px makes 675 KB) and unpacks faster.
+- **GIF images**. A GIF picture's pixels are compressed with LZW, which packs
+  them far less well than FLZ's own coders do. FLZ decompresses the picture
+  data where it stands, codes the pixels with the rest of the input, and
+  when unpacking writes the LZW data again exactly as the file had it. The
+  tar file of Samba's source in the Silesia corpus, which holds 102 GIF
+  files, packs 11% smaller with `-x -m4`.
 - **H.264 videos**. Most video (screen recordings, phone and camera video,
   much of the web) is H.264, and its last step is an arithmetic coder, CABAC,
   whose output no general compressor can shrink. FLZ follows the video's

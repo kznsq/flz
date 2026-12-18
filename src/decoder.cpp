@@ -9,6 +9,7 @@
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
 #include "pdf_text_coding.hpp"
+#include "gif_coding.hpp"
 #include "number_coding.hpp"
 #include "word_coding.hpp"
 #include "sample_coding.hpp"
@@ -650,6 +651,20 @@ bool is_pdf_text_table(std::span<const std::uint8_t> packed, std::size_t at)
     return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kPdfText);
 }
 
+// Whether the region table at `at` is that of an input whose GIF pictures'
+// LZW data was decompressed in place: one region, of kind kGif.
+bool is_gif_table(std::span<const std::uint8_t> packed, std::size_t at)
+{
+    return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kGif);
+}
+
+// Whether `inner`, the packed stream inside a transform, opens with the table
+// of GIF pictures decompressed in place.
+bool holds_gifs(std::span<const std::uint8_t> inner)
+{
+    return inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && is_gif_table(inner, 1);
+}
+
 // Whether `inner`, the packed stream inside a transform, opens with the table
 // of PDF text taken out of its drawing operators.
 bool holds_pdf_text(std::span<const std::uint8_t> inner)
@@ -713,7 +728,7 @@ void decode_samples(std::span<const std::uint8_t> packed, std::size_t at, std::s
         regions[0].offset != 0 || regions[0].size != output.size() || !read_sample_table(packed, at, output.size(), table))
         corrupt("bad sample table");
     const std::span<const std::uint8_t> inner = packed.subspan(at);
-    if (table.rest_size == 0 ? !inner.empty() : holds_transform(inner) || holds_samples(inner) || holds_pdf_text(inner))
+    if (table.rest_size == 0 ? !inner.empty() : holds_transform(inner) || holds_samples(inner) || holds_pdf_text(inner) || holds_gifs(inner))
         corrupt("bad sample table");
     std::vector<std::uint8_t> rest(static_cast<std::size_t>(table.rest_size));
     if (!rest.empty())
@@ -735,12 +750,34 @@ void decode_numbers(std::span<const std::uint8_t> packed, std::size_t at, std::s
         regions[0].offset != 0 || regions[0].size != output.size() || !read_number_table(packed, at, output.size(), table))
         corrupt("bad number table");
     const std::span<const std::uint8_t> inner = packed.subspan(at);
-    if (holds_transform(inner) || holds_samples(inner) || holds_numbers(inner) || holds_pdf_text(inner))
+    if (holds_transform(inner) || holds_samples(inner) || holds_numbers(inner) || holds_pdf_text(inner) || holds_gifs(inner))
         corrupt("bad number table");
     std::vector<std::uint8_t> skeleton(static_cast<std::size_t>(table.skeleton_size));
     decode_stream(inner, skeleton);
     if (!restore_numbers(table, skeleton, output))
         corrupt("numbers do not fit the input");
+}
+
+// Unpacks into `output` an input whose GIF pictures' LZW data was
+// decompressed in place (gif_coding.hpp): the region table at `at` (its one
+// region must cover the whole output), the table of the pictures, then the
+// packed stream of the transformed input, which may hold any table but that
+// of GIF pictures, of an H.264 video or of ZIP members.
+void decode_gifs(std::span<const std::uint8_t> packed, std::size_t at, std::span<std::uint8_t> output)
+{
+    std::vector<CodeRegion> regions;
+    std::uint64_t transformed = 0;
+    std::vector<GifEntry> entries;
+    if (!read_code_regions(packed, at, output.size(), regions) || regions.size() != 1 || regions[0].kind != CodeKind::kGif ||
+        regions[0].offset != 0 || regions[0].size != output.size() || !read_gif_table(packed, at, output.size(), transformed, entries))
+        corrupt("bad GIF table");
+    const std::span<const std::uint8_t> inner = packed.subspan(at);
+    if (holds_gifs(inner) || (inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && (is_video_table(inner, 1) || is_zip_table(inner, 1))))
+        corrupt("bad GIF table");
+    std::vector<std::uint8_t> t(static_cast<std::size_t>(transformed));
+    decode_stream(inner, t);
+    if (!restore_gifs(entries, t, output))
+        corrupt("GIF pictures do not fit the input");
 }
 
 // Unpacks into `output` an input whose PDF text was taken out of its drawing
@@ -761,7 +798,7 @@ void decode_pdf_text(std::span<const std::uint8_t> packed, std::size_t at, std::
     const std::span<const std::uint8_t> rest_stream = packed.subspan(at, static_cast<std::size_t>(rest_packed));
     const std::span<const std::uint8_t> text_stream = packed.subspan(at + static_cast<std::size_t>(rest_packed));
     for (const auto& inner : {rest_stream, text_stream})
-        if (holds_transform(inner) || holds_pdf_text(inner))
+        if (holds_transform(inner) || holds_pdf_text(inner) || holds_gifs(inner))
             corrupt("bad PDF text table");
     std::vector<std::uint8_t> rest(static_cast<std::size_t>(table.rest_size)), text(static_cast<std::size_t>(table.text_size));
     auto side = std::async(std::launch::async, [&] { decode_stream(text_stream, text); });
@@ -786,7 +823,7 @@ void decode_pdf(std::span<const std::uint8_t> packed, std::size_t at, std::span<
         regions[0].offset != 0 || regions[0].size != output.size() || !read_pdf_table(packed, at, output.size(), transformed, entries))
         corrupt("bad PDF table");
     const std::span<const std::uint8_t> inner = packed.subspan(at);
-    if (holds_transform(inner))
+    if (holds_transform(inner) || holds_gifs(inner))
         corrupt("bad PDF table");
     std::vector<std::uint8_t> t(static_cast<std::size_t>(transformed));
     decode_stream(inner, t);
@@ -808,7 +845,7 @@ void decode_video(std::span<const std::uint8_t> packed, std::size_t at, std::spa
         regions[0].offset != 0 || regions[0].size != output.size() || !read_video_table(packed, at, output.size(), table))
         corrupt("bad video table");
     const std::span<const std::uint8_t> inner = packed.subspan(at);
-    if (holds_transform(inner) || holds_samples(inner) || holds_numbers(inner) || holds_pdf_text(inner))
+    if (holds_transform(inner) || holds_samples(inner) || holds_numbers(inner) || holds_pdf_text(inner) || holds_gifs(inner))
         corrupt("bad video table");
     std::vector<std::uint8_t> reduced(static_cast<std::size_t>(table.reduced_size));
     decode_stream(inner, reduced);
@@ -930,6 +967,12 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                 decode_samples(packed, start, output);
                 return;
             }
+            if (is_gif_table(packed, start)) {
+                if (header_flags != (kByteCodes | kCodeRegions))
+                    corrupt("bad GIF table");
+                decode_gifs(packed, start, output);
+                return;
+            }
             if (is_pdf_text_table(packed, start)) {
                 if (header_flags != (kByteCodes | kCodeRegions))
                     corrupt("bad PDF text table");
@@ -960,7 +1003,7 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                             [](const CodeRegion& r) {
                                 return r.kind == CodeKind::kSource || r.kind == CodeKind::kPdf || r.kind == CodeKind::kVideo ||
                                        r.kind == CodeKind::kZip || r.kind == CodeKind::kNumbers || r.kind == CodeKind::kSamples ||
-                                       r.kind == CodeKind::kWords || r.kind == CodeKind::kPdfText;
+                                       r.kind == CodeKind::kWords || r.kind == CodeKind::kPdfText || r.kind == CodeKind::kGif;
                             }))
                 corrupt("bad code region table");
             header_flags &= static_cast<std::uint8_t>(~kCodeRegions);

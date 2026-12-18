@@ -125,6 +125,12 @@
 // of the size of the packed stream of the rest, that stream, and the packed
 // stream of the text, which never hold a region of kind kPdf, kVideo, kZip or
 // kPdfText themselves but may hold one of kind kNumbers, kSamples or kWords.
+// A region of kind kGif (an input whose GIF pictures' LZW data is
+// decompressed in place, gif_coding.hpp) is again the only region, covering
+// the whole unpacked data, under byte 0 = kByteCodes | kCodeRegions; the
+// table of the pictures follows, then a whole packed stream of the
+// transformed input, which may hold any region but one of kind kGif, kVideo
+// or kZip; the packed stream inside a kZip region may hold a kGif region.
 #pragma once
 
 #include <array>

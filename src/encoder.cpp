@@ -48,6 +48,7 @@
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
 #include "pdf_text_coding.hpp"
+#include "gif_coding.hpp"
 #include "number_coding.hpp"
 #include "sample_coding.hpp"
 #include "video_coding.hpp"
@@ -4890,6 +4891,30 @@ std::vector<std::uint8_t> encode_documents(std::span<const std::uint8_t> input, 
     return encode_pdf_text(input, options, both_ways, pace);
 }
 
+// GIF images (gif_coding.hpp): the stream of the input with the LZW data of
+// its pictures decompressed in place, after the table that writes it again;
+// the transformed input is coded as the input would be, its PDF documents
+// included. Every picture whose LZW data is written again exactly is taken:
+// LZW packs pictures far less than the coders after it. Not where the
+// unpacking time is held to a limit.
+std::vector<std::uint8_t> encode_gifs(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
+{
+    if (pace == nullptr && may_transform(input, options) && holds(input, "GIF8")) {
+        GifTransform gifs = transform_gifs(input, options.member_starts);
+        if (!gifs.pictures.empty()) {
+            CompressOptions inner = options;
+            inner.member_starts = std::move(gifs.member_starts);
+            const std::vector<std::uint8_t> packed = encode_documents(gifs.transformed, inner, both_ways);
+            std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+            write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kGif}});
+            write_gif_table(out, gifs);
+            out.insert(out.end(), packed.begin(), packed.end());
+            return out;
+        }
+    }
+    return encode_documents(input, options, both_ways, pace);
+}
+
 // ZIP and gzip files (zip_coding.hpp): the stream of the input with the
 // deflate data of its members decompressed in place, after the table that
 // writes them again; the transformed input is coded the same way, looking
@@ -4918,7 +4943,7 @@ std::vector<std::uint8_t> encode_members(std::span<const std::uint8_t> input, co
             out.insert(out.end(), packed.begin(), packed.end());
             // As in encode_documents.
             if (pace != nullptr && pace->was_short()) {
-                std::vector<std::uint8_t> other = encode_documents(input, options, layer > 0, &as_it_is);
+                std::vector<std::uint8_t> other = encode_gifs(input, options, layer > 0, &as_it_is);
                 if (other.size() <= out.size()) {
                     *pace = as_it_is;
                     return other;
@@ -4927,7 +4952,7 @@ std::vector<std::uint8_t> encode_members(std::span<const std::uint8_t> input, co
             return out;
         }
     }
-    return encode_documents(input, options, layer > 0, pace);
+    return encode_gifs(input, options, layer > 0, pace);
 }
 
 // The packed stream of `input` with the slices of its H.264 videos coded by
