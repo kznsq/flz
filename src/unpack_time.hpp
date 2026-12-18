@@ -23,7 +23,7 @@ inline constexpr std::int64_t kCores = 4;
 // Of xz, per byte, in hundredths.
 inline constexpr std::int64_t kXzPacked = 2810, kXzUnpacked = 156, kXzStored = 150;
 // Of byte codes, per byte, in hundredths.
-inline constexpr std::int64_t kCodesPacked = 690, kCodesUnpacked = 97;
+inline constexpr std::int64_t kCodesPacked = 500, kCodesUnpacked = 100;
 // Of the other coders, on one core.
 inline constexpr std::int64_t kLaneSample = 90;      // an array's sample (sample_coding.hpp)
 inline constexpr std::int64_t kFloatSample = 105;    // one of its floats

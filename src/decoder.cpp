@@ -232,6 +232,171 @@ void decode_modelled(std::span<const std::uint8_t> stream, std::span<std::uint8_
 
 // Byte codes (kByteCodes): blocks of Huffman-coded sequences and literals
 // (table_coding.hpp).
+// Reads one symbol of a table of kTableEntries entries; at least kMaxCodeLength bits must be there.
+FLZ_ALWAYS_INLINE std::uint32_t read_symbol(LsbReader& in, const std::uint16_t* table)
+{
+    const std::uint16_t e = table[in.peek(kMaxCodeLength)];
+    in.skip(e & 15);
+    return static_cast<std::uint32_t>(e >> 4);
+}
+
+// Reads an escaped count or length: its bucket's symbol and the bits after it.
+FLZ_ALWAYS_INLINE std::uint32_t read_value(LsbReader& in, const std::uint16_t* table)
+{
+    in.refill();
+    const std::uint32_t s = read_symbol(in, table);
+    if (s >= kValueSymbols)
+        corrupt("bad value code");
+    return bucket_base(s) + in.bits(bucket_extra_bits(s));
+}
+
+// Copies `length` bytes to `to` from `distance` before it, where `room` bytes
+// of output are left: most copies are short, so they go in whole steps of
+// kStep bytes when that many are left after the copy, and the bytes written
+// past its end are written again by what comes next.
+FLZ_ALWAYS_INLINE void copy_match(std::uint8_t* to, std::size_t distance, std::size_t length, std::size_t room)
+{
+    constexpr std::size_t kStep = 16;
+    const std::uint8_t* from = to - distance;
+    if (distance >= kStep && room - length >= kStep) {
+        std::uint8_t* const end = to + length;
+        do {
+            std::memcpy(to, from, kStep);
+            to += kStep;
+            from += kStep;
+        } while (to < end);
+    } else if (distance >= length) {
+        std::memcpy(to, from, length);
+    } else {
+        for (std::size_t k = 0; k < length; ++k)
+            to[k] = from[k];
+    }
+}
+
+// What the header of a byte-coded block states, for decode_block.
+struct ByteBlock {
+    const std::uint16_t *literal_tables, *command_tables, *distance_tables, *count_table, *length_table;
+    const std::size_t* literal_table_of;  // offset of the table of each context
+    bool command_by_position;             // command tables by position modulo 4
+    bool distance_by_length;              // distance tables by class of match length
+    Record record;
+    std::size_t sequences;
+    std::size_t end;   // where the block ends in the output
+    std::size_t size;  // of the whole output
+};
+
+// Decodes the sequences of one block, with a loop of its own for each context
+// mode and for literals coded as bytes or as differences, so that a literal
+// pays only for what its context looks at. The reader, the position and the
+// recent distances are copied into local variables: the compiler keeps those
+// in registers, while it would store and load anything the output's bytes
+// might overlap.
+template <std::uint32_t kMode, bool kDifferences>
+void decode_block(const ByteBlock& block, std::uint8_t* const out, LsbReader& reader, std::size_t& position,
+                  std::array<std::uint32_t, kRecentDistances>& recent_distances)
+{
+    constexpr bool kAbove = kDifferences || kMode == kContextAbove || kMode == kContextClasses;
+    LsbReader in = reader;
+    std::size_t pos = position;
+    std::array<std::uint32_t, kRecentDistances> recent = recent_distances;
+    const std::uint16_t *const literal_tables = block.literal_tables, *const command_tables = block.command_tables;
+    const std::size_t* const literal_table_of = block.literal_table_of;
+    const Record record = block.record;
+    const std::size_t end = block.end, sequences = block.sequences, size = block.size;
+    const std::size_t command_mask = block.command_by_position ? kCommandContexts - 1 : 0;
+
+    // After the last sequence come the literals up to the end of the block.
+    for (std::size_t i = 0; i <= sequences; ++i) {
+        Command cmd{};
+        std::size_t literals = end - pos;
+        if (i < sequences) {
+            in.refill();
+            const std::uint32_t c = read_symbol(in, command_tables + (pos & command_mask) * kTableEntries);
+            if (c >= kCommandSymbols)
+                corrupt("bad command code");
+            cmd = split_command(c);
+            literals = cmd.count < kCountEscape ? cmd.count : std::size_t{read_value(in, block.count_table)} + kMinEscapedCount;
+            if (literals > end - pos)
+                corrupt("literals past the end of the block");
+        }
+        if (literals > 0) {
+            // The four bytes before a literal, the latest lowest.
+            std::uint32_t history = 0;
+            if (pos >= 4)
+                history = static_cast<std::uint32_t>(out[pos - 4]) << 24 | static_cast<std::uint32_t>(out[pos - 3]) << 16 |
+                          static_cast<std::uint32_t>(out[pos - 2]) << 8 | out[pos - 1];
+            else
+                for (std::size_t k = pos; k > 0; --k)
+                    history = history << 8 | out[pos - k];
+            const std::uint32_t distance = recent[0];
+            for (std::size_t k = 0; k < literals; ++k) {
+                if (in.available() < kMaxCodeLength)
+                    in.refill();
+                std::uint8_t above = 0;
+                if constexpr (kAbove)
+                    above = distance != 0 && distance <= pos ? out[pos - distance] : std::uint8_t{0};
+                const std::size_t context = literal_context({pos, static_cast<std::uint8_t>(history), static_cast<std::uint8_t>(history >> 8),
+                                                             static_cast<std::uint8_t>(history >> 24), above, k},
+                                                            kMode, record);
+                const std::uint32_t code = read_symbol(in, literal_tables + literal_table_of[context]);
+                const auto byte = static_cast<std::uint8_t>(code + (kDifferences ? above : 0));
+                out[pos++] = byte;
+                history = history << 8 | byte;
+            }
+        }
+        if (i == sequences)
+            break;
+        const std::uint64_t length = cmd.length < kLengthEscape ? std::uint64_t{cmd.length} + 1 : std::uint64_t{read_value(in, block.length_table)} + kMinEscapedLength;
+        std::uint64_t distance;
+        if (cmd.kind < kRecentDistances) {
+            distance = recent[cmd.kind];
+            use_recent(recent, cmd.kind);
+        } else if (cmd.kind == kDistanceRun) {
+            distance = 1;
+        } else {
+            in.refill();
+            const std::uint32_t d = read_symbol(in, block.distance_tables + (block.distance_by_length ? distance_class(length) : 0) * kTableEntries);
+            if (d >= kDistanceSymbols)
+                corrupt("bad distance code");
+            if (d >= kNearDistanceSymbol) {
+                distance = near_distance(d, recent);
+                if (distance == 0)
+                    corrupt("near repeat of a missing distance");
+            } else {
+                distance = std::uint64_t{distance_base(d)} + (std::uint64_t{in.bits(distance_extra_bits(d))} << 2) + 1;
+            }
+            if (distance > size)
+                corrupt("match reaches before the start of output");
+            push_recent(recent, static_cast<std::uint32_t>(distance));
+        }
+        if (distance == 0 || distance > pos)
+            corrupt("match reaches before the start of output");
+        if (length > end - pos)
+            corrupt("match past the end of the block");
+        copy_match(out + pos, static_cast<std::size_t>(distance), static_cast<std::size_t>(length), size - pos);
+        pos += static_cast<std::size_t>(length);
+    }
+    reader = in;
+    position = pos;
+    recent_distances = recent;
+}
+
+// Calls `f` with `mode` as a constant.
+template <class F>
+void for_mode(std::uint32_t mode, F&& f)
+{
+    switch (mode) {
+    case kContextPosition: return f(std::integral_constant<std::uint32_t, kContextPosition>{});
+    case kContextTextClass: return f(std::integral_constant<std::uint32_t, kContextTextClass>{});
+    case kContextHighBits: return f(std::integral_constant<std::uint32_t, kContextHighBits>{});
+    case kContextWord: return f(std::integral_constant<std::uint32_t, kContextWord>{});
+    case kContextRecord: return f(std::integral_constant<std::uint32_t, kContextRecord>{});
+    case kContextAbove: return f(std::integral_constant<std::uint32_t, kContextAbove>{});
+    case kContextClasses: return f(std::integral_constant<std::uint32_t, kContextClasses>{});
+    default: return f(std::integral_constant<std::uint32_t, kContextPrevious>{});
+    }
+}
+
 void decode_byte_coded(std::span<const std::uint8_t> stream, std::span<std::uint8_t> output)
 {
     LsbReader in(stream);
@@ -247,18 +412,6 @@ void decode_byte_coded(std::span<const std::uint8_t> stream, std::span<std::uint
     std::size_t pos = 0;
     std::array<std::uint32_t, kRecentDistances> recent{};  // 0 until set
 
-    const auto symbol = [&](const std::uint16_t* table) {
-        const std::uint16_t e = table[in.peek(kMaxCodeLength)];
-        in.skip(e & 15);
-        return static_cast<std::uint32_t>(e >> 4);
-    };
-    const auto value = [&](const std::uint16_t* table) {
-        in.refill();
-        const std::uint32_t s = symbol(table);
-        if (s >= kValueSymbols)
-            corrupt("bad value code");
-        return bucket_base(s) + in.bits(bucket_extra_bits(s));
-    };
     // Reads the code lengths of one table of `symbols` symbols and builds it.
     const auto read_table = [&](std::size_t symbols, std::uint16_t* table) {
         lengths.assign(symbols, 0);
@@ -301,13 +454,20 @@ void decode_byte_coded(std::span<const std::uint8_t> stream, std::span<std::uint
         const std::uint32_t mode = in.bits(3);
         if (mode >= kContextModes)
             corrupt("bad literal context mode");
+        Record record;
+        if (mode == kContextRecord) {
+            const std::uint32_t length = in.bits(8) + 1;
+            if (length < kMinRecord)
+                corrupt("bad record length");
+            record = Record(length);
+        }
         const std::size_t tables = std::size_t{in.bits(8)} + 1;
         if (tables > kMaxLiteralTables)
             corrupt("too many literal tables");
         if (tables > 1) {
             const int width = static_cast<int>(std::bit_width(tables - 1));
-            const std::size_t step = kLiteralContexts / context_map_entries(mode);
-            for (std::size_t c = 0; c < kLiteralContexts; c += step) {
+            const std::size_t step = context_map_step(mode), contexts = context_map_end(mode, record);
+            for (std::size_t c = 0; c < contexts; c += step) {
                 in.refill();
                 const std::size_t g = in.bits(width);
                 if (g >= tables)
@@ -348,68 +508,17 @@ void decode_byte_coded(std::span<const std::uint8_t> stream, std::span<std::uint
         read_optional(kValueSymbols, length_table.data());
         for (std::size_t t = 0; t < (distance_mode ? kDistanceClasses : 1); ++t)
             read_optional(kDistanceSymbols, distance_tables.data() + t * kTableEntries);
-        const std::size_t command_mask = command_mode ? kCommandContexts - 1 : 0;
 
         const std::size_t block_end = pos + block_bytes;
-        const auto literals = [&](std::size_t n) {
-            if (n > block_end - pos)
-                corrupt("literals past the end of the block");
-            for (std::size_t k = 0; k < n; ++k) {
-                if (in.available() < kMaxCodeLength)
-                    in.refill();
-                const std::uint8_t previous = pos >= 1 ? out[pos - 1] : 0;
-                const std::uint8_t before = pos >= 2 ? out[pos - 2] : 0;
-                const std::uint8_t fourth = pos >= 4 ? out[pos - 4] : 0;
-                const std::size_t context = literal_context(previous, before, fourth, pos, mode);
-                const std::uint8_t base = difference_mode && recent[0] && recent[0] <= pos ? out[pos - recent[0]] : 0;
-                out[pos] = static_cast<std::uint8_t>(symbol(literal_tables.data() + literal_table_of[context]) + base);
-                ++pos;
-            }
+        const ByteBlock block{literal_tables.data(), command_tables.data(), distance_tables.data(), count_table.data(), length_table.data(),
+                              literal_table_of.data(), command_mode != 0, distance_mode != 0, record, sequences, block_end, size};
+        const auto decode = [&](auto context_mode) {
+            if (difference_mode)
+                decode_block<decltype(context_mode)::value, true>(block, out, in, pos, recent);
+            else
+                decode_block<decltype(context_mode)::value, false>(block, out, in, pos, recent);
         };
-        for (std::size_t i = 0; i < sequences; ++i) {
-            in.refill();
-            const std::uint32_t c = symbol(command_tables.data() + (pos & command_mask) * kTableEntries);
-            if (c >= kCommandSymbols)
-                corrupt("bad command code");
-            const Command cmd = split_command(c);
-            literals(cmd.count < kCountEscape ? cmd.count : std::size_t{value(count_table.data())} + kMinEscapedCount);
-            const std::uint64_t length = cmd.length < kLengthEscape ? std::uint64_t{cmd.length} + 1 : std::uint64_t{value(length_table.data())} + kMinEscapedLength;
-            std::uint64_t distance;
-            if (cmd.kind < kRecentDistances) {
-                distance = recent[cmd.kind];
-                use_recent(recent, cmd.kind);
-            } else if (cmd.kind == kDistanceRun) {
-                distance = 1;
-            } else {
-                in.refill();
-                const std::uint32_t d = symbol(distance_tables.data() + (distance_mode ? distance_class(length) : 0) * kTableEntries);
-                if (d >= kDistanceSymbols)
-                    corrupt("bad distance code");
-                if (d >= kNearDistanceSymbol) {
-                    distance = near_distance(d, recent);
-                    if (distance == 0)
-                        corrupt("near repeat of a missing distance");
-                } else {
-                    distance = std::uint64_t{distance_base(d)} + (std::uint64_t{in.bits(distance_extra_bits(d))} << 2) + 1;
-                }
-                if (distance > size)
-                    corrupt("match reaches before the start of output");
-                push_recent(recent, static_cast<std::uint32_t>(distance));
-            }
-            if (distance == 0 || distance > pos)
-                corrupt("match reaches before the start of output");
-            if (length > block_end - pos)
-                corrupt("match past the end of the block");
-            const std::uint8_t* from = out + pos - distance;
-            if (distance >= length) {
-                std::memcpy(out + pos, from, static_cast<std::size_t>(length));
-            } else {
-                for (std::size_t k = 0; k < length; ++k)
-                    out[pos + k] = from[k];
-            }
-            pos += static_cast<std::size_t>(length);
-        }
-        literals(block_end - pos);
+        for_mode(mode, decode);
         if (in.consumed_beyond_end())
             corrupt("byte-coded stream ends early");
     }

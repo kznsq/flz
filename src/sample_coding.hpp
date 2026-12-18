@@ -724,8 +724,9 @@ inline std::uint32_t find_stride(const std::uint8_t* data, std::size_t count, co
     const auto sample = [&](std::size_t i) { return static_cast<std::int64_t>(read_sample(data + i * width, s.width, s.big, s.is_signed)); };
     const auto place = [&](std::size_t p, std::size_t probes) { return limit + (count - limit - 1) * p / probes; };
     // A first look from kFew places at every distance, then a close look at
-    // the kKept best.
-    constexpr std::size_t kFew = 256, kMany = 3000, kKept = 8, kNearest = 5;
+    // the kKept best: from so few places the true distance is among the best,
+    // seldom the best, above all where much of a picture is dark.
+    constexpr std::size_t kFew = 256, kMany = 3000, kKept = 512, kNearest = 5;
     std::vector<std::uint32_t> sum(limit + 1, 0);
     for (std::size_t p = 0; p < kFew; ++p) {
         const std::size_t i = place(p, kFew);
@@ -744,20 +745,21 @@ inline std::uint32_t find_stride(const std::uint8_t* data, std::size_t count, co
     std::uint64_t near = ~std::uint64_t{0};
     for (std::size_t r = 1; r <= kMaxChannels; ++r)
         near = std::min(near, cost(r));
+    std::vector<std::uint32_t> kept;
+    for (std::size_t r = kNearest; r <= limit; ++r)
+        kept.push_back(static_cast<std::uint32_t>(r));
+    const auto first = [&](std::uint32_t x, std::uint32_t y) { return sum[x] != sum[y] ? sum[x] < sum[y] : x < y; };
+    if (kept.size() > kKept) {
+        std::nth_element(kept.begin(), kept.begin() + kKept, kept.end(), first);
+        kept.resize(kKept);
+    }
     std::uint64_t best = near + 64;
     std::uint32_t stride = 0;
-    for (std::size_t n = 0; n < kKept; ++n) {
-        std::size_t r = kNearest;
-        for (std::size_t q = kNearest + 1; q <= limit; ++q)
-            if (sum[q] < sum[r])
-                r = q;
-        if (sum[r] == ~std::uint32_t{0})
-            break;
-        sum[r] = ~std::uint32_t{0};
+    for (const std::uint32_t r : kept) {
         const std::uint64_t c = cost(r);
-        if (c < best) {
+        if (c < best || (c == best && r < stride)) {
             best = c;
-            stride = static_cast<std::uint32_t>(r);
+            stride = r;
         }
     }
     return stride;
@@ -1500,7 +1502,10 @@ struct SampleTransform {
     // or what one of them holds comes again far away in the input: packing
     // the input as it is may come out smaller, and the encoder does both.
     bool doubtful = false;
-    std::int64_t time = 0;  // with a limited time: what the stretches take of it
+    // With a limited time: what the stretches take of it, and whether some
+    // were left out because they did not fit.
+    std::int64_t time = 0;
+    bool left_out = false;
 };
 
 namespace sample_detail {
@@ -1583,7 +1588,9 @@ inline SampleTransform transform_samples(std::span<const std::uint8_t> input, co
     using namespace sample_detail;
     SampleTransform out;
     out.stretches = find_sample_stretches(input, skip, general, spare != nullptr);
-    const std::int64_t time = spare != nullptr && !out.stretches.empty() ? keep_in_time(out.stretches, (*spare)()) : 0;
+    const std::size_t found = out.stretches.size();
+    const std::int64_t time = spare != nullptr && found != 0 ? keep_in_time(out.stretches, (*spare)()) : 0;
+    out.left_out = out.stretches.size() < found;
     if (out.stretches.empty())
         return out;
     // Stretches expected to save less than a fiftieth of the input are not

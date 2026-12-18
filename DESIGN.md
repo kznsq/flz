@@ -44,8 +44,9 @@ text, or is shorter than 256 KiB, is coded as with `-y`. XML documents are
 coded both ways at once, on two threads, and the smaller kept: byte codes,
 which take them through the XML transform below, win on documents rich in
 attributes (24% smaller on a theme file), token cells on documents of text and
-numbers (21% smaller on a scripting dictionary). Level 4 does the same for all
-text of 4 KiB or more.
+numbers (21% smaller on a scripting dictionary). So are PDF documents whose
+pages are plain text, and files that are text only in part. Level 4 does the
+same for all text of 4 KiB or more.
 
 With `-x` and `-y`, the machine code of an executable (Mach-O, also universal,
 ELF or PE, for 64-bit Arm or x86) is transformed before compression and
@@ -280,7 +281,7 @@ while it unpacks no slower than xz unpacks the same input, on a computer with
 four cores or more. Nothing is timed while packing, so an input always packs to
 the same bytes. Measured on files of every kind, xz takes 28 ns for every
 packed byte and 1.6 ns for every unpacked one, whatever the data, and byte codes
-take 7 ns and 1 ns; so byte codes leave three quarters of xz's time, and that
+take 5 ns and 1 ns; so byte codes leave three quarters of xz's time, and that
 goes to the coders that save the most for theirs. [src/unpack_time.hpp](src/unpack_time.hpp)
 holds these numbers and those of every other coder. How small xz would pack the
 input is estimated from byte codes at the lowest level over parts of it; blocks
@@ -516,10 +517,11 @@ read least significant bit first, made of blocks until the output is complete.
 Each block holds:
 
 * its output size and its number of sequences, 32 bits each;
-* the context mode (3 bits), the number of literal tables less one (8 bits)
+* the context mode (3 bits), for mode 5 the record length *r* less one (8 bits;
+  *r* is at least 3), the number of literal tables less one (8 bits)
   and, when there are several, the context map: the table of each previous byte
-  (256 entries) for mode 0, of each context (1,024 entries) otherwise, each
-  entry of just enough bits;
+  (256 entries) for mode 0, of each of the *r* · 2^*b* contexts for mode 5, of
+  each context (1,024 entries) otherwise, each entry of just enough bits;
 * one bit that is 1 when there are four command tables, chosen by the position
   modulo 4 of the first byte of each sequence (else one); one bit that is 1
   when there are four distance tables, chosen by the length of the match: 3 or
@@ -547,7 +549,20 @@ class of the byte two before (letters and bytes from 0x80 up, digits and white
 space, other printable characters, control characters); for mode 3 that byte's
 top two bits. Mode 4 suits instruction words: a literal at a position that is a
 multiple of 4 takes the byte four before it times 4, any other literal the
-byte before it times 4 plus its position modulo 4. In a block whose literals
+byte before it times 4 plus its position modulo 4. Mode 5 is for records of one
+length *r*, as in star catalogues and tables of a database: the context is the
+literal's position modulo *r*, times 2^*b*, plus the top *b* bits of the byte
+before it, with the largest *b* ≤ 8 for which *r* · 2^*b* ≤ 1,024. Modes 6 and
+7 are for tables whose lines differ in length. Both look at the byte *a* that
+distance kind 0 would copy from at that point (0 while there is no recent
+distance) and at the number *n* of literals directly before this one, 3 when
+there are more, since the last copy or the start of the block: mode 6 takes
+*a* times 4 plus *n*; mode 7 takes the kind of the byte before times 128, plus
+the kind of *a* times 16, plus *n* times 4, plus the class of the byte two
+before, as in mode 2. The kinds are 0 for a zero byte, 1 for white space
+(space and bytes 9–13), 2 for digits, 3 for small letters, 4 for capital
+letters, 5 for other printable characters, 6 for other control characters and
+7 for bytes from 0x80 up. In a block whose literals
 are differences, the symbol of a literal is the literal minus the byte that
 distance kind 0 would copy from at that point, modulo 256 (minus 0 while
 there is no recent distance); records and tables of numbers code much smaller
@@ -1788,12 +1803,12 @@ quick coder are defined by [src/quick_picture.hpp](src/quick_picture.hpp).
 * The three context parses of classic FLZ run in parallel, so peak memory
   holds three match finders at once. The optimal parses of `-x` and `-y` take
   their matches from a binary tree of up to 8 MiB of positions at levels up
-  to 3 and 16 MiB at level 4 (about 8 bytes per position), searched on a
+  to 2 and 16 MiB from level 3 on (about 8 bytes per position), searched on a
   thread of its own ahead of the parse; the
   candidate parses of `-x` share one such tree and run side by side. With
   `-y`, the blocks are coded and the literal prices worked out on up to four
   threads.
-* Repeats of 128 bytes or more that lie beyond that window (as in model files
+* Repeats of 273 bytes or more that lie beyond that window (as in model files
   that store their weights more than once) are found before the parse: a
   rolling hash of 32 bytes picks about one position in 32 by content, and a
   table of these, 4 bytes per entry and up to 64 MB, finds the earlier copy,

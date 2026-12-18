@@ -208,7 +208,9 @@ gives the smallest output for the time it takes:
   and the smaller result is kept. Byte codes win on documents full of
   attributes, whose values they move into streams of their own (24% smaller
   on a theme file); words win on documents of text and numbers (21% smaller
-  on a scripting dictionary).
+  on a scripting dictionary). So are PDF documents whose pages are plain text,
+  and files that are text only in part, such as a database of records with
+  text fields, which byte codes pack a sixth smaller.
 - **Everything else**, such as executables, raw photographs, network models
   and shorter text, is coded with byte codes, with the model for its kind of
   data. For these files no option and `-y` give the same output.

@@ -1247,6 +1247,7 @@ std::vector<Sequence> make_sequences(const Parse& parse, std::int64_t start)
 struct LiteralGrouping {
     std::array<std::uint8_t, kLiteralContexts> group{};  // literal table of each context
     std::size_t tables = 1;
+    std::int64_t bits = 0;  // about what the literals and their tables take
 };
 
 // Groups the contexts of a block's literals into at most kMaxLiteralTables
@@ -1368,8 +1369,11 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
         groups.push_back(std::move(g));
     }
     LiteralGrouping best;
-    if (groups.size() <= 1)
+    if (groups.size() <= 1) {
+        for (const Group& g : groups)
+            best.bits = coded_bits(g);
         return best;
+    }
 
     // 1. Within chunks.
     if (groups.size() > kGroupingChunk) {
@@ -1411,6 +1415,8 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
                         chosen.push_back(g[i].members);
             }
         });
+
+    best.bits = best_bits;
 
     // 3. Every context to its cheapest table.
     std::vector<std::array<std::int64_t, 256>> cost_of(chosen.size());
@@ -1455,19 +1461,21 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
 
 // How a block codes its literals: the context mode, the table of each context
 // and the symbol counts of each table.
+// What the context of the literal at `p` looks at.
+LiteralPlace literal_place(std::span<const std::uint8_t> input, std::int64_t p, std::uint8_t above, std::uint64_t run)
+{
+    const auto back = [&](std::int64_t n) { return p >= n ? input[static_cast<std::size_t>(p - n)] : std::uint8_t{0}; };
+    return {static_cast<std::uint64_t>(p), back(1), back(2), back(4), above, run};
+}
+
 struct LiteralPlan {
     bool differences = false;  // literals coded as differences
     std::uint32_t mode = kContextPrevious;
+    Record record;
     LiteralGrouping grouping;
     std::vector<std::array<std::uint32_t, 256>> frequency;
 
-    std::size_t table(std::span<const std::uint8_t> input, std::int64_t p) const
-    {
-        const std::uint8_t previous = p >= 1 ? input[static_cast<std::size_t>(p - 1)] : 0;
-        const std::uint8_t before = p >= 2 ? input[static_cast<std::size_t>(p - 2)] : 0;
-        const std::uint8_t fourth = p >= 4 ? input[static_cast<std::size_t>(p - 4)] : 0;
-        return grouping.group[literal_context(previous, before, fourth, static_cast<std::uint64_t>(p), mode)];
-    }
+    std::size_t table(const LiteralPlace& at) const { return grouping.group[literal_context(at, mode, record)]; }
 };
 
 // Estimated literal bits of a block under a context mode: every byte context
@@ -1543,50 +1551,103 @@ std::int64_t context_mode_bits(const std::vector<std::array<std::uint32_t, 256>>
     return bits;
 }
 
+// The length of the records that bytes [from, to) of the input are made of, or
+// 0: the distance, of kMinRecord to kMaxRecord bytes, at which equal bytes are
+// the most common, if they are clearly more common there than elsewhere.
+std::uint32_t record_length(std::span<const std::uint8_t> input, std::int64_t from, std::int64_t to)
+{
+    constexpr std::int64_t kPlaces = 4096;
+    const std::int64_t first = std::max<std::int64_t>(from, kMaxRecord);
+    if (to - first < kPlaces)
+        return 0;
+    std::array<std::uint32_t, kMaxRecord + 1> equal{};
+    for (std::int64_t k = 0; k < kPlaces; ++k) {
+        const std::uint8_t* here = input.data() + first + (to - first) * k / kPlaces;
+        const std::uint8_t byte = *here;
+        for (std::uint32_t r = 1; r <= kMaxRecord; ++r)
+            equal[r] += here[-static_cast<std::ptrdiff_t>(r)] == byte;
+    }
+    std::uint64_t sum = 0;
+    for (std::uint32_t r = 1; r <= kMaxRecord; ++r)
+        sum += equal[r];
+    std::uint32_t best = kMinRecord;
+    for (std::uint32_t r = kMinRecord; r <= kMaxRecord; ++r)
+        if (equal[r] > equal[best])
+            best = r;
+    // The same records make every multiple of their length as common.
+    for (std::uint32_t r = kMinRecord; r < best; ++r)
+        if (best % r == 0 && equal[r] * 20 >= equal[best] * 19) {
+            best = r;
+            break;
+        }
+    return best != 4 && equal[best] * std::uint64_t{kMaxRecord} * 4 > sum * 5 ? best : 0;
+}
+
 // Chooses how a block codes its literals, which sit at `positions`: as
-// `bytes` or as `differences` (when given), with the context mode the
-// estimate of context_mode_bits favours; then groups the contexts into tables.
-// Blocks with fewer than kModeChoiceLiterals literals keep kContextPrevious:
-// a context map four times as long cannot pay there.
+// `bytes` or as `differences` from the bytes at the most recent distance,
+// with the context mode the estimate of context_mode_bits favours; then
+// groups the contexts into tables. Blocks with fewer than kModeChoiceLiterals
+// literals keep kContextPrevious: a context map four times as long cannot pay there.
 LiteralPlan plan_literals(std::span<const std::uint8_t> input, const std::vector<std::int64_t>& positions,
-                          const std::vector<std::uint8_t>& bytes, const std::vector<std::uint8_t>& differences = {})
+                          const std::vector<std::uint8_t>& bytes, const std::vector<std::uint8_t>& differences)
 {
     constexpr std::size_t kModeChoiceLiterals = 4096;
-    const std::uint32_t modes = positions.size() < kModeChoiceLiterals ? 1u : static_cast<std::uint32_t>(kContextModes);
-    const std::size_t streams = differences.empty() ? 1 : 2;
-    std::array<std::array<std::vector<std::array<std::uint32_t, 256>>, kContextModes>, 2> counts;
-    for (std::size_t s = 0; s < streams; ++s)
-        for (std::uint32_t m = 0; m < modes; ++m)
-            counts[s][m].assign(kLiteralContexts, std::array<std::uint32_t, 256>{});
-    for (std::size_t i = 0; i < positions.size(); ++i) {
-        const std::int64_t p = positions[i];
-        const std::uint8_t previous = p >= 1 ? input[static_cast<std::size_t>(p - 1)] : 0;
-        const std::uint8_t before = p >= 2 ? input[static_cast<std::size_t>(p - 2)] : 0;
-        const std::uint8_t fourth = p >= 4 ? input[static_cast<std::size_t>(p - 4)] : 0;
-        for (std::uint32_t m = 0; m < modes; ++m) {
-            const std::size_t c = literal_context(previous, before, fourth, static_cast<std::uint64_t>(p), m);
-            ++counts[0][m][c][bytes[i]];
-            if (streams > 1)
-                ++counts[1][m][c][differences[i]];
+    LiteralPlan plan;
+    std::vector<std::uint32_t> modes{kContextPrevious};
+    if (positions.size() >= kModeChoiceLiterals) {
+        modes = {kContextPrevious, kContextPosition, kContextTextClass, kContextHighBits, kContextWord, kContextAbove, kContextClasses};
+        if (const std::uint32_t length = record_length(input, positions.front(), positions.back())) {
+            plan.record = Record(length);
+            modes.push_back(kContextRecord);
         }
     }
-    LiteralPlan plan;
-    std::size_t stream = 0;
-    std::int64_t low = -1;
-    for (std::size_t s = 0; s < streams; ++s)
-        for (std::uint32_t m = 0; m < modes; ++m) {
-            if (modes == 1 && streams == 1)
-                break;
-            const std::int64_t bits = context_mode_bits(counts[s][m], m);
-            if (low < 0 || bits < low) {
-                low = bits;
-                plan.mode = m;
-                stream = s;
-            }
+    using Counts = std::vector<std::array<std::uint32_t, 256>>;
+    std::vector<std::array<Counts, 2>> counts(modes.size());
+    for (auto& mode : counts)
+        for (Counts& c : mode)
+            c.assign(kLiteralContexts, std::array<std::uint32_t, 256>{});
+    std::uint64_t run = 0;
+    for (std::size_t i = 0; i < positions.size(); ++i) {
+        const std::int64_t p = positions[i];
+        run = i > 0 && positions[i - 1] + 1 == p ? run + 1 : 0;
+        const LiteralPlace at = literal_place(input, p, static_cast<std::uint8_t>(bytes[i] - differences[i]), run);
+        for (std::size_t m = 0; m < modes.size(); ++m) {
+            const std::size_t c = literal_context(at, modes[m], plan.record);
+            ++counts[m][0][c][bytes[i]];
+            ++counts[m][1][c][differences[i]];
         }
-    plan.differences = stream == 1;
-    const auto& chosen = counts[stream][plan.mode];
-    plan.grouping = group_literal_contexts(chosen, context_map_entries(plan.mode));
+    }
+    struct Choice {
+        std::size_t mode = 0;  // of `modes`
+        bool differences = false;
+        std::int64_t bits = -1;  // as estimated; -1: none yet
+    };
+    Choice best, other;  // other: the best without contexts by record
+    for (std::size_t stream = 0; stream < 2; ++stream)
+        for (std::size_t m = 0; m < modes.size(); ++m) {
+            const Choice c{m, stream == 1, context_mode_bits(counts[m][stream], modes[m])};
+            if (best.bits < 0 || c.bits < best.bits)
+                best = c;
+            if (modes[m] != kContextRecord && (other.bits < 0 || c.bits < other.bits))
+                other = c;
+        }
+    const auto group = [&](const Choice& c) {
+        return group_literal_contexts(counts[c.mode][c.differences ? 1 : 0],
+                                      context_map_end(modes[c.mode], plan.record) / context_map_step(modes[c.mode]));
+    };
+    plan.grouping = group(best);
+    // Contexts by record are many and hold few literals each, for which the
+    // estimate is too low at times: there the tables of both decide.
+    if (modes[best.mode] == kContextRecord) {
+        LiteralGrouping without = group(other);
+        if (without.bits < plan.grouping.bits) {
+            plan.grouping = std::move(without);
+            best = other;
+        }
+    }
+    plan.mode = modes[best.mode];
+    plan.differences = best.differences;
+    const Counts& chosen = counts[best.mode][best.differences ? 1 : 0];
     plan.frequency.assign(plan.grouping.tables, std::array<std::uint32_t, 256>{});
     for (std::size_t c = 0; c < kLiteralContexts; ++c)
         for (std::size_t k = 0; k < 256; ++k)
@@ -1757,11 +1818,12 @@ void emit_block(LsbWriter& w, std::span<const std::uint8_t> input, const std::ve
     w.put(static_cast<std::uint32_t>(block_bytes), 32);
     w.put(static_cast<std::uint32_t>(last - first), 32);
     w.put(plan.mode, 3);
+    if (plan.mode == kContextRecord)
+        w.put(plan.record.length - 1, 8);
     w.put(grouping.tables - 1, 8);
     if (grouping.tables > 1) {
         const int width = static_cast<int>(std::bit_width(grouping.tables - 1));
-        const std::size_t step = kLiteralContexts / context_map_entries(plan.mode);
-        for (std::size_t c = 0; c < kLiteralContexts; c += step)
+        for (std::size_t c = 0; c < context_map_end(plan.mode, plan.record); c += context_map_step(plan.mode))
             w.put(grouping.group[c], width);
     }
     w.put(by_position ? 1 : 0, 1);
@@ -1787,7 +1849,9 @@ void emit_block(LsbWriter& w, std::span<const std::uint8_t> input, const std::ve
     const auto literals = [&](std::int64_t n) {
         for (std::int64_t k = 0; k < n; ++k, ++pos) {
             const std::uint8_t byte = input[static_cast<std::size_t>(pos)];
-            literal_tables[plan.table(input, pos)].put(w, differences ? static_cast<std::uint8_t>(byte - base(recent, pos)) : byte);
+            const std::uint8_t above = base(recent, pos);
+            const LiteralPlace at = literal_place(input, pos, above, static_cast<std::uint64_t>(k));
+            literal_tables[plan.table(at)].put(w, differences ? static_cast<std::uint8_t>(byte - above) : byte);
         }
     };
     const std::int64_t block_end = pos + block_bytes;
@@ -2081,19 +2145,20 @@ struct Prices {
     struct LiteralBlock {
         bool differences = false;
         std::uint32_t mode = kContextPrevious;
+        Record record;
         std::array<std::uint8_t, kLiteralContexts> group{};  // table of each context
         std::vector<std::array<std::uint16_t, 256>> price;   // per table
     };
     std::int64_t origin = 0;  // input position of the first block
     std::vector<LiteralBlock> literal_blocks;
 
-    std::int64_t literal_price(std::span<const std::uint8_t> input, std::int64_t p, std::uint32_t recent) const
+    // Of the literal at `p` after `literals` others, with `recent` the most recent distance.
+    std::int64_t literal_price(std::span<const std::uint8_t> input, std::int64_t p, std::uint32_t literals, std::uint32_t recent) const
     {
         const LiteralBlock& b = literal_blocks[static_cast<std::size_t>((p - origin) / kByteCodeBlock)];
-        const auto at = [&](std::int64_t back) { return p >= back ? input[static_cast<std::size_t>(p - back)] : std::uint8_t{0}; };
-        const std::size_t table = b.group[literal_context(at(1), at(2), at(4), static_cast<std::uint64_t>(p), b.mode)];
-        const std::uint8_t base = b.differences && recent && recent <= p ? input[static_cast<std::size_t>(p - recent)] : std::uint8_t{0};
-        return b.price[table][static_cast<std::uint8_t>(input[static_cast<std::size_t>(p)] - base)];
+        const std::uint8_t above = recent && recent <= p ? input[static_cast<std::size_t>(p - recent)] : std::uint8_t{0};
+        const std::size_t table = b.group[literal_context(literal_place(input, p, above, literals), b.mode, b.record)];
+        return b.price[table][static_cast<std::uint8_t>(input[static_cast<std::size_t>(p)] - (b.differences ? above : 0))];
     }
     std::array<int, kValueSymbols> count_escape{}, length_escape{};
     std::vector<std::array<int, kDistanceSymbols>> distance = std::vector<std::array<int, kDistanceSymbols>>(kDistanceClasses);
@@ -2250,6 +2315,7 @@ Prices prices_from(std::span<const std::uint8_t> input, std::int64_t start, std:
         Prices::LiteralBlock& out = prices.literal_blocks[index];
         out.differences = use_differences;
         out.mode = plan.mode;
+        out.record = plan.record;
         out.group = plan.grouping.group;
         out.price = std::move(price);
     });
@@ -2394,7 +2460,7 @@ struct FarMatch {
 };
 
 constexpr std::int64_t kFarHashBytes = 32;    // bytes a far match is found by
-constexpr std::int64_t kFarMinLength = 128;   // shortest far match kept: kNiceLength, so the parse takes it at once
+constexpr std::int64_t kFarMinLength = 273;   // shortest far match kept: kNiceLength, so the parse takes it at once
 constexpr int kFarAnchorBits = 5;             // about one position in 2^kFarAnchorBits is looked up and remembered
 
 // Repeats in `data` from `start` to `end` of at least kFarMinLength bytes
@@ -2539,7 +2605,7 @@ std::vector<std::uint8_t> long_only_segments(std::span<const std::uint8_t> input
 //   (shortest match at a recent distance), max_length(), max_run(), max_distance()
 //   (of the finder's matches) and max_far_distance() (of far matches).
 constexpr std::int64_t kOptimalWindow = 4096;
-constexpr std::int64_t kNiceLength = 128;
+constexpr std::int64_t kNiceLength = 273;
 constexpr std::int64_t kMaxMatchLength = std::int64_t{1} << 24;
 
 // Tree nodes a search may visit, by compression level.
@@ -2677,12 +2743,12 @@ private:
 };
 
 // Positions back that the tree finder searches, each costing 8 bytes of
-// memory while compressing an input longer than that: 16 MiB at level 4,
-// 8 MiB below, which keeps peak memory about 64 MB lower for a slightly
-// larger output on such inputs.
+// memory while compressing an input longer than that: 16 MiB from level 3 on,
+// 8 MiB below, which keeps peak memory about 64 MB lower for an output up to
+// 2% larger on such inputs.
 std::int64_t tree_window(int level)
 {
-    return std::int64_t{1} << (level >= 4 ? 24 : 23);
+    return std::int64_t{1} << (level >= 3 ? 24 : 23);
 }
 
 int tree_depth(int level)
@@ -2914,7 +2980,7 @@ struct BytePricing {
     std::int64_t literal(std::int64_t p, std::uint32_t literals, std::uint32_t recent) const
     {
         const std::int64_t start = p - literals;
-        return prices.literal_price(input, p, recent) + prices.count_price(start, literals + 1) - prices.count_price(start, literals);
+        return prices.literal_price(input, p, literals, recent) + prices.count_price(start, literals + 1) - prices.count_price(start, literals);
     }
     std::int64_t recent(std::size_t k, std::int64_t length, std::int64_t p, std::uint32_t literals) const
     {
@@ -3000,7 +3066,7 @@ struct ModelPricing {
 
 // Whether at least three quarters of the input are printable ASCII, tabs,
 // line ends or whole UTF-8 characters of more than one byte.
-bool looks_like_text(std::span<const std::uint8_t> input)
+std::size_t text_bytes(std::span<const std::uint8_t> input)
 {
     std::size_t text = 0;
     for (std::size_t i = 0; i < input.size();) {
@@ -3018,8 +3084,9 @@ bool looks_like_text(std::span<const std::uint8_t> input)
             text += k;
         i += k;
     }
-    return text * 4 >= input.size() * 3;
+    return text;
 }
+bool looks_like_text(std::span<const std::uint8_t> input) { return text_bytes(input) * 4 >= input.size() * 3; }
 
 // A coder that codes nothing and only adds up the information of the bits
 // it is given: what they would cost in a range-coded stream.
@@ -4001,6 +4068,16 @@ public:
         return start_->known ? left() : time_beyond_byte_codes(start_->input, packed) + before_ - used_;
     }
     void take(std::int64_t time) { used_ += time; }
+    // Whether `time` more fits; notes it when it does not.
+    bool fits(std::int64_t time)
+    {
+        const bool does = time <= left();
+        short_ = short_ || !does;
+        return does;
+    }
+    void fell_short() { short_ = true; }
+    // Whether a coder was left out because it did not fit.
+    bool was_short() const { return short_; }
     // Whether inputs before this one left time over: some coders never fit
     // into the time of their own input.
     bool has_more() const { return before_ > 0; }
@@ -4016,6 +4093,7 @@ private:
 
     std::shared_ptr<Start> start_;
     std::int64_t before_ = 0, used_ = 0;
+    bool short_ = false;
 };
 
 // Whether the bytes of `what` stand anywhere in `input`.
@@ -4142,7 +4220,7 @@ void keep_in_pace(std::span<const std::uint8_t> input, std::vector<SensorRegion>
     Load load;
     std::int64_t gained = 0;
     for (const Choice& c : choices)
-        if ((load + c.load).time() - gained - c.gained <= pace.left()) {
+        if (pace.fits((load + c.load).time() - gained - c.gained)) {
             load = load + c.load;
             gained += c.gained;
             kept[static_cast<std::size_t>(c.list)][c.index] = 1;
@@ -4348,8 +4426,11 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
         // levels do the same for XML documents: byte codes take them
         // transformed (xml_filter.hpp), token cells as plain text, and which
         // packs smaller depends on how much of the document is attributes;
-        // and for the decompressed members of ZIP and gzip files (with
-        // `both_ways`), where XML, text and other data mix.
+        // for PDF documents whose pages are text as they stand, which place
+        // words in pieces; for input that is text only in part or whose
+        // words seldom come again, like a database of records with text
+        // fields; and for the decompressed members of ZIP and gzip files
+        // (with `both_ways`), where XML, text and other data mix.
         constexpr std::size_t kMinTokenInput = std::size_t{1} << 18, kMinComparedInput = std::size_t{1} << 12;
         CompressOptions other = options;
         other.token_cells = false;
@@ -4366,7 +4447,9 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
                 std::future<std::vector<std::uint8_t>> rival;
                 CompressOptions quiet = other;
                 quiet.progress = {};
-                if (options.level == kMaxLevel || both_ways || looks_like_xml(input))
+                const bool mixed = tokens.new_bytes * 6 > text.size() || text_bytes(input) < input.size() / 20 * 19;
+                const bool pdf = input[0] == '%' && input[1] == 'P' && input[2] == 'D' && input[3] == 'F' && input[4] == '-';
+                if (options.level == kMaxLevel || both_ways || mixed || pdf || looks_like_xml(input))
                     rival = std::async(std::launch::async, [&] { return encode_input(input, quiet); });
                 std::vector<std::uint8_t> packed = code_tokens(text, tokens, options.level, limits, options.progress);
                 if (!transformed.empty())
@@ -4572,7 +4655,7 @@ std::vector<std::uint8_t> encode_numbers(std::span<const std::uint8_t> input, co
     if (may_transform(input, options) && (pace == nullptr || pace->has_more())) {
         NumberTransform numbers = transform_numbers(input, options.member_starts);
         const std::int64_t time = static_cast<std::int64_t>(numbers.numerals) * unpack_time::kNumeral;
-        if (numbers.numerals != 0 && (pace == nullptr || time <= pace->left())) {
+        if (numbers.numerals != 0 && (pace == nullptr || pace->fits(time))) {
             CompressOptions quiet = options;
             quiet.progress = {};
             Pace text_pace = pace != nullptr ? *pace : Pace{}, own_pace = text_pace;
@@ -4648,8 +4731,11 @@ std::vector<std::uint8_t> encode_samples(std::span<const std::uint8_t> input, co
         Pace as_is_pace = pace != nullptr ? *pace : Pace{};
         const TimeLeft time_left = [&] { return pace->left(); };
         SampleTransform samples = transform_samples(input, options.member_starts, skip, general, pace != nullptr ? &time_left : nullptr);
-        if (pace != nullptr)
+        if (pace != nullptr) {
             pace->take(samples.time);
+            if (samples.left_out)
+                pace->fell_short();
+        }
         if (!samples.stretches.empty()) {
             // Where taking the arrays out may not pay, the input is packed
             // as it is too, on a thread of its own, and the smaller is kept.
@@ -4688,7 +4774,7 @@ bool take_replays(const std::vector<Stream>& streams, std::size_t more, Pace& pa
     for (const Stream& s : streams)
         load = load + replay_load(deflate_replay(s.code), s.decoded);
     const std::int64_t time = load.time() + unpack_time::byte_codes(0, more);
-    if (time > pace.left())
+    if (!pace.fits(time))
         return false;
     pace.take(time);
     return true;
@@ -4723,7 +4809,9 @@ std::vector<std::uint8_t> encode_documents(std::span<const std::uint8_t> input, 
             write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kPdf}});
             write_pdf_table(out, pdf);
             out.insert(out.end(), packed.begin(), packed.end());
-            if (pace != nullptr) {
+            // Without the time that writing the streams again takes, coders
+            // that did not fit may.
+            if (pace != nullptr && pace->was_short()) {
                 std::vector<std::uint8_t> other = encode_samples(input, options, both_ways, &as_it_is);
                 if (other.size() <= out.size()) {
                     *pace = as_it_is;
@@ -4762,7 +4850,8 @@ std::vector<std::uint8_t> encode_members(std::span<const std::uint8_t> input, co
             write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kZip}});
             write_zip_table(out, zip);
             out.insert(out.end(), packed.begin(), packed.end());
-            if (pace != nullptr) {
+            // As in encode_documents.
+            if (pace != nullptr && pace->was_short()) {
                 std::vector<std::uint8_t> other = encode_documents(input, options, layer > 0, &as_it_is);
                 if (other.size() <= out.size()) {
                     *pace = as_it_is;

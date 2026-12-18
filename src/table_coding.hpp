@@ -77,6 +77,9 @@ enum ContextMode : std::uint32_t {
     kContextTextClass,  // the class of the byte two before (kTextClass)
     kContextHighBits,   // the top two bits of the byte two before
     kContextWord,       // instruction words: the byte four before at the start of a word, else the byte before
+    kContextRecord,     // records of one length: the place in the record and the top bits of the byte before
+    kContextAbove,      // the byte at the most recent distance and the place in the run of literals
+    kContextClasses,    // the same place, and the kinds (kByteKind) of that byte, the byte before and, roughly, the one before it
     kContextModes
 };
 
@@ -97,28 +100,87 @@ inline constexpr std::array<std::uint8_t, 256> kTextClass = [] {
     return c;
 }();
 
-// Context of a literal at `position` after the bytes `fourth` (four before),
-// `before_previous` and `previous`.
-inline std::size_t literal_context(std::uint8_t previous, std::uint8_t before_previous, std::uint8_t fourth,
-                                   std::uint64_t position, std::uint32_t mode)
+// 0: zero; 1: white space; 2: digits; 3: small letters; 4: capital letters;
+// 5: other printable characters; 6: other control characters; 7: bytes from 0x80 up.
+inline constexpr std::array<std::uint8_t, 256> kByteKind = [] {
+    std::array<std::uint8_t, 256> c{};
+    for (int b = 1; b < 256; ++b) {
+        std::uint8_t kind = 5;
+        if (b == ' ' || (b >= '\t' && b <= '\r'))
+            kind = 1;
+        else if (b >= '0' && b <= '9')
+            kind = 2;
+        else if (b >= 'a' && b <= 'z')
+            kind = 3;
+        else if (b >= 'A' && b <= 'Z')
+            kind = 4;
+        else if (b < ' ' || b == 0x7F)
+            kind = 6;
+        else if (b >= 0x80)
+            kind = 7;
+        c[static_cast<std::size_t>(b)] = kind;
+    }
+    return c;
+}();
+
+// The record length of kContextRecord, which the block states, and as many top
+// bits of the byte before as leave all contexts within kLiteralContexts.
+inline constexpr std::uint32_t kMinRecord = 3, kMaxRecord = 256;
+struct Record {
+    std::uint32_t length = 1;
+    int bits = 8;
+
+    Record() = default;
+    explicit Record(std::uint32_t n)
+        : length(n), bits(std::min(8, static_cast<int>(std::bit_width(static_cast<std::uint32_t>(kLiteralContexts) / n)) - 1))
+    {
+    }
+    std::size_t context(std::uint64_t position, std::uint8_t previous) const
+    {
+        return static_cast<std::size_t>(position % length) << bits | static_cast<std::size_t>(previous >> (8 - bits));
+    }
+};
+
+// What the context of a literal may look at: its position in the output, the
+// bytes one, two and four before it, the byte at the most recent distance
+// before it (`above`; zero where there is none), and how many literals stand
+// directly before it, after the last copy or the start of the block.
+struct LiteralPlace {
+    std::uint64_t position;
+    std::uint8_t previous, second, fourth, above;
+    std::uint64_t run;
+};
+
+inline std::size_t literal_context(const LiteralPlace& at, std::uint32_t mode, const Record& record)
 {
-    std::size_t sub = 0;
-    if (mode == kContextPosition)
-        sub = position & 3;
-    else if (mode == kContextTextClass)
-        sub = kTextClass[before_previous];
-    else if (mode == kContextHighBits)
-        sub = before_previous >> 6;
-    else if (mode == kContextWord)
-        return std::size_t{(position & 3) == 0 ? fourth : previous} << 2 | (position & 3);
-    return std::size_t{previous} << 2 | sub;
+    const std::size_t run = std::min<std::uint64_t>(at.run, 3);
+    switch (mode) {
+    case kContextPosition:
+        return std::size_t{at.previous} << 2 | (at.position & 3);
+    case kContextTextClass:
+        return std::size_t{at.previous} << 2 | kTextClass[at.second];
+    case kContextHighBits:
+        return std::size_t{at.previous} << 2 | at.second >> 6;
+    case kContextWord:
+        return std::size_t{(at.position & 3) == 0 ? at.fourth : at.previous} << 2 | (at.position & 3);
+    case kContextRecord:
+        return record.context(at.position, at.previous);
+    case kContextAbove:
+        return std::size_t{at.above} << 2 | run;
+    case kContextClasses:
+        return std::size_t{kByteKind[at.previous]} << 7 | std::size_t{kByteKind[at.above]} << 4 | run << 2 | kTextClass[at.second];
+    default:
+        return std::size_t{at.previous} << 2;
+    }
 }
 
-// Entries of a block's context map: one per byte for kContextPrevious, one per context otherwise.
-inline std::size_t context_map_entries(std::uint32_t mode)
+// Contexts a block's context map has an entry for, and how many contexts in a
+// row share one: kContextPrevious has four equal contexts per byte.
+inline std::size_t context_map_end(std::uint32_t mode, const Record& record)
 {
-    return mode == kContextPrevious ? 256 : kLiteralContexts;
+    return mode == kContextRecord ? std::size_t{record.length} << record.bits : kLiteralContexts;
 }
+inline std::size_t context_map_step(std::uint32_t mode) { return mode == kContextPrevious ? 4 : 1; }
 
 struct Bucket {
     std::uint32_t symbol;
