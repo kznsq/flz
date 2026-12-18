@@ -197,18 +197,22 @@ itself may have been seen twice.
   every step of the path and of the place. The network learns while it
   codes, the same way when unpacking, in whole numbers, and makes the code
   1.3% to 4.5% smaller for about a third more time.
+- **Structure.** The coder follows the open tags of markup, the open brackets,
+  strings and comments of source code, and the columns of tables (the word
+  that stood in the same column of the line above), and predicts from them
+  too: source code packs 3% smaller with them, XML 2.4%, tables 1.4%.
 - **Capitals and lines.** "The", "the" and "THE" are one word with a mark for
   its form. In text broken into lines of a fixed width, a line break that
   only stands for a space costs about a third of a bit: by the time it is
   coded, the column and the length of the next word are known. Program
   identifiers are cut at underscores and capitals, where that packs smaller.
 
-On eleven text files of 5 to 41 MB this makes `-x -m4` 13% to 30% smaller.
-The five text files of the Silesia corpus (a standard set) pack to 9.33 MB,
+On eleven text files of 5 to 41 MB this makes `-x -m4` 13% to 34% smaller.
+The five text files of the Silesia corpus (a standard set) pack to 9.01 MB,
 where `-x -m4` packed them to 11.55 MB before, PPMd (in 7-Zip, at its
 strongest) to 12.12 MB and zpaq (at its strongest, as published) to 10.29 MB.
-Unpacking runs at about 1.2 to 3 MB/s, about three times as long as before
-on prose and source code, and takes about 600 MB of memory for a text of
+Unpacking runs at about 1.1 to 3 MB/s, about three times as long as before
+on prose and source code, and takes about 700 MB of memory for a text of
 10 MB. A new word is spelled with the help of the words spelled before it,
 so even a list of words, where every word is new, packs 27% smaller. Short
 texts and other data keep the output they had.

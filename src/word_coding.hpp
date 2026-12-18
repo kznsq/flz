@@ -84,6 +84,16 @@
 // 5 to 41 MB it makes the code 1.3% to 4.5% smaller, in about a third more
 // time and 90 MB more memory for a text of 10 MB.
 //
+// The structure of the text (from the fourth version, Structure): the open
+// tags of markup and whether a tag is being written; the open brackets and
+// whether a quoted string or a comment is being written; the byte column
+// where the token starts and the token that started at that column of the
+// line before. Each gives two more contexts to words and to separators (the
+// state alone, and with the token before), and the first two three more
+// inputs to the network. On the same texts the code is 0.2% (prose) to 3%
+// (source code) smaller: 2.4% for XML, 1.8% for a dictionary in markup, 1.4%
+// for tables of numbers, in about a tenth more memory.
+//
 // Sizes. The tables grow with the number of tokens up to limits (buckets of
 // 2^18 groups for most contexts of words, a history of 2^25 tokens) that
 // suit texts of up to 128 MiB. A larger text has the limits raised by a
@@ -93,9 +103,10 @@
 // 1.7, 2.5 and 4 times the memory, at about the same speed. The network's
 // tables of tokens grow to 2^14 rows per input, and with the scale to 2^17.
 //
-// The code: a version byte (kWordModelVersion; kFirstVersion and
-// kSecondVersion for codes written before the network, and before the scale
-// and the second spelling, which are still read); a flag byte (1: lines
+// The code: a version byte (kWordModelVersion; kFirstVersion, kSecondVersion
+// and kThirdVersion for codes written before the scale and the second
+// spelling, before the network, and before the structure, which are still
+// read); a flag byte (1: lines
 // broken at a fixed width are flagged, 2: their line break is CR LF); from
 // kSecondVersion on, a byte with the scale (0 to kMaxScale); a varint of the
 // number of separator-and-word pairs; the class tree of the separators, then
@@ -128,7 +139,8 @@ namespace word_detail {
 
 inline constexpr std::uint8_t kFirstVersion = 1;      // tables at their first sizes, the first spelling
 inline constexpr std::uint8_t kSecondVersion = 2;     // a scale for the tables, the second spelling
-inline constexpr std::uint8_t kWordModelVersion = 3;  // and the network
+inline constexpr std::uint8_t kThirdVersion = 3;      // and the network
+inline constexpr std::uint8_t kWordModelVersion = 4;  // and the structure of the text: markup, nesting, columns
 inline constexpr int kMaxScale = 6;  // the largest scale a decoder takes; the encoder writes up to 4
 inline constexpr std::size_t kMaxToken = 32;  // bytes of a word or of a separator
 inline constexpr int kClasses = 128;          // classes of words the encoder makes
@@ -337,7 +349,7 @@ private:
 // mixed by a fourth, and two refining tables.
 class Predictor {
 public:
-    static constexpr std::size_t kMaxContexts = 16;
+    static constexpr std::size_t kMaxContexts = 22;
 
     // The contexts of the token or byte being coded; begin() after setting them.
     std::array<std::uint64_t, kMaxContexts> context{};
@@ -452,20 +464,21 @@ private:
 // 24 fractional bits, hidden values in 12, output rows in 20.
 class Network {
 public:
-    static constexpr std::size_t kHidden = 32, kInputs = 16;
+    static constexpr std::size_t kHidden = 32, kInputs = 19;  // 16 before the fourth version
     static constexpr std::size_t kNodes = 1024;     // output rows by node; above them, rows by hash
     static constexpr std::size_t kClassRows = 2048;  // classes of words, then of separators
 
     // `bits`: the binary logarithm of the number of tokens, and `scale`, for
     // the sizes of the tables (on the first 100 MB of a Wikipedia dump, eight
     // times the rows for tokens make the code 0.2% smaller). `seed`: for the
-    // first values of the table rows.
-    void set_up(int bits, int scale, std::uint64_t seed)
+    // first values of the table rows. `inputs`: how many inputs are used.
+    void set_up(int bits, int scale, std::uint64_t seed, std::size_t inputs)
     {
+        inputs_ = inputs;
         id_bits_ = std::clamp(bits - 5, 8, 14 + std::min(scale, 3));
         output_bits_ = std::clamp(bits - 3, 10, 16);
         per_input_ = kClassRows + (std::size_t{1} << id_bits_);
-        rows_.resize(per_input_ * kInputs * kHidden);
+        rows_.resize(per_input_ * inputs_ * kHidden);
         std::uint64_t s = seed;
         for (std::int32_t& r : rows_) {  // +-0.02, so that the hidden values differ
             s = mix(s + 0x9E3779B97F4A7C15ULL);
@@ -486,7 +499,7 @@ public:
     // Finds the rows of `input` and starts fetching them.
     void prepare()
     {
-        for (std::size_t k = 0; k < kInputs; ++k) {
+        for (std::size_t k = 0; k < inputs_; ++k) {
             at_[k] = row_of(k, input[k]);
             prefetch(&rows_[at_[k]]);
             prefetch(&rows_[at_[k] + kHidden - 1]);
@@ -504,7 +517,7 @@ public:
     void forward()
     {
         std::array<std::int32_t, kHidden> a = bias_;
-        for (std::size_t k = 0; k < kInputs; ++k) {
+        for (std::size_t k = 0; k < inputs_; ++k) {
             const std::int32_t* r = &rows_[at_[k]];
             for (std::size_t j = 0; j < kHidden; ++j)
                 a[j] += r[j];
@@ -549,7 +562,7 @@ public:
             const auto b = static_cast<std::int32_t>(std::clamp<std::int64_t>((e * kRate) >> 8, -(1 << 24), 1 << 24));
             bias_[j] = std::clamp(bias_[j] + b, -(1 << 28), 1 << 28);
         }
-        for (std::size_t k = 0; k < kInputs; ++k) {
+        for (std::size_t k = 0; k < inputs_; ++k) {
             std::int32_t* r = &rows_[at_[k]];
             for (std::size_t j = 0; j < kHidden; ++j)
                 r[j] = std::clamp(r[j] + change[j], -(4 << 24), 4 << 24);
@@ -570,13 +583,106 @@ private:
     std::size_t fold(std::size_t d) const { return d < kNodes ? d : kNodes + ((d - kNodes) & ((std::size_t{1} << output_bits_) - 1)); }
 
     int id_bits_ = 0, output_bits_ = 0;
-    std::size_t per_input_ = 0;
+    std::size_t per_input_ = 0, inputs_ = 16;
     std::vector<std::int32_t> rows_, output_, output_bias_;
     std::array<std::int32_t, kHidden> bias_{}, error_{};
     std::array<std::int16_t, kHidden> hidden_{};
     std::array<std::size_t, kInputs> at_{};
     std::size_t row_ = 0;
     int p_ = 32768;
+};
+
+// The structure of a text that the fourth version of the code follows, token
+// by token: the open tags of markup (by the token that names them) and
+// whether a tag is being written; the open brackets, and whether a string
+// in double quotes or a comment (/* */ or //) is being written; and, per byte
+// column of the line before, the token that started there.
+struct Structure {
+    std::vector<std::uint32_t> tags;
+    bool in_tag = false;
+    int pending = 0;  // the next word: 1 opens a tag, 2 closes one, 3 follows <! or <?
+    std::string brackets;
+    char quote = 0;
+    int comment = 0;  // 1: /* */, 2: to the end of the line
+    std::array<std::uint32_t, 256> line{}, above{};
+
+    // Context of the markup: the two innermost tags, how deep, inside a tag.
+    std::uint64_t markup() const
+    {
+        const std::uint64_t top = tags.empty() ? 0 : tags.back(), second = tags.size() < 2 ? 0 : tags[tags.size() - 2];
+        return hash(top, second, (in_tag ? 1u : 0u) | std::min<std::uint64_t>(tags.size(), 15) << 1);
+    }
+    // Context of the nesting: the innermost bracket, how deep, string or comment.
+    std::uint64_t nesting() const
+    {
+        return hash(brackets.empty() ? 0 : static_cast<unsigned char>(brackets.back()), std::min<std::size_t>(brackets.size(), 7),
+                    static_cast<std::uint64_t>(quote != 0) | static_cast<std::uint64_t>(comment) << 1);
+    }
+    void separator(const std::string& s)
+    {
+        for (std::size_t k = 0; k < s.size(); ++k) {
+            const char ch = s[k], next = k + 1 < s.size() ? s[k + 1] : 0;
+            if (ch == '<') {
+                in_tag = true;
+                pending = next == '/' ? 2 : next == '!' || next == '?' ? 3 : 1;
+            } else if (ch == '>' && in_tag) {
+                in_tag = false;
+                if (k > 0 && s[k - 1] == '/' && !tags.empty())
+                    tags.pop_back();
+                pending = 0;
+            }
+            if (comment == 1) {
+                if (ch == '*' && next == '/') {
+                    comment = 0;
+                    ++k;
+                }
+                continue;
+            }
+            if (comment == 2) {
+                if (ch == '\n')
+                    comment = 0;
+                continue;
+            }
+            if (quote != 0) {
+                if ((ch == quote && (k == 0 || s[k - 1] != '\\')) || ch == '\n')
+                    quote = 0;
+                continue;
+            }
+            if (ch == '/' && next == '*') {
+                comment = 1;
+                ++k;
+            } else if (ch == '/' && next == '/') {
+                comment = 2;
+                ++k;
+            } else if (ch == '"') {
+                quote = ch;
+            } else if (ch == '(' || ch == '[' || ch == '{') {
+                if (brackets.size() < 64)
+                    brackets += ch;
+            } else if ((ch == ')' || ch == ']' || ch == '}') && !brackets.empty()) {
+                brackets.pop_back();
+            }
+        }
+    }
+    // A word, `id` naming it: it opens or closes a tag where one was begun.
+    void word(std::uint32_t id)
+    {
+        if (pending == 1) {
+            if (tags.size() < 64)
+                tags.push_back(id);
+        } else if (pending == 2) {
+            while (tags.size() > 1 && tags.back() != id && std::find(tags.begin(), tags.end(), id) != tags.end())
+                tags.pop_back();
+            if (!tags.empty())
+                tags.pop_back();
+        }
+        pending = 0;
+    }
+    void new_line()
+    {
+        above = line;
+        line.fill(0);
+    }
 };
 
 // Binary arithmetic coder: the interval between two 32-bit numbers is cut at
@@ -1236,7 +1342,8 @@ public:
     // `scale`: the tables may grow 2^scale times past their first limits.
     // `version`: of the code (kFirstVersion to kWordModelVersion).
     Coder(std::size_t pairs, bool soft_breaks, bool carriage_returns, int scale, std::uint8_t version)
-        : tokens_(pairs * 2), scale_(scale), second_(version >= kSecondVersion), network_(version >= kWordModelVersion), soft_breaks_(soft_breaks),
+        : tokens_(pairs * 2), scale_(scale), second_(version >= kSecondVersion), network_(version >= kThirdVersion),
+          structure_(version >= kWordModelVersion), soft_breaks_(soft_breaks),
           line_break_(carriage_returns ? "\r\n" : "\n")
     {
     }
@@ -1283,13 +1390,19 @@ private:
         break_bits.fill(10);
         const std::array<std::size_t, 3> first_three{1, 2, 3};
         const std::array<std::size_t, 1> pair_only{1};
-        tokens_model_[1].set_up(word_bits, true, 2 * kSelectors, first_three);
-        tokens_model_[0].set_up(separator_bits, true, 2 * kSelectors, pair_only);
+        // The fourth version has six contexts more of the text's structure.
+        std::vector<int> wb(word_bits.begin(), word_bits.end()), sb(separator_bits.begin(), separator_bits.end());
+        if (structure_) {
+            wb.insert(wb.end(), 6, high);
+            sb.insert(sb.end(), 6, sh);
+        }
+        tokens_model_[1].set_up(wb, true, 2 * kSelectors, first_three);
+        tokens_model_[0].set_up(sb, true, 2 * kSelectors, pair_only);
         spelling_model_[1].set_up(spelling, false, second_ ? 2 * kSelectors : kSelectors, first_three);
         spelling_model_[0].set_up(spelling, false, second_ ? 2 * kSelectors : kSelectors, first_three);
         if (network_)
             for (std::size_t k = 0; k < 2; ++k)
-                networks_[k].set_up(bits, s, 1234 + k);
+                networks_[k].set_up(bits, s, 1234 + k, structure_ ? Network::kInputs : 16);
         if (second_) {
             spelled_bits_ = std::min(20 + s, std::max(12, bits - 2));
             for (std::size_t k = 0; k < 2; ++k) {
@@ -1486,6 +1599,11 @@ private:
                            Network::token(hash(b(1), b(3), b(5)) + 17), Network::token(std::uint64_t{followed_[3][static_cast<std::size_t>(mix(b(1)) >> unused)]} + 19),
                            Network::token(std::uint64_t{followed_[4][static_cast<std::size_t>(hash(b(1), b(2)) >> unused)]} + 21),
                            Network::token(hash(b(1), b(2), b(3)) + 23)};
+            if (structure_) {
+                n.input[16] = Network::token(layout_.markup() + 31);
+                n.input[17] = Network::token(layout_.nesting() + 33);
+                n.input[18] = Network::token(hash(layout_.markup(), layout_.nesting(), j & 1) + 35);
+            }
             n.prepare();
         };
         if (network_ && tokens_ > 0)
@@ -1573,6 +1691,15 @@ private:
                 c[15] = hash(27, a1, followed_[2][static_cast<std::size_t>(mix(a1) >> (unused + 2))]);
                 token = a2;
                 no_match = kSelectors + (i >= 2 ? word_tree.coarse[static_cast<std::size_t>(k1)] & 31 : 0);
+                if (structure_) {
+                    const auto col = static_cast<std::size_t>(std::clamp<std::int64_t>(column, 0, 255));
+                    c[16] = hash(50, layout_.markup());
+                    c[17] = hash(51, layout_.markup(), a2);
+                    c[18] = hash(52, layout_.nesting());
+                    c[19] = hash(53, layout_.nesting(), a2);
+                    c[20] = hash(54, col, layout_.above[col]);
+                    c[21] = hash(55, col, a1);
+                }
             } else {  // a1, a3, a5: the words before; a2, a4: the separators before
                 const std::uint64_t k1 = class_before(1), k2 = class_before(3), f1 = form_before(1);
                 const std::uint64_t q1 = i >= 1 ? word_tree.coarse[static_cast<std::size_t>(k1)] : 0, q2 = i >= 3 ? word_tree.coarse[static_cast<std::size_t>(k2)] : 0;
@@ -1592,6 +1719,15 @@ private:
                 c[13] = hash(20, hash(a1, a2), followed_[4][static_cast<std::size_t>(hash(a1, a2) >> unused)]);
                 token = a1;
                 no_match = kSelectors + (q1 & 31);
+                if (structure_) {
+                    const auto col = static_cast<std::size_t>(std::clamp<std::int64_t>(column, 0, 255));
+                    c[14] = hash(50, layout_.markup());
+                    c[15] = hash(51, layout_.markup(), a1);
+                    c[16] = hash(52, layout_.nesting());
+                    c[17] = hash(53, layout_.nesting(), a1);
+                    c[18] = hash(54, col, layout_.above[col]);
+                    c[19] = hash(55, col, a2);
+                }
             }
             model.begin();
             std::uint64_t last_key = ~std::uint64_t{0};
@@ -1827,6 +1963,16 @@ private:
                 }
             }
 
+            if (structure_) {
+                layout_.line[static_cast<std::size_t>(std::clamp<std::int64_t>(column, 0, 255))] = static_cast<std::uint32_t>(before(i + 1, 1));
+                if (word == 0) {
+                    layout_.separator(*text);
+                    if ((flags & kHasLineBreak) != 0)
+                        layout_.new_line();
+                } else {
+                    layout_.word(static_cast<std::uint32_t>(before(i + 1, 1)));
+                }
+            }
             if (network_ && i + 1 < tokens_)
                 prepare_network(i + 1);
 
@@ -1898,12 +2044,14 @@ private:
     int scale_;
     bool second_;
     bool network_;
+    bool structure_;
     bool soft_breaks_;
     std::string line_break_;
     BitEncoder* encoder_ = nullptr;
     BitDecoder* decoder_ = nullptr;
     std::array<Predictor, 2> tokens_model_, spelling_model_;  // separators, words
     std::array<Network, 2> networks_;                          // separators, words
+    Structure layout_;
     Predictor case_model_, break_model_;
     // The second spelling's match, per kind: every byte spelled so far, where
     // the same three letters were last followed, and how far the match is to

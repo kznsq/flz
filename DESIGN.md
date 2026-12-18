@@ -58,11 +58,14 @@ neighbouring words), so that a word is predicted through its class; a word is
 coded as the path to its class along a tree of the classes, its place in the
 class, and its spelling the first time only. A small network that learns as
 it codes (version 3 of the word code) votes on each decision of the path and
-the place, from sixteen classes and tokens before the word. On eleven text
-files of 5 to 41 MB `-x -m4` packs 13–30% smaller than without it; the five
-text files of the Silesia corpus pack to 9,329,519 bytes, against 11,552,175
-before and 12,121,648 with 7-Zip's PPMd. Unpacking those texts takes about
-three times as long as before (1.2 to 3 MB/s) and about 600 MB. Above
+the place, from sixteen classes and tokens before the word; from version 4
+the coder also follows the structure of the text (open tags of markup, open
+brackets, strings and comments, columns of tables) for six more contexts
+and three more inputs of the network. On eleven text files of 5 to 41 MB
+`-x -m4` packs 13–34% smaller than without it; the five text files of the
+Silesia corpus pack to 9,006,762 bytes, against 11,552,175 before and
+12,121,648 with 7-Zip's PPMd. Unpacking those texts takes about three times
+as long as before (1.1 to 3 MB/s) and about 700 MB. Above
 128 MiB the tables are larger (from version 2 of the word code, below): enwik9, 1 GB of Wikipedia,
 packs with `-x -m4` to 138,624,960 bytes, against 186,646,097 before, in 34
 minutes and 9.8 GB, and unpacks in 11 minutes and 11.3 GB.
@@ -1531,8 +1534,9 @@ does in an input whose H.264 video it takes (kind 19).
 whatever the coding, and the table holds one region of kind 23, the whole
 unpacked data. The word code follows to the end:
 [src/word_coding.hpp](src/word_coding.hpp) is the definition. In short: a
-version byte (3; 2 in codes written before the network, 1 in codes written
-before the scale and the second spelling, both still read); a flag byte (1: line breaks that stand for
+version byte (4; 3 in codes written before the structure of the text, 2
+before the network, 1 before the scale and the second spelling, all still
+read); a flag byte (1: line breaks that stand for
 a space are flagged after the next word; 2: line breaks are CR LF); from
 version 2 on, a byte with the scale (0 to 6): the limits of the tables' sizes
 are raised by that many doublings; a varint with the number of
@@ -1958,7 +1962,7 @@ quick coder are defined by [src/quick_picture.hpp](src/quick_picture.hpp).
   bytes per distinct token, in both directions. The encoder holds a second
   set of tables to price the tokens, on a thread of its own, and 9 bytes per
   token.
-* Words with classes (kind 23) take tables of about 600 MB to unpack a text
+* Words with classes (kind 23) take tables of about 700 MB to unpack a text
   of 10 MB, 90 MB of them the network's (less for shorter texts; about 11 GB
   for one of 1 GB, whose tables are scaled), most of them buckets of
   predictions that cost nothing until they are used. The encoder holds the

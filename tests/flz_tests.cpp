@@ -6934,7 +6934,8 @@ void test_word_coding(const fs::path& dir)
     // The scale of the tables is written after the flags, and any scale the
     // decoder takes decodes; one above its limit is refused. The first
     // version of the code, which has no scale and the first spelling, is
-    // still read, and so is the second, which has no network.
+    // still read, and so are the second, which has no network, and the
+    // third, which does not follow the structure of the text.
     {
         const Bytes data = generated_prose(60000, 33, true);
         CHECK(d::encode_words(data)[0] == d::word_detail::kWordModelVersion && d::encode_words(data)[2] == 0);
@@ -6949,7 +6950,7 @@ void test_word_coding(const fs::path& dir)
         bad[2] = static_cast<std::uint8_t>(d::word_detail::kMaxScale + 1);
         CHECK(!d::decode_words(bad, back));
         for (const Bytes& old : {data, generated_source(80000, 34), generated_text(80000, 35)})
-            for (const std::uint8_t version : {d::word_detail::kFirstVersion, d::word_detail::kSecondVersion}) {
+            for (const std::uint8_t version : {d::word_detail::kFirstVersion, d::word_detail::kSecondVersion, d::word_detail::kThirdVersion}) {
                 const Bytes code = d::encode_words(old, -1, version);
                 Bytes again(old.size());
                 CHECK(code[0] == version && d::decode_words(code, again) && again == old);
@@ -6999,10 +7000,11 @@ void test_word_coding(const fs::path& dir)
         CHECK(region_kinds(flz::compress(prose, o), prose.size()) != std::vector<d::CodeKind>{d::CodeKind::kWords});
     }
     // Archives fixed when the coding was introduced (the first version of
-    // the code) and when it got its second and third versions.
+    // the code) and when it got its second, third and fourth versions.
     CHECK(flz::decompress(read_file(dir / "words_m4x.flz")) == generated_prose(40000, 32, false));
     CHECK(flz::decompress(read_file(dir / "words2_m4x.flz")) == generated_prose(40000, 32, false));
     CHECK(flz::decompress(read_file(dir / "words3_m4x.flz")) == generated_prose(40000, 32, false));
+    CHECK(flz::decompress(read_file(dir / "words4_m4x.flz")) == generated_prose(40000, 32, false));
 }
 
 void test_corrupt_input(const fs::path& dir)
@@ -7016,7 +7018,7 @@ void test_corrupt_input(const fs::path& dir)
                              "png_rgb16_m3y.flz", "png_pillow_net_m3x.flz", "png_rgba_net_m3x.flz", "pdf_m3y.flz", "pdf_m3x.flz",
                              "video_m3y.flz", "video_m3x.flz", "zip_m3y.flz", "zip_m3x.flz", "numbers_m3y.flz", "numbers_m3x.flz",
                              "samples_m3y.flz", "samples_m3x.flz", "samples_shared_m3y.flz", "samples_shared_m3x.flz", "samples_speed.flz", "records_m3y.flz", "columns_m3y.flz", "kinds_m3y.flz",
-                             "words_m4x.flz", "words2_m4x.flz", "words3_m4x.flz", "pdf_text_m3x.flz",
+                             "words_m4x.flz", "words2_m4x.flz", "words3_m4x.flz", "words4_m4x.flz", "pdf_text_m3x.flz",
                              "raw_speed.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
