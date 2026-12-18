@@ -47,11 +47,11 @@ if(BUILD_TESTING)
            COMMAND ${CMAKE_COMMAND} -DFLZ=$<TARGET_FILE:flz_cli> -DDATA=${CMAKE_CURRENT_SOURCE_DIR}/tests/data
                    -DWORK=${CMAKE_CURRENT_BINARY_DIR}/command_line_test -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/command_line.cmake)
   # The codings that promise the same output on every machine compute in
-  # whole numbers only: those of samples and of numbers, the picture coders
-  # that the sample coding hands pictures to, and the estimates of unpacking
-  # times that some choices go by.
+  # whole numbers only: those of samples, of numbers and of words, the
+  # picture coders that the sample coding hands pictures to, and the
+  # estimates of unpacking times that some choices go by.
   add_test(NAME flz_integer_only
            COMMAND ${CMAKE_COMMAND}
-                   -DFILES=${CMAKE_CURRENT_SOURCE_DIR}/src/sample_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/number_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/image_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/pixel_network.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/sensor_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/quick_picture.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/unpack_time.hpp
+                   -DFILES=${CMAKE_CURRENT_SOURCE_DIR}/src/sample_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/number_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/image_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/pixel_network.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/sensor_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/quick_picture.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/unpack_time.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/word_coding.hpp
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/integer_only.cmake)
 endif()

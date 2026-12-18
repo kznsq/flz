@@ -50,6 +50,7 @@
 #include "number_coding.hpp"
 #include "sample_coding.hpp"
 #include "video_coding.hpp"
+#include "word_coding.hpp"
 #include "zip_coding.hpp"
 #include "png_coding.hpp"
 #include "raw_filter.hpp"
@@ -4416,8 +4417,34 @@ std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, cons
 // both ways at every level, as at the highest. With `pace`, here and in the
 // functions below, byte codes are asked for, and other coders take part as
 // far as it reaches.
-std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways = false, Pace* pace = nullptr)
+//
+// At the highest level of the context models, text is also coded as words
+// whose classes the encoder chooses (word_coding.hpp), on a thread of its
+// own, and the smaller stream is kept; `words` false leaves that out.
+std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways = false, Pace* pace = nullptr,
+                                       bool words = true)
 {
+    // Shorter texts gain little and are coded quickly enough either way;
+    // longer ones would take the word coder's memory past that of the
+    // context models.
+    constexpr std::size_t kMinWords = std::size_t{1} << 14, kMaxWords = std::size_t{1} << 27;
+    if (words && pace == nullptr && options.context_model && !options.token_cells && !options.byte_codes && options.level == kMaxLevel &&
+        input.size() >= kMinWords && input.size() <= kMaxWords && looks_like_text(input)) {
+        std::future<std::vector<std::uint8_t>> as_words = std::async(std::launch::async, [&] { return encode_words(input); });
+        std::vector<std::uint8_t> other = encode_input(input, options, both_ways, pace, false);
+        std::vector<std::uint8_t> code;
+        try {
+            code = as_words.get();
+        } catch (const std::bad_alloc&) {
+            return other;  // no memory for both: the stream already made
+        }
+        std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+        write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kWords}});
+        if (out.size() + code.size() >= other.size())
+            return other;
+        out.insert(out.end(), code.begin(), code.end());
+        return out;
+    }
     if (options.token_cells) {
         // Token cells are for text that is long enough for its tokens to
         // come again, which the models need before they beat byte codes;
@@ -4726,7 +4753,7 @@ std::vector<std::uint8_t> encode_samples(std::span<const std::uint8_t> input, co
         quiet.member_starts.clear();
         const GeneralSize general = [&](std::span<const std::uint8_t> part) {
             Pace none;
-            return encode_input(part, quiet, both_ways, pace != nullptr ? &none : nullptr).size();
+            return encode_input(part, quiet, both_ways, pace != nullptr ? &none : nullptr, false).size();
         };
         Pace as_is_pace = pace != nullptr ? *pace : Pace{};
         const TimeLeft time_left = [&] { return pace->left(); };

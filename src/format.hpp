@@ -110,7 +110,12 @@
 // stretches and their code follows, then, unless nothing is left of the
 // input, a whole packed stream of the input without the arrays, which may
 // hold a kNumbers region but never one of kind kPdf, kVideo, kZip or kSamples
-// itself. The packed stream inside a kPdf or kZip region may hold a kSamples
+// itself. A region of kind kWords (a text coded as words with classes the
+// encoder chooses, word_coding.hpp) is again the only region, covering the
+// whole unpacked data, under byte 0 = kByteCodes | kCodeRegions; the word
+// code follows to the end, and holds no other stream. Only the context
+// models at the highest level write it, on a whole input or on the stream
+// inside a region of kind kPdf to kSamples. The packed stream inside a kPdf or kZip region may hold a kSamples
 // or a kNumbers region; the one inside a kVideo region never does.
 #pragma once
 

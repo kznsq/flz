@@ -167,6 +167,43 @@ smaller, on web pages 4%, on logs 16% and on prose and executables 0.4 to 2%;
 unpacking takes up to a quarter longer. Where heads do not pay, as in network
 weights, FLZ writes the stream without them, exactly as before.
 
+### Words with classes (`-x -m4`)
+
+At level 4, `-x` also codes text as whole words, on a thread of its own, and
+keeps whichever output is smaller. A coder that reads text byte by byte
+learns each word slowly: what it knows of "walked" tells it nothing of
+"talked". This coder works with words, and before it codes anything it reads
+the whole text and sorts the words into 128 classes by how they are used:
+words that stand in the same places, such as "walked" and "talked", or
+"Monday" and "Friday", share a class. A prediction then goes through the
+class of a word, which has been seen thousands of times, where the word
+itself may have been seen twice.
+
+- **A word is a path.** The classes are the leaves of a tree in which classes
+  used alike stand side by side. A word is coded as the path to its class,
+  then its place among the words of that class, numbered as they first came.
+  The first time, it is spelled. So the unpacker learns the class of every
+  word from the code of the word itself, and is told only the tree, a few
+  hundred bytes.
+- **Predictions.** Each step of the path is predicted from the one, two and
+  three words before it, the classes of the words before, the punctuation
+  between them, the word above in the line before, the word that followed the
+  same words last time, and how long ago each branch was taken. The
+  predictions are mixed, as with `-x`.
+- **Capitals and lines.** "The", "the" and "THE" are one word with a mark for
+  its form. In text broken into lines of a fixed width, a line break that
+  only stands for a space costs about a third of a bit: by the time it is
+  coded, the column and the length of the next word are known. Program
+  identifiers are cut at underscores and capitals, where that packs smaller.
+
+On eleven text files of 5 to 41 MB this makes `-x -m4` 10% to 28% smaller.
+The five text files of the Silesia corpus (a standard set) pack to 9.63 MB,
+where `-x -m4` packed them to 11.55 MB before, PPMd (in 7-Zip, at its
+strongest) to 12.12 MB and zpaq (at its strongest, as published) to 10.29 MB.
+Unpacking runs at about 1.5 to 4 MB/s, two to three times as long as before
+on prose and source code, and takes about 400 MB of memory for a text of
+10 MB. Short texts, lists of words and other data keep the output they had.
+
 ### Words for text ("token cells")
 
 This coding does not look for repeated bytes. It cuts text into tokens (words,
@@ -224,8 +261,9 @@ against 81%), faster and in less memory.
 
 `-m0` to `-m4` set how many earlier positions the encoder examines for each
 match, and so how long packing takes. At level 4, context models and words
-also use more contexts for text (smaller output, slower unpacking), and the
-automatic choice codes all text of 4 KiB or more both ways, keeping the
+also use more contexts for text (smaller output, slower unpacking), context
+models also code text of 16 KiB or more as words with classes (above), and
+the automatic choice codes all text of 4 KiB or more both ways, keeping the
 smaller.
 
 ## Models for each kind of data

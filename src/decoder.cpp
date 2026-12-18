@@ -9,6 +9,7 @@
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
 #include "number_coding.hpp"
+#include "word_coding.hpp"
 #include "sample_coding.hpp"
 #include "video_coding.hpp"
 #include "zip_coding.hpp"
@@ -663,6 +664,26 @@ bool holds_samples(std::span<const std::uint8_t> inner)
     return inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && is_sample_table(inner, 1);
 }
 
+// Whether the region table at `at` is that of a text coded as words: one
+// region, of kind kWords.
+bool is_word_table(std::span<const std::uint8_t> packed, std::size_t at)
+{
+    return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kWords);
+}
+
+// Unpacks into `output` a text coded as words (word_coding.hpp): the region
+// table at `at` (its one region must cover the whole output), then the word
+// code to the end.
+void decode_word_text(std::span<const std::uint8_t> packed, std::size_t at, std::span<std::uint8_t> output)
+{
+    std::vector<CodeRegion> regions;
+    if (!read_code_regions(packed, at, output.size(), regions) || regions.size() != 1 || regions[0].kind != CodeKind::kWords ||
+        regions[0].offset != 0 || regions[0].size != output.size() || output.size() > kMaxWordInput)
+        corrupt("bad word table");
+    if (!decode_words(packed.subspan(at), output))
+        corrupt("word code does not fit the text");
+}
+
 // Unpacks into `output` an input whose arrays of binary samples were taken
 // out and coded as samples (sample_coding.hpp): the region table at `at` (its
 // one region must cover the whole output), the table with the stretches and
@@ -866,6 +887,12 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                 decode_samples(packed, start, output);
                 return;
             }
+            if (is_word_table(packed, start)) {
+                if (header_flags != (kByteCodes | kCodeRegions))
+                    corrupt("bad word table");
+                decode_word_text(packed, start, output);
+                return;
+            }
             if (is_number_table(packed, start)) {
                 if (header_flags != (kByteCodes | kCodeRegions))
                     corrupt("bad number table");
@@ -883,7 +910,8 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                 std::any_of(regions.begin(), regions.end(),
                             [](const CodeRegion& r) {
                                 return r.kind == CodeKind::kSource || r.kind == CodeKind::kPdf || r.kind == CodeKind::kVideo ||
-                                       r.kind == CodeKind::kZip || r.kind == CodeKind::kNumbers || r.kind == CodeKind::kSamples;
+                                       r.kind == CodeKind::kZip || r.kind == CodeKind::kNumbers || r.kind == CodeKind::kSamples ||
+                                       r.kind == CodeKind::kWords;
                             }))
                 corrupt("bad code region table");
             header_flags &= static_cast<std::uint8_t>(~kCodeRegions);

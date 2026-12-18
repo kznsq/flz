@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,6 +49,7 @@
 #include "table_coding.hpp"
 #include "token_coding.hpp"
 #include "video_coding.hpp"
+#include "word_coding.hpp"
 
 namespace fs = std::filesystem;
 using Bytes = std::vector<std::uint8_t>;
@@ -238,6 +240,78 @@ Bytes generated_text(std::size_t size, std::uint32_t seed)
     }
     b.resize(size);
     return b;
+}
+
+// Prose from a small grammar: sentences of articles, adjectives, nouns,
+// verbs and the like, each word class used in its places, names with
+// capitals, now and then a word in capitals or one never seen before;
+// paragraphs broken at a width of 72 with CR LF line ends when `crlf`.
+Bytes generated_prose(std::size_t size, std::uint32_t seed, bool crlf)
+{
+    std::mt19937 rng(seed);
+    const std::array<std::vector<std::string>, 7> words{{
+        {"the", "a", "this", "that", "every", "no", "her", "his", "our"},
+        {"old", "small", "quiet", "bright", "heavy", "early", "strange", "gentle", "broken", "distant", "warm", "pale"},
+        {"house", "river", "letter", "garden", "window", "morning", "road", "friend", "voice", "table", "city", "door", "child", "storm", "picture"},
+        {"opened", "watched", "carried", "followed", "remembered", "found", "kept", "left", "crossed", "painted", "heard", "wanted"},
+        {"slowly", "again", "carefully", "at once", "together", "alone", "later", "quickly"},
+        {"in", "near", "behind", "under", "across", "beside", "towards", "beyond"},
+        {"Anna", "Peter", "London", "Kyiv", "Martha", "Thomas", "Vienna", "Oliver"},
+    }};
+    const auto pick = [&](std::size_t role) { return words[role][rng() % words[role].size()]; };
+    std::string text, line;
+    std::uint32_t made = 0;
+    const std::string end_of_line = crlf ? "\r\n" : "\n";
+    const auto put = [&](const std::string& w) {
+        if (!line.empty() && line.size() + 1 + w.size() > 72) {
+            text += line + end_of_line;
+            line.clear();
+        }
+        line += line.empty() ? w : " " + w;
+    };
+    while (text.size() < size) {
+        std::vector<std::string> sentence;
+        if (rng() % 3 == 0)
+            sentence.push_back(pick(6));
+        else {
+            sentence.push_back(pick(0));
+            if (rng() % 2 == 0)
+                sentence.push_back(pick(1));
+            sentence.push_back(pick(2));
+        }
+        sentence.push_back(pick(3));
+        sentence.push_back(pick(0));
+        if (rng() % 3 == 0)
+            sentence.push_back(pick(1));
+        sentence.push_back(pick(2));
+        if (rng() % 2 == 0) {
+            sentence.push_back(pick(5));
+            sentence.push_back(pick(0));
+            sentence.push_back(pick(2));
+        }
+        if (rng() % 3 == 0)
+            sentence.push_back(pick(4));
+        const std::uint32_t odd = rng() % 40;
+        if (odd == 0) {
+            std::string w = "w" + std::to_string(made++);
+            for (std::uint32_t n = 2 + rng() % 6; n > 0; --n)
+                w += static_cast<char>('a' + rng() % 26);
+            sentence.push_back(w);
+        } else if (odd == 1) {
+            sentence[sentence.size() - 1] = "NOTE";
+        }
+        sentence[0][0] = static_cast<char>(std::toupper(static_cast<unsigned char>(sentence[0][0])));
+        sentence.back() += rng() % 5 == 0 ? "," : ".";
+        for (const std::string& w : sentence)
+            put(w);
+        if (rng() % 8 == 0) {
+            text += line + end_of_line + end_of_line;
+            line.clear();
+        }
+    }
+    text += line + end_of_line;
+    text.resize(size);
+    return Bytes(text.begin(), text.end());
 }
 
 // Matches of modelled streams name sources by their heads (kHeadSources):
@@ -6650,6 +6724,99 @@ void test_arguments()
 // Damaged input must be rejected with flz::Error or decode to some bytes;
 // it must never crash or touch memory outside the buffers (run under the
 // address sanitizer to check the latter).
+// Text coded as words with classes the encoder chooses (word_coding.hpp):
+// the code alone on texts of every shape and on data that is no text, where
+// it must stay exact; at the highest level of the context models prose
+// takes it and packs smaller than the models alone, lower levels and the
+// other codings never take it, and its archives decode.
+void test_word_coding(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    const auto text = [](const std::string& s) { return Bytes(s.begin(), s.end()); };
+    const auto exact = [](const Bytes& data) {
+        const Bytes code = d::encode_words(data);
+        Bytes back(data.size());
+        return d::decode_words(code, back) && back == data;
+    };
+    std::mt19937 rng(23);
+    std::vector<Bytes> inputs = {
+        text("a"), text(" "), text("\n"), text("\r\n"), text(std::string(32, 'a')), text(std::string(33, 'a')), text(std::string(100000, ' ')),
+        text("I A AB Ab aB ABc A1 1A McDonald iPhone HTMLParser getFooBar max_len_x __init__ _x_ X_ \xc3\x84rger \xc3\xa4RGER I'm O'Neil U.S.A. a.B\n"),
+        text("x@A y@@A z A A A @A@ 0\x00\x00a\x00 \x01\x02A\x03b"),
+        text("alpha beta\ngamma delta\ntail \n"),
+    };
+    {
+        std::string all;
+        for (int b = 0; b < 256; ++b)
+            all += static_cast<char>(b);
+        inputs.push_back(text(all + all));
+        std::string wrapped;
+        for (int line = 0; line < 3000; ++line) {
+            std::string l;
+            for (std::uint32_t n = 9 + rng() % 4; n > 0; --n)
+                l += "word ";
+            l.pop_back();
+            constexpr std::array<const char*, 6> kEnds{"\r\n", " \r\n", ",\r\n", ".  \r\n", "\n", "\r\n\r\n"};
+            wrapped += l + kEnds[rng() % kEnds.size()];
+        }
+        inputs.push_back(text(wrapped));
+    }
+    for (const auto& [name, data] : generated_inputs(40000, 24))
+        inputs.push_back(data);
+    inputs.push_back(generated_text(200000, 25));
+    inputs.push_back(generated_source(200000, 26));
+    inputs.push_back(generated_xml(200000, 27));
+    inputs.push_back(generated_prose(150000, 28, true));
+    inputs.push_back(generated_prose(150000, 29, false));
+    for (const Bytes& data : inputs)
+        CHECK(exact(data));
+    // A code with a wrong version, flags, count or size is refused.
+    {
+        const Bytes data = generated_prose(20000, 30, false);
+        const Bytes code = d::encode_words(data);
+        Bytes back(data.size());
+        for (const std::size_t at : {std::size_t{0}, std::size_t{1}, std::size_t{2}}) {
+            Bytes bad = code;
+            bad[at] = static_cast<std::uint8_t>(bad[at] + 0x40);
+            CHECK(!d::decode_words(bad, back));
+        }
+        Bytes shorter(data.size() - 1), longer(data.size() + 1);
+        CHECK(!d::decode_words(code, shorter));
+        CHECK(!d::decode_words(code, longer));
+    }
+    const Bytes prose = generated_prose(300000, 31, true);
+    flz::CompressOptions options;
+    options.context_model = true;
+    options.level = flz::kMaxLevel;
+    const Bytes packed = flz::compress(prose, options);
+    CHECK(region_kinds(packed, prose.size()) == std::vector<d::CodeKind>{d::CodeKind::kWords});
+    CHECK(flz::decompress(packed) == prose);
+    CHECK(flz::compress(prose, options) == packed);
+    {
+        const Bytes models_alone = flz::compress(prose, [] {
+            flz::CompressOptions o;
+            o.context_model = true;
+            o.level = flz::kDefaultLevel;
+            return o;
+        }());
+        CHECK(region_kinds(models_alone, prose.size()).empty());
+        if (packed.size() >= models_alone.size()) {
+            std::fprintf(stderr, "word coding does not pay: %zu vs %zu\n", packed.size(), models_alone.size());
+            ++g_failures;
+        }
+    }
+    for (int coding = 0; coding < 4; ++coding) {
+        flz::CompressOptions o;
+        o.context_model = coding == 1;
+        o.byte_codes = coding == 2;
+        o.token_cells = coding == 3;
+        o.level = coding == 1 ? flz::kDefaultLevel : flz::kMaxLevel;
+        CHECK(region_kinds(flz::compress(prose, o), prose.size()) != std::vector<d::CodeKind>{d::CodeKind::kWords});
+    }
+    // An archive fixed when the coding was introduced.
+    CHECK(flz::decompress(read_file(dir / "words_m4x.flz")) == generated_prose(40000, 32, false));
+}
+
 void test_corrupt_input(const fs::path& dir)
 {
     std::mt19937 rng(1);
@@ -6661,6 +6828,7 @@ void test_corrupt_input(const fs::path& dir)
                              "png_rgb16_m3y.flz", "png_pillow_net_m3x.flz", "png_rgba_net_m3x.flz", "pdf_m3y.flz", "pdf_m3x.flz",
                              "video_m3y.flz", "video_m3x.flz", "zip_m3y.flz", "zip_m3x.flz", "numbers_m3y.flz", "numbers_m3x.flz",
                              "samples_m3y.flz", "samples_m3x.flz", "samples_shared_m3y.flz", "samples_shared_m3x.flz", "samples_speed.flz", "records_m3y.flz", "columns_m3y.flz", "kinds_m3y.flz",
+                             "words_m4x.flz",
                              "raw_speed.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
@@ -7222,6 +7390,7 @@ int main(int argc, char* argv[])
         {"zip coding", test_zip_coding},
         {"number coding", test_number_coding},
         {"literal contexts", test_literal_contexts},
+        {"word coding", test_word_coding},
         {"quick pictures", [](const fs::path&) { test_quick_pictures(); }},
         {"sample coding", test_sample_coding},
         {"xz speed", test_xz_speed},

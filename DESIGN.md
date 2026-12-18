@@ -48,6 +48,18 @@ numbers (21% smaller on a scripting dictionary). So are PDF documents whose
 pages are plain text, and files that are text only in part. Level 4 does the
 same for all text of 4 KiB or more.
 
+At level 4 the context models also code text of 16 KiB to 128 MiB as words
+with classes the encoder chooses (kind 23, below), on a thread of their own,
+and the smaller output is kept. The encoder reads the whole text first and
+sorts its words into 128 classes by how they are used (exchange clustering on
+neighbouring words), so that a word is predicted through its class; a word is
+coded as the path to its class along a tree of the classes, its place in the
+class, and its spelling the first time only. On eleven text files of 5 to
+41 MB `-x -m4` packs 10–28% smaller than without it; the five text files of
+the Silesia corpus pack to 9,632,377 bytes, against 11,552,175 before and
+12,121,648 with 7-Zip's PPMd. Unpacking those texts takes two to three times
+as long as before (1.5 to 4 MB/s) and about 400 MB.
+
 With `-x` and `-y`, the machine code of an executable (Mach-O, also universal,
 ELF or PE, for 64-bit Arm or x86) is transformed before compression and
 restored after decompression: a call stores the distance to the function it
@@ -694,7 +706,8 @@ whole input with the zlib streams of its PDF documents decompressed, 19 = the
 whole input with the slice data of its H.264 videos coded by a model, 20 = the
 whole input with the deflate members of its ZIP and gzip files decompressed,
 21 = the whole input with its numerals coded as numbers, 22 = the whole input
-with its arrays of binary samples coded as samples, below),
+with its arrays of binary samples coded as samples, 23 = the whole input, a
+text coded as words with classes, below),
 its distance from the end of the region before (from the start of the data for
 the first) and its size. 64-bit Arm regions start and end on multiples of 4.
 Positions below are offsets in the whole unpacked data.
@@ -1507,6 +1520,24 @@ codes: it is the same few bytes over and over, each a token of its own, which
 byte codes pack as small as token cells do and unpack in far less memory. The classic coding never takes numerals out, and no coding
 does in an input whose H.264 video it takes (kind 19).
 
+**Words with classes (kind 23).** Byte 0 is 17 (byte codes and code regions)
+whatever the coding, and the table holds one region of kind 23, the whole
+unpacked data. The word code follows to the end:
+[src/word_coding.hpp](src/word_coding.hpp) is the definition. In short: a
+version byte (1); a flag byte (1: line breaks that stand for a space are
+flagged after the next word; 2: line breaks are CR LF); a varint with the
+number of separator-and-word pairs; the class tree of the separators, then
+that of the words, each a varint with the number of classes and, per class in
+the order of the tree's leaves, a byte with the length of its code and a byte
+of flags (1: the class holds one type; 2: the class of the types that come
+once); then the decisions of a binary arithmetic coder to the end. The text
+is separators and words in turn; a token is its class code, its place in the
+class (or a new type, which is then spelled; a rare type is always spelled),
+and for a word in lower case its case form; all decisions are mixed from
+adaptive predictions in integer arithmetic. Only the context models at level
+4 write this kind. The word code holds no other stream; the stream inside a
+region of kind 18 to 22 may be of kind 23.
+
 **Samples (kind 22).** Byte 0 is 17 (byte codes and code regions) whatever the
 coding, and the table holds one region of kind 22, the whole unpacked data.
 The table of the stretches follows: a varint with the size of the rest (the
@@ -1794,8 +1825,9 @@ transforms are defined by [src/code_filter.hpp](src/code_filter.hpp) and
 [src/deflate_coding.hpp](src/deflate_coding.hpp) and
 [src/image_coding.hpp](src/image_coding.hpp), the PDF streams by
 [src/pdf_coding.hpp](src/pdf_coding.hpp), the ZIP and gzip members by
-[src/zip_coding.hpp](src/zip_coding.hpp), and the numerals of kind 21 by
-[src/number_coding.hpp](src/number_coding.hpp). The pictures and mosaics of the
+[src/zip_coding.hpp](src/zip_coding.hpp), the numerals of kind 21 by
+[src/number_coding.hpp](src/number_coding.hpp), and the words of kind 23 by
+[src/word_coding.hpp](src/word_coding.hpp). The pictures and mosaics of the
 quick coder are defined by [src/quick_picture.hpp](src/quick_picture.hpp).
 
 ## Notes
@@ -1837,6 +1869,12 @@ quick coder are defined by [src/quick_picture.hpp](src/quick_picture.hpp).
   bytes per distinct token, in both directions. The encoder holds a second
   set of tables to price the tokens, on a thread of its own, and 9 bytes per
   token.
+* Words with classes (kind 23) take tables of about 400 MB to unpack a text
+  of 10 MB (less for shorter texts), most of them buckets of predictions that
+  cost nothing until they are used. The encoder holds the words of the text
+  as well, and codes it with the context models at the same time, so `-x -m4`
+  takes 0.7 to 1.3 GB to pack such a text, and 2.4 GB for a table of numbers
+  of 33 MB, which is also coded with its numerals taken out.
 * A `.flz` file never claims more than 16,384 times its packed size, so that
   a damaged header cannot ask for an absurd amount of memory. `-x`, `-y` and
   `-z` can pack very repetitive input tighter than that; such input is
