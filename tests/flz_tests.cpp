@@ -4089,8 +4089,9 @@ void test_pdf_text(const fs::path& dir)
 // and blocks of text-like strokes; `length`: the sub-blocks' length; `early`:
 // the table is cleared one code earlier, and the first picture is noise,
 // which fills it; with `uneven`, the last picture's sub-blocks are of
-// different lengths.
-Bytes generated_gif(int images, std::uint32_t seed, int length, bool early, bool uneven = false)
+// different lengths; with `optimised`, the first picture is written by an
+// encoder that takes shorter strings in places.
+Bytes generated_gif(int images, std::uint32_t seed, int length, bool early, bool uneven = false, bool optimised = false)
 {
     namespace d = flz::detail;
     std::mt19937 rng(seed);
@@ -4118,7 +4119,13 @@ Bytes generated_gif(int images, std::uint32_t seed, int length, bool early, bool
                     v = static_cast<std::uint8_t>(7 + image);
             }
         g.push_back(4);
-        const Bytes lzw = d::gif_detail::encode_lzw(px, 4, early);
+        // An optimising encoder: at every 97th string a shorter one, and a
+        // string with two codes coded by the newer.
+        std::vector<d::gif_detail::LzwShort> shorts;
+        if (optimised && image == 0)
+            for (std::uint32_t step = 50; step < 1500; step += 97)
+                shorts.push_back({step, 1});
+        const Bytes lzw = d::gif_detail::encode_lzw(px, 4, early, shorts, optimised && image == 0);
         std::size_t at = 0;
         for (int b = 0; at < lzw.size(); ++b) {
             const std::size_t n = std::min<std::size_t>(uneven && image + 1 == images ? 100 + 50 * (b % 3) : static_cast<std::size_t>(length), lzw.size() - at);
@@ -4166,6 +4173,18 @@ void test_gif_coding(const fs::path& dir)
         const Bytes gif = generated_gif(3, 9, 255, false, true);
         const d::GifTransform t = d::transform_gifs(gif, {});
         CHECK(t.pictures.size() == 2 && rebuilt(gif, t));
+    }
+    {
+        // An optimising encoder's picture: the places of its shorter strings are kept.
+        const Bytes gif = generated_gif(3, 13, 255, false, false, true);
+        const d::GifTransform t = d::transform_gifs(gif, {});
+        CHECK(t.pictures.size() == 3 && rebuilt(gif, t));
+        if (!t.pictures.empty())
+            CHECK((t.pictures[0].flags & d::kGifShorts) != 0 && !t.pictures[0].shorts.empty());
+        flz::CompressOptions quick;
+        quick.byte_codes = true;
+        quick.xz_speed = true;
+        CHECK(flz::decompress(flz::compress(gif, quick)) == gif);
     }
     {
         // A start of a joined file inside the first picture of the second file.

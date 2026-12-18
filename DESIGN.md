@@ -50,7 +50,8 @@ same for all text of 4 KiB or more.
 
 At level 4 the context models also code text of 16 KiB to 1 GiB as words
 with classes the encoder chooses (kind 23, below), and the smaller output is
-kept: up to 128 MiB on a thread of their own, beside the context models;
+kept, the word code only when it is a fiftieth smaller at least, as it
+unpacks about three times as slowly: up to 128 MiB on a thread of their own, beside the context models;
 larger texts after them, so that the two never hold their memory at once.
 The encoder reads the whole text first and sorts its words into 128 classes
 (512 above 128 MiB) by how they are used (exchange clustering on
@@ -1567,8 +1568,12 @@ the number of pictures (one or more); per picture, in order, a varint with the
 bytes kept as they are since the end of the picture before (or the start),
 counted in the transformed input, a varint with its number of pixels (one or
 more), its LZW minimum code size (2 to 8), a flags byte (1: the table is
-cleared one code earlier; the other bits 0) and the length of its sub-blocks
-(1 to 255). Then a whole packed stream, with its own byte 0, that unpacks to
+cleared one code earlier; 2: the places of shorter strings follow; 4, only
+with 2: a string with two codes is coded by the newer; the other bits 0), the
+length of its sub-blocks (1 to 255), and with flag 2 a varint with the number
+of shorter strings, then per string a varint with its step (the number of
+strings before it, clear codes not counted) less that of the one before and a
+varint with its length. Then a whole packed stream, with its own byte 0, that unpacks to
 the transformed input; it never holds a region of kind 19, 20 or 25 itself,
 while the stream inside a kind 20 region may be of kind 25. The decoder
 unpacks the transformed input and puts the input together: the bytes kept,
@@ -1579,7 +1584,11 @@ files show: a clear code first; codes as long as the table needs, one bit
 longer when the next free code reaches a power of two, up to 12 bits; when the
 table is full (the next free code 4096, or with flag 1 already 4095), a clear
 code and a fresh table; the end code last; the bits packed least significant
-first, the last byte filled with zeros.
+first, the last byte filled with zeros. Encoders that optimise take a shorter
+string than the longest the table holds in places: at those steps the
+string is as long as the table says, and the entry it makes may give a
+string a second code, by which that string is coded from then on with flag 4
+(by its first code without).
 
 The encoder looks for pictures in an input that holds `GIF8`, at every
 GIF87a or GIF89a signature whose blocks it can follow to the end of the
@@ -1589,13 +1598,18 @@ but for a shorter last one, its LZW data decodes into exactly as many pixels
 as its image descriptor names, and the data written again from them is the
 same, byte for byte; not across the start of a joined file, and only while
 the transformed input stays within its limit. Every picture so taken is kept,
-as LZW packs much worse than the coders after it. Where the unpacking time is
-held to a limit (`-s`), and in the classic coding, no picture is
-decompressed. The Silesia corpus's tar file of Samba's source holds 102 GIF
-files, of which 72 pictures (742 KB of LZW data) are taken: with `-x -m4` it
-packs 10.9% smaller (2,441,985 bytes against 2,739,434) and unpacks in the
-same time; Mozilla's tar file, whose GIF files lie in ZIP archives, 1.1%
-smaller.
+as LZW packs much worse than the coders after it. The strings of a picture
+are read from its LZW data and compared with the longest the table holds;
+the places where they are shorter are kept, if writing the data again with
+them gives it back. Where the unpacking time is held to a limit (`-s`), the
+pictures are decompressed only when writing their LZW data again (6 ns a
+pixel) and the byte codes of the larger input fit into it; the classic
+coding never decompresses them. The Silesia corpus's tar file of Samba's
+source holds 102 GIF files, of which 92 pictures are taken: with `-x -m4` it
+packs to 2,333,717 bytes, against 2,423,238 without (or 2,739,434 without
+word code version 4 either), and with `-s` 11.4% smaller (3,183,268 against
+3,592,346), unpacked in 0.13 s; Mozilla's tar file, whose GIF files lie in
+ZIP archives, 1.1% smaller with `-x -m4`.
 
 **PDF text (kind 24).** Byte 0 is 17 (byte codes and code regions) whatever
 the coding, and the table holds one region of kind 24, the whole unpacked

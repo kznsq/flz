@@ -37,6 +37,7 @@ inline constexpr std::int64_t kCameraSample[8] = {12, 4, 8, 14, 13, 8, 10, 12};
 inline constexpr std::int64_t kJpegByte = 210;       // a byte of a JPEG image (jpeg_coding.hpp)
 inline constexpr std::int64_t kVideoByte = 570;      // a byte of slice data (video_coding.hpp)
 inline constexpr std::int64_t kPngByte = 3;          // a byte of a PNG file's rows, for its filters and checks
+inline constexpr std::int64_t kGifPixel = 6;         // a GIF picture's pixel, its LZW data written again (gif_coding.hpp)
 // Deflate data written again, per decompressed byte, by the level of the
 // replay (deflate_coding.hpp).
 inline constexpr std::int64_t kReplayed[10] = {4, 5, 6, 8, 18, 25, 35, 60, 120, 160};

@@ -4444,9 +4444,12 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
         } catch (const std::bad_alloc&) {
             return other;  // no memory for the word code: the stream already made
         }
+        // The word code unpacks about three times as slowly: it is kept only
+        // where it is a fiftieth smaller at least, not for a near tie, as on
+        // a database whose records hold some text.
         std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
         write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kWords}});
-        if (out.size() + code.size() >= other.size())
+        if (out.size() + code.size() >= other.size() - other.size() / 50)
             return other;
         out.insert(out.end(), code.begin(), code.end());
         return out;
@@ -4895,16 +4898,28 @@ std::vector<std::uint8_t> encode_documents(std::span<const std::uint8_t> input, 
 // its pictures decompressed in place, after the table that writes it again;
 // the transformed input is coded as the input would be, its PDF documents
 // included. Every picture whose LZW data is written again exactly is taken:
-// LZW packs pictures far less than the coders after it. Not where the
-// unpacking time is held to a limit.
+// LZW packs pictures far less than the coders after it. Where the unpacking
+// time is held to a limit, only when writing the LZW data again and byte
+// codes for the larger input fit into it.
 std::vector<std::uint8_t> encode_gifs(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
 {
-    if (pace == nullptr && may_transform(input, options) && holds(input, "GIF8")) {
+    if (may_transform(input, options) && holds(input, "GIF8") && (pace == nullptr || pace->left() > 0)) {
         GifTransform gifs = transform_gifs(input, options.member_starts);
+        if (pace != nullptr && !gifs.pictures.empty()) {
+            std::uint64_t pixels = 0;
+            for (const GifPicture& g : gifs.pictures)
+                pixels += g.pixels;
+            const std::int64_t time = static_cast<std::int64_t>(pixels) * unpack_time::kGifPixel +
+                                      unpack_time::byte_codes(0, gifs.transformed.size() - std::min(gifs.transformed.size(), input.size()));
+            if (pace->fits(time))
+                pace->take(time);
+            else
+                gifs.pictures.clear();
+        }
         if (!gifs.pictures.empty()) {
             CompressOptions inner = options;
             inner.member_starts = std::move(gifs.member_starts);
-            const std::vector<std::uint8_t> packed = encode_documents(gifs.transformed, inner, both_ways);
+            const std::vector<std::uint8_t> packed = encode_documents(gifs.transformed, inner, both_ways, pace);
             std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
             write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kGif}});
             write_gif_table(out, gifs);

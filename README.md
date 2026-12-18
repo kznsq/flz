@@ -383,7 +383,9 @@ mode but `-1`, with no further option.
   data where it stands, codes the pixels with the rest of the input, and
   when unpacking writes the LZW data again exactly as the file had it. The
   tar file of Samba's source in the Silesia corpus, which holds 102 GIF
-  files, packs 11% smaller with `-x -m4`.
+  files, packs 15% smaller with `-x -m4` and 11% smaller with `-s`. Pictures
+  from encoders that optimise their strings are taken too: the few places
+  where they chose a shorter string are kept.
 - **H.264 videos**. Most video (screen recordings, phone and camera video,
   much of the web) is H.264, and its last step is an arithmetic coder, CABAC,
   whose output no general compressor can shrink. FLZ follows the video's

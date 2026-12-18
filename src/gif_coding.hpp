@@ -14,7 +14,10 @@
 // with flag 1 already 4095), a clear code and a fresh table; the end code
 // last; the bits packed least significant first, the last byte filled with
 // zeros; the bytes in sub-blocks of one length but for the last, which is
-// shorter or as long.
+// shorter or as long. Encoders that optimise take a shorter string than the
+// longest the table holds in places: those places are kept (flag 2), and a
+// string that so gets a second code is coded by the first, or with flag 4 by
+// the second.
 //
 // Table, after a code region table whose one region, of kind kGif, covers the
 // whole input: a varint with the size of the transformed input; a varint with
@@ -22,7 +25,12 @@
 // the bytes kept as they are since the end of the picture before (or the
 // start), counted in the transformed input; a varint with its number of
 // pixels (one or more); its minimum code size (2 to 8); a flags byte (1: the
-// table is cleared one code earlier); the length of its sub-blocks (1 to 255).
+// table is cleared one code earlier; 2: shorter strings follow; 4, only with
+// 2: a string with two codes is coded by the newer); the length of its
+// sub-blocks (1 to 255); with flag 2, a varint with the number of shorter
+// strings (one or more), then per string a varint with its step (counted
+// from 0, clear codes not counted) less that of the one before (for the
+// first, its step) and a varint with its length in pixels.
 // Then the packed stream, with its own byte 0, of the transformed input; it
 // never holds a region of kind kGif, kVideo or kZip itself.
 #pragma once
@@ -89,7 +97,8 @@ inline std::vector<std::uint32_t> interlaced_rows(std::uint32_t height)
 
 // Decodes LZW data of minimum code size `min` into exactly `count` pixels;
 // false when it is not such data or does not end with the end code.
-inline bool decode_lzw(std::span<const std::uint8_t> data, int min, std::size_t count, std::vector<std::uint8_t>& pixels)
+inline bool decode_lzw(std::span<const std::uint8_t> data, int min, std::size_t count, std::vector<std::uint8_t>& pixels,
+                       std::vector<std::uint32_t>* lengths = nullptr)
 {
     const std::uint32_t clear = 1u << min, end = clear + 1;
     std::vector<std::uint16_t> prefix(4096);
@@ -147,6 +156,8 @@ inline bool decode_lzw(std::span<const std::uint8_t> data, int min, std::size_t 
         stack[depth++] = suffix[entry];
         if (depth > count - pixels.size())
             return false;
+        if (lengths != nullptr)
+            lengths->push_back(static_cast<std::uint32_t>(depth));
         while (depth > 0)
             pixels.push_back(stack[--depth]);
         previous = code;
@@ -155,64 +166,117 @@ inline bool decode_lzw(std::span<const std::uint8_t> data, int min, std::size_t 
     }
 }
 
-// The LZW data of `pixels` as the encoder at the top of this file writes it.
-inline std::vector<std::uint8_t> encode_lzw(std::span<const std::uint8_t> pixels, int min, bool early_clear)
+// A place where the encoder takes a shorter string than the longest the
+// table holds: at its `step`-th string (counted from 0, clear codes not
+// counted), one of `length` pixels.
+struct LzwShort {
+    std::uint32_t step = 0, length = 0;
+};
+
+// The LZW data of `pixels` as the encoder at the top of this file writes it,
+// taking the shorter strings `shorts` (in order of their steps). With
+// `lengths`, the lengths its strings must have instead: `shorts` is filled in
+// with the places where they are shorter than the longest; false when one is
+// longer.
+inline bool lzw_strings(std::span<const std::uint8_t> pixels, int min, bool early_clear, bool newest, std::vector<LzwShort>& shorts,
+                        const std::vector<std::uint32_t>* lengths, std::vector<std::uint8_t>* out_bytes)
 {
     const std::uint32_t clear = 1u << min, end = clear + 1;
     const std::uint32_t full = early_clear ? 4095 : 4096;
-    // Open addressing: key (prefix << 8 | byte) + 1, value code.
+    // Open addressing: key (prefix << 8 | byte) + 1, value code; a string
+    // that gets a second code keeps the first, or with `newest` the second.
     constexpr std::size_t kSlots = 1 << 14;
     std::vector<std::uint32_t> keys(kSlots), values(kSlots);
-    std::vector<std::uint8_t> out;
+    const auto find = [&](std::uint32_t key, std::size_t& slot) {
+        slot = (key * 2654435761u) >> 18;
+        while (keys[slot] != 0) {
+            if (keys[slot] == key)
+                return true;
+            slot = (slot + 1) & (kSlots - 1);
+        }
+        return false;
+    };
     std::uint64_t acc = 0;
     int filled = 0;
     int size = min + 1;
     const auto emit = [&](std::uint32_t code) {
+        if (out_bytes == nullptr)
+            return;
         acc |= std::uint64_t{code} << filled;
         filled += size;
         while (filled >= 8) {
-            out.push_back(static_cast<std::uint8_t>(acc));
+            out_bytes->push_back(static_cast<std::uint8_t>(acc));
             acc >>= 8;
             filled -= 8;
         }
     };
+    if (lengths != nullptr)
+        shorts.clear();
     emit(clear);
     std::uint32_t next = end + 1;
-    std::uint32_t current = pixels.empty() ? 0 : pixels[0];
-    for (std::size_t i = 1; i < pixels.size(); ++i) {
-        const std::uint32_t key = (current << 8 | pixels[i]) + 1;
-        std::size_t slot = (key * 2654435761u) >> 18;
-        bool found = false;
-        while (keys[slot] != 0) {
-            if (keys[slot] == key) {
-                found = true;
+    std::size_t next_short = 0;
+    std::uint32_t step = 0;
+    for (std::size_t pos = 0; pos < pixels.size(); ++step) {
+        // The longest string the table holds at `pos`, or as long as told.
+        std::uint32_t limit = UINT32_MAX;
+        if (lengths != nullptr) {
+            if (step >= lengths->size())
+                return false;
+            limit = (*lengths)[step];
+        } else if (next_short < shorts.size() && shorts[next_short].step == step) {
+            limit = shorts[next_short++].length;
+        }
+        std::uint32_t current = pixels[pos], length = 1;
+        std::size_t slot = 0;
+        bool cut = false;  // stopped by `limit` where the table holds a longer string
+        while (pos + length < pixels.size() && find((current << 8 | pixels[pos + length]) + 1, slot)) {
+            if (length == limit) {
+                cut = true;
                 break;
             }
-            slot = (slot + 1) & (kSlots - 1);
-        }
-        if (found) {
             current = values[slot];
-            continue;
+            ++length;
+        }
+        if (lengths != nullptr) {
+            if (limit > length)
+                return false;
+            if (cut)
+                shorts.push_back({step, limit});
         }
         emit(current);
-        if (next < full) {
-            keys[slot] = key;
-            values[slot] = next++;
-            if (next > (1u << size) && size < 12)
-                ++size;
-        } else {
-            emit(clear);
-            std::fill(keys.begin(), keys.end(), 0u);
-            next = end + 1;
-            size = min + 1;
+        pos += length;
+        if (pos < pixels.size()) {
+            if (next < full) {
+                const std::uint32_t key = (current << 8 | pixels[pos]) + 1;
+                if (!find(key, slot) || newest) {
+                    keys[slot] = key;
+                    values[slot] = next;
+                }
+                ++next;
+                if (next > (1u << size) && size < 12)
+                    ++size;
+            } else {
+                emit(clear);
+                std::fill(keys.begin(), keys.end(), 0u);
+                next = end + 1;
+                size = min + 1;
+            }
         }
-        current = pixels[i];
     }
-    if (!pixels.empty())
-        emit(current);
     emit(end);
-    if (filled > 0)
-        out.push_back(static_cast<std::uint8_t>(acc));
+    if (out_bytes != nullptr && filled > 0)
+        out_bytes->push_back(static_cast<std::uint8_t>(acc));
+    return lengths == nullptr || step == lengths->size();
+}
+
+// The LZW data of `pixels` as the encoder at the top of this file writes it,
+// with the shorter strings `shorts`.
+inline std::vector<std::uint8_t> encode_lzw(std::span<const std::uint8_t> pixels, int min, bool early_clear, const std::vector<LzwShort>& shorts = {},
+                                            bool newest = false)
+{
+    std::vector<std::uint8_t> out;
+    std::vector<LzwShort> given = shorts;
+    lzw_strings(pixels, min, early_clear, newest, given, nullptr, &out);
     return out;
 }
 
@@ -301,6 +365,7 @@ struct GifPicture {
     std::size_t offset = 0, stored = 0;  // in the input: where its region starts, and its bytes
     std::size_t pixels = 0;
     std::uint8_t min = 0, flags = 0, length = 0;
+    std::vector<gif_detail::LzwShort> shorts;
 };
 
 // An input with the LZW data of its GIF pictures decompressed in place.
@@ -311,6 +376,9 @@ struct GifTransform {
 };
 
 inline constexpr std::uint8_t kGifEarlyClear = 1;
+inline constexpr std::uint8_t kGifShorts = 2;  // the places of shorter strings follow
+inline constexpr std::uint8_t kGifNewest = 4;  // a string with two codes is coded by the newer (only with kGifShorts)
+inline constexpr std::size_t kMaxShorts = 1 << 16;
 
 // The most the transformed input may hold for an input of `size` bytes.
 inline std::uint64_t max_gif_transformed(std::uint64_t size) { return std::min<std::uint64_t>(size * 16 + 4096, std::uint64_t{1} << 30); }
@@ -339,19 +407,30 @@ inline GifTransform transform_gifs(std::span<const std::uint8_t> data, const std
         if (read_blocks(region, 1, &lzw, &lengths) != region.size() || lengths.empty())
             continue;
         const std::uint8_t length = lengths[0];
+        std::vector<std::uint32_t> strings;
         if (std::any_of(lengths.begin(), lengths.end() - 1, [&](std::uint8_t l) { return l != length; }) || lengths.back() > length ||
-            !decode_lzw(lzw, min, count, px))
+            !decode_lzw(lzw, min, count, px, &strings))
             continue;
-        int early = -1;
-        for (const int e : {0, 1})
-            if (encode_lzw(px, min, e != 0) == lzw) {
-                early = e;
+        // The encoder's strings: the longest the table holds but at the
+        // places it took shorter ones, which are kept.
+        int early = -1, newest = 0;
+        std::vector<LzwShort> shorts;
+        for (const int v : {0, 1, 2, 3}) {
+            const bool e = (v & 1) != 0, n = (v & 2) != 0;
+            std::vector<LzwShort> found_shorts;
+            if (lzw_strings(px, min, e, n, found_shorts, &strings, nullptr) && found_shorts.size() <= kMaxShorts &&
+                (n == 0 ? true : !found_shorts.empty()) && encode_lzw(px, min, e, found_shorts, n) == lzw) {
+                early = e ? 1 : 0;
+                newest = n ? 1 : 0;
+                shorts = std::move(found_shorts);
                 break;
             }
+        }
         if (early < 0)
             continue;
         out.pictures.push_back({static_cast<std::size_t>(r.offset), static_cast<std::size_t>(r.size), count, static_cast<std::uint8_t>(min),
-                                static_cast<std::uint8_t>(early ? kGifEarlyClear : 0), length});
+                                static_cast<std::uint8_t>((early ? kGifEarlyClear : 0) | (shorts.empty() ? 0 : kGifShorts) | (newest ? kGifNewest : 0)), length,
+                                std::move(shorts)});
         pixels.push_back(std::move(px));
         grown = grown - r.size + count;
     }
@@ -390,6 +469,15 @@ inline void write_gif_table(std::vector<std::uint8_t>& out, const GifTransform& 
         out.push_back(g.min);
         out.push_back(g.flags);
         out.push_back(g.length);
+        if (g.flags & kGifShorts) {
+            write_varint(out, g.shorts.size());
+            std::uint32_t step = 0;
+            for (const gif_detail::LzwShort& s : g.shorts) {
+                write_varint(out, s.step - step);
+                write_varint(out, s.length);
+                step = s.step;
+            }
+        }
         end = g.offset + g.stored;
     }
 }
@@ -397,6 +485,7 @@ inline void write_gif_table(std::vector<std::uint8_t>& out, const GifTransform& 
 struct GifEntry {
     std::size_t at = 0, pixels = 0;  // in the transformed input
     std::uint8_t min = 0, flags = 0, length = 0;
+    std::vector<gif_detail::LzwShort> shorts;
 };
 
 // Reads a table at `at` for an input of `output_size` bytes and moves `at`
@@ -422,8 +511,24 @@ inline bool read_gif_table(std::span<const std::uint8_t> in, std::size_t& at, st
         e.flags = in[at + 1];
         e.length = in[at + 2];
         at += 3;
-        if (e.min < 2 || e.min > 8 || (e.flags & ~kGifEarlyClear) != 0 || e.length == 0)
+        if (e.min < 2 || e.min > 8 || (e.flags & ~(kGifEarlyClear | kGifShorts | kGifNewest)) != 0 || e.length == 0 ||
+            ((e.flags & kGifNewest) != 0 && (e.flags & kGifShorts) == 0))
             return false;
+        if (e.flags & kGifShorts) {
+            std::uint64_t n = 0, step = 0;
+            if (!read_varint(in, at, n) || n == 0 || n > kMaxShorts || n > pixels)
+                return false;
+            for (std::uint64_t s = 0; s < n; ++s) {
+                std::uint64_t steps = 0, length = 0;
+                if (!read_varint(in, at, steps) || (s > 0 && steps == 0) || steps > pixels || !read_varint(in, at, length) || length == 0 ||
+                    length >= 4096)
+                    return false;
+                step += steps;
+                if (step > pixels)
+                    return false;
+                e.shorts.push_back({static_cast<std::uint32_t>(step), static_cast<std::uint32_t>(length)});
+            }
+        }
         entries.push_back(e);
         t += gap + pixels;
     }
@@ -451,7 +556,7 @@ inline bool restore_gifs(const std::vector<GifEntry>& entries, std::span<const s
         if (std::any_of(px.begin(), px.end(), [&](std::uint8_t v) { return v >= limit; }))
             return false;
         region.assign(1, e.min);
-        write_blocks(region, encode_lzw(px, e.min, (e.flags & kGifEarlyClear) != 0), e.length);
+        write_blocks(region, encode_lzw(px, e.min, (e.flags & kGifEarlyClear) != 0, e.shorts, (e.flags & kGifNewest) != 0), e.length);
         if (region.size() > out.size() - o)
             return false;
         std::copy(region.begin(), region.end(), out.begin() + static_cast<std::ptrdiff_t>(o));
