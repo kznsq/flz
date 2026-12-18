@@ -1388,4 +1388,171 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
     }
 }
 
+namespace {
+
+using namespace detail;
+
+const char* kind_name(CodeKind k)
+{
+    switch (k) {
+    case CodeKind::kArm64: return "Arm64 code";
+    case CodeKind::kX86: return "x86 code";
+    case CodeKind::kX86_64: return "x86-64 code";
+    case CodeKind::kX86Split: return "x86-64 code, branches apart";
+    case CodeKind::kEhFrame: case CodeKind::kEhFrameHeader: case CodeKind::kExceptionTable: case CodeKind::kArmIndex: case CodeKind::kArmTable:
+        return "unwind tables";
+    case CodeKind::kX86_64Fields: case CodeKind::kX86Fields: return "x86 code, fields apart";
+    case CodeKind::kXml: return "XML";
+    case CodeKind::kSource: return "source text";
+    case CodeKind::kSensor: return "raw sensor data";
+    case CodeKind::kJpeg: return "JPEG images";
+    case CodeKind::kStored: return "camera data kept as it is";
+    case CodeKind::kPng: return "PNG images";
+    case CodeKind::kPdf: return "PDF streams";
+    case CodeKind::kVideo: return "H.264 video";
+    case CodeKind::kZip: return "ZIP members";
+    case CodeKind::kNumbers: return "numbers";
+    case CodeKind::kSamples: return "samples";
+    case CodeKind::kWords: return "words";
+    case CodeKind::kPdfText: return "PDF text";
+    case CodeKind::kGif: return "GIF pictures";
+    }
+    return "regions";
+}
+
+std::string coding_name(std::uint8_t flags)
+{
+    if (flags == kTokenCells)
+        return "token cells";
+    if (flags & kModelled) {
+        std::string s = "context models";
+        if (flags & kRichTextContexts)
+            s += ", rich text contexts";
+        else if (flags & kTextContexts)
+            s += ", text contexts";
+        else if (flags & kWordContexts)
+            s += ", word contexts";
+        return s;
+    }
+    if (flags & kByteCodes)
+        return "byte codes";
+    return "classic";
+}
+
+std::string with_count(const char* name, std::uint64_t count)
+{
+    return std::string(name) + " (" + std::to_string(count) + ")";
+}
+
+// The description of a packed stream of `size` unpacked bytes; `depth`
+// bounds the transforms inside one another.
+std::string describe_stream(std::span<const std::uint8_t> s, std::uint64_t size, int depth)
+{
+    if (size == 0 || s.empty())
+        return "empty";
+    if (depth > 8)
+        return "?";
+    const std::uint8_t flags = s[0];
+    const bool regions_follow = (flags & kCodeRegions) != 0 && (flags & (kModelled | kByteCodes)) != 0 && flags != kTokenCells;
+    if (!regions_follow)
+        return coding_name(flags);
+    std::size_t at = 1;
+    std::vector<CodeRegion> regions;
+    if (!read_code_regions(s, at, size, regions) || regions.empty())
+        return coding_name(flags) + ", ?";
+    const auto inner = [&](std::uint64_t inner_size) { return describe_stream(s.subspan(std::min(at, s.size())), inner_size, depth + 1); };
+    if (regions.size() == 1 && regions[0].offset == 0 && regions[0].size == size) {
+        const CodeKind k = regions[0].kind;
+        std::uint64_t transformed = 0;
+        switch (k) {
+        case CodeKind::kPdf: {
+            std::vector<PdfEntry> entries;
+            if (read_pdf_table(s, at, size, transformed, entries))
+                return with_count(kind_name(k), entries.size()) + " > " + inner(transformed);
+            break;
+        }
+        case CodeKind::kZip: {
+            std::vector<ZipEntry> entries;
+            if (read_zip_table(s, at, size, transformed, entries))
+                return with_count(kind_name(k), entries.size()) + " > " + inner(transformed);
+            break;
+        }
+        case CodeKind::kGif: {
+            std::vector<GifEntry> entries;
+            if (read_gif_table(s, at, size, transformed, entries))
+                return with_count(kind_name(k), entries.size()) + " > " + inner(transformed);
+            break;
+        }
+        case CodeKind::kVideo: {
+            VideoTable t;
+            if (read_video_table(s, at, size, t))
+                return with_count(kind_name(k), t.entries.size()) + " > " + inner(t.reduced_size);
+            break;
+        }
+        case CodeKind::kNumbers: {
+            NumberTable t;
+            if (read_number_table(s, at, static_cast<std::size_t>(size), t))
+                return with_count(kind_name(k), t.numerals) + " > " + inner(t.skeleton_size);
+            break;
+        }
+        case CodeKind::kSamples: {
+            SampleTable t;
+            if (read_sample_table(s, at, static_cast<std::size_t>(size), t))
+                return with_count(kind_name(k), t.stretches.size()) + (t.rest_size != 0 ? " > " + inner(t.rest_size) : std::string{});
+            break;
+        }
+        case CodeKind::kPdfText: {
+            PdfTextTable t;
+            std::uint64_t rest_packed = 0;
+            if (read_pdf_text_table(s, at, static_cast<std::size_t>(size), t) && read_varint(s, at, rest_packed) && rest_packed <= s.size() - at) {
+                const std::string rest = describe_stream(s.subspan(at, static_cast<std::size_t>(rest_packed)), t.rest_size, depth + 1);
+                const std::string text = describe_stream(s.subspan(at + static_cast<std::size_t>(rest_packed)), t.text_size, depth + 1);
+                return with_count(kind_name(k), t.literals) + " > rest: " + rest + "; text: " + text;
+            }
+            break;
+        }
+        case CodeKind::kWords:
+            return at < s.size() ? "words, version " + std::to_string(s[at]) : "words";
+        case CodeKind::kXml:
+        case CodeKind::kSource:
+            return coding_name(static_cast<std::uint8_t>(flags & ~kCodeRegions)) + "; " + kind_name(k);
+        default:
+            break;
+        }
+        if (k >= CodeKind::kPdf)
+            return std::string(kind_name(k)) + ", ?";
+    }
+    // Regions within the stream: how many of each kind.
+    std::vector<std::pair<std::string, std::size_t>> counts;
+    for (const CodeRegion& r : regions) {
+        const std::string name = kind_name(r.kind);
+        auto it = std::find_if(counts.begin(), counts.end(), [&](const auto& c) { return c.first == name; });
+        if (it == counts.end())
+            counts.emplace_back(name, 1);
+        else
+            ++it->second;
+    }
+    std::string out = coding_name(static_cast<std::uint8_t>(flags & ~kCodeRegions)) + "; ";
+    for (std::size_t i = 0; i < counts.size(); ++i)
+        out += (i ? ", " : "") + with_count(counts[i].first.c_str(), counts[i].second);
+    return out;
+}
+
+}  // namespace
+
+std::string describe(std::span<const std::uint8_t> container)
+{
+    if (container.size() < 8)
+        return container.size() >= 4 && detail::load_le32(container.data()) == 0 ? "empty" : "?";
+    const std::uint32_t size = detail::load_le32(container.data());
+    const std::uint32_t packed = detail::load_le32(container.data() + 4);
+    if (packed > container.size() - 8)
+        return "?";
+    try {
+        return describe_stream(container.subspan(8, packed), size, 0);
+    } catch (...) {
+        return "?";
+    }
+}
+
 }  // namespace flz

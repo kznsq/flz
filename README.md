@@ -745,7 +745,8 @@ Options:
   -l          unpack or test an archive in less memory, one piece at a time:
               about half the memory and twice the time
   -f          overwrite an existing output file
-  -v          print sizes and timings
+  -v          print sizes, timings, the files of an archive and how
+              each file or piece was coded
 ```
 
 Archives keep folders, symbolic links, permissions and modification times (to

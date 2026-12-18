@@ -572,15 +572,17 @@ public:
     {
     }
 
-    // Starts a file of `size` bytes at the stream's alignment, in this piece
-    // when its first byte fits, else in the next.
-    void start_file(std::uint64_t size)
+    // Starts the file `name` of `size` bytes at the stream's alignment, in
+    // this piece when its first byte fits, else in the next.
+    void start_file(const std::string& name, std::uint64_t size)
     {
         if (size == 0)
             return;
         const std::uint64_t aligned = align_up(buffer_.size(), stream_.alignment);
         if (!buffer_.empty() && aligned >= limit_)
             flush();
+        if (options_.report)
+            names_.push_back("  " + name + ": " + std::to_string(size) + " bytes");
         buffer_.resize(static_cast<std::size_t>(align_up(buffer_.size(), stream_.alignment)), 0);
         starts_.push_back(buffer_.size());
     }
@@ -635,12 +637,16 @@ public:
         }
         stream_.pieces.push_back(p);
         if (options_.report) {
+            for (const std::string& name : names_)
+                options_.report(name);
+            names_.clear();
             const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             char line[200];
             std::snprintf(line, sizeof line, "%s, piece %zu: %llu -> %llu bytes%s, %.1f s", kKindNames[static_cast<int>(stream_.kind)],
                           stream_.pieces.size(), static_cast<unsigned long long>(p.raw),
                           static_cast<unsigned long long>(p.packed), p.stored ? " (stored)" : "", seconds);
             options_.report(line);
+            options_.report("  coding: " + (p.stored ? std::string("stored as it is") : flz::describe(packed)));
         }
         buffer_.clear();
         buffer_.shrink_to_fit();
@@ -655,6 +661,7 @@ private:
     std::uint64_t limit_;
     Bytes buffer_;
     std::vector<std::uint64_t> starts_;
+    std::vector<std::string> names_;  // with a report: the files that start in this piece
 };
 
 struct FileInfo {
@@ -838,7 +845,7 @@ void pack_directory(const fs::path& dir, const fs::path& archive, const PackOpti
             for (std::uint32_t e : group) {
                 s.files.push_back(e);
                 const Entry& entry = c.entries[e];
-                pieces.start_file(entry.size);
+                pieces.start_file(entry.path, entry.size);
                 if (entry.size == 0)
                     continue;
                 Bytes data = read_file(dir / entry.path, entry.size);

@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <string>
 #include <stdexcept>
 #include <vector>
 
@@ -107,5 +108,11 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
 std::vector<std::uint8_t> compress(std::span<const std::uint8_t> input,
                                    const CompressOptions& options = {});
 std::vector<std::uint8_t> decompress(std::span<const std::uint8_t> container);
+
+// How a container was coded, in words, without unpacking it: the coding
+// and, where the input was transformed, each transform with what it took
+// ("byte codes; GIF pictures (92) > PDF streams (2) > words"). A container
+// that is damaged or of no known coding gets what could be read of it.
+std::string describe(std::span<const std::uint8_t> container);
 
 }  // namespace flz

@@ -101,7 +101,8 @@ void usage()
         "  -l          unpack or test an archive in less memory, one piece at a time:\n"
         "              about half the memory and twice the time\n"
         "  -f          overwrite an existing output file\n"
-        "  -v          print sizes and timings\n",
+        "  -v          print sizes, timings, the files of an archive and how\n"
+        "              each file or piece was coded\n",
         stderr);
 }
 
@@ -364,6 +365,7 @@ int main(int argc, char* argv[])
             std::printf("%zu -> %zu bytes (%.2f%%), %.3f s, %.1f MB/s\n", in.size(), result.size(),
                         original ? 100.0 * static_cast<double>(packed) / static_cast<double>(original) : 0.0, elapsed,
                         elapsed > 0 ? static_cast<double>(original) / elapsed / 1e6 : 0.0);
+            std::printf("coding: %s\n", flz::describe(mode == Mode::Compress ? std::span<const std::uint8_t>(result) : std::span<const std::uint8_t>(in)).c_str());
         }
         return 0;
     } catch (const std::exception& e) {

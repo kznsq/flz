@@ -4231,6 +4231,42 @@ void test_gif_coding(const fs::path& dir)
     CHECK(flz::decompress(read_file(dir / "gif_m3x.flz")) == generated_gif(3, 71, 254, false));
 }
 
+// The description of a container (flz::describe): the coding, each
+// transform with what it took, the word code's version; an empty container,
+// one cut short and damaged ones are described without unpacking or
+// throwing.
+void test_describe(const fs::path&)
+{
+    const auto has = [](const std::string& s, std::string_view what) {
+        if (s.find(what) == std::string::npos) {
+            std::fprintf(stderr, "description \"%s\" lacks \"%s\"\n", s.c_str(), std::string(what).c_str());
+            ++g_failures;
+        }
+    };
+    flz::CompressOptions words;
+    words.context_model = true;
+    words.level = flz::kMaxLevel;
+    has(flz::describe(flz::compress(generated_prose(300000, 31, true), words)), "words, version");
+    flz::CompressOptions models;
+    models.context_model = true;
+    Bytes gifs = generated_gif(3, 255, 255, false);
+    has(flz::describe(flz::compress(gifs, models)), "GIF pictures (3) > ");
+    has(flz::describe(flz::compress(generated_pdf_text(1500, 41), models)), "PDF text (");
+    flz::CompressOptions cells;
+    cells.token_cells = true;
+    has(flz::describe(flz::compress(generated_text(400000, 7), cells)), "token cells");
+    has(flz::describe(flz::compress(generated_text(100000, 7))), "classic");
+    has(flz::describe(flz::compress(Bytes{})), "empty");
+    const Bytes packed = flz::compress(gifs, models);
+    (void)flz::describe(std::span(packed).first(packed.size() / 2));
+    std::mt19937 rng(71);
+    for (int trial = 0; trial < 200; ++trial) {
+        Bytes bad = packed;
+        bad[8 + rng() % (bad.size() - 8)] ^= static_cast<std::uint8_t>(1u << (rng() % 8));
+        (void)flz::describe(bad);
+    }
+}
+
 // H.264 video (video_coding.hpp, h264_syntax.hpp).
 
 // Bits written most significant first, with the Exp-Golomb codes of H.264.
@@ -7725,6 +7761,7 @@ int main(int argc, char* argv[])
         {"pdf coding", test_pdf_coding},
         {"pdf text", test_pdf_text},
         {"gif coding", test_gif_coding},
+        {"describe", test_describe},
         {"cabac engine", [](const fs::path&) { test_cabac_engine(); }},
         {"video coding", test_video_coding},
         {"zip coding", test_zip_coding},
