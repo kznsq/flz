@@ -86,6 +86,7 @@ enum class CodeKind : std::uint8_t {
     kNumbers = 21, // an input whose numerals are taken out and coded as numbers (number_coding.hpp), the only region
     kSamples = 22, // an input whose arrays of binary samples are taken out and coded as samples (sample_coding.hpp), the only region
     kWords = 23,   // a text coded as words whose classes the encoder chooses (word_coding.hpp), the only region
+    kPdfText = 24, // an input whose PDF text operands are taken out into a text of their own (pdf_text_coding.hpp), the only region
 };
 
 // Kinds of regions that come only with each other: parts of photographs and images.
@@ -1107,7 +1108,7 @@ inline bool read_code_regions(std::span<const std::uint8_t> in, std::size_t& at,
             return false;
         const std::uint8_t kind = in[at++];
         std::uint64_t gap = 0, length = 0;
-        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kWords) ||
+        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kPdfText) ||
             !read_varint(in, at, gap) || !read_varint(in, at, length) || length == 0 || gap > size - end ||
             length > size - end - gap)
             return false;

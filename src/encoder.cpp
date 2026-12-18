@@ -47,6 +47,7 @@
 #include "code_filter.hpp"
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
+#include "pdf_text_coding.hpp"
 #include "number_coding.hpp"
 #include "sample_coding.hpp"
 #include "video_coding.hpp"
@@ -4795,6 +4796,40 @@ std::vector<std::uint8_t> encode_samples(std::span<const std::uint8_t> input, co
     return encode_numbers(input, options, both_ways, pace);
 }
 
+// The packed stream of `input`, as encode_stream makes it once the text of
+// PDF documents is taken out of its drawing operators (pdf_text_coding.hpp):
+// the stream of the rest of the input, then that of the text, after the table
+// that holds the code of the numbers between the strings. The input is packed
+// as it is too, on a thread of its own, and the smaller is kept. Not where
+// the unpacking time is held to a limit.
+std::vector<std::uint8_t> encode_pdf_text(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
+{
+    if (pace == nullptr && may_transform(input, options) && holds(input, "%PDF-")) {
+        PdfTextTransform t = transform_pdf_text(input, options.member_starts);
+        if (t.literals != 0) {
+            CompressOptions quiet = options;
+            quiet.progress = {};
+            auto as_it_is = std::async(std::launch::async, [&] { return encode_samples(input, quiet, both_ways); });
+            CompressOptions inner = quiet;
+            inner.member_starts = std::move(t.member_starts);
+            CompressOptions text_options = quiet;
+            text_options.member_starts.clear();
+            auto text = std::async(std::launch::async, [&] { return encode_input(t.text, text_options, true); });
+            const std::vector<std::uint8_t> rest = encode_samples(t.rest, inner, both_ways);
+            std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+            write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kPdfText}});
+            write_pdf_text_table(out, t);
+            write_varint(out, rest.size());
+            out.insert(out.end(), rest.begin(), rest.end());
+            const std::vector<std::uint8_t> packed_text = text.get();
+            out.insert(out.end(), packed_text.begin(), packed_text.end());
+            std::vector<std::uint8_t> other = as_it_is.get();
+            return other.size() <= out.size() ? other : out;
+        }
+    }
+    return encode_samples(input, options, both_ways, pace);
+}
+
 // Takes off `pace` what writing the deflate data of `streams` again takes,
 // and unpacking `more` bytes more; false, and nothing is taken, when it does
 // not reach.
@@ -4835,7 +4870,7 @@ std::vector<std::uint8_t> encode_documents(std::span<const std::uint8_t> input, 
             // The decompressed streams of a document are text here and
             // other data there: what is text is coded both ways, as in the
             // decompressed members of ZIP files.
-            const std::vector<std::uint8_t> packed = encode_samples(pdf.transformed, inner, true, pace);
+            const std::vector<std::uint8_t> packed = encode_pdf_text(pdf.transformed, inner, true, pace);
             std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
             write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kPdf}});
             write_pdf_table(out, pdf);
@@ -4852,7 +4887,7 @@ std::vector<std::uint8_t> encode_documents(std::span<const std::uint8_t> input, 
             return out;
         }
     }
-    return encode_samples(input, options, both_ways, pace);
+    return encode_pdf_text(input, options, both_ways, pace);
 }
 
 // ZIP and gzip files (zip_coding.hpp): the stream of the input with the

@@ -8,6 +8,7 @@
 #include "code_filter.hpp"
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
+#include "pdf_text_coding.hpp"
 #include "number_coding.hpp"
 #include "word_coding.hpp"
 #include "sample_coding.hpp"
@@ -642,6 +643,20 @@ bool is_sample_table(std::span<const std::uint8_t> packed, std::size_t at)
     return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kSamples);
 }
 
+// Whether the region table at `at` is that of an input whose PDF text was
+// taken out of its drawing operators: one region, of kind kPdfText.
+bool is_pdf_text_table(std::span<const std::uint8_t> packed, std::size_t at)
+{
+    return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kPdfText);
+}
+
+// Whether `inner`, the packed stream inside a transform, opens with the table
+// of PDF text taken out of its drawing operators.
+bool holds_pdf_text(std::span<const std::uint8_t> inner)
+{
+    return inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && is_pdf_text_table(inner, 1);
+}
+
 // Whether `inner`, the packed stream inside a transform, opens with the table
 // of a transform itself: of PDF documents, of an H.264 video or of ZIP members.
 bool holds_transform(std::span<const std::uint8_t> inner)
@@ -698,7 +713,7 @@ void decode_samples(std::span<const std::uint8_t> packed, std::size_t at, std::s
         regions[0].offset != 0 || regions[0].size != output.size() || !read_sample_table(packed, at, output.size(), table))
         corrupt("bad sample table");
     const std::span<const std::uint8_t> inner = packed.subspan(at);
-    if (table.rest_size == 0 ? !inner.empty() : holds_transform(inner) || holds_samples(inner))
+    if (table.rest_size == 0 ? !inner.empty() : holds_transform(inner) || holds_samples(inner) || holds_pdf_text(inner))
         corrupt("bad sample table");
     std::vector<std::uint8_t> rest(static_cast<std::size_t>(table.rest_size));
     if (!rest.empty())
@@ -720,12 +735,40 @@ void decode_numbers(std::span<const std::uint8_t> packed, std::size_t at, std::s
         regions[0].offset != 0 || regions[0].size != output.size() || !read_number_table(packed, at, output.size(), table))
         corrupt("bad number table");
     const std::span<const std::uint8_t> inner = packed.subspan(at);
-    if (holds_transform(inner) || holds_samples(inner) || holds_numbers(inner))
+    if (holds_transform(inner) || holds_samples(inner) || holds_numbers(inner) || holds_pdf_text(inner))
         corrupt("bad number table");
     std::vector<std::uint8_t> skeleton(static_cast<std::size_t>(table.skeleton_size));
     decode_stream(inner, skeleton);
     if (!restore_numbers(table, skeleton, output))
         corrupt("numbers do not fit the input");
+}
+
+// Unpacks into `output` an input whose PDF text was taken out of its drawing
+// operators (pdf_text_coding.hpp): the region table at `at` (its one region
+// must cover the whole output), the table with the code of the numbers, then
+// the packed streams of the rest and of the text, side by side, which may
+// hold the tables of samples, numbers or words but never that of a transform
+// of the whole input.
+void decode_pdf_text(std::span<const std::uint8_t> packed, std::size_t at, std::span<std::uint8_t> output)
+{
+    std::vector<CodeRegion> regions;
+    PdfTextTable table;
+    std::uint64_t rest_packed = 0;
+    if (!read_code_regions(packed, at, output.size(), regions) || regions.size() != 1 || regions[0].kind != CodeKind::kPdfText ||
+        regions[0].offset != 0 || regions[0].size != output.size() || !read_pdf_text_table(packed, at, output.size(), table) ||
+        !read_varint(packed, at, rest_packed) || rest_packed == 0 || rest_packed >= packed.size() - at)
+        corrupt("bad PDF text table");
+    const std::span<const std::uint8_t> rest_stream = packed.subspan(at, static_cast<std::size_t>(rest_packed));
+    const std::span<const std::uint8_t> text_stream = packed.subspan(at + static_cast<std::size_t>(rest_packed));
+    for (const auto& inner : {rest_stream, text_stream})
+        if (holds_transform(inner) || holds_pdf_text(inner))
+            corrupt("bad PDF text table");
+    std::vector<std::uint8_t> rest(static_cast<std::size_t>(table.rest_size)), text(static_cast<std::size_t>(table.text_size));
+    auto side = std::async(std::launch::async, [&] { decode_stream(text_stream, text); });
+    decode_stream(rest_stream, rest);
+    side.get();
+    if (!restore_pdf_text(table, rest, text, output))
+        corrupt("PDF text does not fit the input");
 }
 
 // Unpacks into `output` an input whose PDF zlib streams were decompressed in
@@ -765,7 +808,7 @@ void decode_video(std::span<const std::uint8_t> packed, std::size_t at, std::spa
         regions[0].offset != 0 || regions[0].size != output.size() || !read_video_table(packed, at, output.size(), table))
         corrupt("bad video table");
     const std::span<const std::uint8_t> inner = packed.subspan(at);
-    if (holds_transform(inner) || holds_samples(inner) || holds_numbers(inner))
+    if (holds_transform(inner) || holds_samples(inner) || holds_numbers(inner) || holds_pdf_text(inner))
         corrupt("bad video table");
     std::vector<std::uint8_t> reduced(static_cast<std::size_t>(table.reduced_size));
     decode_stream(inner, reduced);
@@ -887,6 +930,12 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                 decode_samples(packed, start, output);
                 return;
             }
+            if (is_pdf_text_table(packed, start)) {
+                if (header_flags != (kByteCodes | kCodeRegions))
+                    corrupt("bad PDF text table");
+                decode_pdf_text(packed, start, output);
+                return;
+            }
             if (is_word_table(packed, start)) {
                 if (header_flags != (kByteCodes | kCodeRegions))
                     corrupt("bad word table");
@@ -911,7 +960,7 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                             [](const CodeRegion& r) {
                                 return r.kind == CodeKind::kSource || r.kind == CodeKind::kPdf || r.kind == CodeKind::kVideo ||
                                        r.kind == CodeKind::kZip || r.kind == CodeKind::kNumbers || r.kind == CodeKind::kSamples ||
-                                       r.kind == CodeKind::kWords;
+                                       r.kind == CodeKind::kWords || r.kind == CodeKind::kPdfText;
                             }))
                 corrupt("bad code region table");
             header_flags &= static_cast<std::uint8_t>(~kCodeRegions);

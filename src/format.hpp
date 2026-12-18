@@ -115,8 +115,16 @@
 // whole unpacked data, under byte 0 = kByteCodes | kCodeRegions; the word
 // code follows to the end, and holds no other stream. Only the context
 // models at the highest level write it, on a whole input or on the stream
-// inside a region of kind kPdf to kSamples. The packed stream inside a kPdf or kZip region may hold a kSamples
-// or a kNumbers region; the one inside a kVideo region never does.
+// inside a region of kind kPdf to kSamples or kPdfText. The packed stream
+// inside a kPdf or kZip region may hold a kSamples, a kNumbers or a kPdfText
+// region; the one inside a kVideo region never does. A region of kind
+// kPdfText (an input whose PDF text operands are taken out into a text of
+// their own, pdf_text_coding.hpp) is again the only region, covering the
+// whole unpacked data, under byte 0 = kByteCodes | kCodeRegions; the table
+// with the code of the numbers between the strings follows, then a varint
+// of the size of the packed stream of the rest, that stream, and the packed
+// stream of the text, which never hold a region of kind kPdf, kVideo, kZip or
+// kPdfText themselves but may hold one of kind kNumbers, kSamples or kWords.
 #pragma once
 
 #include <array>

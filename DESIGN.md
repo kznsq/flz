@@ -1271,8 +1271,8 @@ four bytes, most significant first, if bit 1; a varint with the size of the
 deflate code and the code (as for PNG images, above), without its first two
 bytes if bit 2. Then a whole packed stream, with its own byte 0, that unpacks
 to the transformed input; it is never itself a stream of byte 0 = 17 whose
-table's one region is of kind 18, 19 or 20, though it may be one of kind 21
-or 22. The decoder unpacks the transformed
+table's one region is of kind 18, 19 or 20, though it may be one of kind 21,
+22 or 24. The decoder unpacks the transformed
 input, writes each stream's deflate data from its decompressed bytes and its
 code, on all cores, the longest first, and puts the input together: the bytes
 kept, then per stream its zlib header, its deflate data and its check.
@@ -1431,8 +1431,8 @@ mark, a byte value the input does not use; a varint with the number of
 numerals taken (one or more, as many as the skeleton has marks); a varint with
 the size of their code, and the code. Then a whole packed stream, with its own
 byte 0, that unpacks to the skeleton; it never holds a region of kind 18, 19,
-20, 21 or 22 itself, while the stream inside a kind 18, 20 or 22 region may be
-of kind 21. The decoder unpacks the skeleton and walks it: the bytes between
+20, 21, 22 or 24 itself, while the stream inside a kind 18, 20 or 22 region,
+and either stream inside a kind 24 region, may be of kind 21. The decoder unpacks the skeleton and walks it: the bytes between
 marks go to the output as they are, and for every mark the next numeral is
 read from the code and written as text.
 
@@ -1548,7 +1548,84 @@ adaptive predictions in integer arithmetic, from version 3 with the votes of
 a small network on the path and the place, which learns as it codes. Only
 the context models at level
 4 write this kind. The word code holds no other stream; the stream inside a
-region of kind 18 to 22 may be of kind 23.
+region of kind 18 to 22 or 24 may be of kind 23.
+
+**PDF text (kind 24).** Byte 0 is 17 (byte codes and code regions) whatever
+the coding, and the table holds one region of kind 24, the whole unpacked
+data. A PDF document draws its text with operators whose operands are
+strings, and arrays of strings and numbers:
+`[(Mo\273e)-334(z)-1(ap)-27(omnieli.)]TJ` draws a line of a novel with a word
+space (-334) and small moves between pairs of letters, its words cut into
+pieces and its letters beyond ASCII written as escapes. Each such operand, a
+literal, leaves the input, and its text goes whole into a text of its own,
+with its letters as bytes, a space for each word space and a line feed after
+each literal; what is left (the rest) and the text are packed as any other
+input, so that the text reaches the word coder, and the numbers and the
+places where a string ends inside a word are coded by a model of their own.
+[src/pdf_text_coding.hpp](src/pdf_text_coding.hpp) is the definition. A literal is an array
+of strings and numbers before `TJ`, or a string before `Tj`, `'` or `"`,
+written exactly as these rules write it from its text and numbers: in a
+string, bytes below 32 and 127 as `\ddd` (three octal digits), bytes from 128
+as `\ddd` with flag 2 and as they are without, `(`, `)` and `\` as `\(`, `\)`,
+`\\` or with flag 4 as `\050`, `\051`, `\134`; no empty string, none with a
+line feed, and with flag 1 none with a space inside an array; a number as an
+optional minus sign, digits without leading zeros (one 0 before a point),
+optionally a point and 1 to 6 digits, at most 15 digits, no minus before a
+zero; an array as `[`, its items with nothing between them, `]`, with at least
+one string. In the text, an array's strings follow each other, with flag 1 a
+space where the only number between two strings is -150 or less, and every
+literal ends with a line feed. The rest is the input with each literal
+replaced by the mark (a byte value the encoder chooses) and every byte of
+the input equal to the mark written twice; no literal is followed by the
+mark in the input, so a lone mark is a literal and two marks one byte. The
+table: a flags byte (1, 2, 4 as above, the other bits 0), the mark, a
+varint with the size of the rest, a varint with the size of the text, a
+varint with the number of literals (64 or more), a varint with the size of
+the code and the code; then a varint with the size of the packed stream of
+the rest, that stream, and the packed stream of the text to the end, each
+with its own byte 0. Neither stream holds a region of kind 18, 19, 20 or 24
+itself; either may be of kind 21, 22 or 23, and the stream inside a kind 18
+or 20 region may be of kind 24. The code is one stream of the range coder of
+the context models; per literal, in order: whether it is an array; for an
+array, how many numbers stand before its first string, one bit per number
+and one to end (at most 8), and those numbers; for each two bytes of its text
+next to each other, not beside a space it holds for a word space, whether a
+string ends between them, and if so whether one number stands between the
+two strings, if not whether none does, if not one bit per number beyond two
+(at most 64), and the numbers; the number of each word space; how many
+numbers stand after its last string, and those. A number is its count of
+digits after the point (whether it is that of the number of its kind before,
+if not three bits) and its value: whether it is the last value in its first
+context, whether it is the value before that one there, whether it lies
+within 4 of the first (a sign and a step), and if none of these whether it is
+0, its sign, its bit length (one bit per length passed) and its bits under
+the leading one. Each bit mixes three adaptive counters found by hashing its
+contexts (the font, which is the name before the latest `Tf` operator
+before the literal; the two bytes on both sides; the latest small move of
+the line; for word spaces, the line's last space, its other value and how
+long the value has held), with a mixer whose weights the kind of the bit
+chooses. All arithmetic is integer. The decoder unpacks the rest and the text
+side by side and walks the rest: its bytes go to the output, two marks as
+one, and for every lone mark the next line of the text is written as the
+literal the code describes.
+
+The encoder looks for literals in an input that holds `%PDF-`, after the
+first `%PDF-`, at most 64 KiB each; it chooses flag 2 when no fewer bytes
+from 128 are written as escapes than as they are, flag 4 when more
+parentheses and backslashes are written as octal escapes than with a
+backslash, and flag 1 when at most one in a hundred strings of arrays holds
+a space; the mark is the input's rarest byte value. A literal that runs
+across the start of a joined file, or is followed by the mark, stays in the
+rest; so does every literal when fewer than 64 are found. The input is packed
+as it is too, on a thread of its own, and the smaller is kept. The rest is
+packed as any input (its arrays of samples and its numerals taken out where
+they pay), the text as text. Where the unpacking time is held to a limit
+(`-s`), and in the classic coding, no text is taken out. On the Polish novel
+of the Silesia corpus, a PDF document set by TeX without compression,
+`-x -m4` packs 21.7% smaller (741,690 bytes against 947,390) and unpacks in
+less than half the time; on 48 PDF files of one Mac (25.8 MB) the automatic
+coding packs 0.95% smaller (11 files smaller, by up to 15.5%) and `-x -m4`
+0.07% smaller, in about a tenth more time to pack.
 
 **Samples (kind 22).** Byte 0 is 17 (byte codes and code regions) whatever the
 coding, and the table holds one region of kind 22, the whole unpacked data.

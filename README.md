@@ -367,6 +367,13 @@ mode but `-1`, with no further option.
   the others. Parts that deflate shrank to less than an eighth of their size,
   such as pictures with large flat areas, are left as they are, except with
   `-x`: decompressed, they pack smaller, but in many times the time.
+  The text of the pages then leaves its drawing commands: a typesetter cuts
+  words into pieces with small moves between letters and writes letters
+  beyond ASCII as escapes, and FLZ puts the words together again in a text of
+  their own, which the text coders see whole, while the moves are coded by a
+  model that knows the letters on both sides and the font. The Polish novel
+  of the Silesia corpus, a PDF file set by TeX, packs 22% smaller with
+  `-x -m4` (742 KB, where paq8px makes 675 KB) and unpacks faster.
 - **H.264 videos**. Most video (screen recordings, phone and camera video,
   much of the web) is H.264, and its last step is an arithmetic coder, CABAC,
   whose output no general compressor can shrink. FLZ follows the video's

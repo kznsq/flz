@@ -38,6 +38,7 @@
 #include "deflate_coding.hpp"
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
+#include "pdf_text_coding.hpp"
 #include "number_coding.hpp"
 #include "sample_coding.hpp"
 #include "zip_coding.hpp"
@@ -3922,6 +3923,166 @@ void test_pdf_coding(const fs::path& dir)
     }
 }
 
+// A document whose text is drawn as a typesetter draws it: lines of TJ arrays
+// whose words are cut into pieces with moves between them and word spaces of
+// the line's width, in three fonts, Polish letters written \ddd and
+// parentheses written \( \); single strings before Tj; numbers before the
+// first and after the last string, a decimal, two strings with nothing
+// between them; a binary stream that holds every byte value; and operands
+// written in ways the rules of pdf_text_coding.hpp do not write, which stay
+// as they are.
+Bytes generated_pdf_text(std::size_t lines, std::uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    static constexpr std::array<const char*, 24> kWords{"jesie\xb3", "wie\xbf", "\xbfyto", "ch\xb3op", "pole", "dzie\xf1", "rano", "pod",
+                                                       "las", "wiatr", "(cicho)", "dom", "matka", "s\xb3o\xf1""ce", "drog\xea", "ko\xf1",
+                                                       "kto", "nad", "gdzie", "jak", "tak", "nie", "si\xea", "wszyscy"};
+    const auto string = [](const std::string& s) {
+        std::string out = "(";
+        for (const unsigned char c : s) {
+            if (c >= 128) {
+                char octal[8];
+                std::snprintf(octal, sizeof octal, "\\%03o", c);
+                out += octal;
+            } else if (c == '(' || c == ')' || c == '\\') {
+                out += '\\';
+                out += static_cast<char>(c);
+            } else {
+                out += static_cast<char>(c);
+            }
+        }
+        return out + ")";
+    };
+    std::string s = "%PDF-1.3\n1 0 obj << /Length 0 >>\nstream\nBT\n";
+    for (std::size_t line = 0; line < lines; ++line) {
+        s += "/F" + std::to_string(1 + rng() % 3) + " 10.909 Tf 0 -13.549 Td";
+        if (line % 9 == 4) {
+            std::string text;
+            for (int w = 0; w < 6; ++w)
+                text += std::string(kWords[rng() % kWords.size()]) + (w < 5 ? " " : "");
+            s += string(text) + (line % 2 ? "Tj\n" : " Tj\n");
+            continue;
+        }
+        const int space = -333 - static_cast<int>(rng() % 40);
+        s += "[";
+        if (line % 13 == 0)
+            s += "-500";
+        const int words = 4 + static_cast<int>(rng() % 6);
+        for (int w = 0; w < words; ++w) {
+            std::string word = kWords[rng() % kWords.size()];
+            std::size_t from = 0;
+            for (std::size_t k = 1; k < word.size(); ++k)
+                if (rng() % 5 == 0) {
+                    s += string(word.substr(from, k - from));
+                    static constexpr std::array<const char*, 7> kMoves{"-1", "1", "28", "-28", "27", "56", "-12.5"};
+                    s += (line % 31 == 7 && k == 2) ? "" : kMoves[rng() % kMoves.size()];
+                    from = k;
+                }
+            s += string(word.substr(from));
+            if (w + 1 < words)
+                s += std::to_string(space - static_cast<int>(rng() % 2));
+        }
+        if (line % 17 == 3)
+            s += "250";
+        s += "]TJ\n";
+    }
+    s += "[ (left) -5 (alone) ] TJ\n(two\\nlines)Tj\n(\\12)Tj\n[(a)05(b)]TJ\n[(a)+5(b)]TJ\n[(a)-0(b)]TJ\n[(a).5(b)]TJ\n(a(b)c)Tj\n()Tj\n";
+    s += "ET\nendstream\nendobj\n2 0 obj << /Length 1024 >>\nstream\n";
+    for (int k = 0; k < 1024; ++k)
+        s += static_cast<char>(k & 255);
+    s += "\nendstream\nendobj\n%%EOF\n";
+    return Bytes(s.begin(), s.end());
+}
+
+// Text of PDF documents taken out of its drawing operators
+// (pdf_text_coding.hpp): the literals are taken and put back exactly, those
+// written otherwise stay in the rest, none is taken across the start of a
+// joined file; every coding packs the document back exactly, context models
+// with the text taken out and smaller than with it in; a document of strings
+// with spaces gets no word spaces; damaged codes are refused or give some
+// bytes; and a reference archive decodes.
+void test_pdf_text(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    const Bytes sample = generated_pdf_text(1500, 41);
+    const auto restored = [](const d::PdfTextTransform& t, std::size_t size) {
+        std::vector<std::uint8_t> table;
+        d::write_pdf_text_table(table, t);
+        d::PdfTextTable read;
+        std::size_t at = 0;
+        Bytes back(size);
+        if (!d::read_pdf_text_table(table, at, size, read) || at != table.size() || !d::restore_pdf_text(read, t.rest, t.text, back))
+            return Bytes{};
+        return back;
+    };
+    {
+        const d::PdfTextTransform t = d::transform_pdf_text(sample, {});
+        CHECK(t.literals > 1400 && t.flags == (d::kPdfTextSpaces | d::kPdfTextOctalHigh));
+        const Bytes word{'j', 'e', 's', 'i', 'e', 0xB3};
+        CHECK(std::search(t.text.begin(), t.text.end(), word.begin(), word.end()) != t.text.end());
+        CHECK(contains(t.text, "(cicho)") && !contains(t.text, "\\263"));
+        for (const char* left : {"[ (left) -5 (alone) ] TJ", "(two\\nlines)Tj", "(\\12)Tj", "[(a)05(b)]TJ", "[(a)+5(b)]TJ", "[(a)-0(b)]TJ",
+                                 "[(a).5(b)]TJ", "(a(b)c)Tj", "()Tj"})
+            CHECK(contains(t.rest, left));
+        CHECK(restored(t, sample.size()) == sample);
+        // A start of a joined file inside the first literal: it stays, the
+        // others are taken, and the start moves into the rest.
+        constexpr std::string_view kTd = "Td[";
+        const auto first = static_cast<std::uint64_t>(std::search(sample.begin(), sample.end(), kTd.begin(), kTd.end()) - sample.begin()) + 5;
+        const d::PdfTextTransform joined = d::transform_pdf_text(sample, {first});
+        CHECK(joined.literals + 1 == t.literals && joined.member_starts.size() == 1 && restored(joined, sample.size()) == sample);
+        if (joined.member_starts.size() == 1)
+            CHECK(joined.member_starts[0] == first);
+    }
+    // Strings that hold their own spaces: no word spaces are put in.
+    {
+        std::string s = "%PDF-1.4\nstream\nBT\n";
+        for (int line = 0; line < 200; ++line)
+            s += "/F1 9 Tf [(Line " + std::to_string(line) + " of the)-120(table, set )-2(with spaces)]TJ\n";
+        s += "ET\nendstream\n";
+        const Bytes spaced(s.begin(), s.end());
+        const d::PdfTextTransform t = d::transform_pdf_text(spaced, {});
+        CHECK(t.literals == 200 && (t.flags & d::kPdfTextSpaces) == 0 && restored(t, spaced.size()) == spaced);
+    }
+    for (int coding = 1; coding < 4; ++coding) {
+        flz::CompressOptions options;
+        options.context_model = coding == 1;
+        options.byte_codes = coding == 2;
+        options.token_cells = coding == 3;
+        const Bytes packed = flz::compress(sample, options);
+        CHECK(flz::decompress(packed) == sample);
+        CHECK(flz::compress(sample, options) == packed);
+        if (coding == 1) {
+            CHECK(region_kinds(packed, sample.size()) == std::vector<d::CodeKind>{d::CodeKind::kPdfText});
+            const std::size_t without = flz::compress(without_pdf_marker(sample), options).size();
+            if (packed.size() >= without) {
+                std::fprintf(stderr, "PDF text does not pay: %zu vs %zu\n", packed.size(), without);
+                ++g_failures;
+            }
+        }
+    }
+    CHECK(flz::decompress(flz::compress(sample)) == sample);
+    // Damaged archives are refused or give some bytes, never more.
+    {
+        flz::CompressOptions options;
+        options.context_model = true;
+        const Bytes packed = flz::compress(sample, options);
+        std::mt19937 rng(43);
+        for (int trial = 0; trial < 60; ++trial) {
+            Bytes bad = packed;
+            const std::size_t at = 9 + rng() % (bad.size() - 9);
+            bad[at] = static_cast<std::uint8_t>(bad[at] ^ (1u << (rng() % 8)));
+            try {
+                (void)flz::decompress(bad);
+            } catch (const flz::Error&) {
+            }
+        }
+    }
+    const Bytes golden = read_file(dir / "pdf_text_m3x.flz");
+    CHECK(flz::decompress(golden) == generated_pdf_text(300, 47));
+    CHECK(region_kinds(golden, generated_pdf_text(300, 47).size()) == std::vector<d::CodeKind>{d::CodeKind::kPdfText});
+}
+
 // H.264 video (video_coding.hpp, h264_syntax.hpp).
 
 // Bits written most significant first, with the Exp-Golomb codes of H.264.
@@ -6855,7 +7016,7 @@ void test_corrupt_input(const fs::path& dir)
                              "png_rgb16_m3y.flz", "png_pillow_net_m3x.flz", "png_rgba_net_m3x.flz", "pdf_m3y.flz", "pdf_m3x.flz",
                              "video_m3y.flz", "video_m3x.flz", "zip_m3y.flz", "zip_m3x.flz", "numbers_m3y.flz", "numbers_m3x.flz",
                              "samples_m3y.flz", "samples_m3x.flz", "samples_shared_m3y.flz", "samples_shared_m3x.flz", "samples_speed.flz", "records_m3y.flz", "columns_m3y.flz", "kinds_m3y.flz",
-                             "words_m4x.flz", "words2_m4x.flz", "words3_m4x.flz",
+                             "words_m4x.flz", "words2_m4x.flz", "words3_m4x.flz", "pdf_text_m3x.flz",
                              "raw_speed.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
@@ -7412,6 +7573,7 @@ int main(int argc, char* argv[])
         {"deflate pieces", [](const fs::path&) { test_deflate_pieces(); }},
         {"small bands", test_small_bands},
         {"pdf coding", test_pdf_coding},
+        {"pdf text", test_pdf_text},
         {"cabac engine", [](const fs::path&) { test_cabac_engine(); }},
         {"video coding", test_video_coding},
         {"zip coding", test_zip_coding},
