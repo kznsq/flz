@@ -1550,6 +1550,49 @@ the context models at level
 4 write this kind. The word code holds no other stream; the stream inside a
 region of kind 18 to 22 or 24 may be of kind 23.
 
+**GIF images (kind 25).** Byte 0 is 17 (byte codes and code regions) whatever
+the coding, and the table holds one region of kind 25, the whole unpacked
+data. A GIF picture's data is LZW-compressed, which packs pictures far less
+than the coders after it; the LZW data of each picture is decompressed in
+place into its pixels (palette indices, in the order the file stores them),
+and the input so transformed is packed as any other, where context models
+find what the pictures repeat. [src/gif_coding.hpp](src/gif_coding.hpp) is
+the definition. The table: a varint with the size of the transformed input
+(at most 16 times the unpacked size and 4096 bytes, and 1 GiB); a varint with
+the number of pictures (one or more); per picture, in order, a varint with the
+bytes kept as they are since the end of the picture before (or the start),
+counted in the transformed input, a varint with its number of pixels (one or
+more), its LZW minimum code size (2 to 8), a flags byte (1: the table is
+cleared one code earlier; the other bits 0) and the length of its sub-blocks
+(1 to 255). Then a whole packed stream, with its own byte 0, that unpacks to
+the transformed input; it never holds a region of kind 19, 20 or 25 itself,
+while the stream inside a kind 20 region may be of kind 25. The decoder
+unpacks the transformed input and puts the input together: the bytes kept,
+then per picture its minimum code size and its LZW data written again from
+its pixels, in sub-blocks of the length given (the last shorter or as long),
+and a zero-length block. The LZW data is written as the encoder that most
+files show: a clear code first; codes as long as the table needs, one bit
+longer when the next free code reaches a power of two, up to 12 bits; when the
+table is full (the next free code 4096, or with flag 1 already 4095), a clear
+code and a fresh table; the end code last; the bits packed least significant
+first, the last byte filled with zeros.
+
+The encoder looks for pictures in an input that holds `GIF8`, at every
+GIF87a or GIF89a signature whose blocks it can follow to the end of the
+file; a picture is taken when its picture data (from its minimum code size
+byte to its terminator) is 512 bytes or more, its sub-blocks have one length
+but for a shorter last one, its LZW data decodes into exactly as many pixels
+as its image descriptor names, and the data written again from them is the
+same, byte for byte; not across the start of a joined file, and only while
+the transformed input stays within its limit. Every picture so taken is kept,
+as LZW packs much worse than the coders after it. Where the unpacking time is
+held to a limit (`-s`), and in the classic coding, no picture is
+decompressed. The Silesia corpus's tar file of Samba's source holds 102 GIF
+files, of which 72 pictures (742 KB of LZW data) are taken: with `-x -m4` it
+packs 10.9% smaller (2,441,985 bytes against 2,739,434) and unpacks in the
+same time; Mozilla's tar file, whose GIF files lie in ZIP archives, 1.1%
+smaller.
+
 **PDF text (kind 24).** Byte 0 is 17 (byte codes and code regions) whatever
 the coding, and the table holds one region of kind 24, the whole unpacked
 data. A PDF document draws its text with operators whose operands are
@@ -1585,7 +1628,8 @@ the code and the code; then a varint with the size of the packed stream of
 the rest, that stream, and the packed stream of the text to the end, each
 with its own byte 0. Neither stream holds a region of kind 18, 19, 20 or 24
 itself; either may be of kind 21, 22 or 23, and the stream inside a kind 18
-or 20 region may be of kind 24. The code is one stream of the range coder of
+or 20 region may be of kind 24 (and so may the stream inside a kind 25
+region). The code is one stream of the range coder of
 the context models; per literal, in order: whether it is an array; for an
 array, how many numbers stand before its first string, one bit per number
 and one to end (at most 8), and those numbers; for each two bytes of its text

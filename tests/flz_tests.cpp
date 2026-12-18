@@ -39,6 +39,7 @@
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
 #include "pdf_text_coding.hpp"
+#include "gif_coding.hpp"
 #include "number_coding.hpp"
 #include "sample_coding.hpp"
 #include "zip_coding.hpp"
@@ -4083,6 +4084,134 @@ void test_pdf_text(const fs::path& dir)
     CHECK(region_kinds(golden, generated_pdf_text(300, 47).size()) == std::vector<d::CodeKind>{d::CodeKind::kPdfText});
 }
 
+// A GIF file of `images` pictures (an animation after the first, the second
+// marked interlaced) of 16 colours, drawn as a diagram is: flat areas, lines
+// and blocks of text-like strokes; `length`: the sub-blocks' length; `early`:
+// the table is cleared one code earlier, and the first picture is noise,
+// which fills it; with `uneven`, the last picture's sub-blocks are of
+// different lengths.
+Bytes generated_gif(int images, std::uint32_t seed, int length, bool early, bool uneven = false)
+{
+    namespace d = flz::detail;
+    std::mt19937 rng(seed);
+    Bytes g = {'G', 'I', 'F', '8', '9', 'a', 200, 0, 150, 0, 0xF3, 0, 0};
+    for (int c = 0; c < 16; ++c)
+        for (int k = 0; k < 3; ++k)
+            g.push_back(static_cast<std::uint8_t>((c * 37 + k * 91) & 255));
+    for (int image = 0; image < images; ++image) {
+        const int w = image == 0 ? 200 : 120, h = image == 0 ? 150 : 90;
+        if (image > 0) {
+            const Bytes control = {0x21, 0xF9, 4, 0, 10, 0, 0, 0};
+            g.insert(g.end(), control.begin(), control.end());
+        }
+        g.insert(g.end(), {0x2C, 0, 0, 0, 0, static_cast<std::uint8_t>(w), 0, static_cast<std::uint8_t>(h), 0,
+                           static_cast<std::uint8_t>(image == 1 ? 0x40 : 0)});
+        Bytes px(static_cast<std::size_t>(w * h), static_cast<std::uint8_t>(image % 3));
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                std::uint8_t& v = px[static_cast<std::size_t>(y * w + x)];
+                if (early && image == 0)  // noise, which fills the table
+                    v = static_cast<std::uint8_t>(rng() % 16);
+                else if (y % 20 == 0 || x % 40 == 0)
+                    v = 15;
+                else if ((y / 6) % 3 == 1 && (x / 3 + y) % 5 < 2 && rng() % 7 != 0)
+                    v = static_cast<std::uint8_t>(7 + image);
+            }
+        g.push_back(4);
+        const Bytes lzw = d::gif_detail::encode_lzw(px, 4, early);
+        std::size_t at = 0;
+        for (int b = 0; at < lzw.size(); ++b) {
+            const std::size_t n = std::min<std::size_t>(uneven && image + 1 == images ? 100 + 50 * (b % 3) : static_cast<std::size_t>(length), lzw.size() - at);
+            g.push_back(static_cast<std::uint8_t>(n));
+            g.insert(g.end(), lzw.begin() + static_cast<std::ptrdiff_t>(at), lzw.begin() + static_cast<std::ptrdiff_t>(at + n));
+            at += n;
+        }
+        g.push_back(0);
+    }
+    g.push_back(0x3B);
+    return g;
+}
+
+// GIF images (gif_coding.hpp): the LZW data of every picture the encoder
+// writes again exactly is decompressed in place and written back exactly, in
+// files with 255- and 254-byte sub-blocks, a table cleared one code early,
+// interlaced and animated pictures; pictures of uneven sub-blocks and those
+// across the start of a joined file stay as they are; every coding but the
+// classic one packs a file of them smaller than with no picture decompressed,
+// and back; damaged archives are refused or give some bytes; a reference
+// archive decodes.
+void test_gif_coding(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    const auto rebuilt = [](const Bytes& input, const d::GifTransform& t) {
+        Bytes table;
+        d::write_gif_table(table, t);
+        std::size_t at = 0;
+        std::uint64_t size = 0;
+        std::vector<d::GifEntry> entries;
+        Bytes back(input.size());
+        return d::read_gif_table(table, at, input.size(), size, entries) && at == table.size() && size == t.transformed.size() &&
+               d::restore_gifs(entries, t.transformed, back) && back == input;
+    };
+    Bytes joined;
+    for (const auto& [length, early] : {std::pair{255, false}, std::pair{254, true}}) {
+        const Bytes gif = generated_gif(3, static_cast<std::uint32_t>(length), length, early);
+        const d::GifTransform t = d::transform_gifs(gif, {});
+        CHECK(t.pictures.size() == 3 && rebuilt(gif, t));
+        if (!t.pictures.empty())
+            CHECK(t.pictures[0].pixels == 200 * 150 && t.pictures[0].length == length && (t.pictures[0].flags != 0) == early);
+        joined.insert(joined.end(), gif.begin(), gif.end());
+    }
+    {
+        const Bytes gif = generated_gif(3, 9, 255, false, true);
+        const d::GifTransform t = d::transform_gifs(gif, {});
+        CHECK(t.pictures.size() == 2 && rebuilt(gif, t));
+    }
+    {
+        // A start of a joined file inside the first picture of the second file.
+        const Bytes first = generated_gif(3, 255, 255, false);
+        const std::uint64_t inside = first.size() + 900;
+        const d::GifTransform t = d::transform_gifs(joined, {first.size(), inside});
+        CHECK(t.pictures.size() == 5 && t.member_starts.size() == 2 && rebuilt(joined, t));
+    }
+    for (int coding = 1; coding < 4; ++coding) {
+        flz::CompressOptions options;
+        options.context_model = coding == 1;
+        options.byte_codes = coding == 2;
+        options.token_cells = coding == 3;
+        const Bytes packed = flz::compress(joined, options);
+        CHECK(flz::decompress(packed) == joined);
+        CHECK(region_kinds(packed, joined.size()) == std::vector<d::CodeKind>{d::CodeKind::kGif});
+        CHECK(flz::compress(joined, options) == packed);
+        Bytes plain = joined;
+        for (std::size_t i = 0; i + 4 <= plain.size(); ++i)
+            if (std::memcmp(&plain[i], "GIF8", 4) == 0)
+                plain[i + 2] = 'X';
+        const std::size_t without = flz::compress(plain, options).size();
+        if (packed.size() >= without) {
+            std::fprintf(stderr, "GIF coding does not pay%s: %zu vs %zu\n", kCodings[static_cast<std::size_t>(coding)], packed.size(), without);
+            ++g_failures;
+        }
+    }
+    CHECK(flz::decompress(flz::compress(joined)) == joined);
+    {
+        flz::CompressOptions options;
+        options.context_model = true;
+        const Bytes packed = flz::compress(joined, options);
+        std::mt19937 rng(61);
+        for (int trial = 0; trial < 60; ++trial) {
+            Bytes bad = packed;
+            const std::size_t at = 9 + rng() % (bad.size() - 9);
+            bad[at] = static_cast<std::uint8_t>(bad[at] ^ (1u << (rng() % 8)));
+            try {
+                (void)flz::decompress(bad);
+            } catch (const flz::Error&) {
+            }
+        }
+    }
+    CHECK(flz::decompress(read_file(dir / "gif_m3x.flz")) == generated_gif(3, 71, 254, false));
+}
+
 // H.264 video (video_coding.hpp, h264_syntax.hpp).
 
 // Bits written most significant first, with the Exp-Golomb codes of H.264.
@@ -7016,7 +7145,7 @@ void test_corrupt_input(const fs::path& dir)
                              "png_rgb16_m3y.flz", "png_pillow_net_m3x.flz", "png_rgba_net_m3x.flz", "pdf_m3y.flz", "pdf_m3x.flz",
                              "video_m3y.flz", "video_m3x.flz", "zip_m3y.flz", "zip_m3x.flz", "numbers_m3y.flz", "numbers_m3x.flz",
                              "samples_m3y.flz", "samples_m3x.flz", "samples_shared_m3y.flz", "samples_shared_m3x.flz", "samples_speed.flz", "records_m3y.flz", "columns_m3y.flz", "kinds_m3y.flz",
-                             "words_m4x.flz", "words2_m4x.flz", "words3_m4x.flz", "pdf_text_m3x.flz",
+                             "words_m4x.flz", "words2_m4x.flz", "words3_m4x.flz", "pdf_text_m3x.flz", "gif_m3x.flz",
                              "raw_speed.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
@@ -7574,6 +7703,7 @@ int main(int argc, char* argv[])
         {"small bands", test_small_bands},
         {"pdf coding", test_pdf_coding},
         {"pdf text", test_pdf_text},
+        {"gif coding", test_gif_coding},
         {"cabac engine", [](const fs::path&) { test_cabac_engine(); }},
         {"video coding", test_video_coding},
         {"zip coding", test_zip_coding},
