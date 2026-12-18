@@ -67,8 +67,8 @@ Silesia corpus pack to 9,006,762 bytes, against 11,552,175 before and
 12,121,648 with 7-Zip's PPMd. Unpacking those texts takes about three times
 as long as before (1.1 to 3 MB/s) and about 700 MB. Above
 128 MiB the tables are larger (from version 2 of the word code, below): enwik9, 1 GB of Wikipedia,
-packs with `-x -m4` to 138,624,960 bytes, against 186,646,097 before, in 34
-minutes and 9.8 GB, and unpacks in 11 minutes and 11.3 GB.
+packs with `-x -m4` to 138,242,981 bytes (138,624,960 with version 3), against
+186,646,097 before, in 9.9 GB, and unpacks in 12.3 GB.
 
 With `-x` and `-y`, the machine code of an executable (Mach-O, also universal,
 ELF or PE, for 64-bit Arm or x86) is transformed before compression and

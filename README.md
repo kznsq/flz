@@ -217,9 +217,9 @@ on prose and source code, and takes about 700 MB of memory for a text of
 so even a list of words, where every word is new, packs 27% smaller. Short
 texts and other data keep the output they had.
 Texts of up to 1 GiB are coded this way, with larger tables above 128 MiB:
-enwik9 (1 GB of Wikipedia) packs to 138.6 MB, where `-x -m4` packed it to
-186.6 MB and PPMd J to 184.0 MB; it takes 34 minutes and 9.8 GB to pack and
-11 minutes and 11.3 GB to unpack.
+enwik9 (1 GB of Wikipedia) packs to 138.2 MB, where `-x -m4` packed it to
+186.6 MB and PPMd J to 184.0 MB; it takes about 10 GB of memory to pack and
+12 GB to unpack.
 
 ### Words for text ("token cells")
 
