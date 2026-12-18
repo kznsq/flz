@@ -173,7 +173,8 @@ At level 4, `-x` also codes text as whole words, on a thread of its own, and
 keeps whichever output is smaller. A coder that reads text byte by byte
 learns each word slowly: what it knows of "walked" tells it nothing of
 "talked". This coder works with words, and before it codes anything it reads
-the whole text and sorts the words into 128 classes by how they are used:
+the whole text and sorts the words into 128 classes (512 for texts over
+128 MiB) by how they are used:
 words that stand in the same places, such as "walked" and "talked", or
 "Monday" and "Friday", share a class. A prediction then goes through the
 class of a word, which has been seen thousands of times, where the word
@@ -196,13 +197,19 @@ itself may have been seen twice.
   coded, the column and the length of the next word are known. Program
   identifiers are cut at underscores and capitals, where that packs smaller.
 
-On eleven text files of 5 to 41 MB this makes `-x -m4` 10% to 28% smaller.
-The five text files of the Silesia corpus (a standard set) pack to 9.63 MB,
+On eleven text files of 5 to 41 MB this makes `-x -m4` 11% to 29% smaller.
+The five text files of the Silesia corpus (a standard set) pack to 9.57 MB,
 where `-x -m4` packed them to 11.55 MB before, PPMd (in 7-Zip, at its
 strongest) to 12.12 MB and zpaq (at its strongest, as published) to 10.29 MB.
 Unpacking runs at about 1.5 to 4 MB/s, two to three times as long as before
 on prose and source code, and takes about 400 MB of memory for a text of
-10 MB. Short texts, lists of words and other data keep the output they had.
+10 MB. A new word is spelled with the help of the words spelled before it,
+so even a list of words, where every word is new, packs 27% smaller. Short
+texts and other data keep the output they had.
+Texts of up to 1 GiB are coded this way, with larger tables above 128 MiB:
+enwik9 (1 GB of Wikipedia) packs to 142.8 MB, where `-x -m4` packed it to
+186.6 MB and PPMd J to 184.0 MB; it takes 29 minutes and 10.3 GB to pack and
+18 minutes and 10.5 GB to unpack.
 
 ### Words for text ("token cells")
 

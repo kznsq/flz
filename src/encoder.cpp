@@ -4424,19 +4424,23 @@ std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, cons
 std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways = false, Pace* pace = nullptr,
                                        bool words = true)
 {
-    // Shorter texts gain little and are coded quickly enough either way;
-    // longer ones would take the word coder's memory past that of the
-    // context models.
-    constexpr std::size_t kMinWords = std::size_t{1} << 14, kMaxWords = std::size_t{1} << 27;
+    // Shorter texts gain little and are coded quickly enough either way.
+    // Texts larger than kUnscaledInput are coded as words after the context
+    // models rather than beside them, so that the two never hold their
+    // memory at the same time.
+    constexpr std::size_t kMinWords = std::size_t{1} << 14;
     if (words && pace == nullptr && options.context_model && !options.token_cells && !options.byte_codes && options.level == kMaxLevel &&
-        input.size() >= kMinWords && input.size() <= kMaxWords && looks_like_text(input)) {
-        std::future<std::vector<std::uint8_t>> as_words = std::async(std::launch::async, [&] { return encode_words(input); });
+        input.size() >= kMinWords && input.size() <= kMaxWordInput && looks_like_text(input)) {
+        const bool beside = input.size() <= kUnscaledInput;
+        std::future<std::vector<std::uint8_t>> as_words;
+        if (beside)
+            as_words = std::async(std::launch::async, [&] { return encode_words(input); });
         std::vector<std::uint8_t> other = encode_input(input, options, both_ways, pace, false);
         std::vector<std::uint8_t> code;
         try {
-            code = as_words.get();
+            code = beside ? as_words.get() : encode_words(input);
         } catch (const std::bad_alloc&) {
-            return other;  // no memory for both: the stream already made
+            return other;  // no memory for the word code: the stream already made
         }
         std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
         write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kWords}});

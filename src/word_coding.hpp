@@ -20,7 +20,8 @@
 // lower case, with a case form coded after it.
 //
 // Classes. Every type of word that comes twice or more gets a class: the
-// types are moved between kClasses classes, most frequent first, each to
+// types are moved between kClasses classes (kLargeClasses in texts larger
+// than kUnscaledInput), most frequent first, each to
 // the class that leaves the pairs of neighbouring classes most predictable
 // (exchange clustering), then the classes are merged pair by pair into a
 // binary tree, the pair whose merging loses least first, so that classes
@@ -41,7 +42,9 @@
 //     every time;
 //   * the spelling: the bytes, each as two halves of four decisions, ended
 //     by a byte no token of the kind holds (0 for words, 'A' for separators)
-//     unless the token has its full length;
+//     unless the token has its full length. A byte is predicted from the
+//     bytes of the token before it, the class, and the bytes that followed
+//     the same letters in the tokens spelled earlier;
 //   * for a word with lower-case letters and no capital, the case form.
 // So the decoder learns the class of every word from the code of the word
 // itself: the class trees, a few hundred bytes, are all it is told.
@@ -69,13 +72,23 @@
 // are mixed again; two tables refine the result. All of it is integer
 // arithmetic, so every machine decodes the same.
 //
-// The code: a version byte (kWordModelVersion); a flag byte (1: lines broken
-// at a fixed width are flagged, 2: their line break is CR LF); a varint of
-// the number of separator-and-word pairs; the class tree of the separators,
-// then that of the words, each a varint of the number of classes and, per
-// class in tree order, a byte with the length of its code and a byte of
-// flags (1: one type only, 2: the rare class); then the range-coded
-// decisions to the end.
+// Sizes. The tables grow with the number of tokens up to limits (buckets of
+// 2^18 groups for most contexts of words, a history of 2^25 tokens) that
+// suit texts of up to 128 MiB. A larger text has the limits raised by a
+// scale, a number of doublings: 2 up to 256 MiB, 3 up to 512 MiB, 4 beyond.
+// The scale is written in the code: on the first 250 MB of a Wikipedia
+// dump, scales 2, 3 and 4 make the code 3.2%, 4.2% and 5.0% smaller, in
+// 1.7, 2.5 and 4 times the memory, at about the same speed.
+//
+// The code: a version byte (kWordModelVersion; kFirstVersion for codes
+// written before the scale and the second spelling, which are still read);
+// a flag byte (1: lines broken at a fixed width are flagged, 2: their line
+// break is CR LF); from kWordModelVersion on, a byte with the scale (0 to
+// kMaxScale); a varint of the number of separator-and-word pairs; the class
+// tree of the separators, then that of the words, each a varint of the
+// number of classes and, per class in tree order, a byte with the length of
+// its code and a byte of flags (1: one type only, 2: the rare class); then
+// the range-coded decisions to the end.
 #pragma once
 
 #include <algorithm>
@@ -99,9 +112,12 @@
 namespace flz::detail {
 namespace word_detail {
 
-inline constexpr std::uint8_t kWordModelVersion = 1;
+inline constexpr std::uint8_t kFirstVersion = 1;   // tables at their first sizes, the first spelling
+inline constexpr std::uint8_t kWordModelVersion = 2;  // a scale for the tables, the second spelling
+inline constexpr int kMaxScale = 6;  // the largest scale a decoder takes; the encoder writes up to 4
 inline constexpr std::size_t kMaxToken = 32;  // bytes of a word or of a separator
 inline constexpr int kClasses = 128;          // classes of words the encoder makes
+inline constexpr int kLargeClasses = 512;     // for texts larger than kUnscaledInput: 0.7% smaller on 250 MB of Wikipedia
 inline constexpr std::size_t kSeparatorSingles = 60;  // separators that are classes of their own
 inline constexpr int kExchangePasses = 4;
 inline constexpr std::size_t kMoved = 60000;  // types that are moved in every pass; the rest once, in the last
@@ -720,14 +736,14 @@ inline void classes_by_frequency(const Vocabulary& v, std::size_t singles, Class
 
 // Classes by use, for the words `sequence` (their types, in text order).
 // Exchange clustering: class 0 holds the types that come once and stays as
-// it is; the kClasses - 2 commonest other types start alone, the rest
+// it is; the `wanted` - 2 commonest other types start alone, the rest
 // together; then, pass after pass and most frequent first, each type moves
 // to the class that makes the sum over pairs of neighbouring classes of
 // n log n, less that of the classes as first and as second of a pair, the
 // largest. The classes are then merged, always the pair that lowers that sum
 // least, and the order in which the merges join them is the order of the
 // leaves.
-inline void classes_by_use(const Vocabulary& v, const std::vector<std::uint32_t>& sequence, ClassTree& tree, std::vector<int>& of_type)
+inline void classes_by_use(const Vocabulary& v, const std::vector<std::uint32_t>& sequence, std::size_t wanted, ClassTree& tree, std::vector<int>& of_type)
 {
     const std::size_t n = v.text.size();
     std::vector<std::size_t> frequent;
@@ -739,7 +755,7 @@ inline void classes_by_use(const Vocabulary& v, const std::vector<std::uint32_t>
     std::vector<std::uint32_t> dense(n, static_cast<std::uint32_t>(types));
     for (std::size_t m = 0; m < types; ++m)
         dense[frequent[m]] = static_cast<std::uint32_t>(m);
-    const std::size_t classes = std::max<std::size_t>(3, std::min<std::size_t>(kClasses, types + 2));
+    const std::size_t classes = std::max<std::size_t>(3, std::min<std::size_t>(wanted, types + 2));
 
     // Per type, the types that follow it and those that precede it, with counts.
     struct Neighbour {
@@ -1067,7 +1083,12 @@ inline constexpr std::uint8_t kTakesCase = 1, kHasLineBreak = 2, kMayBeBreak = 4
 class Coder {
 public:
     // `pairs`: separator-and-word pairs. The trees of `kept_` must be made.
-    Coder(std::size_t pairs, bool soft_breaks, bool carriage_returns) : tokens_(pairs * 2), soft_breaks_(soft_breaks), line_break_(carriage_returns ? "\r\n" : "\n") {}
+    // `scale`: the tables may grow 2^scale times past their first limits.
+    // `second`: the second spelling (kWordModelVersion) rather than the first.
+    Coder(std::size_t pairs, bool soft_breaks, bool carriage_returns, int scale, bool second)
+        : tokens_(pairs * 2), scale_(scale), second_(second), soft_breaks_(soft_breaks), line_break_(carriage_returns ? "\r\n" : "\n")
+    {
+    }
 
     std::array<Kept, 2> kept_;  // separators, words
 
@@ -1093,15 +1114,18 @@ private:
     void set_up()
     {
         const int bits = width(static_cast<std::uint32_t>(std::min<std::size_t>(tokens_, std::size_t{1} << 30)));
-        const int high = std::min(18, std::max(10, bits - 3)), low = std::min(16, std::max(8, bits - 5));
-        const int small = std::min(14, std::max(8, bits - 6));
+        const int s = scale_;
+        const int high = std::min(18 + s, std::max(10, bits - 3)), low = std::min(16 + s, std::max(8, bits - 5));
+        const int small = std::min(14 + s, std::max(8, bits - 6));
         const std::array<int, 16> word_bits{low, high, high, high, low, high, low, high, high, high, high, high, high, high, high, high};
         // Separators are few and repeat more: a quarter of the buckets costs
         // them 0.1 to 0.3% and saves about 190 MB on a text of 10 MB.
         const int sh = high - 2, sl = low - 2;
         const std::array<int, 14> separator_bits{sl, sh, sl, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh};
-        std::array<int, 10> spelling_bits;
-        spelling_bits.fill(small);
+        // The second spelling has five contexts more and four times the buckets.
+        std::array<int, 15> spelling_bits;
+        spelling_bits.fill(second_ ? std::min(18 + s, small + 2) : small);
+        const std::span<const int> spelling(spelling_bits.data(), second_ ? 15 : 10);
         std::array<int, 7> case_bits;
         case_bits.fill(small);
         std::array<int, 6> break_bits;
@@ -1110,18 +1134,26 @@ private:
         const std::array<std::size_t, 1> pair_only{1};
         tokens_model_[1].set_up(word_bits, true, 2 * kSelectors, first_three);
         tokens_model_[0].set_up(separator_bits, true, 2 * kSelectors, pair_only);
-        spelling_model_[1].set_up(spelling_bits, false, kSelectors, first_three);
-        spelling_model_[0].set_up(spelling_bits, false, kSelectors, first_three);
+        spelling_model_[1].set_up(spelling, false, second_ ? 2 * kSelectors : kSelectors, first_three);
+        spelling_model_[0].set_up(spelling, false, second_ ? 2 * kSelectors : kSelectors, first_three);
+        if (second_) {
+            spelled_bits_ = std::min(20 + s, std::max(12, bits - 2));
+            for (std::size_t k = 0; k < 2; ++k) {
+                spelled_[k].assign(1, 0);
+                spelled_at_[k].assign(std::size_t{1} << spelled_bits_, 0);
+                spelled_trust_[k].fill(40000);
+            }
+        }
         case_model_.set_up(case_bits, false, 8, first_three);
         break_model_.set_up(break_bits, false, 8, first_three);
-        last_bits_ = std::min(17, std::max(8, bits - 4));
+        last_bits_ = std::min(17 + s, std::max(8, bits - 4));
         last_.allocate(std::size_t{48} << last_bits_);
         // Room for every token, and a margin, where the limit allows: then no look back is ever refused.
-        history_mask_ = (std::size_t{1} << std::min<std::size_t>(kHistoryBits, static_cast<std::size_t>(std::bit_width(tokens_ + 64)))) - 1;
+        history_mask_ = (std::size_t{1} << std::min<std::size_t>(kHistoryBits + static_cast<std::size_t>(s), static_cast<std::size_t>(std::bit_width(tokens_ + 64)))) - 1;
         identity_.assign(history_mask_ + 1, 0);
-        match_bits_ = std::min(22, std::max(12, bits));
+        match_bits_ = std::min(22 + s, std::max(12, bits));
         match_table_.assign(std::size_t{1} << match_bits_, 0);
-        followed_bits_ = std::min(20, std::max(10, bits - 1));
+        followed_bits_ = std::min(20 + s, std::max(10, bits - 1));
         for (std::size_t k = 0; k < followed_.size(); ++k)
             followed_[k].assign(std::size_t{1} << (k == 2 ? followed_bits_ - 2 : followed_bits_), 0);
         for (auto& kind : match_trust_)
@@ -1145,9 +1177,17 @@ private:
 
     // Spells `s` (packing) or reads its spelling into `s` (unpacking): bytes
     // until `end`, which no token of the kind holds, or until kMaxToken.
-    void spell(Predictor& model, std::string& s, std::uint64_t own_class, std::uint64_t class_before, std::uint8_t end)
+    //
+    // The second spelling adds contexts (the letters so far with the class,
+    // the last five and six letters, the token before with the last letter,
+    // the place with the last two letters) and a match: the byte that
+    // followed the same last three letters in an earlier spelling of the
+    // kind, followed on while it holds and trusted by how long it has.
+    void spell(Predictor& model, std::string& s, std::uint64_t own_class, std::uint64_t class_before, std::uint64_t token_before, std::uint8_t end)
     {
-        std::uint64_t c1 = 0, c2 = 0, c3 = 0, c4 = 0, all = 0;
+        const std::size_t kind = end == 0 ? 1 : 0;
+        std::uint64_t c1 = 0, c2 = 0, c3 = 0, c4 = 0, c5 = 0, c6 = 0, all = 0;
+        std::size_t match_at = 0, match_length = 0;
         if (!encoding())
             s.clear();
         for (std::size_t at = 0; at < kMaxToken; ++at) {
@@ -1162,26 +1202,73 @@ private:
             c[7] = hash(8, own_class, c1 | c2 << 8);
             c[8] = hash(9, own_class, std::min<std::size_t>(at, 15));
             c[9] = hash(10, class_before, c1);
+            int predicted = -1;
+            std::uint32_t* latest = nullptr;
+            if (second_) {
+                c[10] = hash(30, all, own_class);
+                c[11] = hash(31, c1 | c2 << 8 | c3 << 16, c4 | c5 << 8);
+                c[12] = hash(32, c1 | c2 << 8 | c3 << 16, c4 | c5 << 8 | c6 << 16);
+                c[13] = hash(33, token_before, c1);
+                c[14] = hash(34, std::min<std::size_t>(at, 15), c1, c2);
+                latest = &spelled_at_[kind][static_cast<std::size_t>(mix(hash(35, c1 | c2 << 8 | c3 << 16, std::min<std::size_t>(at, 3))) >> (64 - spelled_bits_))];
+                if (match_at == 0 && *latest != 0) {
+                    match_at = *latest;
+                    match_length = 0;
+                }
+                if (match_at != 0 && match_at < spelled_[kind].size())
+                    predicted = spelled_[kind][match_at];
+            }
             model.begin();
+            bool agree = predicted >= 0;
             const std::uint8_t byte = encoding() ? (at < s.size() ? static_cast<std::uint8_t>(s[at]) : end) : std::uint8_t{0};
             std::uint32_t value = 1, low = 1;
             std::uint64_t low_key = 0;
             const std::size_t by_place = std::min<std::size_t>(at, 7) * 8;
+            const std::size_t held = std::min<std::size_t>(match_length, 15);
             for (int k = 7; k >= 0; --k) {  // the high half of the byte, then the low half under the high one
                 if (k == 3) {
                     low_key = hash(22, value);
                     low = 1;
                 }
                 const auto step = static_cast<std::size_t>(7 - k);
-                const int bit = decide(model, k >= 4 ? hash(21, 0) : low_key, k >= 4 ? value : low, 0, step, by_place + step, 0, 0, 0, (byte >> k) & 1);
+                const int expected = agree ? (predicted >> k) & 1 : -1;
+                int vote = 0;
+                std::size_t s2 = by_place + step;
+                std::uint16_t* trust = nullptr;
+                if (expected >= 0) {
+                    trust = &spelled_trust_[kind][held * 2 + (k >= 4 ? 1 : 0)];
+                    vote = kStretch12[static_cast<std::size_t>(*trust >> 4)];
+                    if (expected == 0)
+                        vote = -vote;
+                    s2 += held > 2 ? 128 : 64;
+                }
+                const int bit = decide(model, k >= 4 ? hash(21, 0) : low_key, k >= 4 ? value : low, 0, step, s2, vote, 0, 0, (byte >> k) & 1);
+                if (trust != nullptr) {
+                    *trust = static_cast<std::uint16_t>(*trust + (((expected == bit ? 65535 : 0) - *trust) >> 6));
+                    if (expected != bit)
+                        agree = false;
+                }
                 value = value * 2 + static_cast<std::uint32_t>(bit);
                 low = low * 2 + static_cast<std::uint32_t>(bit);
             }
             const auto got = static_cast<std::uint8_t>(value);
+            if (second_) {
+                if (predicted >= 0 && predicted == got) {
+                    ++match_at;
+                    ++match_length;
+                } else {
+                    match_at = 0;
+                    match_length = 0;
+                }
+                *latest = static_cast<std::uint32_t>(spelled_[kind].size());
+                spelled_[kind].push_back(got);
+            }
             if (got == end)
                 return;
             if (!encoding())
                 s.push_back(static_cast<char>(got));
+            c6 = c5;
+            c5 = c4;
             c4 = c3;
             c3 = c2;
             c2 = c1;
@@ -1481,7 +1568,7 @@ private:
             if (rare || is_new) {
                 if (packing)
                     spelled = t->types[word].text[given];
-                spell(spelling_model_[word], spelled, own, word != 0 ? class_before(2) : class_before(1), word != 0 ? std::uint8_t{0} : std::uint8_t{'A'});
+                spell(spelling_model_[word], spelled, own, word != 0 ? class_before(2) : class_before(1), word != 0 ? a2 : a1, word != 0 ? std::uint8_t{0} : std::uint8_t{'A'});
                 text = &spelled;
                 if (word != 0)
                     flags = takes_case(spelled) ? kTakesCase : 0;
@@ -1610,12 +1697,21 @@ private:
     }
 
     std::size_t tokens_;
+    int scale_;
+    bool second_;
     bool soft_breaks_;
     std::string line_break_;
     BitEncoder* encoder_ = nullptr;
     BitDecoder* decoder_ = nullptr;
     std::array<Predictor, 2> tokens_model_, spelling_model_;  // separators, words
     Predictor case_model_, break_model_;
+    // The second spelling's match, per kind: every byte spelled so far, where
+    // the same three letters were last followed, and how far the match is to
+    // be trusted by its length and the half of the byte.
+    std::array<std::vector<std::uint8_t>, 2> spelled_;
+    std::array<std::vector<std::uint32_t>, 2> spelled_at_;
+    std::array<std::array<std::uint16_t, 32>, 2> spelled_trust_{};
+    int spelled_bits_ = 0;
     // Per group of decisions, 48 words: a check; per node of the group the
     // times its two branches were last taken (words 2 to 31) and a slot for
     // "the branch taken last is taken again" (words 33 to 47).
@@ -1633,14 +1729,17 @@ private:
 };
 
 // The word code of `input` with the words split at underscores and capitals or not.
-inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> input, bool split)
+inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> input, bool split, int scale, bool first)
 {
     const Tokens t = tokenize(input, split);
-    Coder coder(t.type.size() / 2, t.soft_breaks, t.carriage_returns);
+    Coder coder(t.type.size() / 2, t.soft_breaks, t.carriage_returns, scale, !first);
     std::array<std::vector<int>, 2> of_type;
     classes_by_frequency(t.types[0], kSeparatorSingles, coder.kept_[0].tree, of_type[0]);
-    classes_by_use(t.types[1], t.words, coder.kept_[1].tree, of_type[1]);
-    std::vector<std::uint8_t> out{kWordModelVersion, static_cast<std::uint8_t>((t.soft_breaks ? kSoftBreaks : 0) | (t.carriage_returns ? kCarriageReturns : 0))};
+    classes_by_use(t.types[1], t.words, scale == 0 ? kClasses : kLargeClasses, coder.kept_[1].tree, of_type[1]);
+    std::vector<std::uint8_t> out{first ? kFirstVersion : kWordModelVersion,
+                                  static_cast<std::uint8_t>((t.soft_breaks ? kSoftBreaks : 0) | (t.carriage_returns ? kCarriageReturns : 0))};
+    if (!first)
+        out.push_back(static_cast<std::uint8_t>(scale));
     write_varint(out, t.type.size() / 2);
     write_class_tree(out, coder.kept_[0].tree);
     write_class_tree(out, coder.kept_[1].tree);
@@ -1653,13 +1752,24 @@ inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> inpu
 // The largest input encode_words takes: its token counts fit 31 bits.
 inline constexpr std::size_t kMaxWordInput = std::size_t{1} << 30;
 
+// Texts of up to this many bytes are coded with the tables at their first
+// sizes (scale 0).
+inline constexpr std::size_t kUnscaledInput = std::size_t{1} << 27;
+
 // The word code of `input`, which is not empty and of at most kMaxWordInput
-// bytes. Words are split at underscores and at capitals after lower-case
-// letters unless a sample of a text with many such places packs smaller
-// with its words whole.
-inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> input)
+// bytes, with its tables scaled by `scale` (0 to kMaxScale; by default by
+// the size of the input, as the format above says). Words are split at
+// underscores and at capitals after lower-case letters unless a sample of a
+// text with many such places packs smaller with its words whole. `first`
+// writes the first version of the code, which has no scale: for tests of
+// its decoder.
+inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> input, int scale = -1, bool first = false)
 {
     using namespace word_detail;
+    if (first)
+        scale = 0;
+    if (scale < 0)
+        scale = input.size() <= kUnscaledInput ? 0 : std::min(4, width(static_cast<std::uint32_t>((input.size() - 1) / kUnscaledInput)) + 1);
     const std::size_t n = input.size();
     std::size_t places = 0;
     for (std::size_t i = 1; i + 1 < n; ++i)
@@ -1671,10 +1781,10 @@ inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> inpu
         while (from > 0 && from < n - length && input[from - 1] != '\n')
             ++from;
         const std::span<const std::uint8_t> sample = input.subspan(from, length);
-        const std::size_t whole = encode_split(sample, false).size();
-        split = encode_split(sample, true).size() <= whole;
+        const std::size_t whole = encode_split(sample, false, 0, first).size();
+        split = encode_split(sample, true, 0, first).size() <= whole;
     }
-    return encode_split(input, split);
+    return encode_split(input, split, scale, first);
 }
 
 // Unpacks a word code into `output`, which it must fill exactly; false for
@@ -1682,15 +1792,24 @@ inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> inpu
 inline bool decode_words(std::span<const std::uint8_t> code, std::span<std::uint8_t> output)
 {
     using namespace word_detail;
-    if (code.size() < 2 || code[0] != kWordModelVersion || (code[1] & ~(kSoftBreaks | kCarriageReturns)) != 0 || output.empty() || output.size() > kMaxWordInput)
+    if (code.size() < 2 || (code[0] != kFirstVersion && code[0] != kWordModelVersion) || (code[1] & ~(kSoftBreaks | kCarriageReturns)) != 0 || output.empty() ||
+        output.size() > kMaxWordInput)
         return false;
+    const bool first = code[0] == kFirstVersion;
     std::size_t at = 2;
+    int scale = 0;
+    if (!first) {
+        if (code.size() < 3 || code[2] > kMaxScale)
+            return false;
+        scale = code[2];
+        at = 3;
+    }
     std::uint64_t pairs = 0;
     // A pair holds at least one byte, and at most two tokens and a line break.
     if (!read_varint(code, at, pairs) || pairs == 0 || pairs > output.size() || output.size() > pairs * (2 * kMaxToken + 2))
         return false;
     try {
-        Coder coder(static_cast<std::size_t>(pairs), (code[1] & kSoftBreaks) != 0, (code[1] & kCarriageReturns) != 0);
+        Coder coder(static_cast<std::size_t>(pairs), (code[1] & kSoftBreaks) != 0, (code[1] & kCarriageReturns) != 0, scale, !first);
         read_class_tree(code, at, coder.kept_[0].tree);
         read_class_tree(code, at, coder.kept_[1].tree);
         coder.decode(code.subspan(at), output);

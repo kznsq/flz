@@ -48,17 +48,22 @@ numbers (21% smaller on a scripting dictionary). So are PDF documents whose
 pages are plain text, and files that are text only in part. Level 4 does the
 same for all text of 4 KiB or more.
 
-At level 4 the context models also code text of 16 KiB to 128 MiB as words
-with classes the encoder chooses (kind 23, below), on a thread of their own,
-and the smaller output is kept. The encoder reads the whole text first and
-sorts its words into 128 classes by how they are used (exchange clustering on
+At level 4 the context models also code text of 16 KiB to 1 GiB as words
+with classes the encoder chooses (kind 23, below), and the smaller output is
+kept: up to 128 MiB on a thread of their own, beside the context models;
+larger texts after them, so that the two never hold their memory at once.
+The encoder reads the whole text first and sorts its words into 128 classes
+(512 above 128 MiB) by how they are used (exchange clustering on
 neighbouring words), so that a word is predicted through its class; a word is
 coded as the path to its class along a tree of the classes, its place in the
 class, and its spelling the first time only. On eleven text files of 5 to
-41 MB `-x -m4` packs 10–28% smaller than without it; the five text files of
-the Silesia corpus pack to 9,632,377 bytes, against 11,552,175 before and
+41 MB `-x -m4` packs 11–29% smaller than without it; the five text files of
+the Silesia corpus pack to 9,573,874 bytes, against 11,552,175 before and
 12,121,648 with 7-Zip's PPMd. Unpacking those texts takes two to three times
-as long as before (1.5 to 4 MB/s) and about 400 MB.
+as long as before (1.5 to 4 MB/s) and about 400 MB. Above 128 MiB the tables
+are larger (version 2 of the word code, below): enwik9, 1 GB of Wikipedia,
+packs with `-x -m4` to 142,756,797 bytes, against 186,646,097 before, in 29
+minutes and 10.3 GB, and unpacks in 18 minutes and 10.5 GB.
 
 With `-x` and `-y`, the machine code of an executable (Mach-O, also universal,
 ELF or PE, for 64-bit Arm or x86) is transformed before compression and
@@ -1524,9 +1529,12 @@ does in an input whose H.264 video it takes (kind 19).
 whatever the coding, and the table holds one region of kind 23, the whole
 unpacked data. The word code follows to the end:
 [src/word_coding.hpp](src/word_coding.hpp) is the definition. In short: a
-version byte (1); a flag byte (1: line breaks that stand for a space are
-flagged after the next word; 2: line breaks are CR LF); a varint with the
-number of separator-and-word pairs; the class tree of the separators, then
+version byte (2; 1 in codes written before the scale and the second
+spelling, which are still read); a flag byte (1: line breaks that stand for
+a space are flagged after the next word; 2: line breaks are CR LF); from
+version 2 on, a byte with the scale (0 to 6): the limits of the tables' sizes
+are raised by that many doublings; a varint with the number of
+separator-and-word pairs; the class tree of the separators, then
 that of the words, each a varint with the number of classes and, per class in
 the order of the tree's leaves, a byte with the length of its code and a byte
 of flags (1: the class holds one type; 2: the class of the types that come
@@ -1870,7 +1878,8 @@ quick coder are defined by [src/quick_picture.hpp](src/quick_picture.hpp).
   set of tables to price the tokens, on a thread of its own, and 9 bytes per
   token.
 * Words with classes (kind 23) take tables of about 400 MB to unpack a text
-  of 10 MB (less for shorter texts), most of them buckets of predictions that
+  of 10 MB (less for shorter texts; about 9 GB for one of 1 GB, whose tables
+  are scaled), most of them buckets of predictions that
   cost nothing until they are used. The encoder holds the words of the text
   as well, and codes it with the context models at the same time, so `-x -m4`
   takes 0.7 to 1.3 GB to pack such a text, and 2.4 GB for a table of numbers

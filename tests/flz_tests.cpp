@@ -6770,6 +6770,29 @@ void test_word_coding(const fs::path& dir)
     inputs.push_back(generated_prose(150000, 29, false));
     for (const Bytes& data : inputs)
         CHECK(exact(data));
+    // The scale of the tables is written after the flags, and any scale the
+    // decoder takes decodes; one above its limit is refused. The first
+    // version of the code, which has no scale and the first spelling, is
+    // still read.
+    {
+        const Bytes data = generated_prose(60000, 33, true);
+        CHECK(d::encode_words(data)[0] == d::word_detail::kWordModelVersion && d::encode_words(data)[2] == 0);
+        for (const int scale : {1, 2, 4, d::word_detail::kMaxScale}) {
+            const Bytes code = d::encode_words(data, scale);
+            CHECK(code[0] == d::word_detail::kWordModelVersion && code[2] == scale);
+            Bytes back(data.size());
+            CHECK(d::decode_words(code, back) && back == data);
+        }
+        Bytes bad = d::encode_words(data, 2);
+        Bytes back(data.size());
+        bad[2] = static_cast<std::uint8_t>(d::word_detail::kMaxScale + 1);
+        CHECK(!d::decode_words(bad, back));
+        for (const Bytes& old : {data, generated_source(80000, 34), generated_text(80000, 35)}) {
+            const Bytes code = d::encode_words(old, -1, true);
+            Bytes again(old.size());
+            CHECK(code[0] == d::word_detail::kFirstVersion && d::decode_words(code, again) && again == old);
+        }
+    }
     // A code with a wrong version, flags, count or size is refused.
     {
         const Bytes data = generated_prose(20000, 30, false);
@@ -6813,8 +6836,10 @@ void test_word_coding(const fs::path& dir)
         o.level = coding == 1 ? flz::kDefaultLevel : flz::kMaxLevel;
         CHECK(region_kinds(flz::compress(prose, o), prose.size()) != std::vector<d::CodeKind>{d::CodeKind::kWords});
     }
-    // An archive fixed when the coding was introduced.
+    // Archives fixed when the coding was introduced (the first version of
+    // the code) and when it got its second version.
     CHECK(flz::decompress(read_file(dir / "words_m4x.flz")) == generated_prose(40000, 32, false));
+    CHECK(flz::decompress(read_file(dir / "words2_m4x.flz")) == generated_prose(40000, 32, false));
 }
 
 void test_corrupt_input(const fs::path& dir)
@@ -6828,7 +6853,7 @@ void test_corrupt_input(const fs::path& dir)
                              "png_rgb16_m3y.flz", "png_pillow_net_m3x.flz", "png_rgba_net_m3x.flz", "pdf_m3y.flz", "pdf_m3x.flz",
                              "video_m3y.flz", "video_m3x.flz", "zip_m3y.flz", "zip_m3x.flz", "numbers_m3y.flz", "numbers_m3x.flz",
                              "samples_m3y.flz", "samples_m3x.flz", "samples_shared_m3y.flz", "samples_shared_m3x.flz", "samples_speed.flz", "records_m3y.flz", "columns_m3y.flz", "kinds_m3y.flz",
-                             "words_m4x.flz",
+                             "words_m4x.flz", "words2_m4x.flz",
                              "raw_speed.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
