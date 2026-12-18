@@ -72,23 +72,37 @@
 // are mixed again; two tables refine the result. All of it is integer
 // arithmetic, so every machine decodes the same.
 //
+// A small network (from the third version of the code) votes as one more
+// input on the path to the class and on the place in the class. Sixteen
+// things before the token (classes, tokens, pairs and triples of tokens,
+// what followed the same word or pair the last time) each pick a row of 32
+// numbers from a table of their own; the rows are added and squashed into
+// 32 hidden values. Each decision has an output row, by its node or by a
+// hash of the class and the place so far, and the vote is the hidden values
+// times that row. The network learns as it codes: the output row after each
+// decision, the rows that were added after each token. On eleven texts of
+// 5 to 41 MB it makes the code 1.3% to 4.5% smaller, in about a third more
+// time and 90 MB more memory for a text of 10 MB.
+//
 // Sizes. The tables grow with the number of tokens up to limits (buckets of
 // 2^18 groups for most contexts of words, a history of 2^25 tokens) that
 // suit texts of up to 128 MiB. A larger text has the limits raised by a
 // scale, a number of doublings: 2 up to 256 MiB, 3 up to 512 MiB, 4 beyond.
 // The scale is written in the code: on the first 250 MB of a Wikipedia
 // dump, scales 2, 3 and 4 make the code 3.2%, 4.2% and 5.0% smaller, in
-// 1.7, 2.5 and 4 times the memory, at about the same speed.
+// 1.7, 2.5 and 4 times the memory, at about the same speed. The network's
+// tables of tokens grow to 2^14 rows per input, and with the scale to 2^17.
 //
-// The code: a version byte (kWordModelVersion; kFirstVersion for codes
-// written before the scale and the second spelling, which are still read);
-// a flag byte (1: lines broken at a fixed width are flagged, 2: their line
-// break is CR LF); from kWordModelVersion on, a byte with the scale (0 to
-// kMaxScale); a varint of the number of separator-and-word pairs; the class
-// tree of the separators, then that of the words, each a varint of the
-// number of classes and, per class in tree order, a byte with the length of
-// its code and a byte of flags (1: one type only, 2: the rare class); then
-// the range-coded decisions to the end.
+// The code: a version byte (kWordModelVersion; kFirstVersion and
+// kSecondVersion for codes written before the network, and before the scale
+// and the second spelling, which are still read); a flag byte (1: lines
+// broken at a fixed width are flagged, 2: their line break is CR LF); from
+// kSecondVersion on, a byte with the scale (0 to kMaxScale); a varint of the
+// number of separator-and-word pairs; the class tree of the separators, then
+// that of the words, each a varint of the number of classes and, per class
+// in tree order, a byte with the length of its code and a byte of flags (1:
+// one type only, 2: the rare class); then the range-coded decisions to the
+// end.
 #pragma once
 
 #include <algorithm>
@@ -112,8 +126,9 @@
 namespace flz::detail {
 namespace word_detail {
 
-inline constexpr std::uint8_t kFirstVersion = 1;   // tables at their first sizes, the first spelling
-inline constexpr std::uint8_t kWordModelVersion = 2;  // a scale for the tables, the second spelling
+inline constexpr std::uint8_t kFirstVersion = 1;      // tables at their first sizes, the first spelling
+inline constexpr std::uint8_t kSecondVersion = 2;     // a scale for the tables, the second spelling
+inline constexpr std::uint8_t kWordModelVersion = 3;  // and the network
 inline constexpr int kMaxScale = 6;  // the largest scale a decoder takes; the encoder writes up to 4
 inline constexpr std::size_t kMaxToken = 32;  // bytes of a word or of a separator
 inline constexpr int kClasses = 128;          // classes of words the encoder makes
@@ -127,6 +142,7 @@ inline constexpr std::size_t kSelectors = 96;  // sets of weights by kind of dec
 inline constexpr std::size_t kHistoryBits = 25;  // the decoder keeps at most this many tokens to look back at
 inline constexpr std::uint8_t kSoftBreaks = 1, kCarriageReturns = 2;  // flag byte
 inline constexpr std::uint8_t kSingleType = 1, kRareClass = 2;        // class flags
+inline constexpr std::size_t kNoVote = ~std::size_t{0};            // a decision the network does not vote on
 inline constexpr std::uint32_t kNoType = 0xFFFFFFFFu;
 inline constexpr std::uint32_t kRareBase = 0xC0000000u;  // identities of rare tokens start here: each is its own
 
@@ -336,7 +352,7 @@ public:
         if (with_table)
             table_.assign(4096, 0);
         longest_.assign(longest.begin(), longest.end());
-        inputs_ = contexts_ + (with_table ? 1 : 0) + 3;
+        inputs_ = contexts_ + (with_table ? 1 : 0) + 4;
         first_.set_up(inputs_, selectors, 16384);
         second_.set_up(inputs_, selectors, 16384);
         third_.set_up(inputs_, selectors * 4, 16384);
@@ -358,9 +374,9 @@ public:
         }
     }
     // The probability, in 16 bits, that the decision at `slot` (1 to 15) of
-    // the group `key` is 1. `index`: the place in the small table. `match`
-    // and `repeat`: votes handed in. `token`: a context for refining.
-    int predict(std::uint64_t key, std::size_t slot, std::size_t index, std::size_t s1, std::size_t s2, int match, std::uint64_t token, int repeat)
+    // the group `key` is 1. `index`: the place in the small table. `match`,
+    // `repeat` and `network`: votes handed in. `token`: a context for refining.
+    int predict(std::uint64_t key, std::size_t slot, std::size_t index, std::size_t s1, std::size_t s2, int match, std::uint64_t token, int repeat, int network)
     {
         open(key);
         if (opened_) {
@@ -382,6 +398,7 @@ public:
         x_[n] = match;
         x_[n + 1] = 77;
         x_[n + 2] = repeat;
+        x_[n + 3] = network;
         std::size_t known = 0;
         for (const std::size_t i : longest_)
             known += (*slots_[i] & 255) != 0;
@@ -422,11 +439,144 @@ private:
     std::array<std::uint64_t, kMaxContexts> hashes_{};
     std::array<std::uint32_t*, kMaxContexts> group_buckets_{};
     std::array<std::uint32_t*, kMaxContexts + 1> slots_{};
-    std::array<std::int32_t, kMaxContexts + 4> x_{};
+    std::array<std::int32_t, kMaxContexts + 5> x_{};
     std::array<std::int32_t, 3> mixed_{};
     WeightSets first_, second_, third_, last_;
     Refiner by_selector_, by_token_;
     int p1_ = 0, p2_ = 0, p3_ = 0, p_mixed_ = 0;
+};
+
+// The small network: inputs from the tokens before pick rows of tables that
+// are added into the hidden values; a decision's vote is the hidden values
+// times its output row. Fixed point throughout: table rows and the bias in
+// 24 fractional bits, hidden values in 12, output rows in 20.
+class Network {
+public:
+    static constexpr std::size_t kHidden = 32, kInputs = 16;
+    static constexpr std::size_t kNodes = 1024;     // output rows by node; above them, rows by hash
+    static constexpr std::size_t kClassRows = 2048;  // classes of words, then of separators
+
+    // `bits`: the binary logarithm of the number of tokens, and `scale`, for
+    // the sizes of the tables (on the first 100 MB of a Wikipedia dump, eight
+    // times the rows for tokens make the code 0.2% smaller). `seed`: for the
+    // first values of the table rows.
+    void set_up(int bits, int scale, std::uint64_t seed)
+    {
+        id_bits_ = std::clamp(bits - 5, 8, 14 + std::min(scale, 3));
+        output_bits_ = std::clamp(bits - 3, 10, 16);
+        per_input_ = kClassRows + (std::size_t{1} << id_bits_);
+        rows_.resize(per_input_ * kInputs * kHidden);
+        std::uint64_t s = seed;
+        for (std::int32_t& r : rows_) {  // +-0.02, so that the hidden values differ
+            s = mix(s + 0x9E3779B97F4A7C15ULL);
+            r = static_cast<std::int32_t>(s >> 33) % (2 * kFirst + 1) - kFirst;
+        }
+        output_.assign(((kNodes + (std::size_t{1} << output_bits_)) * kHidden), 0);
+        output_bias_.assign(kNodes + (std::size_t{1} << output_bits_), 0);
+        bias_.fill(0);
+    }
+
+    // The inputs of the next token: a class of words, a class of separators,
+    // or a token (any number, hashed).
+    static std::uint64_t word_class(std::uint64_t c) { return std::min<std::uint64_t>(c, 1023); }
+    static std::uint64_t separator_class(std::uint64_t c) { return 1024 + std::min<std::uint64_t>(c, 1023); }
+    static std::uint64_t token(std::uint64_t t) { return kClassRows + (mix(t + 77) >> 40); }
+    std::array<std::uint64_t, kInputs> input{};
+
+    // Finds the rows of `input` and starts fetching them.
+    void prepare()
+    {
+        for (std::size_t k = 0; k < kInputs; ++k) {
+            at_[k] = row_of(k, input[k]);
+            prefetch(&rows_[at_[k]]);
+            prefetch(&rows_[at_[k] + kHidden - 1]);
+        }
+    }
+    // Starts fetching the output row of decision `d` (see vote()).
+    void prefetch_output(std::size_t d) const
+    {
+        const std::int32_t* o = &output_[fold(d) * kHidden];
+        prefetch(o);
+        prefetch(o + kHidden - 1);
+    }
+
+    // The hidden values of the token whose inputs were prepared.
+    void forward()
+    {
+        std::array<std::int32_t, kHidden> a = bias_;
+        for (std::size_t k = 0; k < kInputs; ++k) {
+            const std::int32_t* r = &rows_[at_[k]];
+            for (std::size_t j = 0; j < kHidden; ++j)
+                a[j] += r[j];
+        }
+        for (std::size_t j = 0; j < kHidden; ++j)
+            hidden_[j] = squashed(a[j] >> 16);
+        error_.fill(0);
+    }
+    // The vote, in the stretched domain, on decision `d`: a node of the class
+    // tree below kNodes, or kNodes plus a hash.
+    int vote(std::size_t d)
+    {
+        row_ = fold(d);
+        const std::int32_t* o = &output_[row_ * kHidden];
+        std::int32_t dot = 0;  // 12 and 12 fractional bits; |o| < 4, |hidden| <= 1
+        for (std::size_t j = 0; j < kHidden; ++j)
+            dot += (o[j] >> 8) * hidden_[j];
+        const int v = std::clamp((dot >> 16) + (output_bias_[row_] >> 12), -2047, 2047);
+        p_ = squash16(v);
+        return v;
+    }
+    // Learns `bit`, the outcome of the decision last voted on.
+    void learn(int bit)
+    {
+        const std::int32_t g = (bit != 0 ? 65536 : 0) - p_;  // 16 fractional bits
+        const std::int32_t g12 = g >> 4, step = static_cast<std::int32_t>((std::int64_t{g} * kRate) >> 16);
+        std::int32_t* o = &output_[row_ * kHidden];
+        for (std::size_t j = 0; j < kHidden; ++j) {
+            error_[j] = std::clamp(error_[j] + ((g12 * (o[j] >> 8)) >> 8), -(1 << 24), 1 << 24);
+            o[j] = std::clamp(o[j] + ((step * hidden_[j]) >> 8), -(4 << 20) + 256, (4 << 20) - 256);
+        }
+        output_bias_[row_] = std::clamp(output_bias_[row_] + step * 16, -(8 << 20), 8 << 20);
+    }
+    // After the decisions of the token: the rows that were added learn.
+    void finish()
+    {
+        std::array<std::int32_t, kHidden> change{};
+        for (std::size_t j = 0; j < kHidden; ++j) {
+            const std::int32_t slope = 4096 - ((std::int32_t{hidden_[j]} * hidden_[j]) >> 12);
+            const std::int64_t e = (std::int64_t{error_[j]} * slope) >> 12;  // 16 fractional bits
+            change[j] = static_cast<std::int32_t>(std::clamp<std::int64_t>((e * kRowRate) >> 8, -(1 << 24), 1 << 24));
+            const auto b = static_cast<std::int32_t>(std::clamp<std::int64_t>((e * kRate) >> 8, -(1 << 24), 1 << 24));
+            bias_[j] = std::clamp(bias_[j] + b, -(1 << 28), 1 << 28);
+        }
+        for (std::size_t k = 0; k < kInputs; ++k) {
+            std::int32_t* r = &rows_[at_[k]];
+            for (std::size_t j = 0; j < kHidden; ++j)
+                r[j] = std::clamp(r[j] + change[j], -(4 << 24), 4 << 24);
+        }
+    }
+
+private:
+    static constexpr std::int32_t kRate = 2621, kRowRate = 1310;  // 0.04 and 0.02, 16 fractional bits
+    static constexpr std::int32_t kFirst = 335544;                // 0.02, 24 fractional bits
+
+    // tanh of `a` (8 fractional bits) in 12 fractional bits: 2 / (1 + e^(-2a)) - 1.
+    static std::int16_t squashed(std::int32_t a) { return static_cast<std::int16_t>((2 * squash16(std::clamp(2 * a, -2047, 2047)) - 65536) >> 4); }
+    std::size_t row_of(std::size_t k, std::uint64_t in) const
+    {
+        const std::size_t local = in < kClassRows ? static_cast<std::size_t>(in) : kClassRows + static_cast<std::size_t>((in - kClassRows) & ((std::uint64_t{1} << id_bits_) - 1));
+        return (k * per_input_ + local) * kHidden;
+    }
+    std::size_t fold(std::size_t d) const { return d < kNodes ? d : kNodes + ((d - kNodes) & ((std::size_t{1} << output_bits_) - 1)); }
+
+    int id_bits_ = 0, output_bits_ = 0;
+    std::size_t per_input_ = 0;
+    std::vector<std::int32_t> rows_, output_, output_bias_;
+    std::array<std::int32_t, kHidden> bias_{}, error_{};
+    std::array<std::int16_t, kHidden> hidden_{};
+    std::array<std::size_t, kInputs> at_{};
+    std::size_t row_ = 0;
+    int p_ = 32768;
 };
 
 // Binary arithmetic coder: the interval between two 32-bit numbers is cut at
@@ -1084,9 +1234,10 @@ class Coder {
 public:
     // `pairs`: separator-and-word pairs. The trees of `kept_` must be made.
     // `scale`: the tables may grow 2^scale times past their first limits.
-    // `second`: the second spelling (kWordModelVersion) rather than the first.
-    Coder(std::size_t pairs, bool soft_breaks, bool carriage_returns, int scale, bool second)
-        : tokens_(pairs * 2), scale_(scale), second_(second), soft_breaks_(soft_breaks), line_break_(carriage_returns ? "\r\n" : "\n")
+    // `version`: of the code (kFirstVersion to kWordModelVersion).
+    Coder(std::size_t pairs, bool soft_breaks, bool carriage_returns, int scale, std::uint8_t version)
+        : tokens_(pairs * 2), scale_(scale), second_(version >= kSecondVersion), network_(version >= kWordModelVersion), soft_breaks_(soft_breaks),
+          line_break_(carriage_returns ? "\r\n" : "\n")
     {
     }
 
@@ -1136,6 +1287,9 @@ private:
         tokens_model_[0].set_up(separator_bits, true, 2 * kSelectors, pair_only);
         spelling_model_[1].set_up(spelling, false, second_ ? 2 * kSelectors : kSelectors, first_three);
         spelling_model_[0].set_up(spelling, false, second_ ? 2 * kSelectors : kSelectors, first_three);
+        if (network_)
+            for (std::size_t k = 0; k < 2; ++k)
+                networks_[k].set_up(bits, s, 1234 + k);
         if (second_) {
             spelled_bits_ = std::min(20 + s, std::max(12, bits - 2));
             for (std::size_t k = 0; k < 2; ++k) {
@@ -1164,9 +1318,10 @@ private:
     }
 
     // One decision of `model`: coded when packing, read when unpacking.
-    int decide(Predictor& model, std::uint64_t key, std::size_t slot, std::size_t index, std::size_t s1, std::size_t s2, int match, std::uint64_t token, int repeat, int bit)
+    int decide(Predictor& model, std::uint64_t key, std::size_t slot, std::size_t index, std::size_t s1, std::size_t s2, int match, std::uint64_t token, int repeat, int bit,
+               int network = 0)
     {
-        const int p = model.predict(key, slot, index, s1, s2, match, token, repeat);
+        const int p = model.predict(key, slot, index, s1, s2, match, token, repeat, network);
         if (encoder_ != nullptr)
             encoder_->encode(bit, p);
         else
@@ -1311,6 +1466,31 @@ private:
         std::uint64_t rare_tokens = 0;
         const ClassTree& word_tree = kept_[1].tree;
 
+        // The inputs of the network for token `j`, once the tokens before it are known.
+        const auto prepare_network = [&](std::size_t j) {
+            const auto c = [&](std::size_t back) { return back <= j ? std::uint64_t{class_ring[(j - back) & 7]} : std::uint64_t{0x3fff}; };
+            const auto b = [&](std::size_t back) { return before(j, back); };
+            const int unused = 64 - followed_bits_;
+            Network& n = networks_[j & 1];
+            if ((j & 1) != 0)  // b(1), b(3): the separators before; b(2), b(4), b(6): the words before
+                n.input = {Network::word_class(c(2)), Network::word_class(c(4)), Network::word_class(c(6)), Network::separator_class(c(1)),
+                           Network::separator_class(c(3)), Network::token(b(2)), Network::token(b(4) + 5), Network::word_class(c(8)),
+                           Network::token(b(1) + 9), Network::token(b(6) + 11), Network::token(hash(b(2), b(4)) + 13), Network::token(hash(b(1), b(2)) + 15),
+                           Network::token(hash(b(2), b(4), b(6)) + 17), Network::token(std::uint64_t{followed_[0][static_cast<std::size_t>(mix(b(2)) >> unused)]} + 19),
+                           Network::token(std::uint64_t{followed_[1][static_cast<std::size_t>(hash(b(1), b(2)) >> unused)]} + 21),
+                           Network::token(hash(b(1), b(2), b(3)) + 23)};
+            else  // b(1), b(3), b(5): the words before; b(2), b(4): the separators before
+                n.input = {Network::word_class(c(1)), Network::word_class(c(3)), Network::word_class(c(5)), Network::separator_class(c(2)),
+                           Network::separator_class(c(4)), Network::token(b(1)), Network::token(b(3) + 5), Network::word_class(c(7)),
+                           Network::token(b(2) + 9), Network::token(b(5) + 11), Network::token(hash(b(1), b(3)) + 13), Network::token(hash(b(1), b(2)) + 15),
+                           Network::token(hash(b(1), b(3), b(5)) + 17), Network::token(std::uint64_t{followed_[3][static_cast<std::size_t>(mix(b(1)) >> unused)]} + 19),
+                           Network::token(std::uint64_t{followed_[4][static_cast<std::size_t>(hash(b(1), b(2)) >> unused)]} + 21),
+                           Network::token(hash(b(1), b(2), b(3)) + 23)};
+            n.prepare();
+        };
+        if (network_ && tokens_ > 0)
+            prepare_network(0);
+
         for (std::size_t i = 0; i < tokens_; ++i) {
             const std::size_t word = i & 1;
             Kept& kind = kept_[word];
@@ -1428,10 +1608,12 @@ private:
                     given_place = kind.place[given_kept];
             }
 
-            // One decision of the token: with the vote of the match, and with
-            // the record of its group, which holds per node when each branch
-            // was last taken and how often the node repeats its branch.
-            const auto step = [&](std::uint64_t key, std::size_t slot, std::size_t s1, std::size_t part, int expected, int bit) {
+            // One decision of the token: with the vote of the match, with the
+            // record of its group, which holds per node when each branch was
+            // last taken and how often the node repeats its branch, and with
+            // the vote of the network on its decision `vote` (kNoVote: none).
+            Network& network = networks_[word];
+            const auto step = [&](std::uint64_t key, std::size_t slot, std::size_t s1, std::size_t part, int expected, int bit, std::size_t vote) {
                 if (key != last_key) {  // the buckets start to come while the record is read
                     last_key = key;
                     model.open(key);
@@ -1465,7 +1647,10 @@ private:
                     if (taken_last == 0)
                         repeat = -repeat;
                 }
-                bit = decide(model, key, slot, (ago0 * 32 + ago1) * 4 + part, s1, s2, match, token, repeat, bit);
+                const bool voted = network_ && vote != kNoVote;
+                bit = decide(model, key, slot, (ago0 * 32 + ago1) * 4 + part, s1, s2, match, token, repeat, bit, voted ? network.vote(vote) : 0);
+                if (voted)
+                    network.learn(bit);
                 if (taken_last >= 0)
                     slot_update(repeats, bit == taken_last);
                 times[bit] = now;
@@ -1480,6 +1665,8 @@ private:
             };
 
             // The class: a path down the tree, four levels to a group.
+            if (network_)
+                network.forward();
             std::size_t node = 0, group_node = 0;
             std::uint32_t depth = 0, in_group = 1;
             while (tree.nodes[node].leaf < 0) {
@@ -1495,7 +1682,7 @@ private:
                     const auto own = static_cast<std::size_t>(given_class);
                     bit = static_cast<int>((tree.code[own] >> (tree.length[own] - 1 - depth)) & 1);
                 }
-                bit = step(hash(11, group_node), in_group, std::min<std::size_t>(depth, 23), 0, expected, bit);
+                bit = step(hash(11, group_node), in_group, std::min<std::size_t>(depth, 23), 0, expected, bit, node);
                 in_group = in_group * 2 + static_cast<std::uint32_t>(bit);
                 node = static_cast<std::size_t>(tree.nodes[node].child[static_cast<std::size_t>(bit)]);
                 ++depth;
@@ -1507,6 +1694,9 @@ private:
 
             // The place in the class.
             const bool rare = own_class == tree.rare;
+            if (network_ && !rare)
+                for (std::uint32_t passed = 1; passed <= 4; ++passed)
+                    network.prefetch_output(Network::kNodes + static_cast<std::size_t>(hash(41, own, passed) >> 48));
             bool is_new = false;
             std::uint32_t place = 0;
             if (!rare) {
@@ -1524,10 +1714,11 @@ private:
                     for (; passed <= widest; ++passed) {
                         const int expected = agree && expected_class != tree.rare ? static_cast<int>(static_cast<std::uint32_t>(expected_width) > passed) : -1;
                         int bit = packing ? static_cast<int>(wide > passed) : 0;
+                        const std::size_t vote = Network::kNodes + static_cast<std::size_t>(hash(41, own, passed) >> 48);
                         if (passed <= 4)
-                            bit = step(first_group, passed, 24 + passed, 1, expected, bit);
+                            bit = step(first_group, passed, 24 + passed, 1, expected, bit, vote);
                         else
-                            bit = step(hash(14, own, (passed - 5) / 15), (passed - 5) % 15 + 1, 24 + std::min<std::size_t>(passed, 23), 1, expected, bit);
+                            bit = step(hash(14, own, (passed - 5) / 15), (passed - 5) % 15 + 1, 24 + std::min<std::size_t>(passed, 23), 1, expected, bit, vote);
                         if (bit == 0)
                             break;
                     }
@@ -1547,10 +1738,11 @@ private:
                             const int expected = agree ? static_cast<int>(((expected_place + 1) >> j) & 1) : -1;
                             int bit = packing ? static_cast<int>(((given_place + 1) >> j) & 1) : 0;
                             const auto under = static_cast<std::size_t>(j);
+                            const std::size_t vote = Network::kNodes + static_cast<std::size_t>(hash(42, own, wide, value) >> 48);
                             if (wide <= 4)  // slots 5 | 6 to 8 | 9 to 15 of the first group
-                                bit = step(first_group, wide == 2 ? 5 : wide == 3 ? 5 + value : 8 + value, 48 + under, 2, expected, bit);
+                                bit = step(first_group, wide == 2 ? 5 : wide == 3 ? 5 + value : 8 + value, 48 + under, 2, expected, bit, vote);
                             else
-                                bit = step(hash(13, own, std::uint64_t{wide} << 32 | group_value), in_group, 48 + std::min<std::size_t>(under, 23), 2, expected, bit);
+                                bit = step(hash(13, own, std::uint64_t{wide} << 32 | group_value), in_group, 48 + std::min<std::size_t>(under, 23), 2, expected, bit, vote);
                             in_group = in_group * 2 + static_cast<std::uint32_t>(bit);
                             value = value * 2 + static_cast<std::uint32_t>(bit);
                         }
@@ -1560,6 +1752,9 @@ private:
                     }
                 }
             }
+
+            if (network_)
+                network.finish();
 
             // The type and its text.
             const std::string* text = nullptr;
@@ -1632,6 +1827,9 @@ private:
                 }
             }
 
+            if (network_ && i + 1 < tokens_)
+                prepare_network(i + 1);
+
             const auto size = static_cast<std::int64_t>(text->size());
             if (word == 0) {
                 if ((flags & kHasLineBreak) != 0) {
@@ -1699,11 +1897,13 @@ private:
     std::size_t tokens_;
     int scale_;
     bool second_;
+    bool network_;
     bool soft_breaks_;
     std::string line_break_;
     BitEncoder* encoder_ = nullptr;
     BitDecoder* decoder_ = nullptr;
     std::array<Predictor, 2> tokens_model_, spelling_model_;  // separators, words
+    std::array<Network, 2> networks_;                          // separators, words
     Predictor case_model_, break_model_;
     // The second spelling's match, per kind: every byte spelled so far, where
     // the same three letters were last followed, and how far the match is to
@@ -1729,16 +1929,15 @@ private:
 };
 
 // The word code of `input` with the words split at underscores and capitals or not.
-inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> input, bool split, int scale, bool first)
+inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> input, bool split, int scale, std::uint8_t version)
 {
     const Tokens t = tokenize(input, split);
-    Coder coder(t.type.size() / 2, t.soft_breaks, t.carriage_returns, scale, !first);
+    Coder coder(t.type.size() / 2, t.soft_breaks, t.carriage_returns, scale, version);
     std::array<std::vector<int>, 2> of_type;
     classes_by_frequency(t.types[0], kSeparatorSingles, coder.kept_[0].tree, of_type[0]);
     classes_by_use(t.types[1], t.words, scale == 0 ? kClasses : kLargeClasses, coder.kept_[1].tree, of_type[1]);
-    std::vector<std::uint8_t> out{first ? kFirstVersion : kWordModelVersion,
-                                  static_cast<std::uint8_t>((t.soft_breaks ? kSoftBreaks : 0) | (t.carriage_returns ? kCarriageReturns : 0))};
-    if (!first)
+    std::vector<std::uint8_t> out{version, static_cast<std::uint8_t>((t.soft_breaks ? kSoftBreaks : 0) | (t.carriage_returns ? kCarriageReturns : 0))};
+    if (version >= kSecondVersion)
         out.push_back(static_cast<std::uint8_t>(scale));
     write_varint(out, t.type.size() / 2);
     write_class_tree(out, coder.kept_[0].tree);
@@ -1760,13 +1959,13 @@ inline constexpr std::size_t kUnscaledInput = std::size_t{1} << 27;
 // bytes, with its tables scaled by `scale` (0 to kMaxScale; by default by
 // the size of the input, as the format above says). Words are split at
 // underscores and at capitals after lower-case letters unless a sample of a
-// text with many such places packs smaller with its words whole. `first`
-// writes the first version of the code, which has no scale: for tests of
-// its decoder.
-inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> input, int scale = -1, bool first = false)
+// text with many such places packs smaller with its words whole. `version`:
+// of the code to write; the earlier ones (kFirstVersion has no scale) for
+// tests of their decoders.
+inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> input, int scale = -1, std::uint8_t version = word_detail::kWordModelVersion)
 {
     using namespace word_detail;
-    if (first)
+    if (version == kFirstVersion)
         scale = 0;
     if (scale < 0)
         scale = input.size() <= kUnscaledInput ? 0 : std::min(4, width(static_cast<std::uint32_t>((input.size() - 1) / kUnscaledInput)) + 1);
@@ -1781,10 +1980,10 @@ inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> inpu
         while (from > 0 && from < n - length && input[from - 1] != '\n')
             ++from;
         const std::span<const std::uint8_t> sample = input.subspan(from, length);
-        const std::size_t whole = encode_split(sample, false, 0, first).size();
-        split = encode_split(sample, true, 0, first).size() <= whole;
+        const std::size_t whole = encode_split(sample, false, 0, version).size();
+        split = encode_split(sample, true, 0, version).size() <= whole;
     }
-    return encode_split(input, split, scale, first);
+    return encode_split(input, split, scale, version);
 }
 
 // Unpacks a word code into `output`, which it must fill exactly; false for
@@ -1792,13 +1991,12 @@ inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> inpu
 inline bool decode_words(std::span<const std::uint8_t> code, std::span<std::uint8_t> output)
 {
     using namespace word_detail;
-    if (code.size() < 2 || (code[0] != kFirstVersion && code[0] != kWordModelVersion) || (code[1] & ~(kSoftBreaks | kCarriageReturns)) != 0 || output.empty() ||
+    if (code.size() < 2 || code[0] < kFirstVersion || code[0] > kWordModelVersion || (code[1] & ~(kSoftBreaks | kCarriageReturns)) != 0 || output.empty() ||
         output.size() > kMaxWordInput)
         return false;
-    const bool first = code[0] == kFirstVersion;
     std::size_t at = 2;
     int scale = 0;
-    if (!first) {
+    if (code[0] >= kSecondVersion) {
         if (code.size() < 3 || code[2] > kMaxScale)
             return false;
         scale = code[2];
@@ -1809,7 +2007,7 @@ inline bool decode_words(std::span<const std::uint8_t> code, std::span<std::uint
     if (!read_varint(code, at, pairs) || pairs == 0 || pairs > output.size() || output.size() > pairs * (2 * kMaxToken + 2))
         return false;
     try {
-        Coder coder(static_cast<std::size_t>(pairs), (code[1] & kSoftBreaks) != 0, (code[1] & kCarriageReturns) != 0, scale, !first);
+        Coder coder(static_cast<std::size_t>(pairs), (code[1] & kSoftBreaks) != 0, (code[1] & kCarriageReturns) != 0, scale, code[0]);
         read_class_tree(code, at, coder.kept_[0].tree);
         read_class_tree(code, at, coder.kept_[1].tree);
         coder.decode(code.subspan(at), output);

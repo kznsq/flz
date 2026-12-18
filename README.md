@@ -191,25 +191,31 @@ itself may have been seen twice.
   between them, the word above in the line before, the word that followed the
   same words last time, and how long ago each branch was taken. The
   predictions are mixed, as with `-x`.
+- **A small network.** Sixteen things before the word (classes, words, pairs
+  of words, the word that followed the same word last time) each pick a row
+  of 32 numbers; the rows are added into 32 hidden values, which vote on
+  every step of the path and of the place. The network learns while it
+  codes, the same way when unpacking, in whole numbers, and makes the code
+  1.3% to 4.5% smaller for about a third more time.
 - **Capitals and lines.** "The", "the" and "THE" are one word with a mark for
   its form. In text broken into lines of a fixed width, a line break that
   only stands for a space costs about a third of a bit: by the time it is
   coded, the column and the length of the next word are known. Program
   identifiers are cut at underscores and capitals, where that packs smaller.
 
-On eleven text files of 5 to 41 MB this makes `-x -m4` 11% to 29% smaller.
-The five text files of the Silesia corpus (a standard set) pack to 9.57 MB,
+On eleven text files of 5 to 41 MB this makes `-x -m4` 13% to 30% smaller.
+The five text files of the Silesia corpus (a standard set) pack to 9.33 MB,
 where `-x -m4` packed them to 11.55 MB before, PPMd (in 7-Zip, at its
 strongest) to 12.12 MB and zpaq (at its strongest, as published) to 10.29 MB.
-Unpacking runs at about 1.5 to 4 MB/s, two to three times as long as before
-on prose and source code, and takes about 400 MB of memory for a text of
+Unpacking runs at about 1.2 to 3 MB/s, about three times as long as before
+on prose and source code, and takes about 600 MB of memory for a text of
 10 MB. A new word is spelled with the help of the words spelled before it,
 so even a list of words, where every word is new, packs 27% smaller. Short
 texts and other data keep the output they had.
 Texts of up to 1 GiB are coded this way, with larger tables above 128 MiB:
-enwik9 (1 GB of Wikipedia) packs to 142.8 MB, where `-x -m4` packed it to
-186.6 MB and PPMd J to 184.0 MB; it takes 29 minutes and 10.3 GB to pack and
-18 minutes and 10.5 GB to unpack.
+enwik9 (1 GB of Wikipedia) packs to 138.6 MB, where `-x -m4` packed it to
+186.6 MB and PPMd J to 184.0 MB; it takes 34 minutes and 9.8 GB to pack and
+11 minutes and 11.3 GB to unpack.
 
 ### Words for text ("token cells")
 
