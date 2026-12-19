@@ -108,23 +108,23 @@ it.
 
 Raw photographs whose sensor data is stored uncompressed (Sony's uncompressed
 ARW, Fujifilm's uncompressed RAF with its X-Trans pattern, uncompressed DNG and
-NEF, and other TIFF-based raw files) have that data coded by a model of its
-own: each sample is predicted from the samples of its colour around it and the
-greens beside it, and the residual is coded in contexts of colour, brightness
-and how much the neighbours missed. The rest of the file, its directories,
-maker notes and preview, is coded as usual, and the file comes back byte for
-byte. 24-megapixel Sony files of 49 MB pack to 26–51% of their size, 7–12%
-smaller than `-x` packs them otherwise and 3–5% smaller than with the sensor
-data coded by JPEG XL's lossless mode; 16-megapixel Fujifilm X-T1 files of
-34 MB pack to 40–58%, 13–17% smaller than `-x` and 7–14% smaller than with
-JPEG XL. Either packs in 1–2 seconds and unpacks in about half a second on 12
-cores, where `-x` otherwise takes 22–47 seconds to pack and over 10 to unpack.
-Fujifilm's losslessly compressed RAF files have their sensor data decoded and
-coded by the same model, and unpacking encodes it into Fujifilm's compression
-again, byte for byte: files of 21–52 MB from the X-T2, X-E4, X-S10, GFX 50S
-and GFX 50R pack to 87–95% of their size (their previews coded as below),
-5–11% smaller than `-x` or `-y` packs them otherwise (98–101%), in 0.8–1.4
-seconds instead of 25–62, and unpack in 0.6–1.3 seconds.
+NEF, and other TIFF-based raw files) have that data coded by a model of its own:
+each sample is predicted from the samples of its colour around it and the greens
+beside it, and the residual is coded in contexts of colour, brightness and how
+much the neighbours missed. The rest of the file, its directories, maker notes
+and preview, is coded as usual, and the file comes back byte for byte.
+24-megapixel Sony files of 49 MB pack to 24–48% of their size, 13–17% smaller
+than `-x` packs them otherwise, their sensor data 8–11% smaller than with JPEG
+XL's lossless mode; 16-megapixel Fujifilm X-T1 files of 34 MB pack to 40–58%,
+13–17% smaller than `-x` and 7–14% smaller than with JPEG XL. On 12 cores the
+Sony files pack in about 1.4 seconds and unpack in 1.3, and the Fujifilm ones
+take about half a second either way, where `-x` otherwise takes 22–47 seconds to
+pack and over 10 to unpack. Fujifilm's losslessly compressed RAF files have
+their sensor data decoded and coded by the same model, and unpacking encodes it
+into Fujifilm's compression again, byte for byte: files of 21–52 MB from the
+X-T2, X-E4, X-S10, GFX 50S and GFX 50R pack to 87–95% of their size (their
+previews coded as below), 5–11% smaller than `-x` or `-y` packs them otherwise
+(98–101%), in 0.8–1.4 seconds instead of 25–62, and unpack in 0.6–1.3 seconds.
 
 Sensor data a camera packed or compressed in other ways is decoded too, coded by
 the same model, and written again byte for byte when unpacking: lossless JPEG
@@ -133,17 +133,18 @@ fewer than 16 bits (DNG, NEF, NRW and others, rows padded or not), and the
 compressions of Nikon (NEF, lossless and lossy), Olympus (ORF), Sony (ARW),
 Panasonic (RW2 and RWL of raw format 4) and Phase One (IIQ L). Where the samples
 do not settle what the camera wrote, a short list in the stream does. In the
-corpus below, the compressed kinds pack to 70–87% of their size where `-x` packs
-them to 79–99% otherwise (CR2 81.3% from 92.5%, compressed NEF 78.6% from 89.8%,
-Sony's ARW 73.4% from 80.3%, Panasonic's RW2 70.0% from 79.0%, DNG with lossless
-JPEG 82.5% from 93.5%, ORF 80.6% from 92.6%, IIQ 86.5% from 99.2%) and packed
-samples to 43–53% from 52–63% (but Olympus's 12-bit packed ORF files to 52.7%
-from 51.9%), 10 to 30 times as fast. Camera data no model here takes and that
-hardly shrinks (Canon's CR3, which is kept so whatever, Phase One's IIQ L16,
-Panasonic's raw format 8, Hasselblad's 3FR and others: a quick test codes 32
-slices of it with byte codes at the lowest level and keeps it as it is when they
-keep 97 of every 100 bytes) is not coded at all, so a file of it packs in
-seconds instead of minutes, a point or two larger.
+corpus below, and before the neural networks, the compressed kinds pack to
+70–87% of their size where `-x` packs them to 79–99% otherwise (CR2 81.3% from
+92.5%, compressed NEF 78.6% from 89.8%, Sony's ARW 73.4% from 80.3%, Panasonic's
+RW2 70.0% from 79.0%, DNG with lossless JPEG 82.5% from 93.5%, ORF 80.6% from
+92.6%, IIQ 86.5% from 99.2%) and packed samples to 43–53% from 52–63% (but
+Olympus's 12-bit packed ORF files to 52.7% from 51.9%), 10 to 30 times as fast.
+Camera data no model here takes and that hardly shrinks (Canon's CR3, which is
+kept so whatever, Phase One's IIQ L16, Panasonic's raw format 8, Hasselblad's
+3FR and others: a quick test codes 32 slices of it with byte codes at the lowest
+level and keeps it as it is when they keep 97 of every 100 bytes) is not coded
+at all, so a file of it packs in seconds instead of minutes, a point or two
+larger.
 
 The JPEG previews of raw files (up to a fifth of the file), and JPEG images in
 any other input without machine code, a JPEG photograph itself among them,
@@ -166,10 +167,18 @@ formats from about 40 makers, every file unpacked byte for byte. With `-x` the
 JPEG files pack to 76.7% of their size and the raw files to 68.7% (73.7% without
 the camera codecs above, in 4.6 times as long), all of them to 69.2%. JPEG XL's
 lossless JPEG recompression (effort 7) packs the JPEG files to 81.2%, and FLZ
-packs 2,684 of the 2,729 smaller. The JPEG model codes all of the JPEG files but
-one smaller than 4 KB; the 14 progressive ones among them pack to 85.0% (98.1%
-before the model took them, 89.1% with JPEG XL). It codes the previews of 1,195
-of the raw files; most of the others have no JPEG image inside.
+packs 2,684 of the 2,729 smaller. These are sizes without the neural networks
+for raw files (kind 14 below). On every third of the raw files (475 of 11.8 GB,
+all unpacked byte for byte) the networks bring 66.9% down to 65.2%. They code
+the sensor data of 284 of them, the Bayer ones a model takes, and make each of
+these files smaller, by 0.6–9.6% (half of them by more than 3.7%) and by 3.4%
+together. On 56 raw files of 54 camera models that had no part in their
+training, the archives shrink by 4.1%. The networks cost time: on one core a
+sample takes about 300 nanoseconds to pack and 360 to unpack, against 90 and 100
+without them. The JPEG model codes all of the JPEG files but one smaller than 4
+KB; the 14 progressive ones among them pack to 85.0% (98.1% before the model
+took them, 89.1% with JPEG XL). It codes the previews of 1,195 of the raw files;
+most of the others have no JPEG image inside.
 
 PNG images in any input without machine code, a PNG file itself among them,
 are decompressed into their pixels, coded by a model of their own, and their
@@ -974,7 +983,8 @@ whose row and column add up to an even number, else to an odd one; bit 2 set: a
 pattern, and bit 1 clear; bit 3 set: Fujifilm's compressed data, and bit 0
 clear; bit 4 set: data a camera packed or compressed otherwise, below, and bits
 0 and 3 clear; bit 5 set: the samples are coded by the quick picture coder,
-below, bit 2 clear and the width even; the other bits 0), with bit 2 a byte *n* and *n*² bytes with the
+below, bit 2 clear and the width even; bit 6 set, Bayer: the residuals are
+coded with neural networks, below, and bits 2 and 5 clear; the other bits 0), with bit 2 a byte *n* and *n*² bytes with the
 colours of the pattern row by row from the region's first sample (0 red, 1
 green, 2 blue), with bit 3 the 16 bytes of the compressed data's header and the
 colours that place its samples (36 for X-Trans, 6 rows of 6; 4 for Bayer), with
@@ -1049,6 +1059,51 @@ counted from the middle of that range), then for each band but the last a
 varint with the size of its code, then the codes. The bands are ⌊*s* / 2^20⌋
 (at least 1, at most 64) of as many rows each as it takes to share the height
 out, rounded up to an even number.
+
+With bit 6 of the layout byte, which the encoder sets for every Bayer region
+that the quick picture coder does not take,
+two small neural networks, one for the greens and one for the other colours, say
+how the residual is distributed; the prediction, its contexts and all they learn
+from stay the same. [src/sensor_network.hpp](src/sensor_network.hpp) is the
+definition and [src/sensor_network_weights.hpp](src/sensor_network_weights.hpp)
+holds the weights. The networks have layers of 64, 32 and 32 and three outputs
+(17,606 weights in all, 17 KB) and are computed in integers like the pixel
+networks of PNG images (below). What they see is relative to the size the
+residual is expected to have: the mean magnitude of the residuals of its context
+so far (their sum and number are halved whenever the number reaches 256) and of
+four residuals more, each as large as the mean at the four neighbours above,
+left and above counted double; in sixteenths, and at least 4 of them. Their
+inputs are, as sixteenths of that size clipped to −127..127: the ten
+sub-predictions and 25 samples of the same colour around a green (23 around a
+red or blue) minus the prediction; 12 samples of each of the other two colours
+(18 greens and 8 of the third colour), up to 6 rows above, 8 columns to the left
+and 6 to the right, minus the mean of the nearest 4 (8 for the greens) of their
+own; and the residuals at 17 neighbours. Two linear predictors per colour learn
+from these 76 inputs while coding: their weights, with 20 fractional bits, start
+at 0, and after each sample move by each input times the predictor's error
+(clipped to ±64), shifted right by 3 in one and by 6 in the other; what they
+predict for the residual is two inputs more. Eight last inputs give, as
+logarithms, the sizes of the residuals at four distances and of the prediction
+against the expected size, and that size; and whether the prediction is 0 and
+the parity of the row. The outputs are a correction of the prediction, in 1/256
+of the expected size; the spread, exp(*i* / 16) / 2 of it, *i* from −96 to 96;
+and the share, in 1/256, of the normal distribution with 1.7 times the spread as
+its standard deviation in a mixture with the logistic distribution of that
+spread, both from tables like that of the pixel networks.
+
+The residual is then coded as its magnitude and its sign. The magnitude's
+exponent (its bit width) starts at the one residuals of this spread have most
+often: one bit says whether it reaches that, and one bit more for each exponent
+further up or down. Each of these bits is mixed from a counter, chosen by the
+context, the exponent and the direction, and the mixture's probability of the
+bit given the bits before. The four bits below the leading one take the
+mixture's probability alone, the rest even odds, and the sign is mixed from the
+counter described above and the mixture's probability. Samples in the first six
+rows of a band, the first eight columns or the last seven lack some neighbours:
+their magnitudes go through a value model chosen by the expected size in quarter
+octaves, and their signs through the counters. The networks were trained on 6.2
+million samples from 524 public-domain (CC0) raw photographs of 490 camera
+models from raw.pixls.us.
 
 A pattern is coded the same way with other sub-predictions, made per place in
 the pattern from the nearest samples of the same colour already coded (up to

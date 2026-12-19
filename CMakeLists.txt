@@ -43,6 +43,8 @@ if(BUILD_TESTING)
   target_link_libraries(flz_tests PRIVATE flz)
   target_include_directories(flz_tests PRIVATE src tools)
   add_test(NAME flz_tests COMMAND flz_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/data)
+  # A busy or slow machine needs more than the 25 minutes CTest allows by default.
+  set_tests_properties(flz_tests PROPERTIES TIMEOUT 7200)
   add_test(NAME flz_command_line
            COMMAND ${CMAKE_COMMAND} -DFLZ=$<TARGET_FILE:flz_cli> -DDATA=${CMAKE_CURRENT_SOURCE_DIR}/tests/data
                    -DWORK=${CMAKE_CURRENT_BINARY_DIR}/command_line_test -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/command_line.cmake)

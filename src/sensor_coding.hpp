@@ -15,10 +15,11 @@
 // for red and blue the nearest one corrected by the change of the greens.
 // The residual, corrected by the running bias of its context, is coded through
 // the range coder of model.hpp: its magnitude through a ValueModel and its sign
-// through a counter keyed by the sign before. The context is the colour (and
-// for Bayer the row parity, for other patterns whether a green has a green
-// beside it), the predicted value in half octaves, and the size of the
-// residuals at the neighbours.
+// through a counter keyed by the sign before, or, for Bayer with
+// kSensorNetworks, with small neural networks (sensor_network.hpp). The
+// context is the colour (and for Bayer the row parity, for other patterns
+// whether a green has a green beside it), the predicted value in half octaves,
+// and the size of the residuals at the neighbours.
 //
 // A region is cut into bands of whole rows (a multiple of the pattern's
 // period) that are coded independently, so both directions run on several
@@ -49,6 +50,7 @@
 #include "code_filter.hpp"
 #include "model.hpp"
 #include "quick_picture.hpp"
+#include "sensor_network.hpp"
 
 namespace flz::detail {
 
@@ -61,12 +63,16 @@ namespace flz::detail {
 // and kSensorFuji are clear, and the codec's byte and its parameters follow.
 // With kSensorQuick the samples are coded by the quick picture coder, and
 // kSensorPattern is clear and the width even.
+// kSensorNetworks, which the encoder sets for every Bayer region not coded by
+// the quick picture coder and which excludes kSensorPattern and kSensorQuick,
+// has the residuals coded with sensor_network.hpp.
 inline constexpr std::uint8_t kSensorBigEndian = 1;
 inline constexpr std::uint8_t kSensorGreenDiagonal = 2;
 inline constexpr std::uint8_t kSensorPattern = 4;
 inline constexpr std::uint8_t kSensorFuji = 8;
 inline constexpr std::uint8_t kSensorCodec = 16;
 inline constexpr std::uint8_t kSensorQuick = 32;
+inline constexpr std::uint8_t kSensorNetworks = 64;
 inline constexpr std::uint32_t kMinPeriod = 2, kMaxPeriod = 8;
 
 struct SensorLayout {
@@ -78,6 +84,7 @@ struct SensorLayout {
     std::uint32_t period = 2;
     std::array<std::uint8_t, kMaxPeriod * kMaxPeriod> colours{};  // row by row: 0 red, 1 green, 2 blue
     bool quick = false;           // coded by the quick picture coder
+    bool networks = false;        // Bayer: the residuals are coded with the networks of sensor_network.hpp
 };
 
 // Whether the quick picture coder takes a sensor's samples: cells of two by
@@ -90,6 +97,7 @@ inline bool quick_takes(const SensorLayout& layout)
 namespace sensor_detail {
 
 inline constexpr int kPredictors = 10;
+static_assert(kPredictors == sensor_network::kPredictions);
 inline constexpr int kActivityBuckets = 20;
 inline constexpr int kLevels = 12;   // half octaves of the predicted value, the top 12 of 32
 inline constexpr int kClasses = 4;   // BayerCoder uses 3, PatternCoder 4 (see their colour classes)
@@ -118,14 +126,46 @@ inline int level_bucket(std::int64_t prediction)
     return std::clamp(2 * width + half - (2 * kSampleBits - kLevels), 0, kLevels - 1);
 }
 
+// Codes the residuals of one band of Bayer samples with adaptive counters
+// alone; sensor_network::Residuals does it with the networks.
+class CountedResiduals {
+public:
+    CountedResiduals(std::size_t, std::size_t contexts) : magnitudes_(contexts), signs_(contexts * 3, 255) {}
+
+    template <class Coder>
+    bool code(Coder& coder, const sensor_network::Site& site, std::int32_t& residual)
+    {
+        const std::uint32_t magnitude = magnitudes_.code(coder, site.context, kSampleBits, static_cast<std::uint32_t>(std::abs(residual)));
+        if (magnitude == ValueModel::kInvalid)
+            return false;
+        if (magnitude != 0) {
+            const std::size_t s = site.context * 3 + static_cast<std::size_t>(sign_before_);
+            const int negative = coder.bit(residual < 0 ? 1 : 0, std::clamp(signs_.p(s), 1, kProbabilityOne - 1));
+            signs_.update(s, negative);
+            residual = negative ? -static_cast<std::int32_t>(magnitude) : static_cast<std::int32_t>(magnitude);
+            sign_before_ = negative ? 2 : 1;
+        } else {
+            residual = 0;
+            sign_before_ = 0;
+        }
+        return true;
+    }
+
+private:
+    ValueModel magnitudes_;
+    Counters signs_;
+    int sign_before_ = 0;
+};
+
 // Codes one band of Bayer samples: `rows` rows of `width` samples at
 // `samples` (the rows the band holds, read when encoding, written when
 // decoding). Returns false when a decoded value does not fit 16 bits.
+// Residuals is CountedResiduals or sensor_network::Residuals.
+template <class Residuals>
 class BayerCoder {
 public:
     BayerCoder(std::size_t width, bool green_diagonal)
-        : width_(width), green_(green_diagonal ? 1 : 0), magnitudes_(kContexts), signs_(kContexts * 3, 255),
-          bias_(kContexts), residuals_(3 * width)
+        : width_(width), green_(green_diagonal ? 1 : 0), coded_(width, kContexts), bias_(kContexts), residuals_(3 * width)
     {
         for (std::vector<std::uint16_t>& e : errors_)
             e.assign(3 * width, 0);
@@ -136,7 +176,6 @@ public:
     {
         const std::size_t w = width_;
         const auto at = [&](std::size_t y, std::size_t x) -> std::int32_t { return samples[y * w + x]; };
-        int sign_before = 0;
         for (std::size_t y = 0; y < rows; ++y) {
             const std::size_t row = (y % 3) * w, up1 = ((y + 2) % 3) * w, up2 = ((y + 1) % 3) * w;
             for (std::size_t x = 0; x < w; ++x) {
@@ -216,19 +255,8 @@ public:
                     value = at(y, x);
                     residual = value - static_cast<std::int32_t>(corrected);
                 }
-                const std::uint32_t magnitude = magnitudes_.code(coder, context, kSampleBits, static_cast<std::uint32_t>(std::abs(residual)));
-                if (magnitude == ValueModel::kInvalid)
+                if (!coded_.code(coder, {samples + y * w + x, y, x, colour, context, p.data(), static_cast<std::int32_t>(corrected), activity}, residual))
                     return false;
-                if (magnitude != 0) {
-                    const std::size_t s = context * 3 + static_cast<std::size_t>(sign_before);
-                    const int negative = coder.bit(residual < 0 ? 1 : 0, std::clamp(signs_.p(s), 1, kProbabilityOne - 1));
-                    signs_.update(s, negative);
-                    residual = negative ? -static_cast<std::int32_t>(magnitude) : static_cast<std::int32_t>(magnitude);
-                    sign_before = negative ? 2 : 1;
-                } else {
-                    residual = 0;
-                    sign_before = 0;
-                }
                 if constexpr (!Coder::kEncodes) {
                     value = static_cast<std::int32_t>(corrected) + residual;
                     if (value < 0 || value > 65535)
@@ -255,8 +283,7 @@ private:
 
     std::size_t width_;
     int green_;  // 1 when the greens are the cells whose coordinates sum to an even number
-    ValueModel magnitudes_;
-    Counters signs_;
+    Residuals coded_;
     std::vector<Bias> bias_;
     std::array<std::vector<std::uint16_t>, kPredictors> errors_;  // each sub-prediction's error, three rows
     std::vector<std::uint16_t> residuals_;                          // magnitude of each residual, three rows
@@ -572,8 +599,11 @@ bool code_band(Coder& coder, const SensorLayout& layout, std::uint16_t* samples,
         PatternCoder band(static_cast<std::size_t>(layout.width), layout);
         return band.code(coder, samples, rows);
     }
-    BayerCoder band(static_cast<std::size_t>(layout.width), layout.green_diagonal);
-    return band.code(coder, samples, rows);
+    const auto code = [&]<class Residuals>() {
+        BayerCoder<Residuals> band(static_cast<std::size_t>(layout.width), layout.green_diagonal);
+        return band.code(coder, samples, rows);
+    };
+    return layout.networks ? code.template operator()<sensor_network::Residuals>() : code.template operator()<CountedResiduals>();
 }
 
 // Sum of the absolute differences between samples and the nearest sample of

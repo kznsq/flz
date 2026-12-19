@@ -2694,7 +2694,7 @@ CodecRawSpec small_codec_raw(CodecRaw kind)
 }
 
 // The sensor coder alone: exact for any samples and sizes, in both layouts and
-// byte orders, also over several bands; damaged codes are refused or give
+// byte orders, Bayer with and without the networks; damaged codes are refused or give
 // some samples, inside the buffers.
 void test_sensor_coding()
 {
@@ -2716,13 +2716,15 @@ void test_sensor_coding()
                 data[2 * i] = static_cast<std::uint8_t>(v);
                 data[2 * i + 1] = static_cast<std::uint8_t>(v >> 8);
             }
-            // Bayer both ways, X-Trans, a 3x3 pattern and 2x2 with the greens in a row.
+            // Bayer both ways, X-Trans, a 3x3 pattern, 2x2 with the greens in a
+            // row, and Bayer both ways with the networks.
             static const std::vector<std::vector<std::uint8_t>> kPatterns{
-                {}, {}, kXTrans, {1, 0, 1, 2, 1, 2, 1, 0, 1}, {1, 1, 0, 2}};
+                {}, {}, kXTrans, {1, 0, 1, 2, 1, 2, 1, 0, 1}, {1, 1, 0, 2}, {}, {}};
             for (std::size_t lay = 0; lay < kPatterns.size(); ++lay) {
-                if (w * h > 1000000 && lay != 0 && lay != 2)
+                if (w * h > 1000000 && lay != 0 && lay != 2 && lay != 5)
                     continue;
-                d::SensorLayout layout{w, h, (s + static_cast<std::size_t>(kind) + lay) % 2 == 0, lay == 1};
+                d::SensorLayout layout{w, h, (s + static_cast<std::size_t>(kind) + lay % 5) % 2 == 0, lay == 1 || lay == 6};
+                layout.networks = lay >= 5;
                 if (!kPatterns[lay].empty()) {
                     layout.pattern = true;
                     layout.period = static_cast<std::uint32_t>(pattern_period(kPatterns[lay]));
@@ -2735,7 +2737,7 @@ void test_sensor_coding()
                     ++g_failures;
                     continue;
                 }
-                if (kind == 3 && w * h > 1000000 && lay < 2)  // the data has a Bayer-like checkerboard
+                if (kind == 3 && w * h > 1000000 && !layout.pattern && !layout.big_endian)  // the data has a Bayer-like checkerboard
                     CHECK(code.size() < data.size() / 2);
                 for (int trial = 0; trial < (w * h > 100000 ? 4 : 40); ++trial) {
                     Bytes bad = code;
@@ -2748,6 +2750,60 @@ void test_sensor_coding()
                 }
             }
         }
+}
+
+// The networks of the Bayer coder: their code of a generated mosaic is the
+// same on every machine (what is checked is its hash) and smaller than
+// without them, and the probabilities of a distribution fit together.
+inline constexpr std::uint64_t kSensorNetworkHash = 5077955929207495640ull;
+
+void test_sensor_network()
+{
+    namespace d = flz::detail;
+    RawSpec spec;
+    spec.width = 400;
+    spec.height = 300;
+    std::mt19937 rng(72);
+    const std::vector<std::uint16_t> samples = generated_mosaic(spec, rng);
+    d::SensorLayout layout{spec.width, spec.height};
+    const std::size_t without = d::encode_samples(samples, layout).size();
+    layout.networks = true;
+    const Bytes code = d::encode_samples(samples, layout);
+    std::vector<std::uint16_t> back;
+    CHECK(d::decode_samples(code, layout, back) && back == samples);
+    if (code.size() * 100 > without * 98) {
+        std::fprintf(stderr, "sensor networks do not pay: %zu vs %zu\n", code.size(), without);
+        ++g_failures;
+    }
+    std::uint64_t hash = 14695981039346656037ull;
+    for (const std::uint8_t b : code) {
+        hash ^= b;
+        hash *= 1099511628211ull;
+    }
+    if (hash != kSensorNetworkHash) {
+        std::fprintf(stderr, "sensor network code hashes to %llu\n", static_cast<unsigned long long>(hash));
+        ++g_failures;
+    }
+    // From the smallest expected size to the largest, at both ends and in the
+    // middle of the samples' range, with extreme inputs.
+    using Distribution = d::sensor_network::Distribution;
+    for (const std::int64_t scale16 : {std::int64_t{4}, std::int64_t{100}, std::int64_t{16} * 65535})
+        for (const std::int32_t centre : {0, 1000, 65535})
+            for (int kind = 0; kind < 3; ++kind)
+                for (const bool green : {false, true}) {
+                    alignas(16) std::array<std::int8_t, d::sensor_network::round4(d::sensor_network::kInputs)> in{};
+                    for (int k = 0; k < d::sensor_network::kInputs; ++k)
+                        in[static_cast<std::size_t>(k)] = static_cast<std::int8_t>(kind == 0 ? 0 : (k + kind) % 2 == 0 ? 127 : -127);
+                    const Distribution p(green, in.data(), centre, scale16);
+                    std::uint64_t before = 0;
+                    for (int e = 0; e < 17; ++e) {
+                        const std::uint64_t under = p.within(std::int64_t{1} << e);
+                        CHECK(under >= before && under <= Distribution::kOne);
+                        before = under;
+                    }
+                    CHECK(p.within(1) == p.value(0));
+                    CHECK(p.within(2) == p.value(-1) + p.value(0) + p.value(1));
+                }
 }
 
 // Fujifilm's compressed data alone: samples encode into data that decodes into
@@ -5969,6 +6025,8 @@ void test_golden(const fs::path& dir)
     const Bytes raw = generated_raw(small_raw());
     CHECK(flz::decompress(read_file(dir / "raw_m3x.flz")) == raw);
     CHECK(flz::decompress(read_file(dir / "raw_m3y.flz")) == raw);
+    // And with the networks of the Bayer coder.
+    CHECK(flz::decompress(read_file(dir / "raw_net_m3x.flz")) == raw);
     // And of generated X-Trans RAF files, with 14-bit samples and with Fuji's
     // compressed data.
     CHECK(flz::decompress(read_file(dir / "raw_xtrans_m3x.flz")) == generated_raf(small_raf(), true, false));
@@ -6030,6 +6088,7 @@ void test_golden(const fs::path& dir)
     // blocks; Panasonic's codes; Phase One's rows from both ends.
     CHECK(flz::decompress(read_file(dir / "raw_ljpeg_m3x.flz")) == generated_codec_raw(small_codec_raw(CodecRaw::kJpegSonyTiles)));
     CHECK(flz::decompress(read_file(dir / "raw_nikon_m3x.flz")) == generated_codec_raw(small_codec_raw(CodecRaw::kNikonLossy)));
+    CHECK(flz::decompress(read_file(dir / "raw_nikon_net_m3x.flz")) == generated_codec_raw(small_codec_raw(CodecRaw::kNikonLossy)));
     CHECK(flz::decompress(read_file(dir / "raw_packed_m3y.flz")) == generated_codec_raw(small_codec_raw(CodecRaw::kPadded14)));
     CHECK(flz::decompress(read_file(dir / "raw_olympus_m3x.flz")) == generated_codec_raw(small_codec_raw(CodecRaw::kOlympus)));
     CHECK(flz::decompress(read_file(dir / "raw_sony_m3x.flz")) == generated_codec_raw(small_codec_raw(CodecRaw::kSony)));
@@ -7198,7 +7257,7 @@ void test_corrupt_input(const fs::path& dir)
     std::vector<Bytes> archives;
     for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3xh.flz", "sample_bin_m3xh.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz", "source_m3x.flz", "source_m3y.flz", "source_m3z.flz", "raw_m3x.flz", "raw_m3y.flz", "raw_xtrans_m3x.flz", "raw_fuji_m3x.flz", "raw_jpeg_m3x.flz", "raw_ljpeg_m3x.flz",
                              "raw_nikon_m3x.flz", "raw_packed_m3y.flz", "raw_olympus_m3x.flz", "raw_sony_m3x.flz",
-                             "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz", "jpeg_progressive_m3x.flz", "png_pillow_m3x.flz",
+                             "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz", "raw_net_m3x.flz", "raw_nikon_net_m3x.flz", "jpeg_progressive_m3x.flz", "png_pillow_m3x.flz",
                              "png_rgb16_m3y.flz", "png_pillow_net_m3x.flz", "png_rgba_net_m3x.flz", "pdf_m3y.flz", "pdf_m3x.flz",
                              "video_m3y.flz", "video_m3x.flz", "zip_m3y.flz", "zip_m3x.flz", "numbers_m3y.flz", "numbers_m3x.flz",
                              "samples_m3y.flz", "samples_m3x.flz", "samples_shared_m3y.flz", "samples_shared_m3x.flz", "samples_speed.flz", "records_m3y.flz", "columns_m3y.flz", "kinds_m3y.flz",
@@ -7750,6 +7809,7 @@ int main(int argc, char* argv[])
         {"source", [](const fs::path&) { test_source(); }},
         {"unwind tables", [](const fs::path&) { test_unwind_tables(); }},
         {"sensor coding", [](const fs::path&) { test_sensor_coding(); }},
+        {"sensor network", [](const fs::path&) { test_sensor_network(); }},
         {"fuji coding", [](const fs::path&) { test_fuji_coding(); }},
         {"jpeg coding", [](const fs::path&) { test_jpeg_coding(); }},
         {"progressive jpeg", test_progressive_jpeg},

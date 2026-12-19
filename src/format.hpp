@@ -75,10 +75,10 @@
 // raw_filter.hpp) and kJpeg (a JPEG image, jpeg_coding.hpp) come only with
 // each other; per region follow, for kSensor, a varint of its width in
 // samples, a layout byte (kSensorBigEndian, kSensorGreenDiagonal,
-// kSensorPattern, kSensorFuji; with kSensorPattern the period n and n * n
-// colours follow; with kSensorFuji the 16 bytes of the header of Fujifilm's
-// compressed data and the 36 or 4 colours that place its samples,
-// fuji_coding.hpp) and a varint of the size of its code with the code
+// kSensorPattern, kSensorFuji, kSensorCodec, kSensorNetworks; with
+// kSensorPattern the period n and n * n colours follow; with kSensorFuji the
+// 16 bytes of the header of Fujifilm's compressed data and the 36 or 4
+// colours that place its samples, fuji_coding.hpp) and a varint of the size of its code with the code
 // (sensor_coding.hpp); for kJpeg, a varint of the size of its code with the
 // code (jpeg_coding.hpp). The main stream unpacks to the unpacked size less
 // the regions' bytes. A region of kind kPdf (an input whose PDF zlib streams

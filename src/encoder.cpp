@@ -4243,10 +4243,14 @@ void keep_in_pace(std::span<const std::uint8_t> input, std::vector<SensorRegion>
 
 // The code of a sensor region's samples, or nothing when its model does not
 // take the region or its code does not save enough (see encode_photo); a
-// codec's region is cut to where its data ends.
-std::vector<std::uint8_t> code_sensor(SensorRegion& r, std::span<const std::uint8_t> data)
+// codec's region is cut to where its data ends. The networks code every
+// Bayer region but where the unpacking time is held to a limit (`paced`):
+// they take several times as long per sample as the unpacking time allows
+// for.
+std::vector<std::uint8_t> code_sensor(SensorRegion& r, std::span<const std::uint8_t> data, bool paced)
 {
     std::vector<std::uint8_t> code;
+    r.layout.networks = !r.layout.pattern && !r.layout.quick && !paced;
     if (r.codec) {
         std::vector<std::uint16_t> samples;
         if (!codec_samples(data, *r.codec, samples))
@@ -4343,7 +4347,7 @@ std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, cons
             const std::uint64_t full = r.size;
             const std::span<const std::uint8_t> data =
                 input.subspan(static_cast<std::size_t>(r.offset), static_cast<std::size_t>(r.size));
-            std::vector<std::uint8_t> code = r.stored != 0 ? std::vector<std::uint8_t>{} : code_sensor(r, data);
+            std::vector<std::uint8_t> code = r.stored != 0 ? std::vector<std::uint8_t>{} : code_sensor(r, data, quick);
             if (code.empty()) {
                 r.size = full;
                 if (r.stored == 3 || (full >= raw_detail::kMinStoredBytes && (r.stored == 2 || hardly_shrinks(data)))) {
@@ -4389,7 +4393,7 @@ std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, cons
         table.push_back(static_cast<std::uint8_t>((l.big_endian ? kSensorBigEndian : 0) |
                                                   (l.pattern ? kSensorPattern : l.green_diagonal ? kSensorGreenDiagonal : 0) |
                                                   (fuji ? kSensorFuji : 0) | (codec ? kSensorCodec : 0) |
-                                                  (l.quick ? kSensorQuick : 0)));
+                                                  (l.quick ? kSensorQuick : 0) | (l.networks ? kSensorNetworks : 0)));
         if (l.pattern) {
             table.push_back(static_cast<std::uint8_t>(l.period));
             table.insert(table.end(), l.colours.begin(), l.colours.begin() + l.period * l.period);

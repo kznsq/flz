@@ -16,9 +16,9 @@ their pixels and raw photographs through their sensor samples. Every file
 comes back byte for byte.
 
 On 32 real files (483 MB of text, XML, executables, neural network models and
-raw photographs), `flz` with no option packs to 48.7% of the original size,
-where `xz -9e` packs to 53.7% and `zstd -22` to 57.3%. FLZ's output is 9%
-smaller than xz's, and FLZ packs and unpacks 1.3 times as fast as xz.
+raw photographs), `flz` with no option packs to 48.4% of the original size,
+where `xz -9e` packs to 53.7% and `zstd -22` to 57.3%. FLZ's output is 10%
+smaller than xz's; FLZ packs 1.3 times as fast as xz and unpacks about as fast.
 
 ## What it can do
 
@@ -29,7 +29,7 @@ each of them from the start.
 
 | option | in short | size and speed |
 |---|---|---|
-| none | automatic: text as whole words, each predicted from the words before it; everything else with byte codes (below); XML documents both ways, keeping the smaller | the best size for the time: 9% smaller than xz over the 32 files, packed and unpacked 1.3 times as fast as xz |
+| none | automatic: text as whole words, each predicted from the words before it; everything else with byte codes (below); XML documents both ways, keeping the smaller | the best size for the time: 10% smaller than xz over the 32 files, packed 1.3 times as fast as xz and unpacked about as fast |
 | `-y` | byte codes for everything: finds repeats and codes the rest with Huffman codes, which give frequent bytes short codes | unpacks text 7 to 16 times as fast as with no option, but text packs a tenth to a half larger; other files come out the same |
 | `-x` | finds repeats, then predicts every bit from what came before it and spends bits by how sure the prediction was | the smallest output, 1% smaller than with no option, but slow to unpack (3 to 16 MB/s on text, executables and network models) |
 | `-s` | byte codes, and in the time they leave over the quickest coders that know the data: uncompressed pictures, sound, raw photographs | unpacks no slower than xz on four cores or more, and packs uncompressed pictures, sound and raw photographs far smaller than xz does |
@@ -318,17 +318,18 @@ mode but `-1`, with no further option.
 - **Raw photographs.** A camera sensor records one colour at each pixel (red,
   green or blue, in a fixed pattern), and a raw file keeps these readings, the
   samples, before any processing. FLZ predicts each sample from the samples of
-  the same colour around it and the greens beside it, and codes only how far
-  the prediction missed. It reads TIFF-based raw files (Sony ARW, Nikon NEF,
+  the same colour around it and the greens beside it, and codes only how far the
+  prediction missed. For the usual Bayer pattern, small neural networks trained
+  on public-domain raw photographs judge how far that will be, in integers only,
+  as for PNG images below. It reads TIFF-based raw files (Sony ARW, Nikon NEF,
   Canon CR2, DNG and others) and Fujifilm RAF files. Many cameras compress the
   samples themselves; FLZ undoes that compression, codes the samples with its
-  model, and when unpacking compresses them again exactly as the camera did,
-  so the file comes back byte for byte. This covers Fujifilm's lossless
+  model, and when unpacking compresses them again exactly as the camera did, so
+  the file comes back byte for byte. This covers Fujifilm's lossless
   compression, lossless JPEG (Canon CR2, most compressed DNG files, Sony's
   lossless ARW), the compressions of Nikon, Sony, Olympus, Panasonic and Phase
-  One, and samples packed in fewer than 16 bits. Data that no model takes
-  (Canon CR3, for example) is stored as it is, so such a file still packs in
-  seconds.
+  One, and samples packed in fewer than 16 bits. Data that no model takes (Canon
+  CR3, for example) is stored as it is, so such a file still packs in seconds.
 - **JPEG images**, the previews inside raw files among them. JPEG describes
   each block of 8×8 pixels by 64 numbers, its DCT (discrete cosine transform)
   coefficients, and then packs those numbers with Huffman codes. FLZ undoes
@@ -504,10 +505,10 @@ result in each column is in bold.
 
 | compressor | text<br>54.1 MB | XML<br>9.3 MB | executables<br>75.5 MB | network models<br>215.7 MB | raw photographs<br>128.8 MB | all 32 files<br>483.3 MB |
 |---|--:|--:|--:|--:|--:|--:|
-| FLZ `-x -m4` | **11.9%** | **5.0%** | **16.8%** | **63.7%** | **58.5%** | **48.1%** |
-| FLZ `-x` | 12.6% | 5.2% | **16.8%** | **63.7%** | **58.5%** | 48.2% |
-| FLZ, no option | 13.3% | 5.5% | 18.2% | 64.2% | 58.6% | 48.7% |
-| FLZ `-y` | 14.8% | 5.6% | 18.2% | 64.2% | 58.6% | 48.9% |
+| FLZ `-x -m4` | **11.9%** | **5.0%** | **16.8%** | **63.7%** | **57.2%** | **47.7%** |
+| FLZ `-x` | 12.6% | 5.2% | **16.8%** | **63.7%** | **57.2%** | 47.8% |
+| FLZ, no option | 13.3% | 5.5% | 18.2% | 64.2% | 57.3% | 48.4% |
+| FLZ `-y` | 14.8% | 5.6% | 18.2% | 64.2% | 57.3% | 48.5% |
 | FLZ `-1` (1.0 format) | 19.1% | 7.9% | 34.5% | 109.5% | 90.8% | 80.7% |
 | xz `-9e` | 14.6% | 5.8% | 20.6% | 67.1% | 70.7% | 53.7% |
 | 7-Zip `-mx9` (LZMA2) | 14.8% | 6.3% | 21.0% | 67.1% | 70.5% | 53.8% |
@@ -523,10 +524,10 @@ wall-clock times. Memory is the largest peak on any one file, in MiB.
 
 | compressor | size | packs | unpacks | memory to pack | memory to unpack |
 |---|--:|--:|--:|--:|--:|
-| FLZ `-x -m4` | 48.1% | 2.2 MB/s | 6.4 MB/s | 897 | 339 |
-| FLZ `-x` | 48.2% | 3.2 MB/s | 6.9 MB/s | 721 | 339 |
-| FLZ, no option | 48.7% | 6.8 MB/s | 80 MB/s | 612 | 269 |
-| FLZ `-y` | 48.9% | 6.2 MB/s | 122 MB/s | 612 | 269 |
+| FLZ `-x -m4` | 47.7% | 2.2 MB/s | 6.2 MB/s | 897 | 322 |
+| FLZ `-x` | 47.8% | 3.1 MB/s | 6.8 MB/s | 721 | 322 |
+| FLZ, no option | 48.4% | 6.6 MB/s | 64 MB/s | 612 | 257 |
+| FLZ `-y` | 48.5% | 6.0 MB/s | 87 MB/s | 612 | 257 |
 | FLZ `-1` (1.0 format) | 80.7% | 2.9 MB/s | 234 MB/s | 1,750 | 167 |
 | xz `-9e` | 53.7% | 5.0 MB/s | 60 MB/s | 656 | 66 |
 | 7-Zip `-mx9` (LZMA2) | 53.8% | 4.9 MB/s | 87 MB/s | 840 | 108 |
@@ -552,12 +553,12 @@ the same output.
   each file. `-x` is 18% smaller than xz.
 - **Network models**: `-y` is 4% smaller than xz and unpacks 3.4 times as
   fast (153 MB/s against 45).
-- **Raw photographs**: `-y` is 17% smaller than 7-Zip, the best of the
-  others, and packs the four files in 2.9 seconds against 7-Zip's 34. On the
+- **Raw photographs**: `-y` is 19% smaller than 7-Zip, the best of the
+  others, and packs the four files in 4.6 seconds against 7-Zip's 34. On the
   Canon CR2, whose data the camera compressed, every other compressor keeps
-  96% or more; FLZ packs it to 79.4%.
+  96% or more; FLZ packs it to 76.7%.
 - **What it costs**: FLZ needs more memory to unpack than the LZ77-family
-  tools: up to 269 MiB with no option or `-y` (for the Canon CR2), where xz
+  tools: up to 257 MiB with no option or `-y` (for the Canon CR2), where xz
   needs 66; on text, 64 MiB with no option and 22 with `-y`, where xz needs
   11. The 1.0 format needs 1,750 MiB to pack the model files, as it runs
   three parses at once. With no option, text unpacks at a sixth of xz's
@@ -569,9 +570,9 @@ the same output.
 
 Measured on other files (details in [DESIGN.md](DESIGN.md)):
 
-- Uncompressed 24-megapixel Sony ARW files pack 3–5% smaller than with their
-  sensor data coded by JPEG XL's lossless mode, and Fujifilm X-T1 files 7–14%
-  smaller.
+- The sensor data of six uncompressed 24-megapixel Sony ARW files packs 8–11%
+  smaller than with JPEG XL's lossless mode, and Fujifilm X-T1 files pack 7–14%
+  smaller than with JPEG XL.
 - 41 JPEG previews from the raw files of eight makers pack to 75.8% of their
   size, where JPEG XL's lossless JPEG recompression reaches 79.9%. FLZ packs
   them more than twice as fast (16.6 MB/s against 7.2) and unpacks them half
