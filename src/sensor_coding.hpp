@@ -63,9 +63,10 @@ namespace flz::detail {
 // and kSensorFuji are clear, and the codec's byte and its parameters follow.
 // With kSensorQuick the samples are coded by the quick picture coder, and
 // kSensorPattern is clear and the width even.
-// kSensorNetworks, which the encoder sets for every Bayer region not coded by
-// the quick picture coder and which excludes kSensorPattern and kSensorQuick,
-// has the residuals coded with sensor_network.hpp.
+// kSensorNetworks, which the encoder sets for every region not coded by the
+// quick picture coder and which excludes kSensorQuick, has the residuals coded
+// with sensor_network.hpp: by a pair of networks for Bayer and another for
+// other patterns.
 inline constexpr std::uint8_t kSensorBigEndian = 1;
 inline constexpr std::uint8_t kSensorGreenDiagonal = 2;
 inline constexpr std::uint8_t kSensorPattern = 4;
@@ -388,16 +389,71 @@ inline std::vector<Phase> make_phases(const SensorLayout& layout)
     return phases;
 }
 
+// The samples the networks see around each place in a pattern, like the
+// windows of sensor_network::Residuals for Bayer: the nearest ones of its own
+// colour already coded, 25 around a green and 23 around a red or blue, then
+// those of the other two colours (around a green 12 reds and 12 blues, around
+// a red or blue 18 greens and 8 of the third colour), all within 6 rows above,
+// 8 columns to the left and 7 to the right. Where a colour has too few, the
+// nearest one stands in for the missing ones.
+inline std::vector<sensor_network::Residuals::Window> pattern_windows(const SensorLayout& layout)
+{
+    using Window = sensor_network::Residuals::Window;
+    const int n = static_cast<int>(layout.period);
+    const auto colour_at = [&](int y, int x) {
+        return static_cast<int>(layout.colours[static_cast<std::size_t>(((y % n + n) % n) * n + (x % n + n) % n)]);
+    };
+    std::vector<Window> windows(static_cast<std::size_t>(n * n));
+    for (int py = 0; py < n; ++py)
+        for (int px = 0; px < n; ++px) {
+            std::array<std::vector<std::pair<int, sensor_network::Residuals::Offset>>, 3> near;
+            for (int dy = -6; dy <= 0; ++dy)
+                for (int dx = -8; dx <= 7; ++dx)
+                    if (dy < 0 || dx < 0)
+                        near[static_cast<std::size_t>(colour_at(py + dy, px + dx))].push_back({dy * dy + dx * dx, {dy, dx}});
+            for (auto& list : near)
+                std::stable_sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            const int colour = colour_at(py, px);
+            Window& w = windows[static_cast<std::size_t>(py * n + px)];
+            std::size_t k = 0;
+            const auto take = [&](int c, std::size_t count) {
+                const auto& list = near[static_cast<std::size_t>(c)];
+                for (std::size_t i = 0; i < count; ++i)
+                    w.offsets[k++] = list.empty() ? sensor_network::Residuals::Offset{0, -1} : list[std::min(i, list.size() - 1)].second;
+            };
+            if (colour == 1) {
+                w.own = 25;
+                w.first = {12, 2};
+                w.second = {12, 2};
+                take(1, 25);
+                take(0, 12);
+                take(2, 12);
+            } else {
+                w.own = 23;
+                w.first = {18, 3};
+                w.second = {8, 2};
+                take(colour, 23);
+                take(1, 18);
+                take(2 - colour, 8);
+            }
+        }
+    return windows;
+}
+
 // Codes one band of samples behind any pattern, like BayerCoder; the band
-// starts on a row that is a multiple of the period.
+// starts on a row that is a multiple of the period. Residuals is
+// CountedResiduals or sensor_network::Residuals.
+template <class Residuals>
 class PatternCoder {
 public:
     PatternCoder(std::size_t width, const SensorLayout& layout)
-        : width_(width), period_(layout.period), phases_(make_phases(layout)), magnitudes_(kContexts),
-          signs_(kContexts * 3, 255), bias_(kContexts), residuals_(static_cast<std::size_t>(kRadius + 1) * width)
+        : width_(width), period_(layout.period), phases_(make_phases(layout)), coded_(width, kContexts), bias_(kContexts),
+          residuals_(static_cast<std::size_t>(kRadius + 1) * width)
     {
         for (std::vector<std::uint16_t>& e : errors_)
             e.assign(static_cast<std::size_t>(kRadius + 1) * width, 0);
+        if constexpr (std::is_same_v<Residuals, sensor_network::Residuals>)
+            coded_.use_pattern(pattern_windows(layout));
     }
 
     template <class Coder>
@@ -412,7 +468,6 @@ public:
                    static_cast<std::size_t>(static_cast<std::ptrdiff_t>(o.dx));
         };
         const std::size_t margin = kMargin;
-        int sign_before = 0;
         for (std::size_t y = 0; y < rows; ++y) {
             const std::size_t py = y % period_;
             for (std::size_t x = 0; x < w; ++x) {
@@ -485,20 +540,12 @@ public:
                     value = samples[y * w + x];
                     residual = value - static_cast<std::int32_t>(corrected);
                 }
-                const std::uint32_t magnitude =
-                    magnitudes_.code(coder, context, kSampleBits, static_cast<std::uint32_t>(std::abs(residual)));
-                if (magnitude == ValueModel::kInvalid)
+                const int colour = ph.colour == 1 ? 0 : ph.colour == 0 ? 1 : 2;  // as Site has them: green first
+                if (!coded_.code(coder,
+                                 {samples + y * w + x, y, x, colour, context, p.data(), static_cast<std::int32_t>(corrected), activity,
+                                  static_cast<int>(py * period_ + x % period_)},
+                                 residual))
                     return false;
-                if (magnitude != 0) {
-                    const std::size_t s = context * 3 + static_cast<std::size_t>(sign_before);
-                    const int negative = coder.bit(residual < 0 ? 1 : 0, std::clamp(signs_.p(s), 1, kProbabilityOne - 1));
-                    signs_.update(s, negative);
-                    residual = negative ? -static_cast<std::int32_t>(magnitude) : static_cast<std::int32_t>(magnitude);
-                    sign_before = negative ? 2 : 1;
-                } else {
-                    residual = 0;
-                    sign_before = 0;
-                }
                 if constexpr (!Coder::kEncodes) {
                     value = static_cast<std::int32_t>(corrected) + residual;
                     if (value < 0 || value > 65535)
@@ -526,8 +573,7 @@ private:
 
     std::size_t width_, period_;
     std::vector<Phase> phases_;
-    ValueModel magnitudes_;
-    Counters signs_;
+    Residuals coded_;
     std::vector<Bias> bias_;
     std::array<std::vector<std::uint16_t>, kPredictors> errors_;  // each sub-prediction's error, kRadius + 1 rows
     std::vector<std::uint16_t> residuals_;                          // magnitude of each residual, kRadius + 1 rows
@@ -596,8 +642,11 @@ template <class Coder>
 bool code_band(Coder& coder, const SensorLayout& layout, std::uint16_t* samples, std::size_t rows)
 {
     if (layout.pattern) {
-        PatternCoder band(static_cast<std::size_t>(layout.width), layout);
-        return band.code(coder, samples, rows);
+        const auto code = [&]<class Residuals>() {
+            PatternCoder<Residuals> band(static_cast<std::size_t>(layout.width), layout);
+            return band.code(coder, samples, rows);
+        };
+        return layout.networks ? code.template operator()<sensor_network::Residuals>() : code.template operator()<CountedResiduals>();
     }
     const auto code = [&]<class Residuals>() {
         BayerCoder<Residuals> band(static_cast<std::size_t>(layout.width), layout.green_diagonal);

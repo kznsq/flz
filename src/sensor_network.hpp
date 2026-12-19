@@ -1,6 +1,7 @@
-// Neural networks in the Bayer coder of sensor_coding.hpp.
+// Neural networks in the sensor coders of sensor_coding.hpp.
 //
-// Two small networks, one for the greens and one for the reds and blues,
+// Two small networks, one for the greens and one for the reds and blues
+// (a pair for Bayer mosaics and a pair for X-Trans and other patterns),
 // refine FLZ's own prediction of a sample. Their inputs are differences between
 // samples already coded and the prediction (or the mean of their own colour),
 // what the prediction missed at the neighbours, all divided by the size the
@@ -25,11 +26,13 @@
 
 #include "model.hpp"
 #include "pixel_network.hpp"
+#include "sensor_network_pattern_weights.hpp"
 #include "sensor_network_weights.hpp"
 
 namespace flz::detail::sensor_network {
 
 namespace w = sensor_network_weights;
+namespace pw = sensor_network_pattern_weights;
 using pixel_network::activations;
 using pixel_network::Layer;
 using pixel_network::make_layer;
@@ -38,6 +41,7 @@ using pixel_network::sums;
 
 inline constexpr int kInputs = w::kInputs, kOutputs = 3;
 inline constexpr int kHidden0 = w::kHidden[0], kHidden1 = w::kHidden[1], kHidden2 = w::kHidden[2];
+static_assert(pw::kInputs == kInputs && pw::kHidden[0] == kHidden0 && pw::kHidden[1] == kHidden1 && pw::kHidden[2] == kHidden2);
 inline constexpr int kDifferences = 76;     // the first inputs, which the linear predictors see
 inline constexpr int kLinearPredictors = 2;
 
@@ -48,14 +52,26 @@ struct Network {
     Layer<kHidden2, kOutputs> l3;
 };
 
-inline constexpr Network kGreen = {make_layer<kInputs, kHidden0>(w::kWeights0_0, w::kBias0_0, w::kMultiplier0_0, false),
-                                   make_layer<kHidden0, kHidden1>(w::kWeights0_1, w::kBias0_1, w::kMultiplier0_1, true),
-                                   make_layer<kHidden1, kHidden2>(w::kWeights0_2, w::kBias0_2, w::kMultiplier0_2, true),
-                                   make_layer<kHidden2, kOutputs>(w::kWeights0_3, w::kBias0_3, nullptr, true)};
-inline constexpr Network kRedBlue = {make_layer<kInputs, kHidden0>(w::kWeights1_0, w::kBias1_0, w::kMultiplier1_0, false),
-                                     make_layer<kHidden0, kHidden1>(w::kWeights1_1, w::kBias1_1, w::kMultiplier1_1, true),
-                                     make_layer<kHidden1, kHidden2>(w::kWeights1_2, w::kBias1_2, w::kMultiplier1_2, true),
-                                     make_layer<kHidden2, kOutputs>(w::kWeights1_3, w::kBias1_3, nullptr, true)};
+constexpr Network make_network(const std::int8_t* w0, const std::int32_t* b0, const std::int64_t* m0, const std::int8_t* w1,
+                               const std::int32_t* b1, const std::int64_t* m1, const std::int8_t* w2, const std::int32_t* b2,
+                               const std::int64_t* m2, const std::int8_t* w3, const std::int32_t* b3)
+{
+    return {make_layer<kInputs, kHidden0>(w0, b0, m0, false), make_layer<kHidden0, kHidden1>(w1, b1, m1, true),
+            make_layer<kHidden1, kHidden2>(w2, b2, m2, true), make_layer<kHidden2, kOutputs>(w3, b3, nullptr, true)};
+}
+
+// The networks of Bayer mosaics and of other patterns, each green, then red and blue.
+inline constexpr Network kNetworks[2][2] = {
+    {make_network(w::kWeights0_0, w::kBias0_0, w::kMultiplier0_0, w::kWeights0_1, w::kBias0_1, w::kMultiplier0_1, w::kWeights0_2,
+                  w::kBias0_2, w::kMultiplier0_2, w::kWeights0_3, w::kBias0_3),
+     make_network(w::kWeights1_0, w::kBias1_0, w::kMultiplier1_0, w::kWeights1_1, w::kBias1_1, w::kMultiplier1_1, w::kWeights1_2,
+                  w::kBias1_2, w::kMultiplier1_2, w::kWeights1_3, w::kBias1_3)},
+    {make_network(pw::kWeights0_0, pw::kBias0_0, pw::kMultiplier0_0, pw::kWeights0_1, pw::kBias0_1, pw::kMultiplier0_1, pw::kWeights0_2,
+                  pw::kBias0_2, pw::kMultiplier0_2, pw::kWeights0_3, pw::kBias0_3),
+     make_network(pw::kWeights1_0, pw::kBias1_0, pw::kMultiplier1_0, pw::kWeights1_1, pw::kBias1_1, pw::kMultiplier1_1, pw::kWeights1_2,
+                  pw::kBias1_2, pw::kMultiplier1_2, pw::kWeights1_3, pw::kBias1_3)}};
+inline constexpr const std::int64_t* kOutputMultipliers[2][2] = {{w::kOutputMultiplier0, w::kOutputMultiplier1},
+                                                                  {pw::kOutputMultiplier0, pw::kOutputMultiplier1}};
 
 // 8 log2(v), linear between the powers of two, for v >= 1.
 inline int log8(std::uint64_t v)
@@ -70,10 +86,11 @@ class Distribution {
 public:
     static constexpr std::uint64_t kOne = std::uint64_t{1} << 31;
 
-    Distribution(bool green, const std::int8_t* in, std::int32_t centre, std::int64_t scale16) : centre16_(16 * std::int64_t{centre})
+    Distribution(bool pattern, bool green, const std::int8_t* in, std::int32_t centre, std::int64_t scale16)
+        : centre16_(16 * std::int64_t{centre})
     {
-        const Network& n = green ? kGreen : kRedBlue;
-        const std::int64_t* m = green ? w::kOutputMultiplier0 : w::kOutputMultiplier1;
+        const Network& n = kNetworks[pattern][green ? 0 : 1];
+        const std::int64_t* m = kOutputMultipliers[pattern][green ? 0 : 1];
         alignas(16) std::array<std::int32_t, round4(std::max({kHidden0, kHidden1, kHidden2}))> s;
         alignas(16) std::array<std::int8_t, round4(kHidden0)> a{};
         alignas(16) std::array<std::int8_t, round4(kHidden1)> b{};
@@ -164,6 +181,7 @@ struct Site {
     const std::int32_t* predictions;  // its kPredictions sub-predictions
     std::int32_t corrected;           // its prediction
     std::uint32_t activity;           // 12 times the size of the neighbours' residuals
+    int phase = -1;                   // its place in the pattern of Residuals::use_pattern, -1 for Bayer
 };
 
 inline constexpr std::size_t kPredictions = 10;
@@ -171,6 +189,33 @@ inline constexpr std::size_t kPredictions = 10;
 // Codes the residuals of one band with the networks.
 class Residuals {
 public:
+    struct Offset {
+        int dy, dx;
+    };
+    static constexpr std::size_t kSamples = 49;
+
+    // The samples around one of a colour that the networks see: `own` of its
+    // own colour, `first` and `second` of the two others (around a green those
+    // of its row and of its column; around a red or blue the greens and the
+    // third colour).
+    struct Window {
+        struct Other {
+            std::size_t count;
+            int shift;  // 1 << shift of them, the nearest ones in front, make the mean
+        };
+        std::array<Offset, kSamples> offsets;
+        std::size_t own;
+        Other first, second;
+    };
+    // Windows for each place in a pattern other than Bayer (Site::phase).
+    void use_pattern(const std::vector<Window>& windows)
+    {
+        pattern_ = windows;
+        pattern_steps_.clear();
+        for (const Window& w : pattern_)
+            pattern_steps_.push_back(steps(w, width_));
+    }
+
     Residuals(std::size_t width, std::size_t contexts)
         : width_(width), green_steps_(steps(kGreenWindow, width)), other_steps_(steps(kOtherWindow, width)), sizes_(contexts),
           misses_(kRows * width), edges_(kSizes), exponents_(contexts * kNodes, 255), signs_(contexts * 3, 255),
@@ -203,7 +248,7 @@ public:
                 linear[l] = linear_[l * 3 + colour].predict(in.data());
                 in[static_cast<std::size_t>(kDifferences) + l] = static_cast<std::int8_t>(linear[l]);
             }
-            net.emplace(s.colour == 0, in.data(), s.corrected, scale16);
+            net.emplace(s.phase >= 0, s.colour == 0, in.data(), s.corrected, scale16);
             magnitude = code_magnitude(coder, s, *net, magnitude);
         } else {
             const int quarters = std::min(log8(static_cast<std::uint64_t>(scale16)) / 2, kSizes - 1);
@@ -256,24 +301,6 @@ private:
         std::int64_t sum = 0;
         std::int32_t count = 0;
     };
-    struct Offset {
-        int dy, dx;
-    };
-    static constexpr std::size_t kSamples = 49;
-
-    // The samples around one of a colour that the networks see: `own` of its
-    // own colour, `first` and `second` of the two others (around a green those
-    // of its row and of its column; around a red or blue the greens and the
-    // third colour).
-    struct Window {
-        struct Other {
-            std::size_t count;
-            int shift;  // 1 << shift of them, the nearest ones in front, make the mean
-        };
-        std::array<Offset, kSamples> offsets;
-        std::size_t own;
-        Other first, second;
-    };
     static constexpr Window kGreenWindow = {
         {{{-1, -1}, {-1, 1},  {0, -2},  {-2, 0},  {-2, -2}, {-2, 2}, {-1, -3}, {-1, 3}, {0, -4},  {-3, -1}, {-3, 1}, {-4, 0}, {-2, -4},
           {-2, 4},  {-3, -3}, {-3, 3},  {-4, -2}, {-4, 2},  {-1, -5}, {-1, 5}, {0, -6}, {-5, -1}, {-5, 1},  {-2, 6}, {-2, -6},
@@ -310,8 +337,9 @@ private:
     // Writes the inputs of the networks but the linear predictors' outputs.
     void inputs(const Site& s, std::int64_t scale16, std::int32_t inverse, std::int8_t* in) const
     {
-        const Window& window = s.colour == 0 ? kGreenWindow : kOtherWindow;
-        const std::array<std::ptrdiff_t, kSamples>& steps = s.colour == 0 ? green_steps_ : other_steps_;
+        const auto phase = static_cast<std::size_t>(s.phase);
+        const Window& window = s.phase >= 0 ? pattern_[phase] : s.colour == 0 ? kGreenWindow : kOtherWindow;
+        const std::array<std::ptrdiff_t, kSamples>& steps = s.phase >= 0 ? pattern_steps_[phase] : s.colour == 0 ? green_steps_ : other_steps_;
         std::array<std::int32_t, kDifferences> d;
         std::size_t n = 0;
         for (; n < kPredictions; ++n)
@@ -416,6 +444,8 @@ private:
     Mixer<2> exponent_mix_;
     Mixer<2> sign_mix_;
     std::array<LinearPredictor, kLinearPredictors * 3> linear_;
+    std::vector<Window> pattern_;
+    std::vector<std::array<std::ptrdiff_t, kSamples>> pattern_steps_;
     int sign_before_ = 0;
 };
 

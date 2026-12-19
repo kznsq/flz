@@ -2717,11 +2717,12 @@ void test_sensor_coding()
                 data[2 * i + 1] = static_cast<std::uint8_t>(v >> 8);
             }
             // Bayer both ways, X-Trans, a 3x3 pattern, 2x2 with the greens in a
-            // row, and Bayer both ways with the networks.
+            // row, and with the networks Bayer both ways, X-Trans and the 3x3
+            // pattern.
             static const std::vector<std::vector<std::uint8_t>> kPatterns{
-                {}, {}, kXTrans, {1, 0, 1, 2, 1, 2, 1, 0, 1}, {1, 1, 0, 2}, {}, {}};
+                {}, {}, kXTrans, {1, 0, 1, 2, 1, 2, 1, 0, 1}, {1, 1, 0, 2}, {}, {}, kXTrans, {1, 0, 1, 2, 1, 2, 1, 0, 1}};
             for (std::size_t lay = 0; lay < kPatterns.size(); ++lay) {
-                if (w * h > 1000000 && lay != 0 && lay != 2 && lay != 5)
+                if (w * h > 1000000 && lay != 0 && lay != 2 && lay != 5 && lay != 7)
                     continue;
                 d::SensorLayout layout{w, h, (s + static_cast<std::size_t>(kind) + lay % 5) % 2 == 0, lay == 1 || lay == 6};
                 layout.networks = lay >= 5;
@@ -2752,10 +2753,12 @@ void test_sensor_coding()
         }
 }
 
-// The networks of the Bayer coder: their code of a generated mosaic is the
-// same on every machine (what is checked is its hash) and smaller than
-// without them, and the probabilities of a distribution fit together.
+// The networks of the sensor coders: their code of a generated Bayer mosaic
+// and of an X-Trans one is the same on every machine (what is checked is its
+// hash) and smaller than without them, and the probabilities of a
+// distribution fit together.
 inline constexpr std::uint64_t kSensorNetworkHash = 5077955929207495640ull;
+inline constexpr std::uint64_t kPatternNetworkHash = 16812080271659220291ull;
 
 void test_sensor_network()
 {
@@ -2764,25 +2767,35 @@ void test_sensor_network()
     spec.width = 400;
     spec.height = 300;
     std::mt19937 rng(72);
-    const std::vector<std::uint16_t> samples = generated_mosaic(spec, rng);
-    d::SensorLayout layout{spec.width, spec.height};
-    const std::size_t without = d::encode_samples(samples, layout).size();
-    layout.networks = true;
-    const Bytes code = d::encode_samples(samples, layout);
-    std::vector<std::uint16_t> back;
-    CHECK(d::decode_samples(code, layout, back) && back == samples);
-    if (code.size() * 100 > without * 98) {
-        std::fprintf(stderr, "sensor networks do not pay: %zu vs %zu\n", code.size(), without);
-        ++g_failures;
-    }
-    std::uint64_t hash = 14695981039346656037ull;
-    for (const std::uint8_t b : code) {
-        hash ^= b;
-        hash *= 1099511628211ull;
-    }
-    if (hash != kSensorNetworkHash) {
-        std::fprintf(stderr, "sensor network code hashes to %llu\n", static_cast<unsigned long long>(hash));
-        ++g_failures;
+    for (const bool xtrans : {false, true}) {
+        RawSpec spec_here = spec;
+        if (xtrans)
+            spec_here.colours = kXTrans;
+        const std::vector<std::uint16_t> samples = generated_mosaic(spec_here, rng);
+        d::SensorLayout layout{spec.width, spec.height};
+        if (xtrans) {
+            layout.pattern = true;
+            layout.period = 6;
+            std::copy(kXTrans.begin(), kXTrans.end(), layout.colours.begin());
+        }
+        const std::size_t without = d::encode_samples(samples, layout).size();
+        layout.networks = true;
+        const Bytes code = d::encode_samples(samples, layout);
+        std::vector<std::uint16_t> back;
+        CHECK(d::decode_samples(code, layout, back) && back == samples);
+        if (code.size() * 100 > without * 98) {
+            std::fprintf(stderr, "sensor networks do not pay%s: %zu vs %zu\n", xtrans ? " on X-Trans" : "", code.size(), without);
+            ++g_failures;
+        }
+        std::uint64_t hash = 14695981039346656037ull;
+        for (const std::uint8_t b : code) {
+            hash ^= b;
+            hash *= 1099511628211ull;
+        }
+        if (hash != (xtrans ? kPatternNetworkHash : kSensorNetworkHash)) {
+            std::fprintf(stderr, "sensor network code%s hashes to %llu\n", xtrans ? " of X-Trans" : "", static_cast<unsigned long long>(hash));
+            ++g_failures;
+        }
     }
     // From the smallest expected size to the largest, at both ends and in the
     // middle of the samples' range, with extreme inputs.
@@ -2790,20 +2803,21 @@ void test_sensor_network()
     for (const std::int64_t scale16 : {std::int64_t{4}, std::int64_t{100}, std::int64_t{16} * 65535})
         for (const std::int32_t centre : {0, 1000, 65535})
             for (int kind = 0; kind < 3; ++kind)
-                for (const bool green : {false, true}) {
-                    alignas(16) std::array<std::int8_t, d::sensor_network::round4(d::sensor_network::kInputs)> in{};
-                    for (int k = 0; k < d::sensor_network::kInputs; ++k)
-                        in[static_cast<std::size_t>(k)] = static_cast<std::int8_t>(kind == 0 ? 0 : (k + kind) % 2 == 0 ? 127 : -127);
-                    const Distribution p(green, in.data(), centre, scale16);
-                    std::uint64_t before = 0;
-                    for (int e = 0; e < 17; ++e) {
-                        const std::uint64_t under = p.within(std::int64_t{1} << e);
-                        CHECK(under >= before && under <= Distribution::kOne);
-                        before = under;
+                for (const bool green : {false, true})
+                    for (const bool pattern : {false, true}) {
+                        alignas(16) std::array<std::int8_t, d::sensor_network::round4(d::sensor_network::kInputs)> in{};
+                        for (int k = 0; k < d::sensor_network::kInputs; ++k)
+                            in[static_cast<std::size_t>(k)] = static_cast<std::int8_t>(kind == 0 ? 0 : (k + kind) % 2 == 0 ? 127 : -127);
+                        const Distribution p(pattern, green, in.data(), centre, scale16);
+                        std::uint64_t before = 0;
+                        for (int e = 0; e < 17; ++e) {
+                            const std::uint64_t under = p.within(std::int64_t{1} << e);
+                            CHECK(under >= before && under <= Distribution::kOne);
+                            before = under;
+                        }
+                        CHECK(p.within(1) == p.value(0));
+                        CHECK(p.within(2) == p.value(-1) + p.value(0) + p.value(1));
                     }
-                    CHECK(p.within(1) == p.value(0));
-                    CHECK(p.within(2) == p.value(-1) + p.value(0) + p.value(1));
-                }
 }
 
 // Fujifilm's compressed data alone: samples encode into data that decodes into
@@ -6031,6 +6045,9 @@ void test_golden(const fs::path& dir)
     // compressed data.
     CHECK(flz::decompress(read_file(dir / "raw_xtrans_m3x.flz")) == generated_raf(small_raf(), true, false));
     CHECK(flz::decompress(read_file(dir / "raw_fuji_m3x.flz")) == generated_raf(small_fuji_raf(), true, false));
+    // Both again with the networks of patterns.
+    CHECK(flz::decompress(read_file(dir / "raw_xtrans_net_m3x.flz")) == generated_raf(small_raf(), true, false));
+    CHECK(flz::decompress(read_file(dir / "raw_fuji_net_m3x.flz")) == generated_raf(small_fuji_raf(), true, false));
     // And of one with a JPEG preview, coded through its coefficients.
     CHECK(flz::decompress(read_file(dir / "raw_jpeg_m3x.flz")) == generated_raf(small_jpeg_raf(), true, false));
     // And of a progressive JPEG image.
@@ -7255,7 +7272,7 @@ void test_corrupt_input(const fs::path& dir)
     std::mt19937 rng(1);
     std::size_t rejected = 0, decoded = 0;
     std::vector<Bytes> archives;
-    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3xh.flz", "sample_bin_m3xh.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz", "source_m3x.flz", "source_m3y.flz", "source_m3z.flz", "raw_m3x.flz", "raw_m3y.flz", "raw_xtrans_m3x.flz", "raw_fuji_m3x.flz", "raw_jpeg_m3x.flz", "raw_ljpeg_m3x.flz",
+    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3xh.flz", "sample_bin_m3xh.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz", "source_m3x.flz", "source_m3y.flz", "source_m3z.flz", "raw_m3x.flz", "raw_m3y.flz", "raw_xtrans_m3x.flz", "raw_fuji_m3x.flz", "raw_xtrans_net_m3x.flz", "raw_fuji_net_m3x.flz", "raw_jpeg_m3x.flz", "raw_ljpeg_m3x.flz",
                              "raw_nikon_m3x.flz", "raw_packed_m3y.flz", "raw_olympus_m3x.flz", "raw_sony_m3x.flz",
                              "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz", "raw_net_m3x.flz", "raw_nikon_net_m3x.flz", "jpeg_progressive_m3x.flz", "png_pillow_m3x.flz",
                              "png_rgb16_m3y.flz", "png_pillow_net_m3x.flz", "png_rgba_net_m3x.flz", "pdf_m3y.flz", "pdf_m3x.flz",

@@ -1038,7 +1038,7 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                     if ((bits & ~(kSensorBigEndian | kSensorGreenDiagonal | kSensorPattern | kSensorFuji | kSensorCodec | kSensorQuick |
                                   kSensorNetworks)) != 0 ||
                         ((bits & kSensorQuick) != 0 && ((bits & kSensorPattern) != 0 || width % 2 != 0)) ||
-                        ((bits & kSensorNetworks) != 0 && (bits & (kSensorPattern | kSensorQuick)) != 0) ||
+                        ((bits & kSensorNetworks) != 0 && (bits & kSensorQuick) != 0) ||
                         (bits & (kSensorGreenDiagonal | kSensorPattern)) == (kSensorGreenDiagonal | kSensorPattern) ||
                         (fuji && codec) || (!plain && (bits & kSensorBigEndian) != 0) ||
                         (plain && (width > r.size / 2 || r.size % (2 * width) != 0)))

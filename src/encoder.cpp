@@ -4244,13 +4244,14 @@ void keep_in_pace(std::span<const std::uint8_t> input, std::vector<SensorRegion>
 // The code of a sensor region's samples, or nothing when its model does not
 // take the region or its code does not save enough (see encode_photo); a
 // codec's region is cut to where its data ends. The networks code every
-// Bayer region but where the unpacking time is held to a limit (`paced`):
+// region the quick picture coder does not take, but where the unpacking time
+// is held to a limit (`paced`):
 // they take several times as long per sample as the unpacking time allows
 // for.
 std::vector<std::uint8_t> code_sensor(SensorRegion& r, std::span<const std::uint8_t> data, bool paced)
 {
     std::vector<std::uint8_t> code;
-    r.layout.networks = !r.layout.pattern && !r.layout.quick && !paced;
+    r.layout.networks = !r.layout.quick && !paced;
     if (r.codec) {
         std::vector<std::uint16_t> samples;
         if (!codec_samples(data, *r.codec, samples))

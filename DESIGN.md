@@ -983,8 +983,8 @@ whose row and column add up to an even number, else to an odd one; bit 2 set: a
 pattern, and bit 1 clear; bit 3 set: Fujifilm's compressed data, and bit 0
 clear; bit 4 set: data a camera packed or compressed otherwise, below, and bits
 0 and 3 clear; bit 5 set: the samples are coded by the quick picture coder,
-below, bit 2 clear and the width even; bit 6 set, Bayer: the residuals are
-coded with neural networks, below, and bits 2 and 5 clear; the other bits 0), with bit 2 a byte *n* and *n*² bytes with the
+below, bit 2 clear and the width even; bit 6 set: the residuals are coded with
+neural networks, below, and bit 5 clear; the other bits 0), with bit 2 a byte *n* and *n*² bytes with the
 colours of the pattern row by row from the region's first sample (0 red, 1
 green, 2 blue), with bit 3 the 16 bytes of the compressed data's header and the
 colours that place its samples (36 for X-Trans, 6 rows of 6; 4 for Bayer), with
@@ -1060,9 +1060,9 @@ varint with the size of its code, then the codes. The bands are ⌊*s* / 2^20⌋
 (at least 1, at most 64) of as many rows each as it takes to share the height
 out, rounded up to an even number.
 
-With bit 6 of the layout byte, which the encoder sets for every Bayer region
-that the quick picture coder does not take,
-two small neural networks, one for the greens and one for the other colours, say
+With bit 6 of the layout byte, which the encoder sets for every region that
+the quick picture coder does not take (and not with `-s`), two small neural
+networks, one for the greens and one for the other colours, say
 how the residual is distributed; the prediction, its contexts and all they learn
 from stay the same. [src/sensor_network.hpp](src/sensor_network.hpp) is the
 definition and [src/sensor_network_weights.hpp](src/sensor_network_weights.hpp)
@@ -1118,6 +1118,22 @@ The colour class of the context is red, blue, green with a green beside it, or
 another green. Samples within 7 rows of the top of a band or 7 columns of an
 edge, and places with fewer than 10 such neighbours, take the nearest sample
 of the same colour inside the band, or 0.
+
+With bit 6 a pattern's residuals go through the networks as a Bayer mosaic's
+do, with a pair of networks of their own
+([src/sensor_network_pattern_weights.hpp](src/sensor_network_pattern_weights.hpp),
+the same shape and the same tables) and with the samples they see chosen per
+place in the pattern: the nearest of its own colour already coded, 25 around a
+green and 23 around a red or blue; around a green the nearest 12 reds and 12
+blues, around a red or blue the nearest 18 greens and 8 of the third colour;
+all within 6 rows above, 8 columns to the left and 7 to the right, nearest
+first (by the square of the distance, then row by row from the top, left to
+right). Where a colour has fewer, the nearest of that colour fills the rest (the
+sample to the left when there is none).
+The colour the linear predictors and the networks take is green, red or blue;
+the eighth last input is still the parity of the row. These networks were
+trained on 6.2 million samples from 488 public-domain (CC0) raw photographs of
+82 scenes of the RawNIND dataset, taken with Fujifilm X-T1 and X-T2 cameras.
 
 **JPEG images (kind 15).** A region of kind 15 is a JPEG image of the kind
 cameras, phones and the previews in raw files hold: sequential DCT with

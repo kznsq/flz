@@ -319,9 +319,9 @@ mode but `-1`, with no further option.
   green or blue, in a fixed pattern), and a raw file keeps these readings, the
   samples, before any processing. FLZ predicts each sample from the samples of
   the same colour around it and the greens beside it, and codes only how far the
-  prediction missed. For the usual Bayer pattern, small neural networks trained
-  on public-domain raw photographs judge how far that will be, in integers only,
-  as for PNG images below. It reads TIFF-based raw files (Sony ARW, Nikon NEF,
+  prediction missed. Small neural networks trained on public-domain raw
+  photographs judge how far that will be, in integers only, as for PNG images
+  below: one pair for the usual Bayer pattern, one for Fujifilm's X-Trans. It reads TIFF-based raw files (Sony ARW, Nikon NEF,
   Canon CR2, DNG and others) and Fujifilm RAF files. Many cameras compress the
   samples themselves; FLZ undoes that compression, codes the samples with its
   model, and when unpacking compresses them again exactly as the camera did, so
