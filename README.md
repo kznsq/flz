@@ -33,6 +33,7 @@ each of them from the start.
 | `-y` | byte codes for everything: finds repeats and codes the rest with Huffman codes, which give frequent bytes short codes | unpacks text 7 to 16 times as fast as with no option, but text packs a tenth to a half larger; other files come out the same |
 | `-x` | finds repeats, then predicts every bit from what came before it and spends bits by how sure the prediction was | the smallest output, 1% smaller than with no option, but slow to unpack (3 to 16 MB/s on text, executables and network models) |
 | `-s` | byte codes, and in the time they leave over the quickest coders that know the data: uncompressed pictures, sound, raw photographs | unpacks no slower than xz on four cores or more, and packs uncompressed pictures, sound and raw photographs far smaller than xz does |
+| `-r` | as `-s`, but the sensor data of every raw photograph by the quick coder, what the camera compressed undone first and done again when unpacking | raw photographs unpack at hundreds of megabytes a second, packed only a few percent larger than with the slow coders |
 | `-1` | the format of FLZ 1.0, the first version: repeats and bytes written in plain bit fields, with no statistics | the fastest to unpack (234 MB/s), but the largest output; for programs that read only FLZ 1.0 |
 
 `-z` means the same as no option. Levels run from `-m0` (fastest) to `-m4`

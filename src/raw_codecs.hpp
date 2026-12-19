@@ -635,6 +635,72 @@ inline bool read_codec_params(std::span<const std::uint8_t> in, SensorCodec code
     return at == in.size();
 }
 
+// The entropy-coded data encode_lossless appends for `samples`, coded in
+// bands of rows on all cores: the bands' bits are joined, padded and stuffed
+// as encode_lossless pads and stuffs them, so the bytes are the same.
+inline bool encode_lossless_banded(const LosslessFrame& f, const std::uint16_t* samples, std::vector<std::uint8_t>& out, bool zero_padded)
+{
+    using namespace jpeg_detail;
+    using lossless_jpeg_detail::predict;
+    const std::size_t n = f.components, row = f.row_samples();
+    if (f.samples() < (std::uint64_t{1} << 21) || row == 0)
+        return encode_lossless(f, samples, out, zero_padded);
+    const int initial = 1 << (f.bits - f.transform - 1);
+    const std::uint32_t rows = static_cast<std::uint32_t>(std::max<std::size_t>((std::size_t{1} << 18) / row, 1));
+    const std::size_t bands = (f.rows + rows - 1) / rows;
+    std::vector<BitRun> runs(bands);
+    std::vector<char> coded(bands, 0);
+    sensor_detail::for_each_band(bands, [&](std::size_t b) {
+        const std::uint32_t y0 = static_cast<std::uint32_t>(b) * rows, y1 = std::min(f.rows, y0 + rows);
+        BitRun& run = runs[b];
+        run.bytes.reserve(static_cast<std::size_t>(y1 - y0) * row * 2);
+        std::uint64_t buffer = 0;
+        int count = 0;
+        const auto put = [&](std::uint32_t bits, int k) {
+            buffer = buffer << k | bits;
+            count += k;
+            while (count >= 8) {
+                count -= 8;
+                run.bytes.push_back(static_cast<std::uint8_t>(buffer >> count));
+            }
+        };
+        std::size_t i = static_cast<std::size_t>(y0) * row;
+        for (std::uint32_t y = y0; y < y1; ++y)
+            for (std::uint32_t x = 0; x < f.columns; ++x)
+                for (std::size_t c = 0; c < n; ++c, ++i) {
+                    const HuffmanTable& t = f.tables[f.table_of[c]];
+                    int d = (samples[i] - predict(samples, i, x, y, n, row, f.predictor, initial)) & 0xFFFF;
+                    if (d > 32768)
+                        d -= 65536;
+                    const int size = d == 0 ? 0 : std::bit_width(static_cast<std::uint32_t>(d < 0 ? -d : d));
+                    if (t.length[static_cast<std::size_t>(size)] == 0)
+                        return;
+                    put(t.code[static_cast<std::size_t>(size)], t.length[static_cast<std::size_t>(size)]);
+                    if (size > 0 && size < 16)
+                        put(static_cast<std::uint32_t>(d < 0 ? d - 1 : d) & ((std::uint32_t{1} << size) - 1), size);
+                }
+        run.last = static_cast<std::uint32_t>(buffer & ((std::uint64_t{1} << count) - 1));
+        run.count = count;
+        coded[b] = 1;
+    });
+    if (std::find(coded.begin(), coded.end(), 0) != coded.end())
+        return false;
+    BitRun all = joined(std::span<const BitRun>(runs), [](std::size_t n, auto&& fn) { sensor_detail::for_each_band(n, fn); });
+    if (all.count != 0) {
+        BitRun pad;
+        pad.count = 8 - all.count;
+        pad.last = zero_padded ? 0 : (std::uint32_t{1} << pad.count) - 1;
+        all.append(pad);
+    }
+    out.reserve(out.size() + all.bytes.size() + all.bytes.size() / 64 + 16);
+    for (const std::uint8_t b : all.bytes) {
+        out.push_back(b);
+        if (b == 0xFF)
+            out.push_back(0);
+    }
+    return true;
+}
+
 // Undoes codec_samples into `out`: `samples` holds the grid row by row, and
 // is shifted back in place. False when they do not make exactly out.size()
 // bytes.
@@ -675,15 +741,43 @@ inline bool codec_restore(std::vector<std::uint16_t>& samples, const CodecParams
             if (!p.heads[i].empty() || !encode_sony(samples, g.width, g.height, p.named, p.kept, p.kept_bytes, bytes))
                 return;
         } else if (p.codec == SensorCodec::kOlympus) {
-            if (p.heads[i].size() != olympus_detail::kSkipped ||
-                !encode_olympus(samples.data(), g.width, g.height, p.escape_bit, bytes))
+            // One stream of bits, its rows coded apart: in bands on all cores, joined.
+            if (p.heads[i].size() != olympus_detail::kSkipped)
                 return;
+            const std::uint64_t band_rows = std::max<std::uint64_t>((std::uint64_t{1} << 18) / std::max<std::uint64_t>(g.width, 1), 1);
+            const std::size_t bands = static_cast<std::size_t>((g.height + band_rows - 1) / band_rows);
+            std::vector<BitRun> runs(bands);
+            std::vector<char> coded(bands, 0);
+            sensor_detail::for_each_band(bands, [&](std::size_t b) {
+                const std::uint64_t y0 = b * band_rows, y1 = std::min(g.height, y0 + band_rows);
+                coded[b] = encode_olympus_rows(samples.data(), g.width, y0, y1, p.escape_bit, runs[b]) ? 1 : 0;
+            });
+            if (std::find(coded.begin(), coded.end(), 0) != coded.end())
+                return;
+            const BitRun all = joined(std::span<const BitRun>(runs), [](std::size_t n, auto&& fn) { sensor_detail::for_each_band(n, fn); });
+            bytes.insert(bytes.end(), all.bytes.begin(), all.bytes.end());
         } else if (p.codec == SensorCodec::kNikon) {
-            std::vector<std::int32_t> values(samples.size());
-            for (std::size_t k = 0; k < samples.size(); ++k)
-                values[k] = std::int32_t{samples[k]} - static_cast<std::int32_t>(p.offset);
-            if (!p.heads[i].empty() || !encode_nikon(values.data(), g.width, g.height, p.nikon, bytes))
+            // One stream of bits, coded in bands of rows on all cores and joined.
+            if (!p.heads[i].empty())
                 return;
+            std::vector<std::int32_t> values(samples.size());
+            const std::uint64_t band_rows = std::max<std::uint64_t>((std::uint64_t{1} << 18) / std::max<std::uint64_t>(g.width, 1), 2) / 2 * 2;
+            const std::size_t bands = static_cast<std::size_t>((g.height + band_rows - 1) / band_rows);
+            std::vector<BitRun> runs(bands);
+            std::vector<char> coded(bands, 0);
+            sensor_detail::for_each_band(bands, [&](std::size_t b) {
+                const std::uint64_t y0 = b * band_rows, y1 = std::min(g.height, y0 + band_rows);
+                for (std::uint64_t k = y0 * g.width; k < y1 * g.width; ++k)
+                    values[static_cast<std::size_t>(k)] = std::int32_t{samples[static_cast<std::size_t>(k)]} - static_cast<std::int32_t>(p.offset);
+            });
+            sensor_detail::for_each_band(bands, [&](std::size_t b) {
+                const std::uint64_t y0 = b * band_rows, y1 = std::min(g.height, y0 + band_rows);
+                coded[b] = encode_nikon_rows(values.data(), g.width, y0, y1, p.nikon, runs[b]) ? 1 : 0;
+            });
+            if (std::find(coded.begin(), coded.end(), 0) != coded.end())
+                return;
+            const BitRun all = joined(std::span<const BitRun>(runs), [](std::size_t n, auto&& fn) { sensor_detail::for_each_band(n, fn); });
+            bytes.insert(bytes.end(), all.bytes.begin(), all.bytes.end());
         } else {
             LosslessFrame f;
             if (!parse_lossless_frame(p.heads[i], f, p.last_code) || f.header_size != p.heads[i].size() ||
@@ -691,7 +785,7 @@ inline bool codec_restore(std::vector<std::uint16_t>& samples, const CodecParams
                 return;
             std::vector<std::uint16_t> frame(static_cast<std::size_t>(f.samples()));
             place_frame(p, f, gi, [&](std::uint64_t k, std::uint64_t at) { frame[k] = samples[at]; });
-            if (!encode_lossless(f, frame.data(), bytes, p.zero_padded))
+            if (!encode_lossless_banded(f, frame.data(), bytes, p.zero_padded))
                 return;
         }
         bytes.insert(bytes.end(), p.tails[i].begin(), p.tails[i].end());

@@ -23,6 +23,7 @@
 // taken modulo 2^16.
 #pragma once
 
+#include "bit_run.hpp"
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -121,18 +122,18 @@ inline bool decode_olympus(std::span<const std::uint8_t> data, std::uint64_t wid
     return kSkipped * 8 + taken <= std::uint64_t{data.size()} * 8;
 }
 
-// Appends the codes of `samples` (width x height) to `out`, the whole bytes
-// of them (a last byte the codes do not fill is left out, as the padding of
-// that byte is the file's), without the 7 unused bytes before them, with
-// `escape_bit` below each high part after twelve 0 bits (with `pad`, the
-// last byte too, padded with 0 bits); false when a sample's difference cannot
-// be coded.
-inline bool encode_olympus(const std::uint16_t* samples, std::uint64_t width, std::uint64_t height, std::uint32_t escape_bit,
-                           std::vector<std::uint8_t>& out, bool pad = false)
+// Codes rows y0 to y1 of `samples` (width x height) into `run` (which is
+// added to), with `escape_bit` below each high part after twelve 0 bits;
+// false when a sample's difference cannot be coded. The rows are coded each
+// on its own, so parts of the image can be coded apart and their bits joined.
+inline bool encode_olympus_rows(const std::uint16_t* samples, std::uint64_t width, std::uint64_t y0, std::uint64_t y1, std::uint32_t escape_bit,
+                                BitRun& run)
 {
     using namespace olympus_detail;
-    std::uint64_t buffer = 0;
-    int count = 0;
+    std::uint64_t buffer = run.last;
+    int count = run.count;
+    std::vector<std::uint8_t>& out = run.bytes;
+    out.reserve(out.size() + static_cast<std::size_t>((y1 - y0) * width * 2));
     const auto put = [&](std::uint32_t v, int n) {
         buffer = buffer << n | v;
         count += n;
@@ -141,7 +142,8 @@ inline bool encode_olympus(const std::uint16_t* samples, std::uint64_t width, st
             out.push_back(static_cast<std::uint8_t>(buffer >> count));
         }
     };
-    for (std::uint64_t y = 0; y < height; ++y) {
+    bool ok = true;
+    for (std::uint64_t y = y0; y < y1 && ok; ++y) {
         std::array<State, 2> states{};
         const std::uint16_t* row = samples + y * width;
         for (std::uint64_t x = 0; x < width; ++x) {
@@ -158,8 +160,10 @@ inline bool encode_olympus(const std::uint16_t* samples, std::uint64_t width, st
             if (high < 12) {
                 put(1, high + 1);
             } else {
-                if (16 - n - 1 <= 0 || high >= (std::int32_t{1} << (16 - n - 1)))
-                    return false;
+                if (16 - n - 1 <= 0 || high >= (std::int32_t{1} << (16 - n - 1))) {
+                    ok = false;
+                    break;
+                }
                 put(0, 12);
                 put(static_cast<std::uint32_t>(high) << 1 | escape_bit, 16 - n);
             }
@@ -167,9 +171,27 @@ inline bool encode_olympus(const std::uint16_t* samples, std::uint64_t width, st
             st.update(m, negative);
         }
     }
-    if (pad && count > 0)
-        out.push_back(static_cast<std::uint8_t>(buffer << (8 - count)));
-    return true;
+    run.last = static_cast<std::uint32_t>(buffer & ((std::uint64_t{1} << count) - 1));
+    run.count = count;
+    return ok;
+}
+
+// Appends the codes of `samples` (width x height) to `out`, the whole bytes
+// of them (a last byte the codes do not fill is left out, as the padding of
+// that byte is the file's), without the 7 unused bytes before them, with
+// `escape_bit` below each high part after twelve 0 bits (with `pad`, the
+// last byte too, padded with 0 bits); false when a sample's difference cannot
+// be coded.
+inline bool encode_olympus(const std::uint16_t* samples, std::uint64_t width, std::uint64_t height, std::uint32_t escape_bit,
+                           std::vector<std::uint8_t>& out, bool pad = false)
+{
+    BitRun run;
+    run.bytes.swap(out);
+    const bool ok = encode_olympus_rows(samples, width, 0, height, escape_bit, run);
+    if (pad && run.count > 0)
+        run.bytes.push_back(static_cast<std::uint8_t>(run.last << (8 - run.count)));
+    out.swap(run.bytes);
+    return ok;
 }
 
 }  // namespace flz::detail

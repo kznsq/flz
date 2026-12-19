@@ -89,10 +89,12 @@ struct SensorLayout {
 };
 
 // Whether the quick picture coder takes a sensor's samples: cells of two by
-// two colours.
+// two colours, or a pattern of 6 by 6 (X-Trans).
 inline bool quick_takes(const SensorLayout& layout)
 {
-    return !layout.pattern && layout.width % 2 == 0 && layout.width / 2 <= UINT32_MAX / 4;
+    if (layout.pattern)
+        return layout.period == 6 && layout.width / 6 <= UINT32_MAX / 8;
+    return layout.width % 2 == 0 && layout.width / 2 <= UINT32_MAX / 4;
 }
 
 namespace sensor_detail {
@@ -747,15 +749,25 @@ inline std::vector<std::uint64_t> quick_band_starts(const SensorLayout& layout)
     const std::uint64_t bands = std::clamp<std::uint64_t>(layout.width * layout.height / kQuickBandSamples, 1, kMaxBands);
     const std::uint64_t rows = std::max<std::uint64_t>((layout.height + bands - 1) / bands, 1);
     std::vector<std::uint64_t> starts;
-    for (std::uint64_t y = 0; y < layout.height; y += (rows + 1) / 2 * 2)
+    const std::uint64_t period = layout.pattern ? layout.period : 2;
+    for (std::uint64_t y = 0; y < layout.height; y += (rows + period - 1) / period * period)
         starts.push_back(y);
     return starts;
+}
+
+// The quick coder's picture of `rows` rows of a sensor's samples.
+inline QuickLayout quick_layout(const SensorLayout& layout, std::uint64_t rows, int bits)
+{
+    if (layout.pattern)
+        return {static_cast<std::uint32_t>((layout.width + 5) / 6), static_cast<std::uint32_t>(rows), 6, bits, false, layout.colours.data()};
+    return {static_cast<std::uint32_t>(layout.width / 2), static_cast<std::uint32_t>(rows), 2, bits, true};
 }
 
 inline std::vector<std::uint8_t> encode_quick_samples(const std::vector<std::uint16_t>& samples, const SensorLayout& layout)
 {
     const std::vector<std::uint64_t> starts = quick_band_starts(layout);
     const auto width = static_cast<std::size_t>(layout.width);
+    const std::size_t padded = layout.pattern ? (width + 5) / 6 * 6 : width;
     std::uint16_t all = 0;
     for (const std::uint16_t v : samples)
         all |= v;
@@ -764,10 +776,13 @@ inline std::vector<std::uint8_t> encode_quick_samples(const std::vector<std::uin
     std::vector<std::vector<std::uint8_t>> codes(starts.size());
     for_each_band(starts.size(), [&](std::size_t i) {
         const std::uint64_t end = i + 1 < starts.size() ? starts[i + 1] : layout.height;
-        codes[i] = encode_quick({static_cast<std::uint32_t>(width / 2), static_cast<std::uint32_t>(end - starts[i]), 2, bits, true}, [&](std::size_t y, std::int16_t* row) {
+        codes[i] = encode_quick(quick_layout(layout, end - starts[i], bits), [&](std::size_t y, std::int16_t* row) {
             const std::uint16_t* from = samples.data() + (static_cast<std::size_t>(starts[i]) + y) * width;
             for (std::size_t k = 0; k < width; ++k)
                 row[k] = static_cast<std::int16_t>(from[k] - half);
+            // A pattern's rows end on a whole pixel: copies of the last sample.
+            for (std::size_t k = width; k < padded; ++k)
+                row[k] = row[width - 1];
         });
     });
     std::vector<std::uint8_t> out{static_cast<std::uint8_t>(bits)};
@@ -803,7 +818,7 @@ inline bool decode_quick_samples(std::span<const std::uint8_t> packed, const Sen
     std::atomic<bool> good{true};
     for_each_band(starts.size(), [&](std::size_t i) {
         const std::uint64_t end = i + 1 < starts.size() ? starts[i + 1] : layout.height;
-        if (!decode_quick(codes[i], {static_cast<std::uint32_t>(width / 2), static_cast<std::uint32_t>(end - starts[i]), 2, bits, true},
+        if (!decode_quick(codes[i], quick_layout(layout, end - starts[i], bits),
                           [&](std::size_t y, const std::int16_t* row) {
                               std::uint16_t* to = samples.data() + (static_cast<std::size_t>(starts[i]) + y) * width;
                               for (std::size_t k = 0; k < width; ++k)

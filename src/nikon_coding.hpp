@@ -27,6 +27,7 @@
 #include <span>
 #include <vector>
 
+#include "bit_run.hpp"
 #include "jpeg_coding.hpp"
 
 namespace flz::detail {
@@ -223,17 +224,25 @@ inline bool decode_nikon(std::span<const std::uint8_t> data, std::uint64_t width
 // of them (the bits of a last byte the codes do not fill are left out, as the
 // padding of that byte is the file's; with `pad`, they are written padded with
 // 0 bits); false when a difference has no code in the tables.
-inline bool encode_nikon(const std::int32_t* values, std::uint64_t width, std::uint64_t height, const NikonParams& p,
-                         std::vector<std::uint8_t>& out, bool pad = false)
+// Codes rows y0 to y1 of the values into `run` (which is added to); row y0
+// is even, and the rows above it are those the values hold.
+inline bool encode_nikon_rows(const std::int32_t* values, std::uint64_t width, std::uint64_t y0, std::uint64_t y1, const NikonParams& p,
+                              BitRun& run)
 {
     using namespace nikon_detail;
-    if (p.table > 5 || (p.split != 0 && p.table % 3 == 2))
+    if (p.table > 5 || (p.split != 0 && p.table % 3 == 2) || y0 % 2 != 0 || (y0 != 0 && width < 2))
         return false;
     Coder coders[2];
     if (!make_coder(p.table, coders[0]) || (p.split != 0 && !make_coder(p.table + 1, coders[1])))
         return false;
-    std::uint64_t buffer = 0;
-    int count = 0;
+    NikonParams here = p;
+    if (y0 >= 2)
+        for (std::size_t k = 0; k < 4; ++k)
+            here.start[k] = values[(y0 - 2 + k / 2) * width + k % 2];
+    std::uint64_t buffer = run.last;
+    int count = run.count;
+    std::vector<std::uint8_t>& out = run.bytes;
+    out.reserve(out.size() + static_cast<std::size_t>((y1 - y0) * width * 2));
     const auto put = [&](std::uint32_t bits, int n) {
         buffer = buffer << n | bits;
         count += n;
@@ -242,9 +251,10 @@ inline bool encode_nikon(const std::int32_t* values, std::uint64_t width, std::u
             out.push_back(static_cast<std::uint8_t>(buffer >> count));
         }
     };
-    const bool ok = walk(width, height, p, [&](std::uint64_t y, std::uint64_t i, std::int32_t prediction, std::int32_t& value) {
-        const Coder& c = coders[p.split != 0 && y >= p.split ? 1 : 0];
-        value = values[i];
+    const std::int32_t* from = values + y0 * width;
+    const bool ok = walk(width, y1 - y0, here, [&](std::uint64_t y, std::uint64_t i, std::int32_t prediction, std::int32_t& value) {
+        const Coder& c = coders[p.split != 0 && y + y0 >= p.split ? 1 : 0];
+        value = from[i];
         const std::int32_t d = value - prediction;
         const int len = d == 0 ? 0 : std::bit_width(static_cast<std::uint32_t>(d < 0 ? -d : d));
         if (len > 15 || !c.has[static_cast<std::size_t>(len)])
@@ -260,8 +270,20 @@ inline bool encode_nikon(const std::int32_t* values, std::uint64_t width, std::u
             put(b & ((std::uint32_t{1} << (len - shl)) - 1), len - shl);
         return true;
     });
-    if (pad && count > 0)
-        out.push_back(static_cast<std::uint8_t>(buffer << (8 - count)));
+    run.last = static_cast<std::uint32_t>(buffer & ((std::uint64_t{1} << count) - 1));
+    run.count = count;
+    return ok;
+}
+
+inline bool encode_nikon(const std::int32_t* values, std::uint64_t width, std::uint64_t height, const NikonParams& p,
+                         std::vector<std::uint8_t>& out, bool pad = false)
+{
+    BitRun run;
+    run.bytes.swap(out);
+    const bool ok = encode_nikon_rows(values, width, 0, height, p, run);
+    if (pad && run.count > 0)
+        run.bytes.push_back(static_cast<std::uint8_t>(run.last << (8 - run.count)));
+    out.swap(run.bytes);
     return ok;
 }
 

@@ -4084,6 +4084,8 @@ public:
     // Whether inputs before this one left time over: some coders never fit
     // into the time of their own input.
     bool has_more() const { return before_ > 0; }
+    // CompressOptions::raw_speed: sensor data is coded whatever time is left.
+    bool raws = false;
 
 private:
     struct Start {
@@ -4223,7 +4225,7 @@ void keep_in_pace(std::span<const std::uint8_t> input, std::vector<SensorRegion>
     Load load;
     std::int64_t gained = 0;
     for (const Choice& c : choices)
-        if (pace.fits((load + c.load).time() - gained - c.gained)) {
+        if ((c.list == 0 && pace.raws) || pace.fits((load + c.load).time() - gained - c.gained)) {
             load = load + c.load;
             gained += c.gained;
             kept[static_cast<std::size_t>(c.list)][c.index] = 1;
@@ -5051,6 +5053,7 @@ std::vector<std::uint8_t> encode_at_xz_speed(std::span<const std::uint8_t> input
     if (!may_transform(input, codes) || input.empty())
         return encode_input(input, codes);
     Pace pace(input, options.spare_time != nullptr ? *options.spare_time : 0);
+    pace.raws = options.raw_speed;
     std::vector<std::uint8_t> out;
     // Videos never fit into the time of their own file. Coding their slices
     // takes much longer than finding that they do not fit, so they are tried

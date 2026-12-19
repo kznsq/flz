@@ -55,6 +55,9 @@ struct QuickLayout {
     int channels = 1;                     // 1 to 4; in a mosaic 2, two neighbouring columns
     int bits = 8;                         // of a sample, 2 to 16
     bool mosaic = false;
+    // An X-Trans mosaic: its 6 by 6 colours row by row (0 red, 1 green, 2
+    // blue), a row's samples taken six at a time as the channels of a pixel.
+    const std::uint8_t* pattern = nullptr;
 };
 
 namespace quick_detail {
@@ -90,7 +93,9 @@ inline constexpr std::array<std::uint8_t, 6 * kTokens> kContextOf = [] {
 // group that the others are counted from.
 template <int kChannels>
 struct Picture {
-    static constexpr int kStep = kChannels, kSets = kChannels;
+    static constexpr int kStep = kChannels, kSets = kChannels, kTableSets = kSets;
+    static constexpr bool kOneKind = false;
+    static constexpr int table_of(int set) { return set; }
 
     static constexpr int kind_of(int k) { return std::min(k, 2); }
     static constexpr int set_at(std::size_t, int k) { return k; }
@@ -108,7 +113,7 @@ struct Picture {
     // (the pixel's own), `a` (above) and `b` (two above) at the pixel. In the
     // first row the ones above are those to the left.
     template <int kKind, bool kFirstRow>
-    static void gather(const std::int16_t* l, const std::int16_t* a, const std::int16_t* b, int k, std::int32_t* g)
+    static void gather(const std::int16_t* l, const std::int16_t* a, const std::int16_t* b, int k, int, std::int32_t* g)
     {
         const int c = channel_at(k);
         if constexpr (kFirstRow)
@@ -153,7 +158,9 @@ struct Picture {
 };
 
 struct Mosaic {
-    static constexpr int kStep = 2, kSets = 4;
+    static constexpr int kStep = 2, kSets = 4, kTableSets = kSets;
+    static constexpr bool kOneKind = true;
+    static constexpr int table_of(int set) { return set; }
 
     static constexpr int kind_of(int) { return 0; }
     static constexpr int set_at(std::size_t y, int k) { return static_cast<int>(y & 1) * 2 + k; }
@@ -168,7 +175,7 @@ struct Mosaic {
     // and two to the left; the neighbours in the row and two rows above it;
     // those above in the column; those above in the columns beside.
     template <int kKind, bool kFirstRow>
-    static void gather(const std::int16_t* l, const std::int16_t* a, const std::int16_t* b, int k, std::int32_t* g)
+    static void gather(const std::int16_t* l, const std::int16_t* a, const std::int16_t* b, int k, int, std::int32_t* g)
     {
         l += k;
         a += k;
@@ -199,6 +206,90 @@ struct Mosaic {
     // row two and more to the left stand in.
     static const std::int16_t* above(const std::int16_t* l, const std::int16_t* a, std::size_t y) { return y == 0 ? l - 4 : a; }
     static const std::int16_t* above2(const std::int16_t* l, const std::int16_t*, const std::int16_t* b, std::size_t y) { return y < 2 ? l - 4 : b; }
+};
+
+// An X-Trans mosaic: its colours repeat every 6 rows and 6 columns, and each
+// of the 36 places has weights of its own. A sample's neighbours are the 6
+// nearest of its own colour and the 4 nearest of each other colour among
+// those already coded in its row and the two above, at most 6 columns away
+// (green: red, then blue; red and blue: green, then the third); the
+// tables go by colour: red, blue, a green with a green beside it in its row,
+// another green.
+struct XTrans {
+    static constexpr int kStep = 6, kSets = 36, kTableSets = 4;
+    static constexpr bool kOneKind = true;
+    struct Place {
+        std::array<std::int8_t, 14> row{}, dx{};
+        int table = 0;
+    };
+    using Places = std::array<Place, 36>;
+    // The places of the pattern being coded on this thread.
+    static inline thread_local const Places* places = nullptr;
+
+    static constexpr int kind_of(int) { return 0; }
+    static int set_at(std::size_t y, int k) { return static_cast<int>(y % 6) * 6 + k; }
+    static constexpr int kind_of_set(int) { return 0; }
+    static constexpr int channel_at(int k) { return k; }
+    static constexpr int taps(int) { return 14; }
+    static constexpr int group_of(int tap) { return tap < 6 ? 0 : tap < 10 ? 1 : 2; }
+    static constexpr int left_of(int group) { return group == 0 ? 0 : group == 1 ? 6 : 10; }
+    static constexpr std::array<int, kMostTaps> kPlane = {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    static int table_of(int set) { return (*places)[static_cast<std::size_t>(set)].table; }
+
+    static Places places_of(const std::uint8_t* colours)
+    {
+        const auto colour = [&](int y, int x) { return static_cast<int>(colours[static_cast<std::size_t>(((y % 6 + 6) % 6) * 6 + (x % 6 + 6) % 6)]); };
+        Places out;
+        for (int py = 0; py < 6; ++py)
+            for (int px = 0; px < 6; ++px) {
+                std::array<std::vector<std::pair<int, std::pair<int, int>>>, 3> near;
+                for (int dy = 0; dy <= 2; ++dy)
+                    for (int dx = -6; dx <= 6; ++dx)
+                        if (dy > 0 || dx < 0)
+                            near[static_cast<std::size_t>(colour(py - dy, px + dx))].push_back({dy * dy + dx * dx, {dy, dx}});
+                for (auto& list : near)
+                    std::stable_sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                const int c = colour(py, px);
+                Place& place = out[static_cast<std::size_t>(py * 6 + px)];
+                int tap = 0;
+                const auto take = [&](int of, int count) {
+                    const auto& list = near[static_cast<std::size_t>(of)];
+                    for (int i = 0; i < count; ++i, ++tap) {
+                        const auto [dy, dx] = list.empty() ? std::pair{0, -1} : list[std::min<std::size_t>(static_cast<std::size_t>(i), list.size() - 1)].second;
+                        place.row[static_cast<std::size_t>(tap)] = static_cast<std::int8_t>(dy);
+                        place.dx[static_cast<std::size_t>(tap)] = static_cast<std::int8_t>(dx);
+                    }
+                };
+                take(c, 6);
+                take(c == 1 ? 0 : 1, 4);
+                take(c == 1 ? 2 : 2 - c, 4);
+                place.table = c == 0 ? 0 : c == 2 ? 1 : colour(py, px - 1) == 1 || colour(py, px + 1) == 1 ? 2 : 3;
+            }
+        return out;
+    }
+
+    template <int kKind, bool kFirstRow>
+    static void gather(const std::int16_t* l, const std::int16_t* a, const std::int16_t* b, int k, int set, std::int32_t* g)
+    {
+        const Place& p = (*places)[static_cast<std::size_t>(set)];
+        const std::int16_t* rows[3] = {l + k, a + k, b + k};
+        for (std::size_t i = 0; i < 14; ++i)
+            g[i] = rows[static_cast<std::size_t>(p.row[i])][p.dx[i]];
+    }
+
+    template <int kKind>
+    static int around(const std::uint8_t* l, const std::uint8_t* a, const std::uint8_t*, int i, int)
+    {
+        return (4 * l[i - 1] + 3 * a[i] + 2 * l[i - 2] + 2 * a[i - 1] + a[i + 1]) / 2;
+    }
+
+    // In the first rows, the samples of this row two pixels and more to the
+    // left stand in for the rows above.
+    static const std::int16_t* above(const std::int16_t* l, const std::int16_t* a, std::size_t y) { return y == 0 ? l - 12 : a; }
+    static const std::int16_t* above2(const std::int16_t* l, const std::int16_t* a, const std::int16_t* b, std::size_t y)
+    {
+        return y == 0 ? l - 12 : y == 1 ? a : b;
+    }
 };
 
 template <class Shape, int kKind>
@@ -294,7 +385,7 @@ bool solve(std::array<std::array<std::int64_t, kMostTaps>, kMostTaps>& a, std::a
     return sizes <= kMostWeight;
 }
 
-using Weights = std::array<std::array<std::int16_t, 16>, 4>;
+using Weights = std::vector<std::array<std::int16_t, 16>>;
 
 // What the encoder found out: the weights and, per table, the frequencies
 // of the tokens (all 0 where the table is never used).
@@ -326,6 +417,7 @@ bool code_head(Coder& coder, Head& head)
         return std::uint32_t{1} << (width - 1) | coder.plain(v, width - 1);
     };
     int width = 0;
+    head.weights.resize(static_cast<std::size_t>(Shape::kSets));
     for (int set = 0; set < Shape::kSets; ++set) {
         std::int32_t sizes = 0;
         for (int i = 0; i < Shape::taps(Shape::kind_of_set(set)); ++i) {
@@ -338,7 +430,7 @@ bool code_head(Coder& coder, Head& head)
         if (sizes > kMostWeight)
             return false;
     }
-    head.tables.resize(static_cast<std::size_t>(Shape::kSets * kContexts));
+    head.tables.resize(static_cast<std::size_t>(Shape::kTableSets * kContexts));
     // The bit length of a frequency is coded knowing that of the same token
     // in the table before and that of the token before in this one.
     std::array<std::uint8_t, kTokens> before{};
@@ -423,9 +515,9 @@ void end_row(std::int16_t* l, std::size_t samples)
 template <class Shape, class F>
 inline void each_sample(F&& f)
 {
-    if constexpr (std::is_same_v<Shape, Mosaic>) {
-        f.template operator()<0>(0);
-        f.template operator()<0>(1);
+    if constexpr (Shape::kOneKind) {
+        for (int k = 0; k < Shape::kStep; ++k)
+            f.template operator()<0>(k);
     } else {
         f.template operator()<0>(0);
         if constexpr (Shape::kStep > 1)
@@ -443,6 +535,7 @@ void fit(const QuickLayout& layout, Read&& read, Weights& weights)
     using Vector = std::array<std::int64_t, kMostTaps>;
     std::array<Matrix, Shape::kSets> a{};
     std::array<Vector, Shape::kSets> b{};
+    weights.assign(static_cast<std::size_t>(Shape::kSets), {});
     // Every step-th pixel, so that the sums of at most 2^17 products of 34
     // bits and a weight of 10 bits fit.
     const std::uint64_t pixels = std::uint64_t{layout.width} * layout.height;
@@ -463,7 +556,7 @@ void fit(const QuickLayout& layout, Read&& read, Weights& weights)
             each_sample<Shape>([&]<int kKind>(int k) {
                 constexpr int kTaps = Shape::taps(kKind);
                 std::array<std::int32_t, kMostTaps> g;
-                Shape::template gather<kKind, kFirstRow>(l + at, up + at, up2 + at, k, g.data());
+                Shape::template gather<kKind, kFirstRow>(l + at, up + at, up2 + at, k, Shape::set_at(y, k), g.data());
                 // Pixels on edges count less: they miss by much whatever the weights.
                 const std::int32_t texture = std::abs(g[0] - g[2]) + std::abs(g[1] - g[2]) + std::abs(g[1] - g[3]);
                 const std::int64_t counts = 4096 / (4 + (texture >> fine));
@@ -517,7 +610,7 @@ std::vector<std::uint8_t> encode(const QuickLayout& layout, Read&& read)
     std::vector<std::uint8_t> tokens, contexts, plain;
     tokens.reserve(samples * layout.height);
     contexts.reserve(samples * layout.height);
-    std::vector<std::array<std::uint32_t, kTokens>> counts(static_cast<std::size_t>(Shape::kSets * kContexts));
+    std::vector<std::array<std::uint32_t, kTokens>> counts(static_cast<std::size_t>(Shape::kTableSets * kContexts));
     std::uint64_t waiting = 0;
     int waits = 0;
     Rows rows(width, Shape::kStep);
@@ -533,8 +626,8 @@ std::vector<std::uint8_t> encode(const QuickLayout& layout, Read&& read)
             for (std::size_t at = 0; at < samples; at += static_cast<std::size_t>(Shape::kStep))
                 each_sample<Shape>([&]<int kKind>(int k) {
                     std::array<std::int32_t, kMostTaps> g;
-                    Shape::template gather<kKind, kFirstRow>(l + at, up + at, up2 + at, k, g.data());
                     const int set = Shape::set_at(y, k);
+                    Shape::template gather<kKind, kFirstRow>(l + at, up + at, up2 + at, k, set, g.data());
                     const std::int32_t p = std::clamp(weigh<Shape, kKind>(head.weights[static_cast<std::size_t>(set)].data(), g.data()), -half, half - 1);
                     const int i = static_cast<int>(at) + Shape::channel_at(k);
                     const std::int32_t d = l[i] - p;
@@ -548,7 +641,7 @@ std::vector<std::uint8_t> encode(const QuickLayout& layout, Read&& read)
                         for (; waits >= 8; waits -= 8, waiting >>= 8)
                             plain.push_back(static_cast<std::uint8_t>(waiting));
                     }
-                    const std::size_t context = static_cast<std::size_t>(set * kContexts) +
+                    const std::size_t context = static_cast<std::size_t>(Shape::table_of(set) * kContexts) +
                                                 kContextOf[static_cast<std::size_t>(Shape::template around<kKind>(tl, ta, tb, i, k))];
                     tl[i] = static_cast<std::uint8_t>(token);
                     tokens.push_back(static_cast<std::uint8_t>(token));
@@ -682,11 +775,11 @@ bool decode(std::span<const std::uint8_t> code, const QuickLayout& layout, Write
             for (std::size_t pixel = 0; pixel < samples; pixel += static_cast<std::size_t>(Shape::kStep))
                 each_sample<Shape>([&]<int kKind>(int k) {
                     std::array<std::int32_t, kMostTaps> g;
-                    Shape::template gather<kKind, kFirstRow>(l + pixel, up + pixel, up2 + pixel, k, g.data());
                     const int set = Shape::set_at(y, k);
+                    Shape::template gather<kKind, kFirstRow>(l + pixel, up + pixel, up2 + pixel, k, set, g.data());
                     const std::int32_t p = std::clamp(weigh<Shape, kKind>(head.weights[static_cast<std::size_t>(set)].data(), g.data()), -half, half - 1);
                     const int i = static_cast<int>(pixel) + Shape::channel_at(k);
-                    const std::size_t context = static_cast<std::size_t>(set * kContexts) +
+                    const std::size_t context = static_cast<std::size_t>(Shape::table_of(set) * kContexts) +
                                                 kContextOf[static_cast<std::size_t>(Shape::template around<kKind>(tl, ta, tb, i, k))];
                     const std::uint32_t e = lookup[(context << kFrequencyBits) + (state & (kFrequencies - 1))];
                     state = (((e >> 6) & (kFrequencies - 1)) + 1) * (state >> kFrequencyBits) + (e >> 18);
@@ -731,6 +824,8 @@ bool decode(std::span<const std::uint8_t> code, const QuickLayout& layout, Write
 // Whether the quick coder takes a picture of this layout.
 inline bool quick_takes(const QuickLayout& layout)
 {
+    if (layout.pattern != nullptr)
+        return layout.width > 0 && layout.height > 0 && !layout.mosaic && layout.channels == 6 && layout.bits >= 2 && layout.bits <= 16;
     return layout.width > 0 && layout.height > 0 && layout.channels >= 1 && layout.channels <= 4 && layout.bits >= 2 && layout.bits <= 16 &&
            (!layout.mosaic || layout.channels == 2);
 }
@@ -741,6 +836,13 @@ template <class Read>
 std::vector<std::uint8_t> encode_quick(const QuickLayout& layout, Read&& read)
 {
     using namespace quick_detail;
+    if (layout.pattern != nullptr) {
+        const XTrans::Places places = XTrans::places_of(layout.pattern);
+        XTrans::places = &places;
+        std::vector<std::uint8_t> code = encode<XTrans>(layout, read);
+        XTrans::places = nullptr;
+        return code;
+    }
     if (layout.mosaic)
         return encode<Mosaic>(layout, read);
     switch (layout.channels) {
@@ -764,6 +866,13 @@ bool decode_quick(std::span<const std::uint8_t> code, const QuickLayout& layout,
     if (!quick_takes(layout))
         return false;
     using namespace quick_detail;
+    if (layout.pattern != nullptr) {
+        const XTrans::Places places = XTrans::places_of(layout.pattern);
+        XTrans::places = &places;
+        const bool good = decode<XTrans>(code, layout, write);
+        XTrans::places = nullptr;
+        return good;
+    }
     if (layout.mosaic)
         return decode<Mosaic>(code, layout, write);
     switch (layout.channels) {

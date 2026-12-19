@@ -2717,20 +2717,23 @@ void test_sensor_coding()
                 data[2 * i + 1] = static_cast<std::uint8_t>(v >> 8);
             }
             // Bayer both ways, X-Trans, a 3x3 pattern, 2x2 with the greens in a
-            // row, and with the networks Bayer both ways, X-Trans and the 3x3
-            // pattern.
+            // row, with the networks Bayer both ways, X-Trans and the 3x3
+            // pattern, and with the quick coder X-Trans and Bayer.
             static const std::vector<std::vector<std::uint8_t>> kPatterns{
-                {}, {}, kXTrans, {1, 0, 1, 2, 1, 2, 1, 0, 1}, {1, 1, 0, 2}, {}, {}, kXTrans, {1, 0, 1, 2, 1, 2, 1, 0, 1}};
+                {}, {}, kXTrans, {1, 0, 1, 2, 1, 2, 1, 0, 1}, {1, 1, 0, 2}, {}, {}, kXTrans, {1, 0, 1, 2, 1, 2, 1, 0, 1}, kXTrans, {}};
             for (std::size_t lay = 0; lay < kPatterns.size(); ++lay) {
-                if (w * h > 1000000 && lay != 0 && lay != 2 && lay != 5 && lay != 7)
+                if (w * h > 1000000 && lay != 0 && lay != 2 && lay != 5 && lay != 7 && lay != 9)
                     continue;
                 d::SensorLayout layout{w, h, (s + static_cast<std::size_t>(kind) + lay % 5) % 2 == 0, lay == 1 || lay == 6};
-                layout.networks = lay >= 5;
+                layout.networks = lay >= 5 && lay <= 8;
+                layout.quick = lay >= 9;
                 if (!kPatterns[lay].empty()) {
                     layout.pattern = true;
                     layout.period = static_cast<std::uint32_t>(pattern_period(kPatterns[lay]));
                     std::copy(kPatterns[lay].begin(), kPatterns[lay].end(), layout.colours.begin());
                 }
+                if (layout.quick && !d::quick_takes(layout))
+                    continue;
                 const Bytes code = d::encode_sensor(data, layout);
                 Bytes back(data.size(), 0xAB);
                 if (!d::decode_sensor(code, layout, back) || back != data) {
@@ -2750,6 +2753,81 @@ void test_sensor_coding()
                     (void)d::decode_sensor(bad, layout, back);
                 }
             }
+        }
+}
+
+// The camera codecs written in bands on all cores when unpacking give the
+// bytes they give in one piece: Nikon's data (lossless, and lossy with a
+// split), Olympus's, and lossless JPEG large enough to be cut; and bit runs
+// joined on several cores make the bits they make joined one by one.
+void test_codec_bands()
+{
+    namespace d = flz::detail;
+    std::mt19937 rng(91);
+    for (int t = 0; t < 3000; ++t) {
+        std::vector<d::BitRun> runs(1 + rng() % 7);
+        for (d::BitRun& r : runs) {
+            const auto kind = rng() % 4;
+            r.bytes.resize(kind == 0 ? 0 : kind == 1 ? rng() % 3 : rng() % 40);
+            for (std::uint8_t& b : r.bytes)
+                b = static_cast<std::uint8_t>(rng());
+            r.count = static_cast<int>(rng() % 8);
+            r.last = r.count != 0 ? static_cast<std::uint32_t>(rng()) & ((1u << r.count) - 1) : 0;
+        }
+        d::BitRun one;
+        for (const d::BitRun& r : runs)
+            one.append(r);
+        const d::BitRun all = d::joined(std::span<const d::BitRun>(runs), [](std::size_t n, auto&& fn) { d::sensor_detail::for_each_band(n, fn); });
+        CHECK(all.bytes == one.bytes && all.count == one.count && all.last == one.last);
+    }
+    RawSpec spec;
+    spec.width = 1200;
+    spec.height = 900;
+    std::mt19937 again(92);
+    const std::vector<std::uint16_t> samples = generated_mosaic(spec, again);
+    const std::uint64_t w = spec.width, h = spec.height, rows = 218;
+    const auto bands = [&](auto&& code) {
+        std::vector<d::BitRun> runs(static_cast<std::size_t>((h + rows - 1) / rows));
+        bool good = true;
+        for (std::size_t b = 0; b < runs.size(); ++b)
+            good = code(b * rows, std::min<std::uint64_t>(h, b * rows + rows), runs[b]) && good;
+        CHECK(good);
+        return d::joined(std::span<const d::BitRun>(runs), [](std::size_t n, auto&& fn) { d::sensor_detail::for_each_band(n, fn); }).bytes;
+    };
+    for (const bool lossy : {false, true}) {
+        // 14-bit values; for the lossy tables, as codec_raw_samples makes
+        // them: a curve's index, after the split a gentle ramp, the first two
+        // columns small.
+        std::vector<std::int32_t> values(samples.begin(), samples.end());
+        if (lossy)
+            for (std::size_t k = 0; k < values.size(); ++k)
+                values[k] = k % w < 2 ? static_cast<std::int32_t>(3 + k / w % 2)
+                            : k / w >= 451 ? static_cast<std::int32_t>(k % w / 16 % 5)
+                                           : samples[k] / 24 + 3;
+        d::NikonParams np;
+        np.table = lossy ? 0 : 5;
+        np.split = lossy ? 451 : 0;
+        np.start = {values[0], values[1], values[w], values[w + 1]};
+        Bytes whole;
+        CHECK(d::encode_nikon(values.data(), w, h, np, whole));
+        CHECK(bands([&](std::uint64_t y0, std::uint64_t y1, d::BitRun& r) { return d::encode_nikon_rows(values.data(), w, y0, y1, np, r); }) == whole);
+    }
+    Bytes whole;
+    CHECK(d::encode_olympus(samples.data(), w, h, 1, whole));
+    CHECK(bands([&](std::uint64_t y0, std::uint64_t y1, d::BitRun& r) { return d::encode_olympus_rows(samples.data(), w, y0, y1, 1, r); }) == whole);
+    // 2.2 million samples of two components, cut into bands.
+    RawSpec big;
+    big.width = 2000;
+    big.height = 1100;
+    std::mt19937 third(93);
+    const std::vector<std::uint16_t> frame = generated_mosaic(big, third);
+    for (const std::uint32_t predictor : {1u, 6u})
+        for (const bool zeros : {false, true}) {
+            const Bytes file = lossless_frame(frame, 14, 1100, 1000, 2, predictor, 0, false, false, zeros);
+            d::LosslessFrame f;
+            CHECK(!file.empty() && d::parse_lossless_frame(file, f, false));
+            Bytes one, cut;
+            CHECK(d::encode_lossless(f, frame.data(), one, zeros) && d::encode_lossless_banded(f, frame.data(), cut, zeros) && one == cut);
         }
 }
 
@@ -6048,6 +6126,9 @@ void test_golden(const fs::path& dir)
     // Both again with the networks of patterns.
     CHECK(flz::decompress(read_file(dir / "raw_xtrans_net_m3x.flz")) == generated_raf(small_raf(), true, false));
     CHECK(flz::decompress(read_file(dir / "raw_fuji_net_m3x.flz")) == generated_raf(small_fuji_raf(), true, false));
+    // And with -r, their samples by the quick coder of X-Trans.
+    CHECK(flz::decompress(read_file(dir / "raw_xtrans_r.flz")) == generated_raf(small_raf(), true, false));
+    CHECK(flz::decompress(read_file(dir / "raw_fuji_r.flz")) == generated_raf(small_fuji_raf(), true, false));
     // And of one with a JPEG preview, coded through its coefficients.
     CHECK(flz::decompress(read_file(dir / "raw_jpeg_m3x.flz")) == generated_raf(small_jpeg_raf(), true, false));
     // And of a progressive JPEG image.
@@ -7272,7 +7353,7 @@ void test_corrupt_input(const fs::path& dir)
     std::mt19937 rng(1);
     std::size_t rejected = 0, decoded = 0;
     std::vector<Bytes> archives;
-    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3xh.flz", "sample_bin_m3xh.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz", "source_m3x.flz", "source_m3y.flz", "source_m3z.flz", "raw_m3x.flz", "raw_m3y.flz", "raw_xtrans_m3x.flz", "raw_fuji_m3x.flz", "raw_xtrans_net_m3x.flz", "raw_fuji_net_m3x.flz", "raw_jpeg_m3x.flz", "raw_ljpeg_m3x.flz",
+    for (const char* name : {"sample_txt_m3.flz", "sample_bin_m3.flz", "sample_bin_m0.flz", "sample_txt_m3x.flz", "sample_bin_m3x.flz", "sample_txt_m4x.flz", "sample_txt_m3xh.flz", "sample_bin_m3xh.flz", "sample_txt_m3y.flz", "sample_bin_m3y.flz", "exe_arm64_m3x.flz", "exe_x86_64_m3x.flz", "sample_txt_m4z.flz", "exe_x86_m3x.flz", "exe_x86_m3y.flz", "xml_m3x.flz", "xml_m3y.flz", "source_m3x.flz", "source_m3y.flz", "source_m3z.flz", "raw_m3x.flz", "raw_m3y.flz", "raw_xtrans_m3x.flz", "raw_fuji_m3x.flz", "raw_xtrans_net_m3x.flz", "raw_fuji_net_m3x.flz", "raw_xtrans_r.flz", "raw_fuji_r.flz", "raw_jpeg_m3x.flz", "raw_ljpeg_m3x.flz",
                              "raw_nikon_m3x.flz", "raw_packed_m3y.flz", "raw_olympus_m3x.flz", "raw_sony_m3x.flz",
                              "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz", "raw_net_m3x.flz", "raw_nikon_net_m3x.flz", "jpeg_progressive_m3x.flz", "png_pillow_m3x.flz",
                              "png_rgb16_m3y.flz", "png_pillow_net_m3x.flz", "png_rgba_net_m3x.flz", "pdf_m3y.flz", "pdf_m3x.flz",
@@ -7827,6 +7908,7 @@ int main(int argc, char* argv[])
         {"unwind tables", [](const fs::path&) { test_unwind_tables(); }},
         {"sensor coding", [](const fs::path&) { test_sensor_coding(); }},
         {"sensor network", [](const fs::path&) { test_sensor_network(); }},
+        {"camera codecs in bands", [](const fs::path&) { test_codec_bands(); }},
         {"fuji coding", [](const fs::path&) { test_fuji_coding(); }},
         {"jpeg coding", [](const fs::path&) { test_jpeg_coding(); }},
         {"progressive jpeg", test_progressive_jpeg},

@@ -983,7 +983,8 @@ whose row and column add up to an even number, else to an odd one; bit 2 set: a
 pattern, and bit 1 clear; bit 3 set: Fujifilm's compressed data, and bit 0
 clear; bit 4 set: data a camera packed or compressed otherwise, below, and bits
 0 and 3 clear; bit 5 set: the samples are coded by the quick picture coder,
-below, bit 2 clear and the width even; bit 6 set: the residuals are coded with
+below, either bit 2 clear and the width even, or bit 2 set and a pattern of 6
+by 6; bit 6 set: the residuals are coded with
 neural networks, below, and bit 5 clear; the other bits 0), with bit 2 a byte *n* and *n*² bytes with the
 colours of the pattern row by row from the region's first sample (0 red, 1
 green, 2 blue), with bit 3 the 16 bytes of the compressed data's header and the
@@ -1016,6 +1017,12 @@ Phase One's with their own codes. Where the samples do not settle what the
 camera wrote (which place of two holds a block's largest value, a larger shift
 or bit length than needed, a step of 0 that keeps a value), the parameters list
 the exceptions. The data written again must be exactly the region's.
+
+Writing it again need not take one core: the rows of Nikon's and Olympus's
+data, and of a lossless JPEG frame of 2^21 samples or more, are coded on their
+own from samples all known by then, so the decoder writes bands of rows on all
+cores and joins their bits in order (a JPEG frame's are padded and stuffed after
+that); the bytes are those written in one piece.
 
 With bit 3 the region's code holds the samples of the compressed data, the
 height its header gives, and the width either the image's (the samples past
@@ -1058,7 +1065,9 @@ kind 22, for a mosaic: a byte with the bits of a sample (2 to 16, the samples
 counted from the middle of that range), then for each band but the last a
 varint with the size of its code, then the codes. The bands are ⌊*s* / 2^20⌋
 (at least 1, at most 64) of as many rows each as it takes to share the height
-out, rounded up to an even number.
+out, rounded up to an even number (with a pattern, to a multiple of 6). A
+pattern's rows are coded as pictures of 6 channels, ⌈*w* / 6⌉ pixels wide, the
+last pixel filled up with copies of the row's last sample.
 
 With bit 6 of the layout byte, which the encoder sets for every region that
 the quick picture coder does not take (and not with `-s`), two small neural
@@ -1820,7 +1829,20 @@ the neighbours choose. A mosaic has two columns for channels and four sets of
 weights and tables, one for each place in a cell of two by two samples; its 14
 neighbours are those of the same colour two columns and two rows away and those
 of the other colours next to the sample. The encoder finds the weights by least
-squares, in whole numbers too.
+squares, in whole numbers too. An X-Trans mosaic (a pattern of 6 by 6) has six
+columns for channels and a set of weights for each of the 36 places, but its
+tables go by colour: red, blue, a green with a green beside it in its row, and
+another green, 16 each. A place's 14 neighbours are the 6 nearest of its own
+colour and the 4 nearest of each other colour (around a green, red then blue;
+around a red or blue, green then the third), among the samples already coded
+in its row and the two above it at most 6 columns away, nearest first by the
+square of the distance, then row by row from the sample's own up, left to
+right; where a colour has fewer, its last one found fills the rest. The
+weights of each colour's neighbours add up to 1 for its own and to 0 for the
+others. In the first row the samples two pixels and more to the left stand in
+for the rows above, in the second the first row for the one two above. A
+token's table is chosen from the tokens of the samples left, two left, above,
+above left and above right.
 
 The rest of this section is about the other stretches.
 

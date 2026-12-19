@@ -1037,7 +1037,7 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                     const bool plain = !fuji && !codec;
                     if ((bits & ~(kSensorBigEndian | kSensorGreenDiagonal | kSensorPattern | kSensorFuji | kSensorCodec | kSensorQuick |
                                   kSensorNetworks)) != 0 ||
-                        ((bits & kSensorQuick) != 0 && ((bits & kSensorPattern) != 0 || width % 2 != 0)) ||
+                        ((bits & kSensorQuick) != 0 && (bits & kSensorPattern) == 0 && width % 2 != 0) ||
                         ((bits & kSensorNetworks) != 0 && (bits & kSensorQuick) != 0) ||
                         (bits & (kSensorGreenDiagonal | kSensorPattern)) == (kSensorGreenDiagonal | kSensorPattern) ||
                         (fuji && codec) || (!plain && (bits & kSensorBigEndian) != 0) ||
@@ -1051,7 +1051,7 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                         layout.pattern = true;
                         layout.period = start < packed.size() ? packed[start++] : 0;
                         if (layout.period < kMinPeriod || layout.period > kMaxPeriod ||
-                            layout.period * layout.period > packed.size() - start)
+                            layout.period * layout.period > packed.size() - start || (layout.quick && layout.period != 6))
                             corrupt("bad sensor pattern");
                         for (std::uint32_t k = 0; k < layout.period * layout.period; ++k) {
                             layout.colours[k] = packed[start++];

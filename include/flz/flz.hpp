@@ -63,6 +63,12 @@ struct CompressOptions {
     // time those before left over, in the estimate's nanoseconds. This input
     // may use it too, and leaves here what is left then.
     std::int64_t* spare_time = nullptr;
+    // With xz_speed: raw photographs unpack as fast as their sizes allow. Their
+    // sensor data is always coded, whatever time is left, by the quick coder
+    // (Bayer and X-Trans), what the camera compressed decompressed first and
+    // compressed again when unpacking; the rest of the input as with
+    // xz_speed alone.
+    bool raw_speed = false;
     // For an input made of several files joined together: the offset at which
     // each file starts, in increasing order. With context_model or
     // byte_codes, the machine code of an executable is recognized at each of

@@ -58,6 +58,9 @@ void usage()
         "              slower coders for pictures, sound, raw photographs, numbers,\n"
         "              JPEG and PNG images, PDF and ZIP files and videos as far as\n"
         "              the time reaches that xz would need\n"
+        "  -r          as -s, but raw photographs unpack as fast as their sizes\n"
+        "              allow: their sensor data always by the quick coder, what\n"
+        "              the camera compressed undone and done again when unpacking\n"
         "  -1          write the FLZ 1.0 format, which FLZ 1.0 can read: fastest\n"
         "              to decompress, but far larger, slower to compress and in\n"
         "              much more memory; not for archives\n"
@@ -169,7 +172,7 @@ fs::path without_trailing_separator(fs::path p)
 enum class ArchiveTask { kPack, kTest, kUnpack };
 
 int run_archive(ArchiveTask task, const fs::path& input, std::optional<fs::path> output, int level, bool smallest, bool xz_speed,
-                bool force, bool verbose, bool low_memory)
+                bool raw_speed, bool force, bool verbose, bool low_memory)
 {
     const auto start = std::chrono::steady_clock::now();
     const auto report = [&](const std::string& line) {
@@ -192,6 +195,7 @@ int run_archive(ArchiveTask task, const fs::path& input, std::optional<fs::path>
         options.level = level;
         options.smallest = smallest;
         options.xz_speed = xz_speed;
+        options.raw_speed = raw_speed;
         options.report = report;
         flz_archive::pack_directory(dir, *output, options);
         if (verbose)
@@ -231,7 +235,7 @@ int main(int argc, char* argv[])
     // How a file is compressed: automatically (words for long text, byte
     // codes for everything else) unless an option asks for one coding; the
     // last such option counts.
-    enum class Coding { Automatic, ContextModel, ByteCodes, XzSpeed, Classic } coding = Coding::Automatic;
+    enum class Coding { Automatic, ContextModel, ByteCodes, XzSpeed, RawSpeed, Classic } coding = Coding::Automatic;
     bool force = false;
     bool verbose = false;
     bool low_memory = false;
@@ -247,6 +251,8 @@ int main(int argc, char* argv[])
             coding = Coding::ByteCodes;
         else if (a == "-s")
             coding = Coding::XzSpeed;
+        else if (a == "-r")
+            coding = Coding::RawSpeed;
         else if (a == "-z")
             coding = Coding::Automatic;
         else if (a == "-1")
@@ -303,7 +309,8 @@ int main(int argc, char* argv[])
                 return 2;
             }
             return run_archive(mode == Mode::Compress ? ArchiveTask::kPack : mode == Mode::Test ? ArchiveTask::kTest : ArchiveTask::kUnpack, *input, output, level,
-                               coding == Coding::ContextModel, coding == Coding::XzSpeed, force, verbose, low_memory);
+                               coding == Coding::ContextModel, coding == Coding::XzSpeed || coding == Coding::RawSpeed, coding == Coding::RawSpeed, force,
+                               verbose, low_memory);
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "flz: %s\n", e.what());
@@ -327,7 +334,8 @@ int main(int argc, char* argv[])
             options.context_model = coding == Coding::ContextModel;
             options.byte_codes = coding == Coding::ByteCodes;
             options.token_cells = coding == Coding::Automatic;
-            options.xz_speed = coding == Coding::XzSpeed;
+            options.xz_speed = coding == Coding::XzSpeed || coding == Coding::RawSpeed;
+            options.raw_speed = coding == Coding::RawSpeed;
             if (isatty(STDERR_FILENO))
                 options.progress = [](double f) { std::fprintf(stderr, "\r%3d%%", static_cast<int>(f * 100)); };
             result = flz::compress(in, options);
