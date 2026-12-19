@@ -73,6 +73,8 @@ struct PackOptions {
     bool xz_speed = false;
     // With xz_speed, raw photographs as fast as their sizes allow (CompressOptions::raw_speed).
     bool raw_speed = false;
+    // With xz_speed, how long unpacking may take (CompressOptions::time_allowed).
+    std::uint32_t time_allowed = 100;
     std::uint64_t piece_size = kPieceSize;           // byte-coded streams
     std::uint64_t slow_piece_size = kSlowPieceSize;  // text and small binary data with context models or token cells
     std::function<void(const std::string&)> report;  // progress lines, or none

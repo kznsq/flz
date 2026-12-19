@@ -37,7 +37,14 @@ inline constexpr std::int64_t kCameraSample[8] = {12, 4, 8, 14, 13, 8, 10, 12};
 inline constexpr std::int64_t kJpegByte = 210;       // a byte of a JPEG image (jpeg_coding.hpp)
 inline constexpr std::int64_t kVideoByte = 570;      // a byte of slice data (video_coding.hpp)
 inline constexpr std::int64_t kPngByte = 3;          // a byte of a PNG file's rows, for its filters and checks
+inline constexpr std::int64_t kPdfText = 82;         // a byte of the text of a PDF document taken out, put back with byte codes (pdf_text_coding.hpp)
 inline constexpr std::int64_t kGifPixel = 6;         // a GIF picture's pixel, its LZW data written again (gif_coding.hpp)
+// Coders that code a whole stream, on one core, beyond byte codes: per byte
+// that byte codes pack the stream to, and per byte of the stream. Their
+// times vary by a third and more with the data; these are the slow ends.
+inline constexpr std::int64_t kTokenPacked = 80, kTokenUnpacked = 45;     // token cells (token_coding.hpp)
+inline constexpr std::int64_t kModelPacked = 700;                         // context models (model.hpp)
+inline constexpr std::int64_t kWordPacked = 1600, kWordUnpacked = 520;   // word code (word_coding.hpp)
 // Deflate data written again, per decompressed byte, by the level of the
 // replay (deflate_coding.hpp).
 inline constexpr std::int64_t kReplayed[10] = {4, 5, 6, 8, 18, 25, 35, 60, 120, 160};
@@ -49,6 +56,16 @@ constexpr std::int64_t spread(std::int64_t total, std::int64_t largest) { return
 constexpr std::int64_t byte_codes(std::uint64_t packed, std::uint64_t unpacked)
 {
     return (static_cast<std::int64_t>(packed) * kCodesPacked + static_cast<std::int64_t>(unpacked) * kCodesUnpacked) / 100;
+}
+
+constexpr std::int64_t token_cells(std::uint64_t packed, std::uint64_t unpacked)
+{
+    return static_cast<std::int64_t>(packed) * kTokenPacked + static_cast<std::int64_t>(unpacked) * kTokenUnpacked;
+}
+constexpr std::int64_t context_models(std::uint64_t packed) { return static_cast<std::int64_t>(packed) * kModelPacked; }
+constexpr std::int64_t word_code(std::uint64_t packed, std::uint64_t unpacked)
+{
+    return static_cast<std::int64_t>(packed) * kWordPacked + static_cast<std::int64_t>(unpacked) * kWordUnpacked;
 }
 
 // xz's time for an input of `size` bytes, `stored` of them in blocks that

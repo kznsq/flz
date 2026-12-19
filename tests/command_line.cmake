@@ -65,6 +65,22 @@ run(0 -s "${WORK}/text.txt" "${WORK}/text_s.flz")
 check_coding(text_s.flz 24 16 "byte codes")
 check_unpacks(text_s.flz "${WORK}/text.txt")
 
+# More time than xz's: four times is not enough for any slower coder of
+# text; a hundred thousand times is, for one that is not byte codes alone.
+run(0 -s4 "${WORK}/text.txt" "${WORK}/text_s4.flz")
+check_coding(text_s4.flz 24 16 "byte codes")
+check_unpacks(text_s4.flz "${WORK}/text.txt")
+run(0 -s2.5 "${WORK}/text.txt" "${WORK}/text_s25.flz")
+check_unpacks(text_s25.flz "${WORK}/text.txt")
+run(0 -s100000 "${WORK}/text.txt" "${WORK}/text_slow.flz")
+check_coding(text_slow.flz 8 8 "a slower coder")
+check_unpacks(text_slow.flz "${WORK}/text.txt")
+run(2 -s0 "${WORK}/text.txt" "${WORK}/text_bad.flz")
+run(2 -s0.5 "${WORK}/text.txt" "${WORK}/text_bad.flz")
+run(2 -s4x "${WORK}/text.txt" "${WORK}/text_bad.flz")
+run(2 -s1.234 "${WORK}/text.txt" "${WORK}/text_bad.flz")
+run(2 -s100001 "${WORK}/text.txt" "${WORK}/text_bad.flz")
+
 # Raw photographs as fast as their sizes allow; text as with -s.
 run(0 -r "${WORK}/text.txt" "${WORK}/text_r.flz")
 check_coding(text_r.flz 24 16 "byte codes")

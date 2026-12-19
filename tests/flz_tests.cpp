@@ -6457,6 +6457,54 @@ void test_quick_pictures()
 // Bayer sensor data to the quick coder's mosaics; random data is kept as it
 // is; time left over by inputs before lets slower coders in. Its archives in
 // tests/data unpack and are made again byte for byte.
+// How long unpacking may take with xz_speed (CompressOptions::time_allowed):
+// 100 packs as xz_speed alone does, and values outside the range as the
+// nearest end. With more time, text and binary data never pack larger and
+// always come back; text packs smaller with time over, and with the most
+// gets a coder slower than byte codes. The text of a PDF document is taken
+// out once the time allows it.
+void test_time_allowed(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    flz::CompressOptions options;
+    options.xz_speed = true;
+    const Bytes text = generated_text(1500000, 731), records = generated_records(30000, 732);
+    for (const Bytes* data : {&text, &records}) {
+        options.time_allowed = 100;
+        const Bytes at_xz = flz::compress(*data, options);
+        options.time_allowed = 0;
+        CHECK(flz::compress(*data, options) == at_xz);
+        std::size_t last = at_xz.size();
+        for (const std::uint32_t allowed : {150u, 1000u, 3000u, 10000u, 100000u, 10000000u}) {
+            options.time_allowed = allowed;
+            const Bytes packed = flz::compress(*data, options);
+            CHECK(flz::decompress(packed) == *data);
+            if (packed.size() > last)
+                std::fprintf(stderr, "time allowed %u packs larger than less time: %zu > %zu\n", allowed, packed.size(), last);
+            CHECK(packed.size() <= last);
+            last = packed.size();
+        }
+        CHECK(data == &records || last < at_xz.size());
+        options.time_allowed = 4000000000u;
+        CHECK(flz::compress(*data, options).size() == last);
+    }
+    // With the most time, text gets a slower coder than byte codes: the
+    // context models or the word code.
+    options.time_allowed = 10000000;
+    const Bytes slowest = flz::compress(text, options);
+    CHECK(((slowest[8] & 8) != 0 && (slowest[8] & 16) == 0) ||
+          region_kinds(slowest, text.size()) == std::vector<d::CodeKind>{d::CodeKind::kWords});
+    // A PDF document: its streams opened at xz's time, and with sixteen
+    // times as much its text taken out too, smaller.
+    const Bytes pdf = read_file(dir / "pdf_sample.pdf");
+    options.time_allowed = 100;
+    const Bytes at_xz = flz::compress(pdf, options);
+    options.time_allowed = 1600;
+    const Bytes more = flz::compress(pdf, options);
+    CHECK(flz::decompress(more) == pdf && more.size() < at_xz.size());
+    CHECK(flz::describe(more).find("PDF text") != std::string::npos);
+}
+
 void test_xz_speed(const fs::path& dir)
 {
     namespace d = flz::detail;
@@ -7930,6 +7978,7 @@ int main(int argc, char* argv[])
         {"quick pictures", [](const fs::path&) { test_quick_pictures(); }},
         {"sample coding", test_sample_coding},
         {"xz speed", test_xz_speed},
+        {"time allowed", test_time_allowed},
         {"raw", [](const fs::path&) { test_raw(); }},
         {"lossless jpeg", [](const fs::path&) { test_lossless_jpeg(); }},
         {"raw codecs", [](const fs::path&) { test_raw_codecs(); }},

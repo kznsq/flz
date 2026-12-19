@@ -336,6 +336,52 @@ archive, time that one leaves over goes to the next. Text leaves much, and lets
 the coders of PNG, JPEG, ZIP and PDF files and of numbers in, which never fit
 into the time of their own files: xz only copies compressed data.
 
+### More time than xz's: one setting for every coding
+
+`-sN` (the library's `time_allowed`, in hundredths) lets unpacking take N
+times as long as xz would take; `-s` is `-s1`. The time over goes first to the
+coders above, and then, for each stream that is left to byte codes, to the
+slowest coder for whole streams whose unpacking fits into what is left:
+
+* for text, the word code (from about 80 to 100 times xz's time), else the
+  context models (from about 20 times), else token cells (from about 6 times);
+* for other data, the context models.
+
+Their costs stand in [src/unpack_time.hpp](src/unpack_time.hpp), at the slow
+end of what was measured on the Silesia corpus: token cells 80 ns for each byte
+that byte codes would pack the stream to plus 45 ns for each byte of it, the
+context models 700 ns for each such byte, the word code 1,600 and 520 ns. The
+size that byte codes would pack to is the estimate described above, made
+first from small parts, so that most inputs find quickly that nothing slower
+fits. The slower coders nearly always pack smaller, but not always: byte codes
+beat the context models on some tables of records, and token cells beat them
+on some text. So the next quicker way that fits, or else byte codes, is coded
+beside the chosen one, the smaller is kept and the time of the other given
+back. Where the time allows, the text of PDF documents is taken out of their
+drawing operators too (82 ns for each byte of text).
+
+On the Silesia corpus (211.9 MB; Apple M3 Pro, wall-clock times of the
+whole program), against the fixed codings:
+
+| setting | size | unpack | fixed coding | size | unpack |
+|---|---|---|---|---|---|
+| `-s` (`-s1`) | 45.11 MB | 0.85 s | xz -9e | 48.11 MB | 1.90 s |
+| `-s4` | 44.70 MB | 0.99 s | `-y` | 44.59 MB | 1.19 s |
+| `-s16` | 43.27 MB | 4.9 s | `-z` | 43.46 MB | 5.9 s |
+| `-s32` | 40.55 MB | 21.1 s | `-x` | 40.38 MB | 20.3 s |
+| `-s128` | 37.96 MB | 57 s | | | |
+| `-s1000` | 36.84 MB | 94 s | `-x -m4` | 36.66 MB | 95 s |
+
+No file of the corpus, nor of 20 files of every kind, took longer to unpack
+than its setting allows, from `-s4` up. `-s` on its own keeps its bytes; on
+files that xz unpacks in a hundredth of a second or less, the start of the
+program decides, and it takes up to 1.2 times xz's time there.
+
+The time is shared per stream, not per part of one: a tar file of mixed
+files gets one coder for all of it. Pictures and sound keep the quick coders
+of `-s` even where the slower ones would fit: the magnetic resonance picture
+of the corpus comes out 6% larger with `-s1000` than with `-x`.
+
 ## Archives of directories
 
 `flz dir` packs a whole directory into `dir.flza`; `flz dir.flza` unpacks it

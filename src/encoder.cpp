@@ -4050,6 +4050,8 @@ bool hardly_shrinks(std::span<const std::uint8_t> data)
 // take more are used as far as it reaches and take their time off it.
 // How much time there is takes work to estimate, so it is found out when a
 // coder first asks. Copies go separate ways from the same start.
+std::uint64_t packed_estimate(std::span<const std::uint8_t> input, std::size_t part = std::size_t{1} << 21);
+
 class Pace {
 public:
     Pace() = default;  // none: byte codes only
@@ -4060,7 +4062,7 @@ public:
     {
         if (!start_)
             return 0;
-        std::call_once(start_->once, [&] { start_->time = time_beyond_byte_codes(start_->input, 0); start_->known = true; });
+        known_packed();
         return start_->time + before_ - used_;
     }
     // The same for an input that byte codes are known to pack to `packed` bytes, if nobody asked before.
@@ -4068,7 +4070,22 @@ public:
     {
         if (!start_)
             return 0;
-        return start_->known ? left() : time_beyond_byte_codes(start_->input, packed) + before_ - used_;
+        return start_->known ? left() : time_beyond_byte_codes(start_->input, packed, allowed) + before_ - used_;
+    }
+    // Whether `input` is the input this pace is for, and whether the
+    // estimate of what byte codes pack it to is made.
+    bool is_for(std::span<const std::uint8_t> input) const
+    {
+        return start_ && input.data() == start_->input.data() && input.size() == start_->input.size();
+    }
+    bool estimated() const { return start_ && start_->known; }
+    // That estimate, made now if it is not yet.
+    std::uint64_t packed() const
+    {
+        if (!start_)
+            return 0;
+        known_packed();
+        return start_->packed;
     }
     void take(std::int64_t time) { used_ += time; }
     // Whether `time` more fits; notes it when it does not.
@@ -4086,15 +4103,30 @@ public:
     bool has_more() const { return before_ > 0; }
     // CompressOptions::raw_speed: sensor data is coded whatever time is left.
     bool raws = false;
+    // CompressOptions::time_allowed: above 100, whole streams may be coded
+    // by slower coders as far as the time reaches; and when that is the
+    // word code, it is tried (`words`).
+    std::uint32_t allowed = 100;
+    bool words = false;
+    bool slower = true;  // whether slower coders for whole streams may be chosen
 
 private:
     struct Start {
         std::span<const std::uint8_t> input;
         std::once_flag once;
         std::int64_t time = 0;
+        std::uint64_t packed = 0;
         std::atomic<bool> known{false};
     };
-    static std::int64_t time_beyond_byte_codes(std::span<const std::uint8_t> input, std::uint64_t packed);
+    void known_packed() const
+    {
+        std::call_once(start_->once, [&] {
+            start_->packed = packed_estimate(start_->input);
+            start_->time = time_beyond_byte_codes(start_->input, start_->packed, allowed);
+            start_->known = true;
+        });
+    }
+    static std::int64_t time_beyond_byte_codes(std::span<const std::uint8_t> input, std::uint64_t packed, std::uint32_t allowed);
 
     std::shared_ptr<Start> start_;
     std::int64_t before_ = 0, used_ = 0;
@@ -4421,6 +4453,102 @@ std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, cons
     return packed;
 }
 
+std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace,
+                                       bool words);
+
+// With time over in `pace` (CompressOptions::time_allowed), the stream of
+// `input` coded by the slowest coder for whole streams whose unpacking fits
+// into it: for text, the word code beside the context models at the highest
+// level, else the context models, else token cells; for other data the
+// context models. Each is far slower to unpack than byte codes and nearly
+// always packs smaller, the slower the smaller. Nothing when none fits.
+std::optional<std::vector<std::uint8_t>> encode_slower(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways,
+                                                       Pace& pace)
+{
+    const std::uint64_t n = input.size();
+    if (n < 4096)
+        return std::nullopt;
+    const bool text = looks_like_text(input);
+    struct Way {
+        std::int64_t time;
+        bool models, tokens, words;
+    };
+    const auto ways_for = [&](std::uint64_t packed) {
+        std::vector<Way> ways;
+        if (text && n >= (std::uint64_t{1} << 14) && n <= kMaxWordInput)
+            ways.push_back({unpack_time::word_code(packed, n), true, false, true});
+        ways.push_back({unpack_time::context_models(packed), true, false, false});
+        if (text && n >= (std::uint64_t{1} << 18))
+            ways.push_back({unpack_time::token_cells(packed, n), false, true, false});
+        return ways;
+    };
+    // Where the pace has no estimate of its input yet, which takes long to
+    // make, one from small parts tells first whether any way may fit, with
+    // half as much again of room: most inputs stop here.
+    if (pace.is_for(input) && !pace.estimated()) {
+        const std::uint64_t quick = packed_estimate(input, std::size_t{1} << 16);
+        std::int64_t least = INT64_MAX;
+        for (const Way& w : ways_for(quick))
+            least = std::min(least, w.time - unpack_time::byte_codes(quick, n));
+        if (least * 2 > pace.left_for(quick) * 3)
+            return std::nullopt;
+    }
+    // The pace's own estimate when this is its whole input; for what is left
+    // of it after other coders took their parts, one from parts of a quarter
+    // of the usual size.
+    const std::uint64_t packed = pace.is_for(input) ? pace.packed() : packed_estimate(input, std::size_t{1} << 19);
+    const std::int64_t own = unpack_time::byte_codes(packed, n);
+    const std::vector<Way> ways = ways_for(packed);
+    // A way that does not fit is no reason to code PDF or ZIP data a second
+    // time (Pace::was_short): the coders it would free time from save more.
+    std::size_t chosen = 0;
+    while (chosen < ways.size() && ways[chosen].time - own > pace.left())
+        ++chosen;
+    if (chosen == ways.size())
+        return std::nullopt;
+    // The slower ways nearly always pack smaller, but not always: byte codes
+    // beat the context models on some tables of records, token cells beat
+    // them on some text. So the next quicker way that fits, or else byte
+    // codes, is coded beside the chosen one, and the smaller kept; the time
+    // of the other is given back. The word code is compared with the
+    // context models where it is made.
+    const auto code = [&](const Way* w, Pace& own_pace) {
+        CompressOptions slower = options;
+        if (w != nullptr) {
+            slower.byte_codes = false;
+            slower.context_model = w->models;
+            slower.token_cells = w->tokens;
+            if (w->words)
+                slower.level = kMaxLevel;
+        }
+        own_pace.words = w != nullptr && w->words;
+        own_pace.slower = false;
+        std::vector<std::uint8_t> out = encode_input(input, slower, both_ways, &own_pace, true);
+        own_pace.words = false;
+        own_pace.slower = true;
+        return out;
+    };
+    const Way& way = ways[chosen];
+    const Way* other = chosen + 1 < ways.size() && !way.words ? &ways[chosen + 1] : nullptr;
+    Pace main_pace = pace, other_pace = pace;
+    main_pace.take(way.time - own);
+    if (other != nullptr)
+        other_pace.take(other->time - own);
+    std::future<std::vector<std::uint8_t>> rival;
+    if (!way.words)
+        rival = std::async(std::launch::async, [&] { return code(other, other_pace); });
+    std::vector<std::uint8_t> out = code(&way, main_pace);
+    if (rival.valid()) {
+        std::vector<std::uint8_t> smaller = rival.get();
+        if (smaller.size() < out.size()) {
+            pace = other_pace;
+            return smaller;
+        }
+    }
+    pace = main_pace;
+    return out;
+}
+
 // The packed stream of `input`, as encode_stream makes it once the zlib
 // streams of PDF documents are decompressed. With `both_ways`, text is coded
 // both ways at every level, as at the highest. With `pace`, here and in the
@@ -4438,7 +4566,10 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
     // models rather than beside them, so that the two never hold their
     // memory at the same time.
     constexpr std::size_t kMinWords = std::size_t{1} << 14;
-    if (words && pace == nullptr && options.context_model && !options.token_cells && !options.byte_codes && options.level == kMaxLevel &&
+    if (pace != nullptr && pace->allowed > 100 && pace->slower && options.byte_codes && !options.context_model && !options.token_cells)
+        if (std::optional<std::vector<std::uint8_t>> slower = encode_slower(input, options, both_ways, *pace))
+            return std::move(*slower);
+    if (words && (pace == nullptr || pace->words) && options.context_model && !options.token_cells && !options.byte_codes && options.level == kMaxLevel &&
         input.size() >= kMinWords && input.size() <= kMaxWordInput && looks_like_text(input)) {
         const bool beside = input.size() <= kUnscaledInput;
         std::future<std::vector<std::uint8_t>> as_words;
@@ -4492,8 +4623,9 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
                 quiet.progress = {};
                 const bool mixed = tokens.new_bytes * 6 > text.size() || text_bytes(input) < input.size() / 20 * 19;
                 const bool pdf = input[0] == '%' && input[1] == 'P' && input[2] == 'D' && input[3] == 'F' && input[4] == '-';
+                Pace rival_pace = pace != nullptr ? *pace : Pace{};
                 if (options.level == kMaxLevel || both_ways || mixed || pdf || looks_like_xml(input))
-                    rival = std::async(std::launch::async, [&] { return encode_input(input, quiet); });
+                    rival = std::async(std::launch::async, [&] { return encode_input(input, quiet, false, pace != nullptr ? &rival_pace : nullptr); });
                 std::vector<std::uint8_t> packed = code_tokens(text, tokens, options.level, limits, options.progress);
                 if (!transformed.empty())
                     add_source_table(packed, input.size(), transformed.size());
@@ -4505,7 +4637,7 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
                 return packed;
             }
         }
-        return encode_input(input, other);
+        return encode_input(input, other, false, pace);
     }
     // Streams with context models or byte codes carry the machine code of an
     // executable transformed (code_filter.hpp); classic streams stay readable
@@ -4815,27 +4947,49 @@ std::vector<std::uint8_t> encode_samples(std::span<const std::uint8_t> input, co
 // the unpacking time is held to a limit.
 std::vector<std::uint8_t> encode_pdf_text(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
 {
-    if (pace == nullptr && may_transform(input, options) && holds(input, "%PDF-")) {
+    // With a pace, only where more time than xz's is allowed: taking the text
+    // apart fits only then.
+    if ((pace == nullptr || (pace->allowed > 100 && pace->slower)) && may_transform(input, options) && holds(input, "%PDF-")) {
         PdfTextTransform t = transform_pdf_text(input, options.member_starts);
-        if (t.literals != 0) {
+        const std::int64_t time = static_cast<std::int64_t>(t.text.size()) * unpack_time::kPdfText;
+        if (t.literals != 0 && (pace == nullptr || time <= pace->left())) {
             CompressOptions quiet = options;
             quiet.progress = {};
-            auto as_it_is = std::async(std::launch::async, [&] { return encode_samples(input, quiet, both_ways); });
+            // Under a pace, the input as it is gets a copy of it; the text and
+            // then the rest share the time that is left after the text's own.
+            Pace as_it_is_pace = pace != nullptr ? *pace : Pace{}, taken_pace = as_it_is_pace;
+            taken_pace.take(time);
+            Pace* const whole = pace != nullptr ? &as_it_is_pace : nullptr;
+            Pace* const parts = pace != nullptr ? &taken_pace : nullptr;
+            auto as_it_is = std::async(std::launch::async, [&] { return encode_samples(input, quiet, both_ways, whole); });
             CompressOptions inner = quiet;
             inner.member_starts = std::move(t.member_starts);
             CompressOptions text_options = quiet;
             text_options.member_starts.clear();
-            auto text = std::async(std::launch::async, [&] { return encode_input(t.text, text_options, true); });
-            const std::vector<std::uint8_t> rest = encode_samples(t.rest, inner, both_ways);
+            std::vector<std::uint8_t> packed_text, rest;
+            if (pace != nullptr) {
+                packed_text = encode_input(t.text, text_options, true, parts);
+                rest = encode_samples(t.rest, inner, both_ways, parts);
+            } else {
+                auto text = std::async(std::launch::async, [&] { return encode_input(t.text, text_options, true); });
+                rest = encode_samples(t.rest, inner, both_ways);
+                packed_text = text.get();
+            }
             std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
             write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kPdfText}});
             write_pdf_text_table(out, t);
             write_varint(out, rest.size());
             out.insert(out.end(), rest.begin(), rest.end());
-            const std::vector<std::uint8_t> packed_text = text.get();
             out.insert(out.end(), packed_text.begin(), packed_text.end());
             std::vector<std::uint8_t> other = as_it_is.get();
-            return other.size() <= out.size() ? other : out;
+            if (other.size() <= out.size()) {
+                if (pace != nullptr)
+                    *pace = as_it_is_pace;
+                return other;
+            }
+            if (pace != nullptr)
+                *pace = taken_pace;
+            return out;
         }
     }
     return encode_samples(input, options, both_ways, pace);
@@ -5007,37 +5161,38 @@ std::vector<std::uint8_t> encode_video(std::span<const std::uint8_t> input, cons
 }
 
 // About how small a general coder packs `input`, for an estimate of xz's
-// time: byte codes at the lowest level pack it, or four parts of a large
-// input, less a tenth, which the higher levels and xz save beyond.
-std::uint64_t packed_estimate(std::span<const std::uint8_t> input)
+// time: byte codes at the lowest level pack it, or four parts of `part`
+// bytes of a larger input, less a tenth, which the higher levels and xz
+// save beyond.
+std::uint64_t packed_estimate(std::span<const std::uint8_t> input, std::size_t part)
 {
-    constexpr std::size_t kPart = std::size_t{1} << 21, kParts = 4;
+    constexpr std::size_t kParts = 4;
     CompressOptions fast;
     fast.level = kMinLevel;
     fast.byte_codes = true;
-    if (input.size() <= kPart * kParts)
+    if (input.size() <= part * kParts)
         return encode_unfiltered(input, fast).size() * std::uint64_t{9} / 10;
     std::vector<std::future<std::size_t>> parts;
     for (std::size_t k = 0; k < kParts; ++k)
         parts.push_back(std::async(std::launch::async, [&, k] {
-            return encode_unfiltered(input.subspan((input.size() - kPart) / (kParts - 1) * k, kPart), fast).size();
+            return encode_unfiltered(input.subspan((input.size() - part) / (kParts - 1) * k, part), fast).size();
         }));
     std::uint64_t packed = 0;
     for (std::future<std::size_t>& p : parts)
         packed += p.get();
-    return packed * 9 / 10 * (input.size() / 1024) / (kPart * kParts / 1024);
+    return packed * 9 / 10 * (input.size() / 1024) / (part * kParts / 1024);
 }
 
 // xz's estimated time for `input`, less what byte codes take for all of it
 // when they pack it to `packed` bytes (0: to be estimated). A twentieth of
 // xz's time stays unused, as the estimates are not exact.
-std::int64_t Pace::time_beyond_byte_codes(std::span<const std::uint8_t> input, std::uint64_t packed)
+std::int64_t Pace::time_beyond_byte_codes(std::span<const std::uint8_t> input, std::uint64_t packed, std::uint32_t allowed)
 {
     std::uint64_t stored = 0;
     for (const SampleRange& r : random_runs(input))
         stored += r.end - r.begin;
     packed = std::max(packed != 0 ? packed : packed_estimate(input), stored);
-    return unpack_time::xz(input.size(), packed, stored) * 19 / 20 - unpack_time::byte_codes(packed, input.size());
+    return unpack_time::xz(input.size(), packed, stored) * 19 / 20 * allowed / 100 - unpack_time::byte_codes(packed, input.size());
 }
 
 // The packed stream of `input` that unpacks no slower than xz does
@@ -5054,6 +5209,7 @@ std::vector<std::uint8_t> encode_at_xz_speed(std::span<const std::uint8_t> input
         return encode_input(input, codes);
     Pace pace(input, options.spare_time != nullptr ? *options.spare_time : 0);
     pace.raws = options.raw_speed;
+    pace.allowed = std::clamp<std::uint32_t>(options.time_allowed, 100, 10'000'000);
     std::vector<std::uint8_t> out;
     // Videos never fit into the time of their own file. Coding their slices
     // takes much longer than finding that they do not fit, so they are tried

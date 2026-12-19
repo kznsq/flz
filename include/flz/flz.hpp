@@ -59,6 +59,12 @@ struct CompressOptions {
     // estimated, never timed: an input always packs to the same bytes. Takes
     // precedence over the three codings above.
     bool xz_speed = false;
+    // With xz_speed: how long unpacking may take, in hundredths of the time
+    // xz would take; 100 is xz's own. More time lets more of the coders above
+    // in and then, from about 600, slower coders for whole streams: token
+    // cells for text, then context models, then for text the word code, as
+    // far as the time reaches. Values from 100 to 10,000,000.
+    std::uint32_t time_allowed = 100;
     // With xz_speed, for inputs that are unpacked one after the other: the
     // time those before left over, in the estimate's nanoseconds. This input
     // may use it too, and leaves here what is left then.
