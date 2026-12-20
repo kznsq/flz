@@ -41,10 +41,36 @@ constexpr std::uint64_t context_models(std::uint64_t size) { return 104 * kMiB +
 constexpr std::uint64_t numbers(std::uint64_t numerals) { return 64 * kMiB + numerals * 12; }
 // Arrays of samples by the coders that fit a time (sample_coding.hpp, quick_picture.hpp).
 constexpr std::uint64_t samples(std::uint64_t bytes) { return 8 * kMiB + bytes; }
-// The sensor data of a raw photograph by the quick coder.
-constexpr std::uint64_t sensor(std::uint64_t bytes) { return 16 * kMiB + bytes; }
-// A JPEG image through its coefficients (jpeg_coding.hpp).
-constexpr std::uint64_t jpeg(std::uint64_t bytes) { return 8 * kMiB + bytes * 24; }
+// The sensor data of a raw photograph, `bytes` bytes of samples: the samples,
+// decoded whole, and the state of the coder.
+constexpr std::uint64_t sensor(std::uint64_t bytes) { return 16 * kMiB + bytes + bytes / 16; }
+// Sensor data the camera packed or compressed (raw_codecs.hpp,
+// fuji_coding.hpp), written again from `samples` decoded samples into
+// `bytes` bytes. Some ways hold copies of the decoded samples while they
+// write (lossless JPEG a frame, Nikon's way the differences), and the
+// camera's data is held several times over: in the pieces or bands it is
+// written in, joined, and grown as it is written. By the way, numbered as
+// unpack_time::kCameraSample numbers them (0, Fujifilm's; 2, lossless JPEG
+// in pieces large enough to be written in bands): the copies of the samples,
+// and the camera's data in quarters of its size. Measured on 60 raw
+// photographs of every way but Phase One's (7, taken as Panasonic's): at
+// the high end, with the state of the coder.
+inline constexpr std::uint64_t kCameraSampleCopies[8] = {1, 1, 2, 3, 1, 1, 1, 1};
+inline constexpr std::uint64_t kCameraByteQuarters[8] = {20, 12, 16, 13, 12, 6, 12, 12};
+// Lossless JPEG in small pieces (the tiles of DNG files), each written whole.
+inline constexpr std::uint64_t kTileSampleCopies = 1, kTileByteQuarters = 4;
+constexpr std::uint64_t camera_sensor(std::size_t way, bool tiles, std::uint64_t samples, std::uint64_t bytes)
+{
+    const std::uint64_t copies = tiles ? kTileSampleCopies : kCameraSampleCopies[way];
+    const std::uint64_t quarters = tiles ? kTileByteQuarters : kCameraByteQuarters[way];
+    return 16 * kMiB + samples * 2 * copies + bytes * quarters / 4;
+}
+// A JPEG image of `bytes` bytes through the coefficients of its `blocks` 8x8
+// blocks (jpeg_coding.hpp): a window of bands of them, as many as two per
+// core, which on a machine of many cores is all of them, and the image's data
+// written again. Measured on the images in 60 raw photographs and on JPEG
+// files: at the high end.
+constexpr std::uint64_t jpeg(std::uint64_t blocks, std::uint64_t bytes) { return 8 * kMiB + blocks * 128 + bytes; }
 // A PNG image through its pixels, of `raw` bytes of rows (png_coding.hpp).
 constexpr std::uint64_t png(std::uint64_t raw) { return 16 * kMiB + raw * 2; }
 // Text taken out of the drawing operators of PDF documents

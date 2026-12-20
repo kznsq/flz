@@ -153,6 +153,9 @@ namespace codec_detail {
 
 inline constexpr std::uint64_t kMaxPieces = std::uint64_t{1} << 16;
 inline constexpr std::uint32_t kPackedOrders = 4, kJpegOrders = 2;
+// Lossless JPEG frames of this many samples or more are written in bands of
+// rows on all cores (encode_lossless_banded); smaller ones whole.
+inline constexpr std::uint64_t kBandedFrameSamples = std::uint64_t{1} << 21;
 
 inline constexpr std::uint64_t kMaxSide = std::uint64_t{1} << 32;
 
@@ -643,7 +646,7 @@ inline bool encode_lossless_banded(const LosslessFrame& f, const std::uint16_t* 
     using namespace jpeg_detail;
     using lossless_jpeg_detail::predict;
     const std::size_t n = f.components, row = f.row_samples();
-    if (f.samples() < (std::uint64_t{1} << 21) || row == 0)
+    if (f.samples() < codec_detail::kBandedFrameSamples || row == 0)
         return encode_lossless(f, samples, out, zero_padded);
     const int initial = 1 << (f.bits - f.transform - 1);
     const std::uint32_t rows = static_cast<std::uint32_t>(std::max<std::size_t>((std::size_t{1} << 18) / row, 1));

@@ -2120,6 +2120,20 @@ inline std::vector<JpegRegion> find_jpeg_regions(std::span<const std::uint8_t> d
     return found;
 }
 
+// The 8x8 blocks of the JPEG image region `data`, whose coefficients its
+// unpacking holds; 0 when its frame does not parse.
+inline std::uint64_t jpeg_blocks(std::span<const std::uint8_t> data)
+{
+    using namespace jpeg_detail;
+    if (frame_marker(data) == 0xC2) {
+        ProgressiveImage im;
+        std::size_t p = 0;
+        return parse_progressive(data, p, im) == Segments::kScan ? im.f.blocks : 0;
+    }
+    Frame f;
+    return parse_frame(data, f) ? f.blocks : 0;
+}
+
 // The code of a JPEG image region `data` (see the top of this file), or
 // nothing when it is not one this coder takes or its coefficients do not
 // encode back into exactly its bytes.

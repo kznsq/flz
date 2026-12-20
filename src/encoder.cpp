@@ -4258,13 +4258,24 @@ std::uint64_t keep_in_pace(std::span<const std::uint8_t> input, std::vector<Sens
         const std::int64_t again = r.codec ? samples * unpack_time::kCameraSample[std::min<std::size_t>(static_cast<std::size_t>(r.codec->params.codec), 7)]
                                   : r.fuji ? samples * unpack_time::kCameraSample[0]
                                            : 0;
+        // Camera data is written again from its samples, decoded whole.
+        std::uint64_t memory = unpack_memory::sensor(r.size);
+        if (r.codec) {
+            const CodecParams& p = r.codec->params;
+            const bool tiles = p.codec == SensorCodec::kLosslessJpeg && p.grid.piece_width * p.grid.piece_height < codec_detail::kBandedFrameSamples;
+            memory = unpack_memory::camera_sensor(std::min<std::size_t>(static_cast<std::size_t>(p.codec), 7), tiles, p.grid.width * p.grid.height, r.size);
+        } else if (r.fuji) {
+            memory = unpack_memory::camera_sensor(0, false, std::uint64_t{r.fuji->header.rounded_width} * r.fuji->header.height, r.size);
+        }
         choices.push_back({0, i, {all + again * unpack_time::kCores, all / bands + again}, static_cast<std::int64_t>(r.size / (r.fuji || r.codec ? 8 : 3)),
-                           unpack_time::byte_codes(r.size / 4 * 3, r.size), unpack_memory::sensor(r.size), r.size});
+                           unpack_time::byte_codes(r.size / 4 * 3, r.size), memory, r.size});
     }
     for (std::size_t i = 0; i < jpegs.size(); ++i) {
         const std::int64_t all = static_cast<std::int64_t>(jpegs[i].size) * unpack_time::kJpegByte;
         choices.push_back({1, i, {all, std::min<std::int64_t>(all, unpack_time::kJpegByte << 21)}, static_cast<std::int64_t>(jpegs[i].size / 5),
-                           unpack_time::byte_codes(jpegs[i].size, jpegs[i].size), unpack_memory::jpeg(jpegs[i].size), jpegs[i].size});
+                           unpack_time::byte_codes(jpegs[i].size, jpegs[i].size),
+                           unpack_memory::jpeg(jpeg_blocks(input.subspan(static_cast<std::size_t>(jpegs[i].offset), static_cast<std::size_t>(jpegs[i].size))), jpegs[i].size),
+                           jpegs[i].size});
     }
     for (std::size_t i = 0; i < pngs.size(); ++i) {
         const PngRegion& g = pngs[i];
