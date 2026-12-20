@@ -63,6 +63,15 @@ void usage()
         "              coders above, then for whole streams token cells for text\n"
         "              (from about -s6), context models (about -s20) and the word\n"
         "              code for text (about -s100), as far as the time reaches\n"
+        "  -smax       the smallest output, however long unpacking takes: as -sN\n"
+        "              without a limit, and each stream coded as with -x -m4 too,\n"
+        "              the smaller kept (packs both at once: twice the memory and\n"
+        "              more than twice the processor time of -x -m4)\n"
+        "  -MN         with -s, -sN or -smax: unpacking takes at most N MiB of memory\n"
+        "              besides the packed and the unpacked data (such as -M64):\n"
+        "              coders that would take more are left out, and the word\n"
+        "              code and token cells take smaller tables (byte codes take\n"
+        "              about 4 MiB and are always left)\n"
         "  -r          as -s, but raw photographs unpack as fast as their sizes\n"
         "              allow: their sensor data always by the quick coder, what\n"
         "              the camera compressed undone and done again when unpacking\n"
@@ -177,7 +186,7 @@ fs::path without_trailing_separator(fs::path p)
 enum class ArchiveTask { kPack, kTest, kUnpack };
 
 int run_archive(ArchiveTask task, const fs::path& input, std::optional<fs::path> output, int level, bool smallest, bool xz_speed,
-                bool raw_speed, std::uint32_t time_allowed, bool force, bool verbose, bool low_memory)
+                bool raw_speed, std::uint32_t time_allowed, std::uint64_t memory_allowed, bool force, bool verbose, bool low_memory)
 {
     const auto start = std::chrono::steady_clock::now();
     const auto report = [&](const std::string& line) {
@@ -202,6 +211,7 @@ int run_archive(ArchiveTask task, const fs::path& input, std::optional<fs::path>
         options.xz_speed = xz_speed;
         options.raw_speed = raw_speed;
         options.time_allowed = time_allowed;
+        options.memory_allowed = memory_allowed;
         options.report = report;
         flz_archive::pack_directory(dir, *output, options);
         if (verbose)
@@ -243,6 +253,7 @@ int main(int argc, char* argv[])
     // last such option counts.
     enum class Coding { Automatic, ContextModel, ByteCodes, XzSpeed, RawSpeed, Classic } coding = Coding::Automatic;
     std::uint32_t time_allowed = 100;  // with -s: hundredths of xz's unpacking time
+    std::uint64_t memory_allowed = 0;  // with -s: bytes of memory beyond the data, 0 for no limit
     bool force = false;
     bool verbose = false;
     bool low_memory = false;
@@ -258,6 +269,8 @@ int main(int argc, char* argv[])
             coding = Coding::ByteCodes;
         else if (a == "-s")
             coding = Coding::XzSpeed, time_allowed = 100;
+        else if (a == "-smax")
+            coding = Coding::XzSpeed, time_allowed = flz::kNoTimeLimit;
         else if (a.size() > 2 && a[0] == '-' && a[1] == 's') {
             // -sN: N times xz's time, with up to two decimals.
             std::uint64_t whole = 0, hundredths = 0;
@@ -285,7 +298,20 @@ int main(int argc, char* argv[])
         }
         else if (a == "-r")
             coding = Coding::RawSpeed;
-        else if (a == "-z")
+        else if (a.size() > 2 && a[0] == '-' && a[1] == 'M') {
+            // -MN: N MiB, a whole number.
+            std::uint64_t mib = 0;
+            bool ok = true;
+            for (const char ch : a.substr(2)) {
+                ok = ok && ch >= '0' && ch <= '9' && mib <= (std::uint64_t{1} << 20);
+                mib = mib * 10 + static_cast<std::uint64_t>(ch - '0');
+            }
+            if (!ok || mib == 0 || mib > (std::uint64_t{1} << 20)) {
+                std::fprintf(stderr, "flz: %s: -M takes a number of MiB, from 1 to 1048576\n", argv[i]);
+                return 2;
+            }
+            memory_allowed = mib << 20;
+        } else if (a == "-z")
             coding = Coding::Automatic;
         else if (a == "-1")
             coding = Coding::Classic;
@@ -320,6 +346,10 @@ int main(int argc, char* argv[])
         usage();
         return 2;
     }
+    if (memory_allowed != 0 && coding != Coding::XzSpeed && coding != Coding::RawSpeed) {
+        std::fprintf(stderr, "flz: -M goes with -s, -sN, -smax or -r\n");
+        return 2;
+    }
     try {
         const bool archive = has_extension(*input, kArchiveExtension);
         std::error_code ec;
@@ -342,7 +372,7 @@ int main(int argc, char* argv[])
             }
             return run_archive(mode == Mode::Compress ? ArchiveTask::kPack : mode == Mode::Test ? ArchiveTask::kTest : ArchiveTask::kUnpack, *input, output, level,
                                coding == Coding::ContextModel, coding == Coding::XzSpeed || coding == Coding::RawSpeed, coding == Coding::RawSpeed,
-                               coding == Coding::XzSpeed ? time_allowed : 100, force,
+                               coding == Coding::XzSpeed ? time_allowed : 100, memory_allowed, force,
                                verbose, low_memory);
         }
     } catch (const std::exception& e) {
@@ -370,6 +400,7 @@ int main(int argc, char* argv[])
             options.xz_speed = coding == Coding::XzSpeed || coding == Coding::RawSpeed;
             options.raw_speed = coding == Coding::RawSpeed;
             options.time_allowed = coding == Coding::XzSpeed ? time_allowed : 100;
+            options.memory_allowed = memory_allowed;
             if (isatty(STDERR_FILENO))
                 options.progress = [](double f) { std::fprintf(stderr, "\r%3d%%", static_cast<int>(f * 100)); };
             result = flz::compress(in, options);

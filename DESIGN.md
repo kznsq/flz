@@ -382,6 +382,94 @@ files gets one coder for all of it. Pictures and sound keep the quick coders
 of `-s` even where the slower ones would fit: the magnetic resonance picture
 of the corpus comes out 6% larger with `-s1000` than with `-x`.
 
+### The smallest output: `-smax`
+
+`-smax` (the library's `time_allowed = kNoTimeLimit`) sets no limit on the
+time: the paced coding at the largest time, and each stream coded as with
+`-x -m4` too, on a thread of its own, the smaller kept. The second keeps the
+slower coders of pictures and arrays, which the paced one leaves to the
+quick ones, so `-smax` is never larger than `-x -m4` nor than `-s100000`,
+and packing makes both at once. In an archive the choice
+is made per stream, one for each kind of file. With `-MN` only the paced
+coding is made: the memory of the other is not estimated.
+
+On the Silesia corpus `-smax` gives 36,648,894 bytes, against 36,655,849
+with `-x -m4` and 36,843,781 with `-s1000`: the X-ray picture keeps the
+paced coding (0.19% smaller than with `-x -m4`, and unpacked in 0.03 s
+instead of 0.16 s), every other file the `-x -m4` one. On the 20 files of
+every kind it is 0.7% smaller than `-x -m4` (37,636,486 bytes against
+37,902,907): a ZIP archive 1.8% smaller and unpacked in 0.1 s instead of
+2.1 s, a 16-bit picture 2.8% smaller, the other files the same. Packing
+both at once on 12 cores took 229 s over the corpus against 186 s with
+`-x -m4`, but two and a half times the processor time and up to twice the
+memory (5.6 GB against 3.0 GB). Unpacking takes the time and memory of the
+coding kept.
+
+### A memory limit for unpacking
+
+`-MN` with `-s`, `-sN` or `-smax` (the library's `memory_allowed`, in bytes) limits the
+memory unpacking takes beyond the packed and the unpacked data, which the
+decoder holds whole, to N MiB. Each coder the time setting may choose has a
+memory cost next to its time cost ([src/unpack_memory.hpp](src/unpack_memory.hpp)),
+at the high end of what was measured:
+
+* byte codes about 4 MiB, always left, and what they hold whole beside the
+  output: the bytes around picture regions, which unpack into a buffer of
+  their own; a transformed source text; the branch or field streams of
+  machine code;
+* token cells 64 bytes per slot of each context, the ring of the latest
+  tokens and 2 bytes per byte (44 to 49 MB at their usual sizes);
+* the context models 104 MiB and 6.25 bytes per byte (55 to 299 MB
+  measured);
+* the word code its tables exactly, as the decoder sizes them from the
+  number of tokens and the scale, plus a byte per byte and 4 MiB (measured
+  within 1 to 10 MiB);
+* data opened while unpacking, held whole while the files are written
+  again: ZIP and gzip members 96 MiB and 1.25 times their opened size, PDF
+  streams 8 MiB and 1.75 times, GIF pictures 8 MiB and twice;
+* the text of PDF drawing operators taken out: the text and the rest, and
+  the model of the literals' numbers (up to 20 MiB, sized after the text);
+* numbers 64 MiB and 12 bytes per numeral, arrays of samples 8 MiB and a
+  byte per byte, the quick coder of raw photographs 16 MiB and a byte per
+  byte, JPEG images 8 MiB and 24 bytes per byte, PNG pixels 16 MiB and twice
+  their rows, video 160 MiB.
+
+A coder that does not fit is left out, as one whose time does not fit; what
+opened data holds counts against what lies inside it. Where two streams
+unpack side by side, as the text and the rest of a PDF document do, each
+gets a share of the memory left, after their sizes. Token cells take fewer
+slots and a shorter window as far as they must, and the word code a lower
+scale, down to −6. Where the streams of machine code do not fit, 32-bit code
+is filtered in place and 64-bit code keeps its fields where they are; a
+source text that does not fit transformed is coded as it is.
+
+On the Silesia corpus (as above; working memory is the peak of the whole
+program less the packed and the unpacked data, the largest of any one file):
+
+| setting | size | unpack | working memory, at most |
+|---|---|---|---|
+| `-s16` | 43.27 MB | 5.0 s | 298 MiB |
+| `-s16 -M256` | 43.48 MB | 4.2 s | 125 MiB |
+| `-s16 -M64` | 46.20 MB | 1.7 s | 52 MiB |
+| `-s16 -M16` | 49.44 MB | 0.9 s | 6 MiB |
+| `-s1000` | 36.84 MB | 98 s | 814 MiB |
+| `-s1000 -M256` | 38.55 MB | 89 s | 223 MiB |
+| `-s1000 -M64` | 45.41 MB | 16.5 s | 58 MiB |
+| xz -9e | 48.11 MB | 1.9 s | its window, up to 64 MiB |
+
+No file of the corpus, nor of 20 files of every kind, took more working
+memory than its limit. On the 20 files a limit costs less: `-s16 -M64` comes
+out 1.2% larger than `-s16`, `-s1000 -M256` 0.2% larger than `-s1000`. On the
+corpus, the ZIP members inside mozilla need 96 MiB to be written again and
+stay compressed below that (1.5 MB more); webster, 41 MB of text, needs
+90 MiB for the word code at its smallest scale and takes token cells under
+64 MiB (3.3 MB more with `-s1000 -M64`); under 16 MiB the pictures lose
+their quick coders.
+
+The limit counts working memory only: unpacking still holds the packed and
+the unpacked data whole, where xz streams them and holds no more than its
+window. Unpacking in a stream is what would close that gap.
+
 ## Archives of directories
 
 `flz dir` packs a whole directory into `dir.flza`; `flz dir.flza` unpacks it
@@ -1661,12 +1749,15 @@ does in an input whose H.264 video it takes (kind 19).
 whatever the coding, and the table holds one region of kind 23, the whole
 unpacked data. The word code follows to the end:
 [src/word_coding.hpp](src/word_coding.hpp) is the definition. In short: a
-version byte (4; 3 in codes written before the structure of the text, 2
-before the network, 1 before the scale and the second spelling, all still
-read); a flag byte (1: line breaks that stand for
+version byte (4; 5 where the scale is below zero; 3 in codes written before
+the structure of the text, 2 before the network, 1 before the scale and the
+second spelling, all still read); a flag byte (1: line breaks that stand for
 a space are flagged after the next word; 2: line breaks are CR LF); from
 version 2 on, a byte with the scale (0 to 6): the limits of the tables' sizes
-are raised by that many doublings; a varint with the number of
+are raised by that many doublings; in version 5 a signed byte (−6 to 6),
+which below zero lowers them by that many doublings, for unpacking in less
+memory (at −6 the tables of a long text take 49 MiB instead of 700 to 840);
+a varint with the number of
 separator-and-word pairs; the class tree of the separators, then
 that of the words, each a varint with the number of classes and, per class in
 the order of the tree's leaves, a byte with the length of its code and a byte
@@ -2161,15 +2252,16 @@ quick coder are defined by [src/quick_picture.hpp](src/quick_picture.hpp).
   token.
 * Words with classes (kind 23) take tables of about 700 MB to unpack a text
   of 10 MB, 90 MB of them the network's (less for shorter texts; about 11 GB
-  for one of 1 GB, whose tables are scaled), most of them buckets of
+  for one of 1 GB, whose tables are scaled; 49 MiB at scale −6, which a
+  memory limit asks for: see below), most of them buckets of
   predictions that cost nothing until they are used. The encoder holds the
   words of the text as well, and codes it with the context models at the same
   time, so `-x -m4` takes 0.9 to 1.8 GB to pack such a text, and 2.3 GB for a
   table of numbers of 33 MB, which is also coded with its numerals taken out.
 * A `.flz` file never claims more than 16,384 times its packed size, so that
-  a damaged header cannot ask for an absurd amount of memory. `-x`, `-y` and
-  `-z` can pack very repetitive input tighter than that; such input is
-  stored with the classic coding instead.
+  a damaged header cannot ask for an absurd amount of memory. `-x`, `-y`,
+  `-z`, `-s` and `-r` can pack very repetitive input tighter than that;
+  such input is stored with the classic coding instead.
 * Inputs larger than 4 GiB − 1 bytes are refused: the container stores 32-bit sizes.
 * Damaged input raises `flz::Error`; the decoder checks every read and copy.
 * The context model needs up to about 53 MB of model tables in both directions

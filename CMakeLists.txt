@@ -54,6 +54,6 @@ if(BUILD_TESTING)
   # estimates of unpacking times that some choices go by.
   add_test(NAME flz_integer_only
            COMMAND ${CMAKE_COMMAND}
-                   -DFILES=${CMAKE_CURRENT_SOURCE_DIR}/src/sample_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/number_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/image_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/pixel_network.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/sensor_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/quick_picture.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/unpack_time.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/word_coding.hpp
+                   -DFILES=${CMAKE_CURRENT_SOURCE_DIR}/src/sample_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/number_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/image_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/pixel_network.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/sensor_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/quick_picture.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/unpack_time.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/unpack_memory.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/word_coding.hpp
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/integer_only.cmake)
 endif()

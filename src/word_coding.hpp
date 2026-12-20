@@ -98,7 +98,9 @@
 // 2^18 groups for most contexts of words, a history of 2^25 tokens) that
 // suit texts of up to 128 MiB. A larger text has the limits raised by a
 // scale, a number of doublings: 2 up to 256 MiB, 3 up to 512 MiB, 4 beyond.
-// The scale is written in the code: on the first 250 MB of a Wikipedia
+// A scale below zero stops them that many doublings earlier: at -6, the
+// tables of a long text take about a fiftieth of the memory. The scale is
+// written in the code: on the first 250 MB of a Wikipedia
 // dump, scales 2, 3 and 4 make the code 3.2%, 4.2% and 5.0% smaller, in
 // 1.7, 2.5 and 4 times the memory, at about the same speed. The network's
 // tables of tokens grow to 2^14 rows per input, and with the scale to 2^17.
@@ -108,7 +110,10 @@
 // spelling, before the network, and before the structure, which are still
 // read); a flag byte (1: lines
 // broken at a fixed width are flagged, 2: their line break is CR LF); from
-// kSecondVersion on, a byte with the scale (0 to kMaxScale); a varint of the
+// kSecondVersion on, a byte with the scale (0 to kMaxScale; from
+// kWordModelVersion on a signed byte, kMinScale to kMaxScale, which below
+// zero makes the tables stop growing that many doublings earlier, for an
+// unpacker with less memory); a varint of the
 // number of separator-and-word pairs; the class tree of the separators, then
 // that of the words, each a varint of the number of classes and, per class
 // in tree order, a byte with the length of its code and a byte of flags (1:
@@ -140,8 +145,10 @@ namespace word_detail {
 inline constexpr std::uint8_t kFirstVersion = 1;      // tables at their first sizes, the first spelling
 inline constexpr std::uint8_t kSecondVersion = 2;     // a scale for the tables, the second spelling
 inline constexpr std::uint8_t kThirdVersion = 3;      // and the network
-inline constexpr std::uint8_t kWordModelVersion = 4;  // and the structure of the text: markup, nesting, columns
+inline constexpr std::uint8_t kFourthVersion = 4;     // and the structure of the text: markup, nesting, columns
+inline constexpr std::uint8_t kWordModelVersion = 5;  // and scales below zero, for less memory
 inline constexpr int kMaxScale = 6;  // the largest scale a decoder takes; the encoder writes up to 4
+inline constexpr int kMinScale = -6;  // the smallest, from kWordModelVersion on
 inline constexpr std::size_t kMaxToken = 32;  // bytes of a word or of a separator
 inline constexpr int kClasses = 128;          // classes of words the encoder makes
 inline constexpr int kLargeClasses = 512;     // for texts larger than kUnscaledInput: 0.7% smaller on 250 MB of Wikipedia
@@ -472,11 +479,21 @@ public:
     // the sizes of the tables (on the first 100 MB of a Wikipedia dump, eight
     // times the rows for tokens make the code 0.2% smaller). `seed`: for the
     // first values of the table rows. `inputs`: how many inputs are used.
+    // The binary logarithms of the rows for tokens and of the output rows
+    // by hash, and the bytes of all rows, for these `bits` and `scale`.
+    static int id_bits_for(int bits, int scale) { return std::clamp(bits - 5, 8, 14 + std::min(scale, 3)); }
+    static int output_bits_for(int bits, int scale) { return std::clamp(bits - 3, 10, 16 + std::min(scale, 0)); }
+    static std::size_t bytes(int bits, int scale, std::size_t inputs)
+    {
+        const std::size_t per_input = kClassRows + (std::size_t{1} << id_bits_for(bits, scale));
+        const std::size_t outputs = kNodes + (std::size_t{1} << output_bits_for(bits, scale));
+        return (per_input * inputs * kHidden + outputs * kHidden + outputs) * sizeof(std::int32_t);
+    }
     void set_up(int bits, int scale, std::uint64_t seed, std::size_t inputs)
     {
         inputs_ = inputs;
-        id_bits_ = std::clamp(bits - 5, 8, 14 + std::min(scale, 3));
-        output_bits_ = std::clamp(bits - 3, 10, 16);
+        id_bits_ = id_bits_for(bits, scale);
+        output_bits_ = output_bits_for(bits, scale);
         per_input_ = kClassRows + (std::size_t{1} << id_bits_);
         rows_.resize(per_input_ * inputs_ * kHidden);
         std::uint64_t s = seed;
@@ -1343,7 +1360,7 @@ public:
     // `version`: of the code (kFirstVersion to kWordModelVersion).
     Coder(std::size_t pairs, bool soft_breaks, bool carriage_returns, int scale, std::uint8_t version)
         : tokens_(pairs * 2), scale_(scale), second_(version >= kSecondVersion), network_(version >= kThirdVersion),
-          structure_(version >= kWordModelVersion), soft_breaks_(soft_breaks),
+          structure_(version >= kFourthVersion), soft_breaks_(soft_breaks),
           line_break_(carriage_returns ? "\r\n" : "\n")
     {
     }
@@ -1366,36 +1383,94 @@ public:
         run(nullptr, nullptr, output);
     }
 
+    // The sizes of the tables: per context of each model the binary logarithm
+    // of its buckets, and the binary logarithms of the other tables, from the
+    // number of tokens, the scale and the version's parts.
+    struct Sizes {
+        int bits = 0;  // of the number of tokens
+        std::vector<int> words, separators, spelling, cases, breaks;
+        int spelled = 0, last = 0, match = 0, followed = 0;
+        std::size_t history = 0;  // tokens kept to look back at
+    };
+    static Sizes sizes(std::size_t tokens, int scale, bool second, bool structure)
+    {
+        Sizes z;
+        const int bits = width(static_cast<std::uint32_t>(std::min<std::size_t>(tokens, std::size_t{1} << 30)));
+        z.bits = bits;
+        const int s = scale;
+        const int high = std::min(18 + s, std::max(10, bits - 3)), low = std::min(16 + s, std::max(8, bits - 5));
+        const int small = std::min(14 + s, std::max(8, bits - 6));
+        z.words = {low, high, high, high, low, high, low, high, high, high, high, high, high, high, high, high};
+        // Separators are few and repeat more: a quarter of the buckets costs
+        // them 0.1 to 0.3% and saves about 190 MB on a text of 10 MB.
+        const int sh = high - 2, sl = low - 2;
+        z.separators = {sl, sh, sl, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh};
+        // The fourth version has six contexts more of the text's structure.
+        if (structure) {
+            z.words.insert(z.words.end(), 6, high);
+            z.separators.insert(z.separators.end(), 6, sh);
+        }
+        // The second spelling has five contexts more and four times the buckets.
+        z.spelling.assign(second ? 15 : 10, second ? std::min(18 + s, small + 2) : small);
+        z.cases.assign(7, small);
+        z.breaks.assign(6, 10);
+        z.spelled = std::min(20 + s, std::max(12, bits - 2));
+        z.last = std::min(17 + s, std::max(8, bits - 4));
+        // Room for every token, and a margin, where the limit allows: then no look back is ever refused.
+        z.history = std::size_t{1} << std::min<std::size_t>(static_cast<std::size_t>(static_cast<int>(kHistoryBits) + s),
+                                                             static_cast<std::size_t>(std::bit_width(tokens + 64)));
+        z.match = std::min(22 + s, std::max(12, bits));
+        z.followed = std::min(20 + s, std::max(10, bits - 1));
+        return z;
+    }
+
+    // About the bytes the tables of a code of `tokens` tokens take, at
+    // `scale`, for `version`: what grows with the scale; the vocabulary, a
+    // few bytes for each byte of the text, is not counted.
+    static std::size_t table_bytes(std::size_t tokens, int scale, std::uint8_t version)
+    {
+        const bool second = version >= kSecondVersion, network = version >= kThirdVersion, structure = version >= kFourthVersion;
+        const Sizes z = sizes(tokens, scale, second, structure);
+        std::size_t bytes = 0;
+        // Buckets of 64 bytes; per model a refining table of 65,536 contexts
+        // of 33 values, and others far smaller.
+        const auto model = [&](const std::vector<int>& bits) {
+            for (const int b : bits)
+                bytes += std::size_t{64} << b;
+            bytes += std::size_t{65536} * 33 * sizeof(std::uint16_t) + (std::size_t{1} << 18);
+        };
+        model(z.words);
+        model(z.separators);
+        model(z.spelling);
+        model(z.spelling);
+        model(z.cases);
+        model(z.breaks);
+        if (network)
+            bytes += 2 * Network::bytes(z.bits, scale, structure ? Network::kInputs : 16);
+        if (second)
+            bytes += 2 * (std::size_t{1} << z.spelled) * sizeof(std::uint32_t);
+        bytes += (std::size_t{48} << z.last) * sizeof(std::uint32_t);
+        bytes += z.history * sizeof(std::uint32_t);
+        bytes += (std::size_t{1} << z.match) * sizeof(std::uint32_t);
+        bytes += (4 * (std::size_t{1} << z.followed) + (std::size_t{1} << (z.followed - 2))) * sizeof(std::uint32_t);
+        return bytes;
+    }
+
 private:
     bool encoding() const { return encoder_ != nullptr; }
 
     void set_up()
     {
-        const int bits = width(static_cast<std::uint32_t>(std::min<std::size_t>(tokens_, std::size_t{1} << 30)));
+        const Sizes z = sizes(tokens_, scale_, second_, structure_);
+        const int bits = z.bits;
         const int s = scale_;
-        const int high = std::min(18 + s, std::max(10, bits - 3)), low = std::min(16 + s, std::max(8, bits - 5));
-        const int small = std::min(14 + s, std::max(8, bits - 6));
-        const std::array<int, 16> word_bits{low, high, high, high, low, high, low, high, high, high, high, high, high, high, high, high};
-        // Separators are few and repeat more: a quarter of the buckets costs
-        // them 0.1 to 0.3% and saves about 190 MB on a text of 10 MB.
-        const int sh = high - 2, sl = low - 2;
-        const std::array<int, 14> separator_bits{sl, sh, sl, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh};
-        // The second spelling has five contexts more and four times the buckets.
-        std::array<int, 15> spelling_bits;
-        spelling_bits.fill(second_ ? std::min(18 + s, small + 2) : small);
-        const std::span<const int> spelling(spelling_bits.data(), second_ ? 15 : 10);
-        std::array<int, 7> case_bits;
-        case_bits.fill(small);
-        std::array<int, 6> break_bits;
-        break_bits.fill(10);
+        const std::vector<int>& wb = z.words;
+        const std::vector<int>& sb = z.separators;
+        const std::span<const int> spelling(z.spelling);
+        const std::vector<int>& case_bits = z.cases;
+        const std::vector<int>& break_bits = z.breaks;
         const std::array<std::size_t, 3> first_three{1, 2, 3};
         const std::array<std::size_t, 1> pair_only{1};
-        // The fourth version has six contexts more of the text's structure.
-        std::vector<int> wb(word_bits.begin(), word_bits.end()), sb(separator_bits.begin(), separator_bits.end());
-        if (structure_) {
-            wb.insert(wb.end(), 6, high);
-            sb.insert(sb.end(), 6, sh);
-        }
         tokens_model_[1].set_up(wb, true, 2 * kSelectors, first_three);
         tokens_model_[0].set_up(sb, true, 2 * kSelectors, pair_only);
         spelling_model_[1].set_up(spelling, false, second_ ? 2 * kSelectors : kSelectors, first_three);
@@ -1404,7 +1479,7 @@ private:
             for (std::size_t k = 0; k < 2; ++k)
                 networks_[k].set_up(bits, s, 1234 + k, structure_ ? Network::kInputs : 16);
         if (second_) {
-            spelled_bits_ = std::min(20 + s, std::max(12, bits - 2));
+            spelled_bits_ = z.spelled;
             for (std::size_t k = 0; k < 2; ++k) {
                 spelled_[k].assign(1, 0);
                 spelled_at_[k].assign(std::size_t{1} << spelled_bits_, 0);
@@ -1413,14 +1488,13 @@ private:
         }
         case_model_.set_up(case_bits, false, 8, first_three);
         break_model_.set_up(break_bits, false, 8, first_three);
-        last_bits_ = std::min(17 + s, std::max(8, bits - 4));
+        last_bits_ = z.last;
         last_.allocate(std::size_t{48} << last_bits_);
-        // Room for every token, and a margin, where the limit allows: then no look back is ever refused.
-        history_mask_ = (std::size_t{1} << std::min<std::size_t>(kHistoryBits + static_cast<std::size_t>(s), static_cast<std::size_t>(std::bit_width(tokens_ + 64)))) - 1;
+        history_mask_ = z.history - 1;
         identity_.assign(history_mask_ + 1, 0);
-        match_bits_ = std::min(22 + s, std::max(12, bits));
+        match_bits_ = z.match;
         match_table_.assign(std::size_t{1} << match_bits_, 0);
-        followed_bits_ = std::min(20 + s, std::max(10, bits - 1));
+        followed_bits_ = z.followed;
         for (std::size_t k = 0; k < followed_.size(); ++k)
             followed_[k].assign(std::size_t{1} << (k == 2 ? followed_bits_ - 2 : followed_bits_), 0);
         for (auto& kind : match_trust_)
@@ -2076,14 +2150,33 @@ private:
     std::array<std::array<std::array<std::uint16_t, 34>, 3>, 2> match_trust_{};  // by kind, part of the code and length of the match
 };
 
-// The word code of `input` with the words split at underscores and capitals or not.
-inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> input, bool split, int scale, std::uint8_t version)
+// The bytes an unpacker takes for the word code of a text of `bytes` bytes
+// and `tokens` tokens: the tables at `scale` for `version`, and for the
+// vocabulary and what is spelled a byte for each byte of the text (measured:
+// 0.1 to 0.8) and 4 MiB.
+inline std::size_t unpack_memory(std::size_t bytes, std::size_t tokens, int scale, std::uint8_t version)
+{
+    return Coder::table_bytes(tokens, scale, version) + bytes + (std::size_t{4} << 20);
+}
+
+// The word code of `input` with the words split at underscores and capitals
+// or not. With a `memory` limit (0: none), the scale is lowered, down to
+// kMinScale, until unpacking fits into it; empty if it never does.
+inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> input, bool split, int scale, std::uint8_t version, std::size_t memory = 0)
 {
     const Tokens t = tokenize(input, split);
+    if (memory != 0) {
+        while (scale > kMinScale && unpack_memory(input.size(), t.type.size(), scale, kWordModelVersion) > memory)
+            --scale;
+        if (unpack_memory(input.size(), t.type.size(), scale, kWordModelVersion) > memory)
+            return {};
+        if (scale < 0)
+            version = kWordModelVersion;
+    }
     Coder coder(t.type.size() / 2, t.soft_breaks, t.carriage_returns, scale, version);
     std::array<std::vector<int>, 2> of_type;
     classes_by_frequency(t.types[0], kSeparatorSingles, coder.kept_[0].tree, of_type[0]);
-    classes_by_use(t.types[1], t.words, scale == 0 ? kClasses : kLargeClasses, coder.kept_[1].tree, of_type[1]);
+    classes_by_use(t.types[1], t.words, scale <= 0 ? kClasses : kLargeClasses, coder.kept_[1].tree, of_type[1]);
     std::vector<std::uint8_t> out{version, static_cast<std::uint8_t>((t.soft_breaks ? kSoftBreaks : 0) | (t.carriage_returns ? kCarriageReturns : 0))};
     if (version >= kSecondVersion)
         out.push_back(static_cast<std::uint8_t>(scale));
@@ -2103,20 +2196,28 @@ inline constexpr std::size_t kMaxWordInput = std::size_t{1} << 30;
 // sizes (scale 0).
 inline constexpr std::size_t kUnscaledInput = std::size_t{1} << 27;
 
+// The scale by the size of the input, as the format above says.
+inline constexpr int kScaleBySize = std::numeric_limits<int>::min();
+
 // The word code of `input`, which is not empty and of at most kMaxWordInput
-// bytes, with its tables scaled by `scale` (0 to kMaxScale; by default by
-// the size of the input, as the format above says). Words are split at
-// underscores and at capitals after lower-case letters unless a sample of a
-// text with many such places packs smaller with its words whole. `version`:
-// of the code to write; the earlier ones (kFirstVersion has no scale) for
-// tests of their decoders.
-inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> input, int scale = -1, std::uint8_t version = word_detail::kWordModelVersion)
+// bytes, with its tables scaled by `scale` (kMinScale to kMaxScale, or by
+// the size of the input), and with a `memory` limit for unpacking (0: none;
+// then the scale is lowered as far as it must be, and the code is empty
+// where even kMinScale takes too much). Words are split at underscores and
+// at capitals after lower-case letters unless a sample of a text with many
+// such places packs smaller with its words whole. `version`: of the code to
+// write, 0 for the one the scale needs (kFourthVersion from 0 up,
+// kWordModelVersion below); the earlier ones (kFirstVersion has no scale)
+// for tests of their decoders.
+inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> input, int scale = kScaleBySize, std::uint8_t version = 0, std::size_t memory = 0)
 {
     using namespace word_detail;
     if (version == kFirstVersion)
         scale = 0;
-    if (scale < 0)
+    if (scale == kScaleBySize)
         scale = input.size() <= kUnscaledInput ? 0 : std::min(4, width(static_cast<std::uint32_t>((input.size() - 1) / kUnscaledInput)) + 1);
+    if (version == 0)
+        version = scale < 0 ? kWordModelVersion : kFourthVersion;
     const std::size_t n = input.size();
     std::size_t places = 0;
     for (std::size_t i = 1; i + 1 < n; ++i)
@@ -2131,7 +2232,7 @@ inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> inpu
         const std::size_t whole = encode_split(sample, false, 0, version).size();
         split = encode_split(sample, true, 0, version).size() <= whole;
     }
-    return encode_split(input, split, scale, version);
+    return encode_split(input, split, scale, version, memory);
 }
 
 // Unpacks a word code into `output`, which it must fill exactly; false for
@@ -2145,9 +2246,11 @@ inline bool decode_words(std::span<const std::uint8_t> code, std::span<std::uint
     std::size_t at = 2;
     int scale = 0;
     if (code[0] >= kSecondVersion) {
-        if (code.size() < 3 || code[2] > kMaxScale)
+        if (code.size() < 3)
             return false;
-        scale = code[2];
+        scale = code[0] >= kWordModelVersion ? static_cast<int>(static_cast<std::int8_t>(code[2])) : code[2];
+        if (scale < (code[0] >= kWordModelVersion ? kMinScale : 0) || scale > kMaxScale)
+            return false;
         at = 3;
     }
     std::uint64_t pairs = 0;

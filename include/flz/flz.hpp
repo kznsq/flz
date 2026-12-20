@@ -22,6 +22,8 @@ namespace flz {
 inline constexpr int kMinLevel = 0;      // fastest, single context, no literal alphabet
 inline constexpr int kMaxLevel = 4;      // slowest, widest match search
 inline constexpr int kDefaultLevel = 3;
+// CompressOptions::time_allowed without a limit: the smallest output.
+inline constexpr std::uint32_t kNoTimeLimit = 0xFFFFFFFF;
 
 // Inputs larger than this cannot be described by the container's 32-bit sizes.
 inline constexpr std::size_t kMaxInputSize = 0xFFFFFFFFu;
@@ -63,8 +65,16 @@ struct CompressOptions {
     // xz would take; 100 is xz's own. More time lets more of the coders above
     // in and then, from about 600, slower coders for whole streams: token
     // cells for text, then context models, then for text the word code, as
-    // far as the time reaches. Values from 100 to 10,000,000.
+    // far as the time reaches. Values from 100 to 10,000,000, or
+    // kNoTimeLimit: every coder, and each stream coded as with context_model
+    // at kMaxLevel too, on a thread of its own, the smaller kept; never
+    // larger than either. With memory_allowed, only the first.
     std::uint32_t time_allowed = 100;
+    // With xz_speed: how much memory unpacking may take beyond the packed and
+    // the unpacked data, in bytes; 0 for no limit. Coders that would take more
+    // are left out, and the word code and token cells take smaller tables,
+    // as far as they must. Byte codes take about 4 MiB and are always left.
+    std::uint64_t memory_allowed = 0;
     // With xz_speed, for inputs that are unpacked one after the other: the
     // time those before left over, in the estimate's nanoseconds. This input
     // may use it too, and leaves here what is left then.

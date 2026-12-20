@@ -9,13 +9,16 @@ namespace flz {
 std::vector<std::uint8_t> compress(std::span<const std::uint8_t> input, const CompressOptions& options)
 {
     std::vector<std::uint8_t> packed = encode_stream(input, options);
-    // Context models, byte codes and token cells can pack very repetitive
-    // input tighter than decompress accepts; the classic coding cannot.
+    // Context models, byte codes, token cells and the paced coding can pack
+    // very repetitive input tighter than decompress accepts; the classic
+    // coding cannot.
     if (input.size() > packed.size() * detail::kMaxExpansion) {
         CompressOptions classic = options;
         classic.context_model = false;
         classic.byte_codes = false;
         classic.token_cells = false;
+        classic.xz_speed = false;
+        classic.raw_speed = false;
         packed = encode_stream(input, classic);
     }
     std::vector<std::uint8_t> out(8 + packed.size());

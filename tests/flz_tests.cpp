@@ -50,6 +50,7 @@
 #include "xml_filter.hpp"
 #include "table_coding.hpp"
 #include "token_coding.hpp"
+#include "unpack_memory.hpp"
 #include "video_coding.hpp"
 #include "word_coding.hpp"
 
@@ -6505,6 +6506,105 @@ void test_time_allowed(const fs::path& dir)
     CHECK(flz::describe(more).find("PDF text") != std::string::npos);
 }
 
+// How much memory unpacking may take with xz_speed (memory_allowed): with
+// all the time, text gets the word code with its tables as large as the
+// limit lets them be, and the output never shrinks as the limit does; with
+// a limit of one MiB only byte codes are left. A ZIP file keeps its members
+// opened only where the limit holds them. Everything comes back. An
+// archive whose word code has tables smaller than the first sizes (the
+// fifth version) still unpacks.
+void test_memory_allowed(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    flz::CompressOptions options;
+    options.xz_speed = true;
+    options.time_allowed = 10000000;
+    const Bytes text = generated_prose(400000, 741, true);
+    const Bytes unlimited = flz::compress(text, options);
+    CHECK(region_kinds(unlimited, text.size()) == std::vector<d::CodeKind>{d::CodeKind::kWords});
+    std::size_t last = unlimited.size();
+    for (const std::uint64_t mib : {256u, 64u, 52u, 16u, 1u}) {
+        options.memory_allowed = std::uint64_t{mib} << 20;
+        const Bytes packed = flz::compress(text, options);
+        CHECK(flz::decompress(packed) == text);
+        CHECK(packed.size() >= last);
+        last = packed.size();
+        if (mib == 1)
+            CHECK(packed[8] == d::kByteCodes || packed[8] == (d::kByteCodes | d::kCodeRegions));
+    }
+    const Bytes zip = read_file(dir / "zip_sample.zip");
+    options.time_allowed = 1600;
+    options.memory_allowed = 0;
+    CHECK(region_kinds(flz::compress(zip, options), zip.size()) == std::vector<d::CodeKind>{d::CodeKind::kZip});
+    options.memory_allowed = std::uint64_t{8} << 20;
+    const Bytes small = flz::compress(zip, options);
+    CHECK(flz::decompress(small) == zip && region_kinds(small, zip.size()) != std::vector<d::CodeKind>{d::CodeKind::kZip});
+    CHECK(flz::decompress(read_file(dir / "words_v5.flz")) == generated_prose(60000, 742, true));
+    // With room for byte codes alone: machine code keeps no branch or field
+    // streams, 32-bit code is filtered in place, and source text keeps its
+    // indents; unpacking holds none of them whole besides the output.
+    const auto split = [](const std::vector<d::CodeKind>& kinds) {
+        return std::any_of(kinds.begin(), kinds.end(), [](d::CodeKind k) {
+            return k == d::CodeKind::kX86Split || k == d::CodeKind::kX86Fields || k == d::CodeKind::kX86_64Fields || k == d::CodeKind::kSource;
+        });
+    };
+    const Bytes source = generated_source(300000, 51);
+    std::vector<std::pair<std::string, Bytes>> held{{"source text", source}};
+    for (const auto& [name, data] : executables())
+        if (name == "x86 ELF" || name == "x86-64 ELF with data references")
+            held.emplace_back(name, data);
+    for (const auto& [name, data] : held) {
+        options.memory_allowed = 0;
+        const Bytes whole = flz::compress(data, options);
+        options.memory_allowed = d::unpack_memory::kByteCodes + 1;
+        const Bytes packed = flz::compress(data, options);
+        if (!split(region_kinds(whole, data.size())) || split(region_kinds(packed, data.size())) || flz::decompress(packed) != data) {
+            std::fprintf(stderr, "memory allowed: %s\n", name.c_str());
+            ++g_failures;
+        }
+    }
+}
+
+// Without a limit on the time: each input comes out as the smaller of the
+// paced coding at the largest time and the coding with context models at
+// the highest level, byte for byte; with a memory limit, as the paced coding
+// alone. Input that packs over kMaxExpansion times smaller comes back with
+// every paced setting.
+void test_no_time_limit(const fs::path& dir)
+{
+    flz::CompressOptions most, top, models;
+    most.xz_speed = top.xz_speed = true;
+    most.time_allowed = flz::kNoTimeLimit;
+    top.time_allowed = 10000000;
+    models.context_model = true;
+    models.level = flz::kMaxLevel;
+    std::vector<std::pair<std::string, Bytes>> inputs{{"prose", generated_prose(300000, 743, false)},
+                                                      {"ZIP file", read_file(dir / "zip_sample.zip")},
+                                                      {"PNG image", read_file(dir / "png_pillow_rgb.png")}};
+    for (const auto& [name, data] : executables())
+        if (name == "x86 ELF")
+            inputs.emplace_back(name, data);
+    for (const auto& [name, data] : inputs) {
+        most.memory_allowed = top.memory_allowed = 0;
+        const Bytes smallest = flz::compress(data, most), paced = flz::compress(data, top), other = flz::compress(data, models);
+        most.memory_allowed = top.memory_allowed = std::uint64_t{64} << 20;
+        if (smallest != (other.size() < paced.size() ? other : paced) || flz::decompress(smallest) != data ||
+            flz::compress(data, most) != flz::compress(data, top)) {
+            std::fprintf(stderr, "no time limit: %s\n", name.c_str());
+            ++g_failures;
+        }
+    }
+    const Bytes zeros(std::size_t{4} << 20, 0);
+    for (const std::uint32_t time : {100u, 1600u, flz::kNoTimeLimit}) {
+        flz::CompressOptions options;
+        options.xz_speed = true;
+        options.time_allowed = time;
+        CHECK(flz::decompress(flz::compress(zeros, options)) == zeros);
+        options.raw_speed = true;
+        CHECK(flz::decompress(flz::compress(zeros, options)) == zeros);
+    }
+}
+
 void test_xz_speed(const fs::path& dir)
 {
     namespace d = flz::detail;
@@ -7321,26 +7421,58 @@ void test_word_coding(const fs::path& dir)
     for (const Bytes& data : inputs)
         CHECK(exact(data));
     // The scale of the tables is written after the flags, and any scale the
-    // decoder takes decodes; one above its limit is refused. The first
-    // version of the code, which has no scale and the first spelling, is
-    // still read, and so are the second, which has no network, and the
-    // third, which does not follow the structure of the text.
+    // decoder takes decodes; one above its limit is refused. Scales from zero
+    // up are written in the fourth version, those below zero, which take less
+    // memory the lower they are, in the fifth as a signed byte; a negative
+    // scale in the fourth version, or one below kMinScale, is refused. Under
+    // a memory limit the scale goes down until unpacking fits, and the code
+    // is empty where it never does. The first version of the code, which has
+    // no scale and the first spelling, is still read, and so are the second,
+    // which has no network, and the third, which does not follow the
+    // structure of the text.
     {
+        namespace w = d::word_detail;
         const Bytes data = generated_prose(60000, 33, true);
-        CHECK(d::encode_words(data)[0] == d::word_detail::kWordModelVersion && d::encode_words(data)[2] == 0);
-        for (const int scale : {1, 2, 4, d::word_detail::kMaxScale}) {
+        CHECK(d::encode_words(data)[0] == w::kFourthVersion && d::encode_words(data)[2] == 0);
+        for (const int scale : {1, 2, 4, w::kMaxScale}) {
             const Bytes code = d::encode_words(data, scale);
-            CHECK(code[0] == d::word_detail::kWordModelVersion && code[2] == scale);
+            CHECK(code[0] == w::kFourthVersion && code[2] == scale);
             Bytes back(data.size());
             CHECK(d::decode_words(code, back) && back == data);
         }
+        std::size_t last = w::Coder::table_bytes(1u << 24, 0, w::kWordModelVersion);
+        for (const int scale : {-1, -3, w::kMinScale}) {
+            const Bytes code = d::encode_words(data, scale);
+            CHECK(code[0] == w::kWordModelVersion && static_cast<std::int8_t>(code[2]) == scale);
+            Bytes back(data.size());
+            CHECK(d::decode_words(code, back) && back == data);
+            const std::size_t bytes = w::Coder::table_bytes(1u << 24, scale, w::kWordModelVersion);
+            CHECK(bytes < last);
+            last = bytes;
+            Bytes older = code;
+            older[0] = w::kFourthVersion;
+            CHECK(!d::decode_words(older, back));
+        }
+        CHECK(w::Coder::table_bytes(1u << 24, w::kMinScale, w::kWordModelVersion) * 10 < w::Coder::table_bytes(1u << 24, 0, w::kWordModelVersion));
+        Bytes lowest = d::encode_words(data, w::kMinScale);
+        lowest[2] = static_cast<std::uint8_t>(w::kMinScale - 1);
+        Bytes refused(data.size());
+        CHECK(!d::decode_words(lowest, refused));
+        const std::size_t tokens = w::tokenize(data, true).type.size();
+        const std::size_t limit = w::unpack_memory(data.size(), tokens, 0, w::kWordModelVersion) - 1;
+        const Bytes fitted = d::encode_words(data, 0, 0, limit);
+        CHECK(fitted.size() > 3 && fitted[0] == w::kWordModelVersion && static_cast<std::int8_t>(fitted[2]) < 0);
+        CHECK(fitted.size() > 3 && w::unpack_memory(data.size(), tokens, static_cast<std::int8_t>(fitted[2]), w::kWordModelVersion) <= limit);
+        Bytes fitted_back(data.size());
+        CHECK(d::decode_words(fitted, fitted_back) && fitted_back == data);
+        CHECK(d::encode_words(data, 0, 0, 1u << 20).empty());
         Bytes bad = d::encode_words(data, 2);
         Bytes back(data.size());
         bad[2] = static_cast<std::uint8_t>(d::word_detail::kMaxScale + 1);
         CHECK(!d::decode_words(bad, back));
         for (const Bytes& old : {data, generated_source(80000, 34), generated_text(80000, 35)})
             for (const std::uint8_t version : {d::word_detail::kFirstVersion, d::word_detail::kSecondVersion, d::word_detail::kThirdVersion}) {
-                const Bytes code = d::encode_words(old, -1, version);
+                const Bytes code = d::encode_words(old, d::kScaleBySize, version);
                 Bytes again(old.size());
                 CHECK(code[0] == version && d::decode_words(code, again) && again == old);
             }
@@ -7406,7 +7538,7 @@ void test_corrupt_input(const fs::path& dir)
                              "raw_panasonic_m3x.flz", "raw_phase_one_m3x.flz", "raw_net_m3x.flz", "raw_nikon_net_m3x.flz", "jpeg_progressive_m3x.flz", "png_pillow_m3x.flz",
                              "png_rgb16_m3y.flz", "png_pillow_net_m3x.flz", "png_rgba_net_m3x.flz", "pdf_m3y.flz", "pdf_m3x.flz",
                              "video_m3y.flz", "video_m3x.flz", "zip_m3y.flz", "zip_m3x.flz", "numbers_m3y.flz", "numbers_m3x.flz",
-                             "samples_m3y.flz", "samples_m3x.flz", "samples_shared_m3y.flz", "samples_shared_m3x.flz", "samples_speed.flz", "records_m3y.flz", "columns_m3y.flz", "kinds_m3y.flz",
+                             "samples_m3y.flz", "samples_m3x.flz", "samples_shared_m3y.flz", "samples_shared_m3x.flz", "samples_speed.flz", "records_m3y.flz", "columns_m3y.flz", "kinds_m3y.flz", "words_v5.flz",
                              "words_m4x.flz", "words2_m4x.flz", "words3_m4x.flz", "words4_m4x.flz", "pdf_text_m3x.flz", "gif_m3x.flz",
                              "raw_speed.flz"})
         archives.push_back(read_file(dir / name));
@@ -7979,6 +8111,8 @@ int main(int argc, char* argv[])
         {"sample coding", test_sample_coding},
         {"xz speed", test_xz_speed},
         {"time allowed", test_time_allowed},
+        {"memory allowed", test_memory_allowed},
+        {"no time limit", test_no_time_limit},
         {"raw", [](const fs::path&) { test_raw(); }},
         {"lossless jpeg", [](const fs::path&) { test_lossless_jpeg(); }},
         {"raw codecs", [](const fs::path&) { test_raw_codecs(); }},

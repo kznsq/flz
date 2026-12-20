@@ -81,6 +81,28 @@ run(2 -s4x "${WORK}/text.txt" "${WORK}/text_bad.flz")
 run(2 -s1.234 "${WORK}/text.txt" "${WORK}/text_bad.flz")
 run(2 -s100001 "${WORK}/text.txt" "${WORK}/text_bad.flz")
 
+# No limit on the time: a slower coder; with one MiB of memory, byte codes.
+run(0 -smax "${WORK}/text.txt" "${WORK}/text_max.flz")
+check_coding(text_max.flz 8 8 "a slower coder")
+check_unpacks(text_max.flz "${WORK}/text.txt")
+run(0 -smax -M1 "${WORK}/text.txt" "${WORK}/text_max_m1.flz")
+check_coding(text_max_m1.flz 24 16 "byte codes")
+check_unpacks(text_max_m1.flz "${WORK}/text.txt")
+run(2 -smaxx "${WORK}/text.txt" "${WORK}/text_bad.flz")
+run(2 -smax2 "${WORK}/text.txt" "${WORK}/text_bad.flz")
+
+# A memory limit for unpacking goes with -s: one MiB leaves byte codes.
+run(0 -s100000 -M1 "${WORK}/text.txt" "${WORK}/text_m1.flz")
+check_coding(text_m1.flz 24 16 "byte codes")
+check_unpacks(text_m1.flz "${WORK}/text.txt")
+run(0 -s16 -M64 "${WORK}/text.txt" "${WORK}/text_m64.flz")
+check_unpacks(text_m64.flz "${WORK}/text.txt")
+run(2 -M64 "${WORK}/text.txt" "${WORK}/text_bad.flz")
+run(2 -y -M64 "${WORK}/text.txt" "${WORK}/text_bad.flz")
+run(2 -s -M0 "${WORK}/text.txt" "${WORK}/text_bad.flz")
+run(2 -s -M6x "${WORK}/text.txt" "${WORK}/text_bad.flz")
+run(2 -s -M1048577 "${WORK}/text.txt" "${WORK}/text_bad.flz")
+
 # Raw photographs as fast as their sizes allow; text as with -s.
 run(0 -r "${WORK}/text.txt" "${WORK}/text_r.flz")
 check_coding(text_r.flz 24 16 "byte codes")

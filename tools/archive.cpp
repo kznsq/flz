@@ -622,6 +622,7 @@ public:
         o.xz_speed = options_.xz_speed;
         o.raw_speed = options_.raw_speed;
         o.time_allowed = options_.time_allowed;
+        o.memory_allowed = options_.memory_allowed;
         o.spare_time = options_.xz_speed ? &spare_time_ : nullptr;
         if (stream_.kind == Kind::kCode || stream_.kind == Kind::kRaw)
             o.member_starts = starts_;

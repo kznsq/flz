@@ -1,0 +1,69 @@
+// How much memory unpacking takes, beyond the packed and the unpacked data,
+// estimated from what is packed: what CompressOptions::memory_allowed goes
+// by. Nothing is measured while packing, so an input always packs to the
+// same bytes.
+//
+// The figures are bytes, at the high end of what the coders were measured
+// to take on files of every kind; the word code's tables are counted exactly
+// (word_coding.hpp).
+#pragma once
+
+#include <algorithm>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+
+namespace flz::detail::unpack_memory {
+
+inline constexpr std::uint64_t kMiB = std::uint64_t{1} << 20;
+
+// Byte codes: their tables and the program itself.
+inline constexpr std::uint64_t kByteCodes = 4 * kMiB;
+// The video model: its frames and tables.
+inline constexpr std::uint64_t kVideo = 160 * kMiB;
+
+// Byte codes beside `held` bytes that unpacking keeps whole until the end:
+// the bytes around picture regions, which unpack into a buffer of their
+// own; a transformed source text; the branch or field streams of machine
+// code (at most the size of its regions).
+constexpr std::uint64_t byte_codes_with(std::uint64_t held) { return kByteCodes + held; }
+
+// Token cells (token_coding.hpp): slots of 64 bytes per context, the ring of
+// the latest tokens, and for the tokens' places a few bytes for each byte.
+constexpr std::uint64_t token_cells(int contexts, int slot_bits, int window_bits, std::uint64_t size)
+{
+    const std::uint64_t ring = std::min(std::uint64_t{1} << window_bits, std::bit_ceil(std::max<std::uint64_t>(size, 1)));
+    return (static_cast<std::uint64_t>(contexts) << slot_bits) * 64 + ring * 4 + size * 2 + 4 * kMiB;
+}
+// The context models (model.hpp) of a stream of `size` bytes.
+constexpr std::uint64_t context_models(std::uint64_t size) { return 104 * kMiB + size * 25 / 4; }
+// Numbers taken out of a text (number_coding.hpp).
+constexpr std::uint64_t numbers(std::uint64_t numerals) { return 64 * kMiB + numerals * 12; }
+// Arrays of samples by the coders that fit a time (sample_coding.hpp, quick_picture.hpp).
+constexpr std::uint64_t samples(std::uint64_t bytes) { return 8 * kMiB + bytes; }
+// The sensor data of a raw photograph by the quick coder.
+constexpr std::uint64_t sensor(std::uint64_t bytes) { return 16 * kMiB + bytes; }
+// A JPEG image through its coefficients (jpeg_coding.hpp).
+constexpr std::uint64_t jpeg(std::uint64_t bytes) { return 8 * kMiB + bytes * 24; }
+// A PNG image through its pixels, of `raw` bytes of rows (png_coding.hpp).
+constexpr std::uint64_t png(std::uint64_t raw) { return 16 * kMiB + raw * 2; }
+// Text taken out of the drawing operators of PDF documents
+// (pdf_text_coding.hpp): the text and the rest, held whole, and the model
+// of the literals' numbers, sized after the text as the model sizes itself.
+constexpr std::uint64_t pdf_text(std::uint64_t text, std::uint64_t rest)
+{
+    int bits = 12;
+    while (bits < 22 && (std::uint64_t{1} << bits) < text * 2)
+        ++bits;
+    return text + rest + (std::uint64_t{4} << bits) + (std::uint64_t{16} << std::clamp(bits - 4, 12, 18));
+}
+// ZIP and gzip members, PDF streams and GIF pictures opened to `opened`
+// bytes: the opened data, held whole while the files are written again,
+// and the state of writing their compressed data again (zip_coding.hpp,
+// pdf_coding.hpp, gif_coding.hpp). Measured: 2.2 times the opened ZIP
+// members of a program archive, 97 MB for 5.8 MB of members of another.
+constexpr std::uint64_t zip(std::uint64_t opened) { return 96 * kMiB + opened * 5 / 4; }
+constexpr std::uint64_t pdf(std::uint64_t opened) { return 8 * kMiB + opened * 7 / 4; }
+constexpr std::uint64_t gif(std::uint64_t opened) { return 8 * kMiB + opened * 2; }
+
+}  // namespace flz::detail::unpack_memory
