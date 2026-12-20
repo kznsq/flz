@@ -4628,6 +4628,10 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
     // models rather than beside them, so that the two never hold their
     // memory at the same time.
     constexpr std::size_t kMinWords = std::size_t{1} << 14;
+    // The word code is made alone for texts of this many bytes or more of
+    // which this many thousandths repeat (repeated_quads).
+    constexpr std::size_t kWordsAloneInput = std::size_t{1} << 20;
+    constexpr std::uint32_t kWordsAloneRepeats = 850;
     if (pace != nullptr && pace->allowed > 100 && pace->slower && options.byte_codes && !options.context_model && !options.token_cells)
         if (std::optional<std::vector<std::uint8_t>> slower = encode_slower(input, options, both_ways, *pace))
             return std::move(*slower);
@@ -4641,6 +4645,32 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
         if (pace != nullptr && !pace->memory_fits(unpack_memory::context_models(input.size()))) {
             rival.context_model = false;
             rival.byte_codes = true;
+        }
+        const auto as_stream = [&](const std::vector<std::uint8_t>& code) {
+            std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+            write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kWords}});
+            out.insert(out.end(), code.begin(), code.end());
+            return out;
+        };
+        // Where most of a long text comes again, the word code packs it
+        // smaller than the context models by far (5% to 55% on text of every
+        // kind measured, where 85% or more of its positions repeat 4 bytes
+        // seen before), and the context models, which take longer, are not
+        // coded beside it. Below that they are its rival: on numbers that
+        // are new each time and on records with binary fields the two come
+        // close. They are its rival on short texts too, which take little
+        // time either way: copies of a text the context models win repeat
+        // most of their positions as well.
+        if (input.size() >= kWordsAloneInput && repeated_quads(input) >= kWordsAloneRepeats) {
+            std::vector<std::uint8_t> code;
+            try {
+                code = encode_words(input, kScaleBySize, 0, memory);
+            } catch (const std::bad_alloc&) {
+                code.clear();
+            }
+            if (!code.empty())
+                return as_stream(code);
+            return encode_input(input, rival, both_ways, pace, false);  // no tables small enough, or no memory for them
         }
         std::future<std::vector<std::uint8_t>> as_words;
         if (beside)
@@ -4657,11 +4687,9 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
         // The word code unpacks about three times as slowly: it is kept only
         // where it is a fiftieth smaller at least, not for a near tie, as on
         // a database whose records hold some text.
-        std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
-        write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kWords}});
-        if (out.size() + code.size() >= other.size() - other.size() / 50)
+        std::vector<std::uint8_t> out = as_stream(code);
+        if (out.size() >= other.size() - other.size() / 50)
             return other;
-        out.insert(out.end(), code.begin(), code.end());
         return out;
     }
     if (options.token_cells) {

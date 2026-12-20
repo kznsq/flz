@@ -2199,6 +2199,40 @@ inline constexpr std::size_t kUnscaledInput = std::size_t{1} << 27;
 // The scale by the size of the input, as the format above says.
 inline constexpr int kScaleBySize = std::numeric_limits<int>::min();
 
+// How much of the start of `input` comes again: of the positions of its first
+// kRepeatSample bytes, the share, in thousandths, whose 4 bytes stand
+// somewhere before them. Text whose words and numbers come again scores
+// high; numbers that are new each time, and records with binary fields,
+// score lower.
+inline constexpr std::size_t kRepeatSample = std::size_t{8} << 20;
+inline std::uint32_t repeated_quads(std::span<const std::uint8_t> input)
+{
+    const std::size_t n = std::min(input.size(), kRepeatSample);
+    if (n < 5)
+        return 0;
+    const std::size_t count = n - 3;
+    std::vector<std::uint32_t> keys(count), sorted(count);
+    for (std::size_t i = 0; i < count; ++i)
+        keys[i] = std::uint32_t{input[i]} | std::uint32_t{input[i + 1]} << 8 | std::uint32_t{input[i + 2]} << 16 | std::uint32_t{input[i + 3]} << 24;
+    // Sorted in two passes of 16 bits each, the low half first; equal keys
+    // end up side by side, and every key after the first of its kind is a
+    // position that repeats.
+    for (int shift = 0; shift < 32; shift += 16) {
+        std::vector<std::size_t> starts(65537, 0);
+        for (const std::uint32_t k : keys)
+            ++starts[((k >> shift) & 0xFFFF) + 1];
+        for (std::size_t d = 1; d < starts.size(); ++d)
+            starts[d] += starts[d - 1];
+        for (const std::uint32_t k : keys)
+            sorted[starts[(k >> shift) & 0xFFFF]++] = k;
+        keys.swap(sorted);
+    }
+    std::size_t repeats = 0;
+    for (std::size_t i = 1; i < count; ++i)
+        repeats += keys[i] == keys[i - 1] ? 1 : 0;
+    return static_cast<std::uint32_t>(repeats * 1000 / count);
+}
+
 // The word code of `input`, which is not empty and of at most kMaxWordInput
 // bytes, with its tables scaled by `scale` (kMinScale to kMaxScale, or by
 // the size of the input), and with a `memory` limit for unpacking (0: none;
