@@ -68,7 +68,10 @@ struct CompressOptions {
     // far as the time reaches. Values from 100 to 10,000,000, or
     // kNoTimeLimit: every coder, and each stream coded as with context_model
     // at kMaxLevel too, on a thread of its own, the smaller kept; never
-    // larger than either. With memory_allowed, only the first.
+    // larger than either. With memory_allowed, only the first. With
+    // context_model at kMaxLevel (and no xz_speed), kNoTimeLimit lets the word
+    // code take its slowest form, which recalls the separators before as well
+    // as the words.
     std::uint32_t time_allowed = 100;
     // With xz_speed: how much memory unpacking may take beyond the packed and
     // the unpacked data, in bytes; 0 for no limit. Coders that would take more

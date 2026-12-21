@@ -6567,8 +6567,8 @@ void test_memory_allowed(const fs::path& dir)
 
 // Without a limit on the time: each input comes out as the smaller of the
 // paced coding at the largest time and the coding with context models at
-// the highest level, byte for byte; with a memory limit, as the paced coding
-// alone. Input that packs over kMaxExpansion times smaller comes back with
+// the highest level with the slowest word code, byte for byte; with a
+// memory limit, as the paced coding alone. Input that packs over kMaxExpansion times smaller comes back with
 // every paced setting.
 void test_no_time_limit(const fs::path& dir)
 {
@@ -6578,6 +6578,7 @@ void test_no_time_limit(const fs::path& dir)
     top.time_allowed = 10000000;
     models.context_model = true;
     models.level = flz::kMaxLevel;
+    models.time_allowed = flz::kNoTimeLimit;
     std::vector<std::pair<std::string, Bytes>> inputs{{"prose", generated_prose(300000, 743, false)},
                                                       {"ZIP file", read_file(dir / "zip_sample.zip")},
                                                       {"PNG image", read_file(dir / "png_pillow_rgb.png")}};
@@ -7421,22 +7422,23 @@ void test_word_coding(const fs::path& dir)
     for (const Bytes& data : inputs)
         CHECK(exact(data));
     // The scale of the tables is written after the flags, and any scale the
-    // decoder takes decodes; one above its limit is refused. Scales from zero
-    // up are written in the fourth version, those below zero, which take less
-    // memory the lower they are, in the fifth as a signed byte; a negative
-    // scale in the fourth version, or one below kMinScale, is refused. Under
-    // a memory limit the scale goes down until unpacking fits, and the code
-    // is empty where it never does. The first version of the code, which has
-    // no scale and the first spelling, is still read, and so are the second,
-    // which has no network, and the third, which does not follow the
-    // structure of the text.
+    // decoder takes decodes; one above its limit is refused. The code is
+    // written in the sixth version, whose scale is a signed byte; scales
+    // below zero take less memory the lower they are; a negative scale in the
+    // fourth version, or one below kMinScale, is refused. Under a memory
+    // limit the scale goes down until unpacking fits, and the code is empty
+    // where it never does. The first version of the code, which has no scale
+    // and the first spelling, is still read, and so are the second, which
+    // has no network, the third, which does not follow the structure of the
+    // text, the fourth, which has no scales below zero, and the fifth, which
+    // does not recall the tokens before.
     {
         namespace w = d::word_detail;
         const Bytes data = generated_prose(60000, 33, true);
-        CHECK(d::encode_words(data)[0] == w::kFourthVersion && d::encode_words(data)[2] == 0);
+        CHECK(d::encode_words(data)[0] == w::kWordModelVersion && d::encode_words(data)[2] == 0);
         for (const int scale : {1, 2, 4, w::kMaxScale}) {
             const Bytes code = d::encode_words(data, scale);
-            CHECK(code[0] == w::kFourthVersion && code[2] == scale);
+            CHECK(code[0] == w::kWordModelVersion && code[2] == scale);
             Bytes back(data.size());
             CHECK(d::decode_words(code, back) && back == data);
         }
@@ -7471,11 +7473,44 @@ void test_word_coding(const fs::path& dir)
         bad[2] = static_cast<std::uint8_t>(d::word_detail::kMaxScale + 1);
         CHECK(!d::decode_words(bad, back));
         for (const Bytes& old : {data, generated_source(80000, 34), generated_text(80000, 35)})
-            for (const std::uint8_t version : {d::word_detail::kFirstVersion, d::word_detail::kSecondVersion, d::word_detail::kThirdVersion}) {
+            for (const std::uint8_t version : {d::word_detail::kFirstVersion, d::word_detail::kSecondVersion, d::word_detail::kThirdVersion,
+                                               d::word_detail::kFourthVersion, d::word_detail::kFifthVersion}) {
                 const Bytes code = d::encode_words(old, d::kScaleBySize, version);
                 Bytes again(old.size());
                 CHECK(code[0] == version && d::decode_words(code, again) && again == old);
             }
+    }
+    // With the separators recalling theirs too, a flag says so and the code
+    // decodes; the code is smaller than with the words alone recalling, and
+    // smaller than the fifth version's, which recalls nothing. The flag in a
+    // code of the fifth version is refused, and so is one asked for there.
+    // The dot products of the recall are the same by the plain loop as by
+    // the Arm dot-product instruction.
+    {
+        namespace w = d::word_detail;
+        const Bytes data = generated_source(120000, 36);
+        const Bytes words = d::encode_words(data), all = d::encode_words(data, d::kScaleBySize, 0, 0, true);
+        const Bytes fifth = d::encode_words(data, d::kScaleBySize, w::kFifthVersion);
+        CHECK(words[1] == 0 && all[1] == w::kRecallSeparators && fifth[0] == w::kFifthVersion);
+        Bytes back(data.size());
+        CHECK(d::decode_words(all, back) && back == data);
+        CHECK(all.size() < words.size() && words.size() < fifth.size());
+        Bytes flagged = fifth;
+        flagged[1] = w::kRecallSeparators;
+        CHECK(!d::decode_words(flagged, back));
+        CHECK(d::encode_words(data, d::kScaleBySize, w::kFifthVersion, 0, true)[1] == 0);
+        std::vector<std::int8_t> keys(w::Recall::kWindow * w::kRecallKey);
+        for (std::int8_t& k : keys)
+            k = static_cast<std::int8_t>(static_cast<int>(rng() % 255) - 127);
+        std::array<std::int8_t, w::kRecallKey> query{};
+        for (std::int8_t& q : query)
+            q = static_cast<std::int8_t>(static_cast<int>(rng() % 255) - 127);
+        for (const std::size_t count : {std::size_t{0}, std::size_t{1}, std::size_t{3}, std::size_t{4}, std::size_t{9}, w::Recall::kWindow}) {
+            std::vector<std::int32_t> fast(count + 1, 7), plain(count + 1, 7);
+            w::recall_dots(keys.data(), count, query.data(), fast.data());
+            w::recall_dots_plain(keys.data(), count, query.data(), plain.data());
+            CHECK(fast == plain);
+        }
     }
     // A code with a wrong version, flags, count or size is refused.
     {
@@ -7512,6 +7547,31 @@ void test_word_coding(const fs::path& dir)
             ++g_failures;
         }
     }
+    // Paced (xz_speed), as the time grows, prose takes the word code first
+    // without its recall (version 5), quicker to unpack, then with it, and
+    // never the other way round; every one decodes.
+    {
+        namespace w = d::word_detail;
+        const auto version = [&](const Bytes& p) {
+            std::vector<d::CodeRegion> regions;
+            std::size_t at = 9;
+            if (p.size() <= at || (p[8] & 1) == 0 || !d::read_code_regions(p, at, prose.size(), regions) || regions.size() != 1 ||
+                regions[0].kind != d::CodeKind::kWords || at >= p.size())
+                return 0;
+            return static_cast<int>(p[at]);
+        };
+        flz::CompressOptions paced;
+        paced.xz_speed = true;
+        std::vector<int> seen;
+        for (std::uint32_t time = 2000; time <= 400000 && (seen.empty() || seen.back() != w::kWordModelVersion); time += time / 5) {
+            paced.time_allowed = time;
+            const Bytes p = flz::compress(prose, paced);
+            CHECK(flz::decompress(p) == prose);
+            seen.push_back(version(p));
+        }
+        CHECK(std::is_sorted(seen.begin(), seen.end()) && std::find(seen.begin(), seen.end(), int{w::kFifthVersion}) != seen.end() &&
+              !seen.empty() && seen.back() == w::kWordModelVersion);
+    }
     for (int coding = 0; coding < 4; ++coding) {
         flz::CompressOptions o;
         o.context_model = coding == 1;
@@ -7521,11 +7581,23 @@ void test_word_coding(const fs::path& dir)
         CHECK(region_kinds(flz::compress(prose, o), prose.size()) != std::vector<d::CodeKind>{d::CodeKind::kWords});
     }
     // Archives fixed when the coding was introduced (the first version of
-    // the code) and when it got its second, third and fourth versions.
+    // the code) and when it got its second, third, fourth and sixth versions;
+    // the sixth with the words alone recalling and with the separators too.
+    // The last two are made again, byte for byte, on every machine.
     CHECK(flz::decompress(read_file(dir / "words_m4x.flz")) == generated_prose(40000, 32, false));
     CHECK(flz::decompress(read_file(dir / "words2_m4x.flz")) == generated_prose(40000, 32, false));
     CHECK(flz::decompress(read_file(dir / "words3_m4x.flz")) == generated_prose(40000, 32, false));
     CHECK(flz::decompress(read_file(dir / "words4_m4x.flz")) == generated_prose(40000, 32, false));
+    {
+        const Bytes small = generated_prose(40000, 32, false);
+        const Bytes six = read_file(dir / "words6_m4x.flz"), six_all = read_file(dir / "words6_all_m4x.flz");
+        CHECK(flz::decompress(six) == small && flz::decompress(six_all) == small);
+        CHECK(flz::compress(small, options) == six);
+        flz::CompressOptions slowest = options;
+        slowest.time_allowed = flz::kNoTimeLimit;
+        CHECK(flz::compress(small, slowest) == six_all);
+        CHECK(region_kinds(six_all, small.size()) == std::vector<d::CodeKind>{d::CodeKind::kWords});
+    }
 }
 
 void test_corrupt_input(const fs::path& dir)
@@ -7539,7 +7611,7 @@ void test_corrupt_input(const fs::path& dir)
                              "png_rgb16_m3y.flz", "png_pillow_net_m3x.flz", "png_rgba_net_m3x.flz", "pdf_m3y.flz", "pdf_m3x.flz",
                              "video_m3y.flz", "video_m3x.flz", "zip_m3y.flz", "zip_m3x.flz", "numbers_m3y.flz", "numbers_m3x.flz",
                              "samples_m3y.flz", "samples_m3x.flz", "samples_shared_m3y.flz", "samples_shared_m3x.flz", "samples_speed.flz", "records_m3y.flz", "columns_m3y.flz", "kinds_m3y.flz", "words_v5.flz",
-                             "words_m4x.flz", "words2_m4x.flz", "words3_m4x.flz", "words4_m4x.flz", "pdf_text_m3x.flz", "gif_m3x.flz",
+                             "words_m4x.flz", "words2_m4x.flz", "words3_m4x.flz", "words4_m4x.flz", "words6_m4x.flz", "words6_all_m4x.flz", "pdf_text_m3x.flz", "gif_m3x.flz",
                              "raw_speed.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and

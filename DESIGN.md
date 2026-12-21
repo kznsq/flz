@@ -51,7 +51,7 @@ same for all text of 4 KiB or more.
 At level 4 the context models also code text of 16 KiB to 1 GiB as words
 with classes the encoder chooses (kind 23, below), and the smaller output is
 kept, the word code only when it is a fiftieth smaller at least, as it
-unpacks about three times as slowly: up to 128 MiB on a thread of their own, beside the context models;
+unpacks about four times as slowly: up to 128 MiB on a thread of their own, beside the context models;
 larger texts after them, so that the two never hold their memory at once.
 The encoder reads the whole text first and sorts its words into 128 classes
 (512 above 128 MiB) by how they are used (exchange clustering on
@@ -62,11 +62,21 @@ it codes (version 3 of the word code) votes on each decision of the path and
 the place, from sixteen classes and tokens before the word; from version 4
 the coder also follows the structure of the text (open tags of markup, open
 brackets, strings and comments, columns of tables) for six more contexts
-and three more inputs of the network. On eleven text files of 5 to 41 MB
+and three more inputs of the network. From version 6 the coder recalls the
+last 256 words: each is kept with the network's hidden values before it as
+a key, and before a word every key is weighed against the hidden values
+now, by how alike they are and, less, by how recent the word is
+(attention, with whole numbers); on every decision of the path and the
+place, the remembered words that agree with the decisions so far give two
+more inputs to the mixing, one counting them alike and one by their weights.
+On eleven text files of 0.1 to 41 MB this makes the word code 0.56% smaller
+(0.2% on prose, 0.9% on source code) in about 28% more time to pack and to
+unpack; with `-smax` the separators recall theirs too, 0.08% smaller again
+in about a third more time. On eleven text files of 5 to 41 MB
 `-x -m4` packs 13–34% smaller than without it; the five text files of the
-Silesia corpus pack to 9,006,762 bytes, against 11,552,175 before and
-12,121,648 with 7-Zip's PPMd. Unpacking those texts takes about three times
-as long as before (1.1 to 3 MB/s) and about 700 MB. Above
+Silesia corpus pack to 8,960,667 bytes, against 11,552,175 before and
+12,121,648 with 7-Zip's PPMd. Unpacking those texts takes about four times
+as long as before (0.9 to 2.8 MB/s) and about 700 MB. Above
 128 MiB the tables are larger (from version 2 of the word code, below): enwik9, 1 GB of Wikipedia,
 packs with `-x -m4` to 138,242,981 bytes (138,624,960 with version 3), against
 186,646,097 before, in 9.9 GB, and unpacks in 12.3 GB.
@@ -343,14 +353,17 @@ times as long as xz would take; `-s` is `-s1`. The time over goes first to the
 coders above, and then, for each stream that is left to byte codes, to the
 slowest coder for whole streams whose unpacking fits into what is left:
 
-* for text, the word code (from about 80 to 100 times xz's time), else the
+* for text, the word code (from about 130 times xz's time on prose; from
+  about 100 times without its recall of the words before), else the
   context models (from about 20 times), else token cells (from about 6 times);
 * for other data, the context models.
 
 Their costs stand in [src/unpack_time.hpp](src/unpack_time.hpp), at the slow
 end of what was measured on the Silesia corpus: token cells 80 ns for each byte
 that byte codes would pack the stream to plus 45 ns for each byte of it, the
-context models 700 ns for each such byte, the word code 1,600 and 520 ns. The
+context models 700 ns for each such byte; the word code 1,220 ns for each
+byte of the stream alone, and 930 ns without its recall (version 5 of the
+code, which is written where only that fits). The
 size that byte codes would pack to is the estimate described above, made
 first from small parts, so that most inputs find quickly that nothing slower
 fits. The slower coders nearly always pack smaller, but not always: byte codes
@@ -369,8 +382,8 @@ whole program), against the fixed codings:
 | `-s4` | 44.70 MB | 0.99 s | `-y` | 44.59 MB | 1.19 s |
 | `-s16` | 43.27 MB | 4.9 s | `-z` | 43.46 MB | 5.9 s |
 | `-s32` | 40.55 MB | 21.1 s | `-x` | 40.38 MB | 20.3 s |
-| `-s128` | 37.96 MB | 57 s | | | |
-| `-s1000` | 36.84 MB | 94 s | `-x -m4` | 36.66 MB | 95 s |
+| `-s128` | 37.96 MB | 59 s | | | |
+| `-s1000` | 36.79 MB | 134 s | `-x -m4` | 36.60 MB | 129 s |
 
 No file of the corpus, nor of 20 files of every kind, took longer to unpack
 than its setting allows, from `-s4` up. `-s` on its own keeps its bytes; on
@@ -393,11 +406,18 @@ and packing makes both at once. In an archive the choice
 is made per stream, one for each kind of file. With `-MN` only the paced
 coding is made: the memory of the other is not estimated.
 
-On the Silesia corpus `-smax` gives 36,648,894 bytes, against 36,655,849
-with `-x -m4` and 36,843,781 with `-s1000`: the X-ray picture keeps the
+Where that second coding takes the word code, the separators recall the
+separators before too (flag 4 of the word code), which `-x -m4` leaves out
+for its time.
+
+On the Silesia corpus `-smax` gives 36,583,850 bytes, against 36,597,454
+with `-x -m4` and 36,785,386 with `-s1000`: the text files take the word
+code with the separators recalling too, 6,649 bytes smaller than with
+`-x -m4` (nearly all on the source code of Samba) in about a quarter more
+time to unpack; the X-ray picture keeps the
 paced coding (0.19% smaller than with `-x -m4`, and unpacked in 0.03 s
 instead of 0.16 s), every other file the `-x -m4` one. On the 20 files of
-every kind it is 0.7% smaller than `-x -m4` (37,636,486 bytes against
+every kind, measured before the recall, it is 0.7% smaller than `-x -m4` (37,636,486 bytes against
 37,902,907): a ZIP archive 1.8% smaller and unpacked in 0.1 s instead of
 2.1 s, a 16-bit picture 2.8% smaller, the other files the same. Packing
 both at once on 12 cores took 229 s over the corpus against 186 s with
@@ -452,7 +472,7 @@ program less the packed and the unpacked data, the largest of any one file):
 | `-s16 -M256` | 43.48 MB | 4.2 s | 125 MiB |
 | `-s16 -M64` | 46.20 MB | 1.7 s | 52 MiB |
 | `-s16 -M16` | 49.44 MB | 0.9 s | 6 MiB |
-| `-s1000` | 36.84 MB | 98 s | 814 MiB |
+| `-s1000` | 36.79 MB | 134 s | 814 MiB |
 | `-s1000 -M256` | 38.55 MB | 89 s | 223 MiB |
 | `-s1000 -M64` | 45.41 MB | 16.5 s | 58 MiB |
 | xz -9e | 48.11 MB | 1.9 s | its window, up to 64 MiB |
@@ -1749,12 +1769,14 @@ does in an input whose H.264 video it takes (kind 19).
 whatever the coding, and the table holds one region of kind 23, the whole
 unpacked data. The word code follows to the end:
 [src/word_coding.hpp](src/word_coding.hpp) is the definition. In short: a
-version byte (4; 5 where the scale is below zero; 3 in codes written before
-the structure of the text, 2 before the network, 1 before the scale and the
-second spelling, all still read); a flag byte (1: line breaks that stand for
-a space are flagged after the next word; 2: line breaks are CR LF); from
-version 2 on, a byte with the scale (0 to 6): the limits of the tables' sizes
-are raised by that many doublings; in version 5 a signed byte (−6 to 6),
+version byte (6; 5 in codes written before the recall of the tokens before,
+4 before scales below zero, 3 before the structure of the text, 2 before
+the network, 1 before the scale and the second spelling, all still read); a
+flag byte (1: line breaks that stand for a space are flagged after the next
+word; 2: line breaks are CR LF; 4, from version 6 on: the separators recall
+the separators before as the words recall the words); from version 2 on, a
+byte with the scale (0 to 6): the limits of the tables' sizes are raised by
+that many doublings; from version 5 on a signed byte (−6 to 6),
 which below zero lowers them by that many doublings, for unpacking in less
 memory (at −6 the tables of a long text take 49 MiB instead of 700 to 840);
 a varint with the number of
@@ -1767,7 +1789,11 @@ is separators and words in turn; a token is its class code, its place in the
 class (or a new type, which is then spelled; a rare type is always spelled),
 and for a word in lower case its case form; all decisions are mixed from
 adaptive predictions in integer arithmetic, from version 3 with the votes of
-a small network on the path and the place, which learns as it codes. Only
+a small network on the path and the place, which learns as it codes, from
+version 6 with the two votes of the recall of the last 256 words (and with
+flag 4 of the last 256 separators): keys of 32 values in 8 bits, weights
+2^(key · query − log2(age) / 2) to within 2^−12 of the largest, the weights
+of their inputs in the mixing starting at zero. Only
 the context models at level
 4 write this kind. The word code holds no other stream; the stream inside a
 region of kind 18 to 22 or 24 may be of kind 23.

@@ -4106,9 +4106,10 @@ public:
     bool raws = false;
     // CompressOptions::time_allowed: above 100, whole streams may be coded
     // by slower coders as far as the time reaches; and when that is the
-    // word code, it is tried (`words`).
+    // word code, it is tried (`words`), with its recall of the words before
+    // or, quicker to unpack, without (`recall`).
     std::uint32_t allowed = 100;
-    bool words = false;
+    bool words = false, recall = true;
     bool slower = true;  // whether slower coders for whole streams may be chosen
     // CompressOptions::memory_allowed (0: no limit), and how much of it the
     // data that the stream being coded lies in takes while it is unpacked.
@@ -4526,12 +4527,16 @@ std::optional<std::vector<std::uint8_t>> encode_slower(std::span<const std::uint
         std::int64_t time;
         bool models, tokens, words;
         std::uint64_t memory;
+        bool recall = false;
     };
     const auto ways_for = [&](std::uint64_t packed) {
         std::vector<Way> ways;
+        // The word code with its recall of the words before, and where that
+        // does not fit, without it: unpacked in about three quarters of the time.
         if (text && n >= (std::uint64_t{1} << 14) && n <= kMaxWordInput)
-            ways.push_back({unpack_time::word_code(packed, n), true, false, true,
-                            word_detail::unpack_memory(n, 2 * n, word_detail::kMinScale, word_detail::kWordModelVersion)});
+            for (const bool recall : {true, false})
+                ways.push_back({unpack_time::word_code(n, recall), true, false, true,
+                                word_detail::unpack_memory(n, 2 * n, word_detail::kMinScale, word_detail::kWordModelVersion), recall});
         ways.push_back({unpack_time::context_models(packed), true, false, false, unpack_memory::context_models(n)});
         if (text && n >= (std::uint64_t{1} << 18))
             ways.push_back({unpack_time::token_cells(packed, n), false, true, false, unpack_memory::token_cells(kFastTokenContexts, kMinSlotBits, kMinWindowBits, n)});
@@ -4547,7 +4552,7 @@ std::optional<std::vector<std::uint8_t>> encode_slower(std::span<const std::uint
         for (const Way& w : ways_for(quick))
             if (pace.memory_fits(w.memory))
                 least = std::min(least, w.time - unpack_time::byte_codes(quick, n));
-        if (least * 2 > pace.left_for(quick) * 3)
+        if (least == INT64_MAX || least * 2 > pace.left_for(quick) * 3)
             return std::nullopt;
     }
     // The pace's own estimate when this is its whole input; for what is left
@@ -4584,9 +4589,11 @@ std::optional<std::vector<std::uint8_t>> encode_slower(std::span<const std::uint
                 slower.level = kMaxLevel;
         }
         own_pace.words = w != nullptr && w->words;
+        own_pace.recall = w != nullptr && w->recall;
         own_pace.slower = false;
         std::vector<std::uint8_t> out = encode_input(input, slower, both_ways, &own_pace, true);
         own_pace.words = false;
+        own_pace.recall = true;
         own_pace.slower = true;
         return out;
     };
@@ -4638,6 +4645,11 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
     if (words && (pace == nullptr || pace->words) && options.context_model && !options.token_cells && !options.byte_codes && options.level == kMaxLevel &&
         input.size() >= kMinWords && input.size() <= kMaxWordInput && looks_like_text(input)) {
         const bool beside = input.size() <= kUnscaledInput;
+        // Without a limit on the time or the memory (no pace), the separators
+        // recall theirs too: 0.08% smaller again, in about a third more time.
+        const bool slowest = pace == nullptr && options.time_allowed == kNoTimeLimit;
+        // Under a pace whose time the recall does not fit: the word code without it.
+        const std::uint8_t version = pace != nullptr && !pace->recall ? word_detail::kFifthVersion : 0;
         // Under a memory limit, the word code takes tables that fit, and the
         // context models are its rival only where they fit too; else byte codes.
         const auto memory = pace != nullptr ? static_cast<std::size_t>(pace->memory_left()) : std::size_t{0};
@@ -4664,7 +4676,7 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
         if (input.size() >= kWordsAloneInput && repeated_quads(input) >= kWordsAloneRepeats) {
             std::vector<std::uint8_t> code;
             try {
-                code = encode_words(input, kScaleBySize, 0, memory);
+                code = encode_words(input, kScaleBySize, version, memory, slowest);
             } catch (const std::bad_alloc&) {
                 code.clear();
             }
@@ -4674,17 +4686,17 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
         }
         std::future<std::vector<std::uint8_t>> as_words;
         if (beside)
-            as_words = std::async(std::launch::async, [&] { return encode_words(input, kScaleBySize, 0, memory); });
+            as_words = std::async(std::launch::async, [&] { return encode_words(input, kScaleBySize, version, memory, slowest); });
         std::vector<std::uint8_t> other = encode_input(input, rival, both_ways, pace, false);
         std::vector<std::uint8_t> code;
         try {
-            code = beside ? as_words.get() : encode_words(input, kScaleBySize, 0, memory);
+            code = beside ? as_words.get() : encode_words(input, kScaleBySize, version, memory, slowest);
         } catch (const std::bad_alloc&) {
             return other;  // no memory for the word code: the stream already made
         }
         if (code.empty())
             return other;  // no tables small enough
-        // The word code unpacks about three times as slowly: it is kept only
+        // The word code unpacks about four times as slowly: it is kept only
         // where it is a fiftieth smaller at least, not for a near tie, as on
         // a database whose records hold some text.
         std::vector<std::uint8_t> out = as_stream(code);
@@ -5404,7 +5416,7 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
         models.xz_speed = models.token_cells = models.byte_codes = false;
         models.context_model = true;
         models.level = kMaxLevel;
-        models.time_allowed = 100;
+        models.time_allowed = kNoTimeLimit;  // the slowest word code
         models.spare_time = nullptr;
         models.progress = {};
         auto rival = std::async(std::launch::async, [&] { return encode_stream(input, models); });

@@ -33,8 +33,8 @@ each of them from the start.
 | `-y` | byte codes for everything: finds repeats and codes the rest with Huffman codes, which give frequent bytes short codes | unpacks text 7 to 16 times as fast as with no option, but text packs a tenth to a half larger; other files come out the same |
 | `-x` | finds repeats, then predicts every bit from what came before it and spends bits by how sure the prediction was | the smallest output, 1% smaller than with no option, but slow to unpack (3 to 16 MB/s on text, executables and network models) |
 | `-s` | byte codes, and in the time they leave over the quickest coders that know the data: uncompressed pictures, sound, raw photographs | unpacks no slower than xz on four cores or more, and packs uncompressed pictures, sound and raw photographs far smaller than xz does |
-| `-sN` | as `-s`, with N times as much time to unpack as xz would need: more of the coders that know the data, then for whole streams token cells, context models and the word code, as far as the time reaches | one setting from xz's unpacking time up to the smallest output: on the Silesia corpus 45.1 MB unpacked in 0.85 s with `-s`, 43.3 MB in 4.9 s with `-s16`, 36.8 MB in 94 s with `-s1000` (xz: 48.1 MB in 1.9 s) |
-| `-smax` | as `-sN` with no limit on the time, and each stream coded as with `-x -m4` too, the smaller kept | the smallest output: on the Silesia corpus 36.65 MB, a little smaller than `-x -m4` (36.66 MB) and 0.5% smaller than `-s1000`; 0.7% smaller than `-x -m4` on 20 files of every kind. Packs both codings at once: on 12 cores a quarter longer than `-x -m4`, with two and a half times the processor time and up to twice the memory |
+| `-sN` | as `-s`, with N times as much time to unpack as xz would need: more of the coders that know the data, then for whole streams token cells, context models and the word code, as far as the time reaches | one setting from xz's unpacking time up to the smallest output: on the Silesia corpus 45.1 MB unpacked in 0.85 s with `-s`, 43.3 MB in 4.9 s with `-s16`, 36.8 MB in 134 s with `-s1000` (xz: 48.1 MB in 1.9 s) |
+| `-smax` | as `-sN` with no limit on the time, and each stream coded as with `-x -m4` too, the smaller kept | the smallest output: on the Silesia corpus 36.58 MB, a little smaller than `-x -m4` (36.60 MB) and 0.6% smaller than `-s1000`; 0.7% smaller than `-x -m4` on 20 files of every kind. Packs both codings at once: on 12 cores a quarter longer than `-x -m4`, with two and a half times the processor time and up to twice the memory |
 | `-MN` | with `-s`, `-sN` or `-smax`: unpacking takes at most N MiB of memory besides the data itself (a MiB, mebibyte, is 1,048,576 bytes; an MB, megabyte, 1,000,000); coders that would take more are left out, and the word code and token cells take smaller tables | with about xz's memory, smaller and as fast: on the Silesia corpus 46.2 MB unpacked in 1.7 s with `-s16 -M64`, with at most 52 MiB besides the data (xz: 48.1 MB in 1.9 s, with its 64 MiB window); 38.5 MB with `-s1000 -M256`. The packed and unpacked data are still held whole, which xz streams |
 | `-r` | as `-s`, but the sensor data of every raw photograph by the quick coder, what the camera compressed undone first and done again when unpacking | raw photographs unpack at hundreds of megabytes a second, packed only a few percent larger than with the slow coders |
 | `-1` | the format of FLZ 1.0, the first version: repeats and bytes written in plain bit fields, with no statistics | the fastest to unpack (234 MB/s), but the largest output; for programs that read only FLZ 1.0 |
@@ -201,6 +201,15 @@ itself may have been seen twice.
   every step of the path and of the place. The network learns while it
   codes, the same way when unpacking, in whole numbers, and makes the code
   1.3% to 4.5% smaller for about a third more time.
+- **Recall (attention).** The coder remembers the last 256 words, each with
+  the network's 32 hidden values from just before it. Before a word, it
+  compares the hidden values now with each remembered set: the words that
+  came after contexts like this one, and recent words more than old ones,
+  vote on every step of the path and of the place. This is the attention
+  of the large language models, small and in whole numbers. It makes the
+  code 0.2% (prose) to 0.9% (source code) smaller, 0.56% over eleven text
+  files, for about 28% more time; `-smax` lets the punctuation and spaces
+  between the words recall theirs too, a little smaller again.
 - **Structure.** The coder follows the open tags of markup, the open brackets,
   strings and comments of source code, and the columns of tables (the word
   that stood in the same column of the line above), and predicts from them
@@ -212,10 +221,10 @@ itself may have been seen twice.
   identifiers are cut at underscores and capitals, where that packs smaller.
 
 On eleven text files of 5 to 41 MB this makes `-x -m4` 13% to 34% smaller.
-The five text files of the Silesia corpus (a standard set) pack to 9.01 MB,
+The five text files of the Silesia corpus (a standard set) pack to 8.96 MB,
 where `-x -m4` packed them to 11.55 MB before, PPMd (in 7-Zip, at its
 strongest) to 12.12 MB and zpaq (at its strongest, as published) to 10.29 MB.
-Unpacking runs at about 1.1 to 3 MB/s, about three times as long as before
+Unpacking runs at about 0.9 to 2.8 MB/s, about four times as long as before
 on prose and source code, and takes about 700 MB of memory for a text of
 10 MB. A new word is spelled with the help of the words spelled before it,
 so even a list of words, where every word is new, packs 27% smaller. Short

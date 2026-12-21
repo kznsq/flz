@@ -44,7 +44,9 @@ inline constexpr std::int64_t kGifPixel = 6;         // a GIF picture's pixel, i
 // times vary by a third and more with the data; these are the slow ends.
 inline constexpr std::int64_t kTokenPacked = 80, kTokenUnpacked = 45;     // token cells (token_coding.hpp)
 inline constexpr std::int64_t kModelPacked = 700;                         // context models (model.hpp)
-inline constexpr std::int64_t kWordPacked = 1600, kWordUnpacked = 520;   // word code (word_coding.hpp)
+// The word code (word_coding.hpp), per byte of the stream alone: its time
+// follows the text, not what byte codes make of it. Prose is the slow end.
+inline constexpr std::int64_t kWordByte = 1220, kPlainWordByte = 930;  // with its recall of the words before, without
 // Deflate data written again, per decompressed byte, by the level of the
 // replay (deflate_coding.hpp).
 inline constexpr std::int64_t kReplayed[10] = {4, 5, 6, 8, 18, 25, 35, 60, 120, 160};
@@ -63,9 +65,9 @@ constexpr std::int64_t token_cells(std::uint64_t packed, std::uint64_t unpacked)
     return static_cast<std::int64_t>(packed) * kTokenPacked + static_cast<std::int64_t>(unpacked) * kTokenUnpacked;
 }
 constexpr std::int64_t context_models(std::uint64_t packed) { return static_cast<std::int64_t>(packed) * kModelPacked; }
-constexpr std::int64_t word_code(std::uint64_t packed, std::uint64_t unpacked)
+constexpr std::int64_t word_code(std::uint64_t unpacked, bool recall)
 {
-    return static_cast<std::int64_t>(packed) * kWordPacked + static_cast<std::int64_t>(unpacked) * kWordUnpacked;
+    return static_cast<std::int64_t>(unpacked) * (recall ? kWordByte : kPlainWordByte);
 }
 
 // xz's time for an input of `size` bytes, `stored` of them in blocks that
