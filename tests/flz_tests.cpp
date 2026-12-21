@@ -1801,6 +1801,12 @@ struct RawSpec {
     std::uint32_t fuji_bits = 0;
     std::uint32_t fuji_block = 768;
     bool fuji_fill = false;
+    // RAF only: the samples packed in this many bits each, the rows following
+    // each other bit by bit, the most significant bit first (0: two bytes per
+    // sample); with raf_bare the container has no TIFF header and is the
+    // samples themselves, two bytes each in the order big_endian gives.
+    std::uint32_t raf_packed_bits = 0;
+    bool raf_bare = false;
     std::optional<JpegSpec> jpeg;  // a generated JPEG for the preview instead of the stand-in
 };
 
@@ -2072,16 +2078,27 @@ Bytes generated_raf(const RawSpec& spec, bool pattern_tag, bool turned)
         scene.colours.assign(spec.colours.rbegin(), spec.colours.rend());
     const std::vector<std::uint16_t> samples = generated_mosaic(scene, rng);
     Bytes data;
-    if (spec.fuji_bits == 0) {
+    if (spec.fuji_bits == 0 && spec.raf_packed_bits != 0) {
+        const std::uint32_t bits = spec.raf_packed_bits;
+        std::uint64_t acc = 0;
+        std::uint32_t held = 0;
         for (const std::uint16_t v : samples) {
-            data.push_back(static_cast<std::uint8_t>(v));
-            data.push_back(static_cast<std::uint8_t>(v >> 8));
+            acc = acc << bits | static_cast<std::uint64_t>(v >> (14 - bits));
+            for (held += bits; held >= 8; held -= 8)
+                data.push_back(static_cast<std::uint8_t>(acc >> (held - 8)));
+        }
+        if (held != 0)
+            data.push_back(static_cast<std::uint8_t>(acc << (8 - held)));
+    } else if (spec.fuji_bits == 0) {
+        for (const std::uint16_t v : samples) {
+            data.push_back(static_cast<std::uint8_t>(spec.big_endian ? v >> 8 : v));
+            data.push_back(static_cast<std::uint8_t>(spec.big_endian ? v : v >> 8));
         }
     } else {
         data = fuji_compressed(spec, samples, scene.colours.empty() ? std::vector<std::uint8_t>{0, 1, 1, 2} : scene.colours);
     }
     const std::size_t tags_at = jpeg_at + preview.size(), container_at = (tags_at + tags.size() + 15) / 16 * 16;
-    const std::size_t strip = 2048, size = data.size();
+    const std::size_t strip = spec.raf_bare ? 0 : 2048, size = data.size();
     Bytes b(container_at + strip + size, 0);
     std::copy_n("FUJIFILMCCD-RAW 0201FF129502X-T1", 32, b.begin());
     std::copy_n("0540", 4, b.begin() + 60);
@@ -2097,6 +2114,10 @@ Bytes generated_raf(const RawSpec& spec, bool pattern_tag, bool turned)
     put_be(104, strip + size);
     std::copy(preview.begin(), preview.end(), b.begin() + static_cast<std::ptrdiff_t>(jpeg_at));
     std::copy(tags.begin(), tags.end(), b.begin() + static_cast<std::ptrdiff_t>(tags_at));
+    if (spec.raf_bare) {
+        std::copy(data.begin(), data.end(), b.begin() + static_cast<std::ptrdiff_t>(container_at));
+        return b;
+    }
     // The container: "II*\0", the directory at 8 with the entry 0xF000 pointing
     // to the directory at 26 with the size, bits and strip of the sensor data.
     const auto le = [&](std::size_t at, std::uint64_t v, int bytes) {
@@ -2113,7 +2134,7 @@ Bytes generated_raf(const RawSpec& spec, bool pattern_tag, bool turned)
     le(22, 0, 4);
     const std::uint32_t entries[][2] = {{0xF001, static_cast<std::uint32_t>(w)},
                                         {0xF002, static_cast<std::uint32_t>(h)},
-                                        {0xF003, spec.fuji_bits != 0 ? spec.fuji_bits : 14},
+                                        {0xF003, spec.fuji_bits != 0 ? spec.fuji_bits : spec.raf_packed_bits != 0 ? spec.raf_packed_bits : 14},
                                         {0xF007, static_cast<std::uint32_t>(strip)},
                                         {0xF008, static_cast<std::uint32_t>(size)}};
     le(26, std::size(entries), 2);
@@ -5564,6 +5585,69 @@ void test_raw()
         const std::vector<d::SensorRegion> rb = d::find_sensor_regions(bayer);
         CHECK(rb.size() == 1 && !rb[0].layout.pattern);
         CHECK(round_trip(bayer, flz::kDefaultLevel, 1) == bayer);
+        // Older cameras: X-Trans packed in 12 bits and Bayer in 14 (X-M1,
+        // XF10), and containers without a TIFF header that are the samples
+        // themselves in either byte order (FinePix S cameras); a container a
+        // sample short is not taken.
+        for (int kind = 0; kind < 5; ++kind) {
+            RawSpec old = spec;
+            old.colours = kind == 0 ? kXTrans : std::vector<std::uint8_t>{};
+            old.raf_packed_bits = kind == 0 ? 12 : kind == 1 ? 14 : 0;
+            old.raf_bare = kind >= 2;
+            old.big_endian = kind == 3;
+            Bytes file = generated_raf(old, kind == 0, false);
+            if (kind == 4) {
+                // The size in the header one sample less than the tags give.
+                const std::size_t size = 646 * 484 * 2 - 2;
+                for (int i = 0; i < 4; ++i)
+                    file[104 + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(size >> (24 - 8 * i));
+                CHECK(d::find_sensor_regions(file).empty());
+                continue;
+            }
+            const std::vector<d::SensorRegion> ro = d::find_sensor_regions(file);
+            CHECK(ro.size() == 1 && ro[0].layout.pattern == (kind == 0) && ro[0].layout.width == 646 &&
+                  ro[0].layout.height == 484 && ro[0].offset + ro[0].size == file.size());
+            if (ro.size() != 1)
+                continue;
+            if (kind < 2)
+                CHECK(ro[0].codec && ro[0].codec->params.codec == d::SensorCodec::kPacked &&
+                      ro[0].codec->params.bits == old.raf_packed_bits && ro[0].size == (646 * 484 * old.raf_packed_bits + 7) / 8);
+            else
+                CHECK(!ro[0].codec && ro[0].size == 646 * 484 * 2 && ro[0].layout.big_endian == old.big_endian);
+            Bytes other = file;
+            other[0] = 'X';
+            for (int coding = 1; coding < 4; ++coding) {
+                flz::CompressOptions options;
+                options.context_model = coding == 1;
+                options.byte_codes = coding == 2;
+                options.token_cells = coding == 3;
+                const Bytes packed = flz::compress(file, options);
+                CHECK(flz::decompress(packed) == file);
+                CHECK(packed.size() > 10 && (packed[8] & 1) != 0 && packed[10] == static_cast<std::uint8_t>(d::CodeKind::kSensor));
+                if (coding == 1 && packed.size() * 100 > flz::compress(other, options).size() * 101) {
+                    std::fprintf(stderr, "sensor coding of an older RAF %d does not pay\n", kind);
+                    ++g_failures;
+                }
+            }
+            flz::CompressOptions fast;
+            fast.raw_speed = true;
+            CHECK(flz::decompress(flz::compress(file, fast)) == file);
+            // Damaged headers and tags.
+            std::mt19937 damage(98 + static_cast<std::uint32_t>(kind));
+            for (int trial = 0; trial < 60; ++trial) {
+                Bytes bad = file;
+                if (trial % 3 == 0)
+                    bad.resize(damage() % bad.size());
+                for (int k = 0; k < 1 + trial % 4 && !bad.empty(); ++k) {
+                    const std::size_t at = trial % 2 == 0 ? damage() % 112 : 160 + old.preview + damage() % 40;
+                    if (at < bad.size())
+                        bad[at] = static_cast<std::uint8_t>(damage());
+                }
+                (void)d::find_sensor_regions(bad);
+                if (trial % 20 == 0)
+                    CHECK(round_trip(bad, flz::kDefaultLevel, 1) == bad);
+            }
+        }
         // Damaged headers, tags and container directories.
         std::mt19937 rng(97);
         for (int trial = 0; trial < 300; ++trial) {

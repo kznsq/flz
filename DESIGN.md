@@ -2162,7 +2162,19 @@ sample per pixel, stored two bytes per sample in the file's byte order in
 strips that follow each other, 64 KiB or more, with a pattern of red, green and
 blue of 2 to 8 samples a side (or none given: Bayer); and from Fujifilm RAF
 files, through the container of the sensor data that the header points to,
-the X-Trans pattern taken from the Fuji tag 0x0131. Sensor data of a RAF file
+the X-Trans pattern taken from the Fuji tag 0x0131. Data packed in the bits per
+sample the container gives (12 or 14 in Fujifilm's cameras up to about 2018:
+X-M1, X10, X20, XQ1, XQ2, XF10, the EXR compacts) is a region of packed data
+(raw_codecs.hpp). The oldest cameras (FinePix S-series, the GX680 back) write no
+container: the data the header points to is the samples themselves, two bytes
+each, as many as the Fuji tag 0x0100 gives (height, width), in the byte order
+whose rows look smoother, since it differs from camera to camera. On 34
+Fujifilm files of CC0 terms this finds the sensor data in all of them, where 9
+were found before: -r packs them 9.9% smaller, the default 3.8% and -x -m4
+3.5%, and two kinds of file pack larger, since their samples suit the context
+models better than the sensor model: the S5500, whose samples use a fifth of
+their range (17.7% larger with -x -m4), and the GX680 back, whose samples are a
+sixth saturated (3.2%). Sensor data of a RAF file
 that starts with the header of Fujifilm's lossless compression is a region as
 far as its block sizes reach, its samples placed by the tag read backwards
 (Bayer: red, green, green, blue); the encoder leaves it in the main stream
