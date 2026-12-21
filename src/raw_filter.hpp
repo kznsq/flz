@@ -17,8 +17,14 @@
 // 0xF000, the width (0xF001), height (0xF002), bits per sample (0xF003) and
 // the strip offset (0xF007, from the start of the container) and size (0xF008).
 // The data is taken when it is two bytes per sample in the container's byte
-// order; the X-Trans pattern comes from the Fuji tag 0x0131 (36 colours), and
-// a file without it is taken as Bayer. Data that starts with the header of
+// order, or packed in the bits per sample given, the rows following each other
+// bit by bit (12 or 14 bits in cameras up to about 2018: raw_codecs.hpp); the
+// X-Trans pattern comes from the Fuji tag 0x0131 (36 colours), and a file
+// without it is taken as Bayer. In files of the oldest cameras the container
+// has no TIFF header: it is the sensor data itself, two bytes per sample, as
+// many as the Fuji tag 0x0100 gives (height and width), in the byte order
+// whose rows look smoother (it differs from camera to camera). Data that
+// starts with the header of
 // Fujifilm's lossless compression (fuji_coding.hpp) is taken too, as far as its
 // block sizes reach: its samples are placed by the X-Trans pattern of the tag
 // read backwards (from the last colour to the first), or for Bayer by red,
@@ -256,8 +262,22 @@ inline std::uint32_t be32(std::span<const std::uint8_t> d, std::uint64_t at)
                               : 0;
 }
 
-// The sensor region of a Fujifilm RAF file, if it holds uncompressed data or
-// Fujifilm's lossless compressed data (see the top of the file).
+// Whether two-byte samples, `width` to a row, look smoother read big-endian
+// than little-endian: judged on up to 64 rows from the middle of `data`.
+inline bool smoother_big_endian(std::span<const std::uint8_t> data, std::uint64_t width, std::uint64_t height)
+{
+    const std::uint64_t rows = std::min<std::uint64_t>(height, 64), first = (height - rows) / 2;
+    std::vector<std::uint16_t> big(static_cast<std::size_t>(width * rows)), little(big.size());
+    const std::uint8_t* p = data.data() + first * width * 2;
+    for (std::size_t i = 0; i < big.size(); ++i) {
+        big[i] = static_cast<std::uint16_t>(p[2 * i] << 8 | p[2 * i + 1]);
+        little[i] = static_cast<std::uint16_t>(p[2 * i + 1] << 8 | p[2 * i]);
+    }
+    return codec_detail::roughness(big.data(), width, rows, width) < codec_detail::roughness(little.data(), width, rows, width);
+}
+
+// The sensor region of a Fujifilm RAF file, if it holds uncompressed, packed
+// or Fujifilm's lossless compressed data (see the top of the file).
 inline bool raf_region(std::span<const std::uint8_t> input, SensorRegion& r)
 {
     static constexpr char kMagic[] = "FUJIFILMCCD-RAW ";
@@ -269,20 +289,11 @@ inline bool raf_region(std::span<const std::uint8_t> input, SensorRegion& r)
         return false;
     const std::span<const std::uint8_t> container =
         input.subspan(static_cast<std::size_t>(container_at), static_cast<std::size_t>(container_size));
-    const Tiff t(container);
-    if (!t.valid())
-        return false;
-    const Entry sub = entry_of(t, t.u32(4), 0xF000);
-    if (!sub.present || sub.count != 1)
-        return false;
-    const std::uint64_t at = value(t, sub, 0);
-    const std::uint64_t width = value(t, entry_of(t, at, 0xF001), 0), height = value(t, entry_of(t, at, 0xF002), 0);
-    const std::uint64_t bits = value(t, entry_of(t, at, 0xF003), 0);
-    const std::uint64_t start = value(t, entry_of(t, at, 0xF007), 0), size = value(t, entry_of(t, at, 0xF008), 0);
-    if (!t.has(start, size))
-        return false;
-    // The Fuji tags: a big-endian count, then entries of a tag, a size and the data.
+    // The Fuji tags: a big-endian count, then entries of a tag, a size and the
+    // data. Tag 0x0100 holds the height and width of the sensor data as two
+    // big-endian 16-bit numbers.
     const std::uint8_t* xtrans = nullptr;
+    std::uint64_t tag_width = 0, tag_height = 0;
     if (tags_at <= input.size() && tags_size <= input.size() - tags_at && tags_size >= 4) {
         const std::span<const std::uint8_t> tags = input.subspan(static_cast<std::size_t>(tags_at), static_cast<std::size_t>(tags_size));
         const std::uint64_t count = be32(tags, 0);
@@ -292,11 +303,38 @@ inline bool raf_region(std::span<const std::uint8_t> input, SensorRegion& r)
             const std::uint64_t length = static_cast<std::uint64_t>(tags[e + 2]) << 8 | tags[e + 3];
             if (length > tags.size() - e - 4)
                 break;
+            const std::uint8_t* v = tags.data() + e + 4;
             if (tag == 0x0131 && length == 36)
-                xtrans = tags.data() + e + 4;
+                xtrans = v;
+            if (tag == 0x0100 && length >= 4) {
+                tag_height = static_cast<std::uint64_t>(v[0]) << 8 | v[1];
+                tag_width = static_cast<std::uint64_t>(v[2]) << 8 | v[3];
+            }
             e += 4 + length;
         }
     }
+    const Tiff t(container);
+    if (!t.valid()) {
+        // Older cameras: the container is the sensor data itself, two bytes per
+        // sample in either byte order, as many as tag 0x0100 gives.
+        if (tag_width == 0 || tag_height == 0 || container_size != tag_width * tag_height * 2 ||
+            container_size < kMinSensorBytes)
+            return false;
+        SensorLayout layout{tag_width, tag_height, smoother_big_endian(container, tag_width, tag_height), false};
+        if (xtrans != nullptr && !layout_from_colours(6, xtrans, layout))
+            return false;
+        r = SensorRegion{container_at, container_size, layout, std::nullopt, std::nullopt, 0};
+        return true;
+    }
+    const Entry sub = entry_of(t, t.u32(4), 0xF000);
+    if (!sub.present || sub.count != 1)
+        return false;
+    const std::uint64_t at = value(t, sub, 0);
+    const std::uint64_t width = value(t, entry_of(t, at, 0xF001), 0), height = value(t, entry_of(t, at, 0xF002), 0);
+    const std::uint64_t bits = value(t, entry_of(t, at, 0xF003), 0);
+    const std::uint64_t start = value(t, entry_of(t, at, 0xF007), 0), size = value(t, entry_of(t, at, 0xF008), 0);
+    if (!t.has(start, size))
+        return false;
     const std::span<const std::uint8_t> strip = container.subspan(static_cast<std::size_t>(start), static_cast<std::size_t>(size));
     if (FujiData fuji; read_fuji_header(strip, fuji.header)) {
         const FujiHeader& h = fuji.header;
@@ -314,13 +352,28 @@ inline bool raf_region(std::span<const std::uint8_t> input, SensorRegion& r)
         r = SensorRegion{container_at + start, data_size, layout, fuji, std::nullopt, 0};
         return true;
     }
-    if (width == 0 || height == 0 || bits < 9 || bits > 16 || width > t.size() / 2 / height || size != width * height * 2 ||
-        size < kMinSensorBytes)
+    if (width == 0 || height == 0 || bits < 9 || bits > 16 || width > codec_detail::kMaxSide ||
+        height > codec_detail::kMaxSide || width > t.size() / height || size < kMinSensorBytes)
         return false;
     SensorLayout layout{width, height, t.big_endian(), false};
     if (xtrans != nullptr && !layout_from_colours(6, xtrans, layout))
         return false;
-    r = SensorRegion{container_at + start, size, layout, std::nullopt, std::nullopt, 0};
+    if (size == width * height * 2) {
+        r = SensorRegion{container_at + start, size, layout, std::nullopt, std::nullopt, 0};
+        return true;
+    }
+    // Packed data: the rows follow each other bit by bit, `bits` to a sample
+    // (12 or 14 in older cameras); raw_codecs.hpp finds the order of the bits.
+    CodecSource source;
+    CodecParams& p = source.params;
+    p.codec = SensorCodec::kPacked;
+    p.grid = {width, height, width, height, 1, 1};
+    p.bits = static_cast<std::uint32_t>(bits);
+    if (bits == 16 || size != codec_detail::packed_size(p, height))
+        return false;
+    source.spans.emplace_back(0, size);
+    layout.big_endian = false;
+    r = SensorRegion{container_at + start, size, layout, std::nullopt, std::move(source), 0};
     return true;
 }
 
