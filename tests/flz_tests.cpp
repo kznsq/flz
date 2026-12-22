@@ -6527,7 +6527,9 @@ void test_memory_allowed(const fs::path& dir)
         options.memory_allowed = std::uint64_t{mib} << 20;
         const Bytes packed = flz::compress(text, options);
         CHECK(flz::decompress(packed) == text);
-        CHECK(packed.size() >= last);
+        // Less memory never packs better, but for the few bytes that smaller
+        // tables may save on a text of so few different words.
+        CHECK(packed.size() * 1000 >= last * 999);
         last = packed.size();
         if (mib == 1)
             CHECK(packed[8] == d::kByteCodes || packed[8] == (d::kByteCodes | d::kCodeRegions));
@@ -7548,8 +7550,8 @@ void test_word_coding(const fs::path& dir)
         }
     }
     // Paced (xz_speed), as the time grows, prose takes the word code first
-    // without its recall (version 5), quicker to unpack, then with it, and
-    // never the other way round; every one decodes.
+    // without its recall (version 5), quicker to unpack, then with it, then
+    // after the primer, and never the other way round; every one decodes.
     {
         namespace w = d::word_detail;
         const auto version = [&](const Bytes& p) {
@@ -7563,14 +7565,15 @@ void test_word_coding(const fs::path& dir)
         flz::CompressOptions paced;
         paced.xz_speed = true;
         std::vector<int> seen;
-        for (std::uint32_t time = 2000; time <= 400000 && (seen.empty() || seen.back() != w::kWordModelVersion); time += time / 5) {
+        for (std::uint32_t time = 2000; time <= 400000 && (seen.empty() || seen.back() != w::kPrimedVersion); time += time / 5) {
             paced.time_allowed = time;
             const Bytes p = flz::compress(prose, paced);
             CHECK(flz::decompress(p) == prose);
             seen.push_back(version(p));
         }
-        CHECK(std::is_sorted(seen.begin(), seen.end()) && std::find(seen.begin(), seen.end(), int{w::kFifthVersion}) != seen.end() &&
-              !seen.empty() && seen.back() == w::kWordModelVersion);
+        for (const std::uint8_t v : {w::kFifthVersion, w::kWordModelVersion, w::kPrimedVersion})
+            CHECK(std::find(seen.begin(), seen.end(), int{v}) != seen.end());
+        CHECK(std::is_sorted(seen.begin(), seen.end()));
     }
     for (int coding = 0; coding < 4; ++coding) {
         flz::CompressOptions o;
@@ -7583,7 +7586,7 @@ void test_word_coding(const fs::path& dir)
     // Archives fixed when the coding was introduced (the first version of
     // the code) and when it got its second, third, fourth and sixth versions;
     // the sixth with the words alone recalling and with the separators too.
-    // The last two are made again, byte for byte, on every machine.
+    // The codes of the last two are made again, byte for byte, on every machine.
     CHECK(flz::decompress(read_file(dir / "words_m4x.flz")) == generated_prose(40000, 32, false));
     CHECK(flz::decompress(read_file(dir / "words2_m4x.flz")) == generated_prose(40000, 32, false));
     CHECK(flz::decompress(read_file(dir / "words3_m4x.flz")) == generated_prose(40000, 32, false));
@@ -7592,12 +7595,191 @@ void test_word_coding(const fs::path& dir)
         const Bytes small = generated_prose(40000, 32, false);
         const Bytes six = read_file(dir / "words6_m4x.flz"), six_all = read_file(dir / "words6_all_m4x.flz");
         CHECK(flz::decompress(six) == small && flz::decompress(six_all) == small);
-        CHECK(flz::compress(small, options) == six);
+        const auto code_of = [&](const Bytes& p) {
+            std::vector<d::CodeRegion> regions;
+            std::size_t at = 9;
+            CHECK(p.size() > at && d::read_code_regions(p, at, small.size(), regions) && regions.size() == 1 &&
+                  regions[0].kind == d::CodeKind::kWords && at < p.size());
+            return at < p.size() ? Bytes(p.begin() + static_cast<std::ptrdiff_t>(at), p.end()) : Bytes{};
+        };
+        CHECK(code_of(six) == d::encode_words(small, d::kScaleBySize, d::word_detail::kWordModelVersion));
+        CHECK(code_of(six_all) == d::encode_words(small, d::kScaleBySize, d::word_detail::kWordModelVersion, 0, true));
+        // Without a limit on the time, never larger than with the words alone recalling.
         flz::CompressOptions slowest = options;
         slowest.time_allowed = flz::kNoTimeLimit;
-        CHECK(flz::compress(small, slowest) == six_all);
-        CHECK(region_kinds(six_all, small.size()) == std::vector<d::CodeKind>{d::CodeKind::kWords});
+        const Bytes smallest = flz::compress(small, slowest);
+        CHECK(flz::decompress(smallest) == small && smallest.size() <= six_all.size());
     }
+}
+
+// The word code after the primer (word_coding.hpp, kPrimedVersion): exact on
+// texts of every shape, at any scale and under a memory limit; short texts
+// of English take it at the highest level of the context models and pack
+// far smaller than without it; the primer itself never changes.
+void test_primed_words(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    namespace w = d::word_detail;
+    namespace p = d::word_primer;
+    const auto text = [](const std::string& s) { return Bytes(s.begin(), s.end()); };
+    const auto exact = [](const Bytes& data, const Bytes& code) {
+        Bytes back(data.size());
+        return !code.empty() && code[0] == w::kPrimedVersion && d::decode_words(code, back) && back == data;
+    };
+    // Every byte of the primer and of its classes is part of the format:
+    // these are the sums (FNV-1a) of the ones that archives were made with.
+    {
+        std::uint64_t sum = 14695981039346656037u;
+        const auto add = [&](const auto& bytes) {
+            for (const auto b : bytes)
+                sum = (sum ^ static_cast<std::uint8_t>(b)) * 1099511628211u;
+        };
+        std::size_t bytes = 0;
+        for (const std::string_view part : p::kText) {
+            add(part);
+            bytes += part.size();
+        }
+        CHECK(bytes == p::kBytes);
+        const std::uint64_t text_sum = sum;
+        add(p::kSeparatorTree);
+        add(p::kSeparatorClasses);
+        add(p::kWordTree);
+        add(p::kWordClasses);
+        if (text_sum != 12479097198479879131u || sum != 12218711196359070244u) {
+            std::fprintf(stderr, "the primer changed: %llu %llu\n", static_cast<unsigned long long>(text_sum), static_cast<unsigned long long>(sum));
+            ++g_failures;
+        }
+        const w::Primer& primer = w::primer();
+        CHECK(primer.tokens.type.size() == p::kTokens);
+        for (std::size_t k = 0; k < 2; ++k) {
+            CHECK(primer.tokens.types[k].text.size() == primer.of_type[k].size() && primer.tree[k].rare >= 0);
+            for (const int c : primer.of_type[k])
+                CHECK(c >= 0 && static_cast<std::size_t>(c) < primer.tree[k].count);
+        }
+    }
+    std::string all;
+    for (int b = 0; b < 256; ++b)
+        all += static_cast<char>(b);
+    std::string whole;
+    for (const std::string_view part : p::kText)
+        whole += part;
+    // Texts of every shape, one that is the primer itself, and data that is no text.
+    std::vector<Bytes> inputs = {
+        text("a"), text(" "), text("\n"), text("\r\n"), text(std::string(33, 'a')), text(std::string(20000, ' ')), text(all + all), text(whole),
+        text("I A AB Ab aB ABc A1 1A McDonald iPhone HTMLParser getFooBar max_len_x __init__ _x_ X_ \xc3\x84rger I'm O'Neil U.S.A. a.B\n"),
+        text("the the the The THE of of of zyxgor zyxgor Zyxgor zyxgor\r\n\r\n"),
+        generated_text(60000, 40), generated_source(60000, 41), generated_xml(60000, 42), generated_prose(60000, 43, true), generated_prose(60000, 44, false),
+    };
+    for (const auto& [name, data] : generated_inputs(3000, 45))
+        inputs.push_back(data);
+    for (const Bytes& data : inputs)
+        CHECK(exact(data, d::encode_words(data, d::kScaleBySize, w::kPrimedVersion)));
+    const Bytes source = generated_source(60000, 41);
+    for (const int scale : {w::kMinScale, -2, 1, w::kMaxScale})
+        CHECK(exact(source, d::encode_words(source, scale, w::kPrimedVersion)));
+    CHECK(exact(source, d::encode_words(source, d::kScaleBySize, w::kPrimedVersion, 0, true)));
+    {
+        const std::size_t tokens = w::tokenize(source, true).type.size();
+        const std::size_t limit = w::unpack_memory(source.size(), tokens, 0, w::kPrimedVersion) - 1;
+        CHECK(limit > w::unpack_memory(source.size(), tokens, 0, w::kWordModelVersion));
+        const Bytes fitted = d::encode_words(source, 0, w::kPrimedVersion, limit);
+        CHECK(exact(source, fitted) && static_cast<std::int8_t>(fitted[2]) < 0);
+        CHECK(d::encode_words(source, 0, w::kPrimedVersion, 1u << 20).empty());
+    }
+    // The moves of the primer's words to other classes: what is written is
+    // read; a move to a class that takes no words, past the last word, or cut
+    // short is refused.
+    {
+        const w::Primer& primer = w::primer();
+        const w::ClassTree& tree = primer.tree[1];
+        std::vector<w::ClassMove> moves;
+        std::size_t to = 0;
+        for (std::uint32_t id = 0; id < primer.of_type[1].size(); id += 1 + id / 7) {
+            do
+                to = (to + 1) % tree.count;
+            while (!w::takes_types(tree, to));
+            moves.emplace_back(id, static_cast<int>(to));
+        }
+        moves.emplace_back(static_cast<std::uint32_t>(primer.of_type[1].size() - 1), static_cast<int>(to));
+        const auto read = [&](const Bytes& code, std::vector<int>& classes) {
+            std::size_t at = 0;
+            classes = primer.of_type[1];
+            try {
+                w::read_moves(code, at, tree, classes);
+            } catch (const w::Damaged&) {
+                return false;
+            }
+            return at == code.size();
+        };
+        Bytes code;
+        w::write_moves(code, moves, tree.count);
+        std::vector<int> expected = primer.of_type[1], got;
+        for (const auto& [id, c] : moves)
+            expected[id] = c;
+        CHECK(read(code, got) && got == expected);
+        code.pop_back();
+        CHECK(!read(code, got));
+        Bytes rare, past;
+        w::write_moves(rare, {{5, tree.rare}}, tree.count);
+        w::write_moves(past, {{static_cast<std::uint32_t>(primer.of_type[1].size()), static_cast<int>(to)}}, tree.count);
+        CHECK(!read(rare, got) && !read(past, got));
+        CHECK(!read({0xff, 0xff, 0x7f}, got));
+    }
+    const Bytes letter = text(
+        "The harbour master came down to the quay a little before seven, when the fog had begun to lift and the first of the fishing boats could be "
+        "seen beyond the wall. He had been awake for most of the night, and he did not like what he had read in the letter that lay in his pocket. "
+        "\"You are early,\" said the woman who sold bread at the corner. \"Is there any news of the ship?\"\n\n"
+        "\"None that I would call good,\" he answered. \"She should have been here on Tuesday. If the wind had turned, they would have sent word from "
+        "the island, and nobody has heard anything at all.\" He bought a loaf, although he was not hungry, and walked on towards the lighthouse.\n\n"
+        "It was not the first time that a ship had been late. In the winter of the great storm three of them had been given up for lost, and all "
+        "three had come home, one after another, with their sails in rags and their crews half starved. People still talked about it. But that had "
+        "been many years ago, when he was a young man and believed that everything would be right in the end. Now he counted the days, as his "
+        "father had done before him, and wrote them down in the book which he kept beside the lamp.\n");
+    // Short English takes it, far smaller than the context models alone.
+    flz::CompressOptions options, models;
+    options.context_model = models.context_model = true;
+    options.level = flz::kMaxLevel;
+    models.level = flz::kDefaultLevel;
+    const auto version = [](const Bytes& packed, std::size_t size) {
+        std::vector<d::CodeRegion> regions;
+        std::size_t at = 9;
+        if (packed.size() <= at || (packed[8] & 1) == 0 || !d::read_code_regions(packed, at, size, regions) || regions.size() != 1 ||
+            regions[0].kind != d::CodeKind::kWords || at >= packed.size())
+            return 0;
+        return static_cast<int>(packed[at]);
+    };
+    const Bytes packed = flz::compress(letter, options);
+    CHECK(version(packed, letter.size()) == w::kPrimedVersion && flz::decompress(packed) == letter);
+    CHECK(packed.size() * 100 < flz::compress(letter, models).size() * 85);
+    // With a memory limit that leaves room for it, too; with less, not.
+    flz::CompressOptions limited;
+    limited.xz_speed = true;
+    limited.time_allowed = flz::kNoTimeLimit;
+    for (const std::uint64_t mib : {100u, 40u}) {
+        limited.memory_allowed = mib << 20;
+        const Bytes held = flz::compress(letter, limited);
+        CHECK((version(held, letter.size()) == w::kPrimedVersion) == (mib == 100) && flz::decompress(held) == letter);
+    }
+    // Texts of fewer than 512 bytes do not take it, nor do the other codings.
+    const Bytes line(letter.begin(), letter.begin() + 511);
+    CHECK(version(flz::compress(line, options), line.size()) == 0);
+    CHECK(version(flz::compress(letter, models), letter.size()) == 0);
+    // An archive fixed when the primer was introduced, made again byte for byte on every machine.
+    const Bytes fixed = read_file(dir / "words7_m4x.flz");
+    CHECK(flz::decompress(fixed) == letter);
+    CHECK(packed == fixed);
+    // Any byte of the code changed: refused or other text, never a fault.
+    const Bytes code = d::encode_words(letter, d::kScaleBySize, w::kPrimedVersion);
+    CHECK(exact(letter, code));
+    Bytes back(letter.size());
+    for (std::size_t at = 0; at < code.size(); at += at < 24 ? 1 : 97) {
+        Bytes bad = code;
+        bad[at] = static_cast<std::uint8_t>(bad[at] ^ 0x15);
+        CHECK(!d::decode_words(bad, back) || back != letter);
+        CHECK(!d::decode_words(std::span(code).first(std::min<std::size_t>(at, 12)), back));
+    }
+    Bytes shorter(letter.size() - 1), longer(letter.size() + 1);
+    CHECK(!d::decode_words(code, shorter) && !d::decode_words(code, longer));
 }
 
 void test_corrupt_input(const fs::path& dir)
@@ -7645,8 +7827,13 @@ void test_corrupt_input(const fs::path& dir)
         options.byte_codes = true;
         archives.push_back(flz::compress(data, options));
     }
-    for (const Bytes& good : archives) {
-        for (int trial = 0; trial < 3000; ++trial) {
+    // Every trial of a text coded after the primer reads the primer first,
+    // which takes a seventh of a second: fewer of them.
+    const std::size_t primed = archives.size();
+    archives.push_back(read_file(dir / "words7_m4x.flz"));
+    for (std::size_t a = 0; a < archives.size(); ++a) {
+        const Bytes& good = archives[a];
+        for (int trial = 0; trial < (a == primed ? 200 : 3000); ++trial) {
             Bytes bad = good;
             switch (trial % 4) {
                 case 0:  // a few flipped bits
@@ -8179,6 +8366,7 @@ int main(int argc, char* argv[])
         {"number coding", test_number_coding},
         {"literal contexts", test_literal_contexts},
         {"word coding", test_word_coding},
+        {"primed words", test_primed_words},
         {"quick pictures", [](const fs::path&) { test_quick_pictures(); }},
         {"sample coding", test_sample_coding},
         {"xz speed", test_xz_speed},

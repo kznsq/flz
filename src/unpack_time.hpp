@@ -47,6 +47,8 @@ inline constexpr std::int64_t kModelPacked = 700;                         // con
 // The word code (word_coding.hpp), per byte of the stream alone: its time
 // follows the text, not what byte codes make of it. Prose is the slow end.
 inline constexpr std::int64_t kWordByte = 1220, kPlainWordByte = 930;  // with its recall of the words before, without
+// The primer that a short text may be coded after (word_primer.hpp), once.
+inline constexpr std::int64_t kPrimer = 170'000'000;
 // Deflate data written again, per decompressed byte, by the level of the
 // replay (deflate_coding.hpp).
 inline constexpr std::int64_t kReplayed[10] = {4, 5, 6, 8, 18, 25, 35, 60, 120, 160};

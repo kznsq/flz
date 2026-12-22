@@ -210,6 +210,14 @@ itself may have been seen twice.
   code 0.2% (prose) to 0.9% (source code) smaller, 0.56% over eleven text
   files, for about 28% more time; `-smax` lets the punctuation and spaces
   between the words recall theirs too, a little smaller again.
+- **A primer for short texts.** What the coder learns of a language, a short
+  text has to pay for word by word. So for text of 512 bytes to 2 MiB, both
+  sides first read the same built-in text of 105 KB (prose, technical writing,
+  markup, data, program source, and a little of seven other languages) and
+  start with what they learned from it. Sixty text files of 2 to 200 KB from a
+  Mac's system folders pack 19% smaller on average (longer texts gain less,
+  and a Polish novel nothing), and take about 0.15 seconds longer to unpack,
+  once per archive.
 - **Structure.** The coder follows the open tags of markup, the open brackets,
   strings and comments of source code, and the columns of tables (the word
   that stood in the same column of the line above), and predicts from them
@@ -292,7 +300,7 @@ against 81%), faster and in less memory.
 `-m0` to `-m4` set how many earlier positions the encoder examines for each
 match, and so how long packing takes. At level 4, context models and words
 also use more contexts for text (smaller output, slower unpacking), context
-models also code text of 16 KiB or more as words with classes (above), and
+models also code text of 512 bytes or more as words with classes (above), and
 the automatic choice codes all text of 4 KiB or more both ways, keeping the
 smaller.
 

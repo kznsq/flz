@@ -109,6 +109,23 @@
 // separators recall theirs too: 0.08% smaller again in about a third more
 // time, for the smallest output however long unpacking takes.
 //
+// The primer (kPrimedVersion): what the code learns of a language, a short
+// text has to pay for word by word. So a short text can be coded after the
+// primer (word_primer.hpp), a text of 105 KB that both ends hold: prose of
+// many kinds, technical writing, markup, data and program text, a little of
+// seven other languages. Both ends first code the primer, to nowhere; what
+// that leaves (the words with their classes and places, every table, weight
+// and row of the network, the recall) is where the text itself starts. The
+// text has the primer's class trees and classes, which are part of the
+// format, instead of its own. Words that are new to the primer join the
+// class that their neighbours speak for; words of the primer that the text
+// uses in another way, or that come only once in the primer, are moved to
+// another class before the primer is coded, where that saves more than the
+// few bytes that say so. Program source, scripts, manuals and web pages of
+// 2 to 200 KB get 19% smaller on average, a Polish novel no smaller, for
+// about a seventh of a second more to unpack; from one or two million
+// bytes on, a text's own classes are worth more than the primer.
+//
 // Sizes. The tables grow with the number of tokens up to limits (buckets of
 // 2^18 groups for most contexts of words, a history of 2^25 tokens) that
 // suit texts of up to 128 MiB. A larger text has the limits raised by a
@@ -120,7 +137,8 @@
 // 1.7, 2.5 and 4 times the memory, at about the same speed. The network's
 // tables of tokens grow to 2^14 rows per input, and with the scale to 2^17.
 //
-// The code: a version byte (kWordModelVersion; kFirstVersion, kSecondVersion,
+// The code: a version byte (kWordModelVersion, or kPrimedVersion after the
+// primer; kFirstVersion, kSecondVersion,
 // kThirdVersion, kFourthVersion and kFifthVersion for codes written before
 // the scale and the second spelling, before the network, before the
 // structure, before scales below zero and before the recall, which are
@@ -134,8 +152,9 @@
 // number of separator-and-word pairs; the class tree of the separators, then
 // that of the words, each a varint of the number of classes and, per class
 // in tree order, a byte with the length of its code and a byte of flags (1:
-// one type only, 2: the rare class); then the range-coded decisions to the
-// end.
+// one type only, 2: the rare class), or, in kPrimedVersion, which has the
+// trees of the primer, the separators, then the words, of the primer that
+// change their class (write_moves); then the range-coded decisions to the end.
 #pragma once
 
 #include <algorithm>
@@ -149,12 +168,14 @@
 #include <new>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "code_filter.hpp"
 #include "model.hpp"
+#include "word_primer.hpp"
 
 #if defined(__ARM_FEATURE_DOTPROD)
 #include <arm_neon.h>
@@ -169,6 +190,7 @@ inline constexpr std::uint8_t kThirdVersion = 3;      // and the network
 inline constexpr std::uint8_t kFourthVersion = 4;     // and the structure of the text: markup, nesting, columns
 inline constexpr std::uint8_t kFifthVersion = 5;      // and scales below zero, for less memory
 inline constexpr std::uint8_t kWordModelVersion = 6;  // and the recall of the tokens before
+inline constexpr std::uint8_t kPrimedVersion = 7;     // the sixth version after the primer
 inline constexpr int kMaxScale = 6;  // the largest scale a decoder takes; the encoder writes up to 4
 inline constexpr int kMinScale = -6;  // the smallest, from kFifthVersion on
 inline constexpr std::size_t kMaxToken = 32;  // bytes of a word or of a separator
@@ -1641,20 +1663,24 @@ public:
 
     std::array<Kept, 2> kept_;  // separators, words
 
-    // Packs `t`, whose types have the classes `of_type`, to `out`.
-    void encode(const Tokens& t, const std::array<std::vector<int>, 2>& of_type, std::vector<std::uint8_t>& out)
+    // Packs `t`, whose types have the classes `of_type`, to `out`. The first
+    // `primed` tokens are the primer: learnt from, but not written.
+    void encode(const Tokens& t, const std::array<std::vector<int>, 2>& of_type, std::vector<std::uint8_t>& out, std::size_t primed = 0)
     {
         BitEncoder encoder(out);
         encoder_ = &encoder;
-        run(&t, &of_type, {});
+        run(&t, &of_type, primed, {});
         encoder.finish();
     }
-    // Unpacks `in` to `output`, which it must fill exactly; throws Damaged otherwise.
-    void decode(std::span<const std::uint8_t> in, std::span<std::uint8_t> output)
+    // Unpacks `in` to `output`, which it must fill exactly; throws Damaged
+    // otherwise. With `primer`, whose types have the classes `of_type`, its
+    // tokens, counted in the constructor's `pairs`, come first.
+    void decode(std::span<const std::uint8_t> in, std::span<std::uint8_t> output, const Tokens* primer = nullptr,
+                const std::array<std::vector<int>, 2>* of_type = nullptr)
     {
         BitDecoder decoder(in);
         decoder_ = &decoder;
-        run(nullptr, nullptr, output);
+        run(primer, of_type, primer != nullptr ? primer->type.size() : 0, output);
     }
 
     // The sizes of the tables: per context of each model the binary logarithm
@@ -1909,10 +1935,16 @@ private:
         return t >= kRareBase ? (((i - back) & 1) != 0 ? 0x7ffffff1u : 0x7ffffff2u) : t;
     }
 
-    void run(const Tokens* t, const std::array<std::vector<int>, 2>* classes, std::span<std::uint8_t> output)
+    void run(const Tokens* t, const std::array<std::vector<int>, 2>* classes, std::size_t primed, std::span<std::uint8_t> output)
     {
         set_up();
-        const bool packing = encoding();
+        // The primer is packed by both ends, to nowhere.
+        BitEncoder* const encoder = encoder_;
+        std::vector<std::uint8_t> nowhere;
+        BitEncoder silent(nowhere);
+        if (primed > 0)
+            encoder_ = &silent;
+        bool packing = encoding();
         std::array<std::vector<std::uint32_t>, 2> known;  // packing: by type of `t`, the type as kept, once it came
         if (packing)
             for (std::size_t k = 0; k < 2; ++k)
@@ -1963,6 +1995,10 @@ private:
             prepare_network(0);
 
         for (std::size_t i = 0; i < tokens_; ++i) {
+            if (i == primed && primed > 0) {  // the text itself starts
+                encoder_ = encoder;
+                packing = encoding();
+            }
             const std::size_t word = i & 1;
             Kept& kind = kept_[word];
             const ClassTree& tree = kind.tree;
@@ -2453,40 +2489,339 @@ private:
     std::array<std::array<std::array<std::uint16_t, 34>, 3>, 2> match_trust_{};  // by kind, part of the code and length of the match
 };
 
+// ---- the primer ----
+
+// The primer's tokens, class trees and classes by type (word_primer.hpp).
+struct Primer {
+    Tokens tokens;
+    std::array<ClassTree, 2> tree;             // separators, words
+    std::array<std::vector<int>, 2> of_type;
+};
+
+inline Primer read_primer()
+{
+    Primer p;
+    std::vector<std::uint8_t> text;
+    text.reserve(word_primer::kBytes);
+    for (const std::string_view part : word_primer::kText)
+        text.insert(text.end(), part.begin(), part.end());
+    p.tokens = tokenize(text, true);
+    std::size_t at = 0;
+    read_class_tree(word_primer::kSeparatorTree, at, p.tree[0]);
+    at = 0;
+    read_class_tree(word_primer::kWordTree, at, p.tree[1]);
+    p.of_type[0].assign(word_primer::kSeparatorClasses.begin(), word_primer::kSeparatorClasses.end());
+    p.of_type[1].assign(word_primer::kWordClasses.begin(), word_primer::kWordClasses.end());
+    return p;
+}
+inline const Primer& primer()
+{
+    static const Primer p = read_primer();
+    return p;
+}
+
+// Whether types may move to the class `c`: not to the rare class, nor to one that a single type has.
+inline bool takes_types(const ClassTree& tree, std::size_t c) { return static_cast<int>(c) != tree.rare && !tree.single[c]; }
+
+// A word or separator of the primer that changes its class, and the class.
+using ClassMove = std::pair<std::uint32_t, int>;
+
+// A word of the primer that has a class is moved to another only if that saves this many bits: a move
+// takes about 12, and the words' classes in the primer rest on more text than its uses in a short one.
+inline constexpr std::int64_t kMovePrice = 24;
+inline constexpr std::int64_t kOneBit = times_logarithm(2) / 2;  // times_logarithm(2) is two bits
+
+// The primer's tokens with those of `t` after them, and the classes of all
+// their types: the primer's have theirs, except for the `moves`; of the new
+// ones, those that come once are rare. The others, and those that come twice
+// or more in `t` and once in the primer, get a class: separators the largest
+// one of several, words the one that leaves the pairs of neighbouring
+// classes most predictable, as in classes_by_use.
+inline Tokens join_primer(const Tokens& t, std::array<std::vector<int>, 2>& of_type, std::array<std::vector<ClassMove>, 2>& moves)
+{
+    const Primer& p = primer();
+    Tokens all = p.tokens;
+    std::array<std::vector<std::uint32_t>, 2> joined;  // by type of `t`, the type in `all`
+    enum : std::uint8_t { kFixed, kNeedsClass, kMayMove };
+    std::array<std::vector<std::uint8_t>, 2> state;
+    for (std::size_t k = 0; k < 2; ++k) {
+        const Vocabulary& own = t.types[k];
+        const ClassTree& tree = p.tree[k];
+        const std::size_t known = p.of_type[k].size();
+        of_type[k] = p.of_type[k];
+        state[k].assign(known, kFixed);
+        joined[k].reserve(own.text.size());
+        for (std::size_t c = 0; c < own.text.size(); ++c) {
+            const std::uint32_t id = all.types[k].add(own.text[c]);
+            joined[k].push_back(id);
+            if (id >= of_type[k].size()) {
+                of_type[k].push_back(tree.rare);
+                state[k].push_back(kFixed);
+            }
+            if (own.uses[c] < 2)
+                continue;
+            if (id >= known || of_type[k][id] == tree.rare)
+                state[k][id] = kNeedsClass;
+            else if (k == 1 && takes_types(tree, static_cast<std::size_t>(of_type[k][id])))
+                state[k][id] = kMayMove;
+        }
+    }
+    {
+        const ClassTree& tree = p.tree[0];
+        std::vector<std::size_t> members(tree.count, 0);
+        for (const int c : p.of_type[0])
+            ++members[static_cast<std::size_t>(c)];
+        int largest = tree.rare;
+        for (std::size_t c = 0; c < tree.count; ++c)
+            if (takes_types(tree, c) && (largest == tree.rare || members[c] > members[static_cast<std::size_t>(largest)]))
+                largest = static_cast<int>(c);
+        for (std::size_t id = 0; id < state[0].size(); ++id)
+            if (state[0][id] == kNeedsClass)
+                of_type[0][id] = largest;
+    }
+    for (std::size_t i = 0; i < t.type.size(); ++i) {
+        all.type.push_back(joined[i & 1][t.type[i]]);
+        all.form.push_back(t.form[i]);
+    }
+    for (const std::uint32_t w : t.words)
+        all.words.push_back(joined[1][w]);
+
+    // Per word, the words that follow it and those that precede it, with counts.
+    const ClassTree& tree = p.tree[1];
+    const std::size_t types = of_type[1].size(), classes = tree.count;
+    struct Neighbour {
+        std::uint32_t type, times;
+    };
+    std::vector<std::vector<Neighbour>> after(types), before(types);
+    {
+        std::vector<std::uint64_t> pairs;
+        pairs.reserve(all.words.size());
+        for (std::size_t i = 0; i + 1 < all.words.size(); ++i)
+            pairs.push_back(std::uint64_t{all.words[i]} << 32 | all.words[i + 1]);
+        std::sort(pairs.begin(), pairs.end());
+        for (std::size_t i = 0; i < pairs.size();) {
+            std::size_t j = i;
+            while (j < pairs.size() && pairs[j] == pairs[i])
+                ++j;
+            const auto a = static_cast<std::uint32_t>(pairs[i] >> 32), b = static_cast<std::uint32_t>(pairs[i]);
+            after[a].push_back({b, static_cast<std::uint32_t>(j - i)});
+            before[b].push_back({a, static_cast<std::uint32_t>(j - i)});
+            i = j;
+        }
+    }
+    std::vector<std::int64_t> pair_count(classes * classes, 0), as_first(classes, 0), as_second(classes, 0);
+    const auto at = [&](std::size_t a, std::size_t b) -> std::int64_t& { return pair_count[a * classes + b]; };
+    const auto of = [&](std::size_t id) { return static_cast<std::size_t>(of_type[1][id]); };
+    for (std::size_t a = 0; a < types; ++a)
+        for (const Neighbour e : after[a]) {
+            at(of(a), of(e.type)) += e.times;
+            as_first[of(a)] += e.times;
+            as_second[of(e.type)] += e.times;
+        }
+    std::vector<std::uint32_t> moved;
+    for (std::uint32_t id = 0; id < types; ++id)
+        if (state[1][id] != kFixed)
+            moved.push_back(id);
+    std::stable_sort(moved.begin(), moved.end(), [&](std::uint32_t a, std::uint32_t b) { return all.types[1].uses[a] > all.types[1].uses[b]; });
+    const TimesLogarithm f(std::min<std::size_t>(all.words.size() + 2, std::size_t{1} << 21));
+    std::vector<std::int64_t> to(classes, 0), from(classes, 0);  // the word's pairs with each class, after and before it
+    std::vector<std::size_t> to_classes, from_classes;
+    constexpr int kPasses = 2;
+    for (int pass = 0; pass < kPasses; ++pass)
+        for (const std::uint32_t id : moved) {
+            std::int64_t self = 0, firsts = 0, seconds = 0;
+            to_classes.clear();
+            from_classes.clear();
+            for (const Neighbour e : after[id]) {
+                firsts += e.times;
+                if (e.type == id) {
+                    self = e.times;
+                    continue;
+                }
+                const std::size_t c = of(e.type);
+                if (to[c] == 0)
+                    to_classes.push_back(c);
+                to[c] += e.times;
+            }
+            for (const Neighbour e : before[id]) {
+                seconds += e.times;
+                if (e.type == id)
+                    continue;
+                const std::size_t c = of(e.type);
+                if (from[c] == 0)
+                    from_classes.push_back(c);
+                from[c] += e.times;
+            }
+            const auto count = [&](std::size_t c, std::int64_t sign) {
+                for (const std::size_t d : to_classes)
+                    at(c, d) += sign * to[d];
+                for (const std::size_t d : from_classes)
+                    at(d, c) += sign * from[d];
+                at(c, c) += sign * self;
+                as_first[c] += sign * firsts;
+                as_second[c] += sign * seconds;
+            };
+            count(of(id), -1);
+            std::int64_t best = std::numeric_limits<std::int64_t>::min(), stay = best;
+            std::size_t best_class = of(id);
+            const std::size_t own = id < p.of_type[1].size() ? static_cast<std::size_t>(p.of_type[1][id]) : classes;
+            for (std::size_t b = 0; b < classes; ++b) {
+                if (!takes_types(tree, b))
+                    continue;
+                std::int64_t gain = 0;
+                for (const std::size_t c : to_classes)
+                    if (c != b)
+                        gain += f(at(b, c) + to[c]) - f(at(b, c));
+                for (const std::size_t c : from_classes)
+                    if (c != b)
+                        gain += f(at(c, b) + from[c]) - f(at(c, b));
+                gain += f(at(b, b) + to[b] + from[b] + self) - f(at(b, b));
+                gain -= f(as_first[b] + firsts) - f(as_first[b]) + f(as_second[b] + seconds) - f(as_second[b]);
+                if (b == own)
+                    stay = gain;
+                if (gain > best) {
+                    best = gain;
+                    best_class = b;
+                }
+            }
+            if (state[1][id] == kMayMove && best - stay < kMovePrice * kOneBit)
+                best_class = own;
+            count(best_class, 1);
+            of_type[1][id] = static_cast<int>(best_class);
+            for (const std::size_t c : to_classes)
+                to[c] = 0;
+            for (const std::size_t c : from_classes)
+                from[c] = 0;
+        }
+    for (std::size_t k = 0; k < 2; ++k) {
+        moves[k].clear();
+        for (std::uint32_t id = 0; id < p.of_type[k].size(); ++id)
+            if (of_type[k][id] != p.of_type[k][id])
+                moves[k].emplace_back(id, of_type[k][id]);
+    }
+    return all;
+}
+
+// The moves of one kind: a varint with their number, then, as bits, most significant
+// first and filled up to a whole byte: per move the number of types passed
+// since the one before, plus one, in Elias's gamma code (one zero less than
+// it has bits, then its bits), and the class in as many bits as the largest
+// class needs.
+inline void write_moves(std::vector<std::uint8_t>& out, const std::vector<ClassMove>& moves, std::size_t classes)
+{
+    write_varint(out, moves.size());
+    std::uint32_t held = 0;
+    int bits = 0;
+    const auto put = [&](std::uint32_t value, int count) {
+        for (int i = count - 1; i >= 0; --i) {
+            held = held << 1 | ((value >> i) & 1);
+            if (++bits == 8) {
+                out.push_back(static_cast<std::uint8_t>(held));
+                held = 0;
+                bits = 0;
+            }
+        }
+    };
+    std::uint32_t next = 0;
+    for (const auto& [id, c] : moves) {
+        const std::uint32_t passed = id - next + 1;
+        put(0, width(passed) - 1);
+        put(passed, width(passed));
+        put(static_cast<std::uint32_t>(c), width(static_cast<std::uint32_t>(classes - 1)));
+        next = id + 1;
+    }
+    while (bits != 0)
+        put(0, 1);
+}
+
+// Reads the moves and makes them in `of_type`; throws Damaged for one no encoder writes.
+inline void read_moves(std::span<const std::uint8_t> in, std::size_t& at, const ClassTree& tree, std::vector<int>& of_type)
+{
+    std::uint64_t count = 0;
+    if (!read_varint(in, at, count) || count > of_type.size())
+        throw Damaged{};
+    std::uint32_t held = 0;
+    int left = 0;
+    const auto get = [&](int bits) {
+        std::uint32_t value = 0;
+        for (; bits > 0; --bits) {
+            if (left == 0) {
+                if (at >= in.size())
+                    throw Damaged{};
+                held = in[at++];
+                left = 8;
+            }
+            --left;
+            value = value << 1 | ((held >> left) & 1);
+        }
+        return value;
+    };
+    std::size_t next = 0;
+    for (; count > 0; --count) {
+        int zeros = 0;
+        while (get(1) == 0)
+            if (++zeros > 30)
+                throw Damaged{};
+        const std::uint32_t passed = std::uint32_t{1} << zeros | get(zeros);
+        const std::size_t id = next + passed - 1, c = get(width(static_cast<std::uint32_t>(tree.count - 1)));
+        if (id >= of_type.size() || c >= tree.count || !takes_types(tree, c))
+            throw Damaged{};
+        of_type[id] = static_cast<int>(c);
+        next = id + 1;
+    }
+}
+
 // The bytes an unpacker takes for the word code of a text of `bytes` bytes
 // and `tokens` tokens: the tables at `scale` for `version`, and for the
 // vocabulary and what is spelled a byte for each byte of the text (measured:
-// 0.1 to 0.8) and 4 MiB.
+// 0.1 to 0.8) and 4 MiB. After the primer, that text and its tokens count
+// too, and what is kept of it.
 inline std::size_t unpack_memory(std::size_t bytes, std::size_t tokens, int scale, std::uint8_t version)
 {
+    constexpr std::size_t kPrimerKept = std::size_t{4} << 20;
+    if (version >= kPrimedVersion)
+        return unpack_memory(bytes + word_primer::kBytes, tokens + word_primer::kTokens, scale, kWordModelVersion) + kPrimerKept;
     return Coder::table_bytes(tokens, scale, version) + bytes + (std::size_t{4} << 20);
 }
 
 // The word code of `input` with the words split at underscores and capitals
-// or not. With a `memory` limit (0: none), the scale is lowered, down to
-// kMinScale, until unpacking fits into it; empty if it never does.
+// or not, at kPrimedVersion after the primer. With a `memory` limit (0:
+// none), the scale is lowered, down to kMinScale, until unpacking fits into
+// it; empty if it never does.
 inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> input, bool split, int scale, std::uint8_t version, std::size_t memory = 0,
                                               bool recall_separators = false)
 {
     const Tokens t = tokenize(input, split);
     if (memory != 0) {
-        while (scale > kMinScale && unpack_memory(input.size(), t.type.size(), scale, kWordModelVersion) > memory)
+        const std::uint8_t measured = std::max(version, kWordModelVersion);
+        while (scale > kMinScale && unpack_memory(input.size(), t.type.size(), scale, measured) > memory)
             --scale;
-        if (unpack_memory(input.size(), t.type.size(), scale, kWordModelVersion) > memory)
+        if (unpack_memory(input.size(), t.type.size(), scale, measured) > memory)
             return {};
         if (scale < 0 && version < kFifthVersion)
             version = kFifthVersion;
     }
     recall_separators = recall_separators && version >= kWordModelVersion;
-    Coder coder(t.type.size() / 2, t.soft_breaks, t.carriage_returns, scale, version, recall_separators);
-    std::array<std::vector<int>, 2> of_type;
-    classes_by_frequency(t.types[0], kSeparatorSingles, coder.kept_[0].tree, of_type[0]);
-    classes_by_use(t.types[1], t.words, scale <= 0 ? kClasses : kLargeClasses, coder.kept_[1].tree, of_type[1]);
     std::vector<std::uint8_t> out{version, static_cast<std::uint8_t>((t.soft_breaks ? kSoftBreaks : 0) | (t.carriage_returns ? kCarriageReturns : 0) |
                                                                       (recall_separators ? kRecallSeparators : 0))};
     if (version >= kSecondVersion)
         out.push_back(static_cast<std::uint8_t>(scale));
     write_varint(out, t.type.size() / 2);
+    std::array<std::vector<int>, 2> of_type;
+    if (version >= kPrimedVersion) {
+        std::array<std::vector<ClassMove>, 2> moves;
+        const Tokens all = join_primer(t, of_type, moves);
+        Coder coder(all.type.size() / 2, t.soft_breaks, t.carriage_returns, scale, version, recall_separators);
+        for (std::size_t k = 0; k < 2; ++k) {
+            coder.kept_[k].tree = primer().tree[k];
+            write_moves(out, moves[k], coder.kept_[k].tree.count);
+        }
+        coder.encode(all, of_type, out, primer().tokens.type.size());
+        return out;
+    }
+    Coder coder(t.type.size() / 2, t.soft_breaks, t.carriage_returns, scale, version, recall_separators);
+    classes_by_frequency(t.types[0], kSeparatorSingles, coder.kept_[0].tree, of_type[0]);
+    classes_by_use(t.types[1], t.words, scale <= 0 ? kClasses : kLargeClasses, coder.kept_[1].tree, of_type[1]);
     write_class_tree(out, coder.kept_[0].tree);
     write_class_tree(out, coder.kept_[1].tree);
     coder.encode(t, of_type, out);
@@ -2548,7 +2883,8 @@ inline std::uint32_t repeated_quads(std::span<const std::uint8_t> input)
 // such places packs smaller with its words whole. `version`: of the code to
 // write, 0 for kWordModelVersion; the earlier ones (kFirstVersion has no
 // scale, kFifthVersion is taken for a scale below zero) for tests of their
-// decoders. `recall_separators`: separators recall theirs too, for the
+// decoders; kPrimedVersion for the code after the primer, which has its
+// words split. `recall_separators`: separators recall theirs too, for the
 // smallest code however long it takes.
 inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> input, int scale = kScaleBySize, std::uint8_t version = 0, std::size_t memory = 0,
                                               bool recall_separators = false)
@@ -2562,6 +2898,9 @@ inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> inpu
         version = kWordModelVersion;
     else if (scale < 0 && version < kFifthVersion)
         version = kFifthVersion;
+    // The primer's words are split, and the short texts it is for take after it.
+    if (version >= kPrimedVersion)
+        return encode_split(input, true, scale, kPrimedVersion, memory, recall_separators);
     const std::size_t n = input.size();
     std::size_t places = 0;
     for (std::size_t i = 1; i + 1 < n; ++i)
@@ -2585,7 +2924,7 @@ inline bool decode_words(std::span<const std::uint8_t> code, std::span<std::uint
 {
     using namespace word_detail;
     const std::uint8_t flags = kSoftBreaks | kCarriageReturns | (code.size() >= 1 && code[0] >= kWordModelVersion ? kRecallSeparators : 0);
-    if (code.size() < 2 || code[0] < kFirstVersion || code[0] > kWordModelVersion || (code[1] & ~flags) != 0 || output.empty() || output.size() > kMaxWordInput)
+    if (code.size() < 2 || code[0] < kFirstVersion || code[0] > kPrimedVersion || (code[1] & ~flags) != 0 || output.empty() || output.size() > kMaxWordInput)
         return false;
     std::size_t at = 2;
     int scale = 0;
@@ -2602,8 +2941,19 @@ inline bool decode_words(std::span<const std::uint8_t> code, std::span<std::uint
     if (!read_varint(code, at, pairs) || pairs == 0 || pairs > output.size() || output.size() > pairs * (2 * kMaxToken + 2))
         return false;
     try {
-        Coder coder(static_cast<std::size_t>(pairs), (code[1] & kSoftBreaks) != 0, (code[1] & kCarriageReturns) != 0, scale, code[0],
-                    (code[1] & kRecallSeparators) != 0);
+        const bool primed = code[0] >= kPrimedVersion;
+        Coder coder(static_cast<std::size_t>(pairs) + (primed ? primer().tokens.type.size() / 2 : 0), (code[1] & kSoftBreaks) != 0,
+                    (code[1] & kCarriageReturns) != 0, scale, code[0], (code[1] & kRecallSeparators) != 0);
+        if (primed) {
+            const Primer& p = primer();
+            std::array<std::vector<int>, 2> of_type = p.of_type;
+            for (std::size_t k = 0; k < 2; ++k) {
+                coder.kept_[k].tree = p.tree[k];
+                read_moves(code, at, p.tree[k], of_type[k]);
+            }
+            coder.decode(code.subspan(at), output, &p.tokens, &of_type);
+            return true;
+        }
         read_class_tree(code, at, coder.kept_[0].tree);
         read_class_tree(code, at, coder.kept_[1].tree);
         coder.decode(code.subspan(at), output);
