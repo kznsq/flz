@@ -24,6 +24,18 @@ function(check_coding file mask expected what)
   endif()
 endfunction()
 
+# Checks that a .flz file is coded by a coder that is slower to unpack than
+# byte codes: context models or token cells (header flag 8), or the word code
+# (one region, of kind 23).
+function(check_slower file)
+  file(READ "${WORK}/${file}" hex OFFSET 8 LIMIT 3 HEX)
+  string(SUBSTRING "${hex}" 0 2 flags)
+  math(EXPR slower "0x${flags} & 8")
+  if(NOT slower EQUAL 8 AND NOT hex STREQUAL "110117")
+    message(FATAL_ERROR "${file}: header bytes ${hex}, expected a slower coder")
+  endif()
+endfunction()
+
 # Checks that a .flz file unpacks to its original.
 function(check_unpacks file original)
   run(0 -f -d "${WORK}/${file}" "${WORK}/unpacked")
@@ -73,7 +85,7 @@ check_unpacks(text_s4.flz "${WORK}/text.txt")
 run(0 -s2.5 "${WORK}/text.txt" "${WORK}/text_s25.flz")
 check_unpacks(text_s25.flz "${WORK}/text.txt")
 run(0 -s100000 "${WORK}/text.txt" "${WORK}/text_slow.flz")
-check_coding(text_slow.flz 8 8 "a slower coder")
+check_slower(text_slow.flz)
 check_unpacks(text_slow.flz "${WORK}/text.txt")
 run(2 -s0 "${WORK}/text.txt" "${WORK}/text_bad.flz")
 run(2 -s0.5 "${WORK}/text.txt" "${WORK}/text_bad.flz")
@@ -83,7 +95,7 @@ run(2 -s100001 "${WORK}/text.txt" "${WORK}/text_bad.flz")
 
 # No limit on the time: a slower coder; with one MiB of memory, byte codes.
 run(0 -smax "${WORK}/text.txt" "${WORK}/text_max.flz")
-check_coding(text_max.flz 8 8 "a slower coder")
+check_slower(text_max.flz)
 check_unpacks(text_max.flz "${WORK}/text.txt")
 run(0 -smax -M1 "${WORK}/text.txt" "${WORK}/text_max_m1.flz")
 check_coding(text_max_m1.flz 24 16 "byte codes")
