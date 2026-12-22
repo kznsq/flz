@@ -2,7 +2,8 @@
 // by its pixels (palette indices, in the order the file stores them), and
 // the input so transformed is packed as any other, where context models find
 // what the pictures repeat; when unpacking, the LZW data is written again
-// byte for byte from the pixels.
+// byte for byte from the pixels. The pixels may also be left out of the
+// transformed input and coded by a model of pictures (palette_coding.hpp).
 //
 // A picture is found by the signature (GIF87a or GIF89a) in any input, and
 // is the picture data of one image of the file: from its byte of the LZW
@@ -26,13 +27,18 @@
 // start), counted in the transformed input; a varint with its number of
 // pixels (one or more); its minimum code size (2 to 8); a flags byte (1: the
 // table is cleared one code earlier; 2: shorter strings follow; 4, only with
-// 2: a string with two codes is coded by the newer); the length of its
-// sub-blocks (1 to 255); with flag 2, a varint with the number of shorter
-// strings (one or more), then per string a varint with its step (counted
-// from 0, clear codes not counted) less that of the one before (for the
-// first, its step) and a varint with its length in pixels.
-// Then the packed stream, with its own byte 0, of the transformed input; it
-// never holds a region of kind kGif, kVideo or kZip itself.
+// 2: a string with two codes is coded by the newer; 8: the pixels are coded
+// apart); the length of its sub-blocks (1 to 255); with flag 8, a varint with
+// the pixels in a row (one or more); with flag 2, a varint with the number of
+// shorter strings (one or more), then per string a varint with its step
+// (counted from 0, clear codes not counted) less that of the one before (for
+// the first, its step) and a varint with its length in pixels. Where pictures
+// have flag 8: a byte with the binary logarithm of the number of the model's
+// buckets per context, a varint with the size of the code of their pixels, and
+// that code (palette_coding.hpp).
+// Then the packed stream, with its own byte 0, of the transformed input but
+// for the pixels of pictures with flag 8; it never holds a region of kind
+// kGif, kVideo or kZip itself.
 #pragma once
 
 #include <algorithm>
@@ -43,6 +49,7 @@
 #include <vector>
 
 #include "code_filter.hpp"
+#include "palette_coding.hpp"
 
 namespace flz::detail {
 
@@ -366,6 +373,7 @@ struct GifPicture {
     std::size_t pixels = 0;
     std::uint8_t min = 0, flags = 0, length = 0;
     std::vector<gif_detail::LzwShort> shorts;
+    std::size_t width = 0;
 };
 
 // An input with the LZW data of its GIF pictures decompressed in place.
@@ -373,11 +381,14 @@ struct GifTransform {
     std::vector<GifPicture> pictures;
     std::vector<std::uint8_t> transformed;
     std::vector<std::uint64_t> member_starts;  // those of the input, moved into the transformed input
+    int palette_bits = 0;                      // where pictures have flag kGifApart
+    std::vector<std::uint8_t> palette_code;
 };
 
 inline constexpr std::uint8_t kGifEarlyClear = 1;
 inline constexpr std::uint8_t kGifShorts = 2;  // the places of shorter strings follow
 inline constexpr std::uint8_t kGifNewest = 4;  // a string with two codes is coded by the newer (only with kGifShorts)
+inline constexpr std::uint8_t kGifApart = 8;   // the pixels are coded by the model of pictures
 inline constexpr std::size_t kMaxShorts = 1 << 16;
 
 // The most the transformed input may hold for an input of `size` bytes.
@@ -430,7 +441,7 @@ inline GifTransform transform_gifs(std::span<const std::uint8_t> data, const std
             continue;
         out.pictures.push_back({static_cast<std::size_t>(r.offset), static_cast<std::size_t>(r.size), count, static_cast<std::uint8_t>(min),
                                 static_cast<std::uint8_t>((early ? kGifEarlyClear : 0) | (shorts.empty() ? 0 : kGifShorts) | (newest ? kGifNewest : 0)), length,
-                                std::move(shorts)});
+                                std::move(shorts), r.header.width});
         pixels.push_back(std::move(px));
         grown = grown - r.size + count;
     }
@@ -457,6 +468,40 @@ inline GifTransform transform_gifs(std::span<const std::uint8_t> data, const std
     return out;
 }
 
+// The pictures of `t`, whose pixels lie in its transformed input.
+inline std::vector<PalettePicture> pictures_of(GifTransform& t)
+{
+    std::vector<PalettePicture> pictures;
+    std::size_t end = 0, at = 0;  // of the picture before, in the input and in the transformed one
+    for (const GifPicture& g : t.pictures) {
+        at += g.offset - end;
+        pictures.push_back({std::span(t.transformed).subspan(at, g.pixels), g.width});
+        at += g.pixels;
+        end = g.offset + g.stored;
+    }
+    return pictures;
+}
+
+// The transformed input of `t` without the pixels of its pictures;
+// `member_starts`, those of `t`, are moved into it.
+inline std::vector<std::uint8_t> without_pictures(const GifTransform& t, std::vector<std::uint64_t>& member_starts)
+{
+    std::vector<std::uint8_t> out;
+    std::size_t end = 0, at = 0, next = 0;
+    const auto keep = [&](std::size_t from, std::size_t to) {
+        for (; next < member_starts.size() && member_starts[next] <= to; ++next)
+            member_starts[next] = out.size() + (member_starts[next] > from ? static_cast<std::size_t>(member_starts[next]) - from : 0);
+        out.insert(out.end(), t.transformed.begin() + static_cast<std::ptrdiff_t>(from), t.transformed.begin() + static_cast<std::ptrdiff_t>(to));
+    };
+    for (const GifPicture& g : t.pictures) {
+        keep(at, at + (g.offset - end));
+        at += g.offset - end + g.pixels;
+        end = g.offset + g.stored;
+    }
+    keep(at, t.transformed.size());
+    return out;
+}
+
 // Appends the table of `t` to `out`.
 inline void write_gif_table(std::vector<std::uint8_t>& out, const GifTransform& t)
 {
@@ -469,6 +514,8 @@ inline void write_gif_table(std::vector<std::uint8_t>& out, const GifTransform& 
         out.push_back(g.min);
         out.push_back(g.flags);
         out.push_back(g.length);
+        if (g.flags & kGifApart)
+            write_varint(out, g.width);
         if (g.flags & kGifShorts) {
             write_varint(out, g.shorts.size());
             std::uint32_t step = 0;
@@ -480,19 +527,33 @@ inline void write_gif_table(std::vector<std::uint8_t>& out, const GifTransform& 
         }
         end = g.offset + g.stored;
     }
+    if (std::any_of(t.pictures.begin(), t.pictures.end(), [](const GifPicture& g) { return (g.flags & kGifApart) != 0; })) {
+        out.push_back(static_cast<std::uint8_t>(t.palette_bits));
+        write_varint(out, t.palette_code.size());
+        out.insert(out.end(), t.palette_code.begin(), t.palette_code.end());
+    }
 }
 
 struct GifEntry {
     std::size_t at = 0, pixels = 0;  // in the transformed input
     std::uint8_t min = 0, flags = 0, length = 0;
     std::vector<gif_detail::LzwShort> shorts;
+    std::size_t width = 0;
+};
+struct GifTable {
+    std::uint64_t transformed = 0;  // the size of the transformed input
+    std::uint64_t apart = 0;        // the pixels in it that are coded apart
+    std::vector<GifEntry> entries;
+    int palette_bits = 0;
+    std::span<const std::uint8_t> palette_code;
 };
 
 // Reads a table at `at` for an input of `output_size` bytes and moves `at`
 // past it; false for one that is truncated or impossible.
-inline bool read_gif_table(std::span<const std::uint8_t> in, std::size_t& at, std::uint64_t output_size, std::uint64_t& transformed,
-                           std::vector<GifEntry>& entries)
+inline bool read_gif_table(std::span<const std::uint8_t> in, std::size_t& at, std::uint64_t output_size, GifTable& table)
 {
+    std::uint64_t& transformed = table.transformed;
+    std::vector<GifEntry>& entries = table.entries;
     std::uint64_t count = 0;
     if (!read_varint(in, at, transformed) || transformed == 0 || transformed > max_gif_transformed(output_size) || !read_varint(in, at, count) ||
         count == 0 || count > in.size() - at)
@@ -511,9 +572,16 @@ inline bool read_gif_table(std::span<const std::uint8_t> in, std::size_t& at, st
         e.flags = in[at + 1];
         e.length = in[at + 2];
         at += 3;
-        if (e.min < 2 || e.min > 8 || (e.flags & ~(kGifEarlyClear | kGifShorts | kGifNewest)) != 0 || e.length == 0 ||
+        if (e.min < 2 || e.min > 8 || (e.flags & ~(kGifEarlyClear | kGifShorts | kGifNewest | kGifApart)) != 0 || e.length == 0 ||
             ((e.flags & kGifNewest) != 0 && (e.flags & kGifShorts) == 0))
             return false;
+        if (e.flags & kGifApart) {
+            std::uint64_t width = 0;
+            if (!read_varint(in, at, width) || width == 0 || width > pixels)
+                return false;
+            e.width = static_cast<std::size_t>(width);
+            table.apart += pixels;
+        }
         if (e.flags & kGifShorts) {
             std::uint64_t n = 0, step = 0;
             if (!read_varint(in, at, n) || n == 0 || n > kMaxShorts || n > pixels)
@@ -532,7 +600,54 @@ inline bool read_gif_table(std::span<const std::uint8_t> in, std::size_t& at, st
         entries.push_back(e);
         t += gap + pixels;
     }
+    if (table.apart != 0) {
+        std::uint64_t size = 0;
+        if (at >= in.size())
+            return false;
+        table.palette_bits = in[at++];
+        if (table.palette_bits < palette_detail::kMinTableBits || table.palette_bits > palette_detail::table_bits(table.apart) || !read_varint(in, at, size) ||
+            size > in.size() - at)
+            return false;
+        table.palette_code = in.subspan(at, static_cast<std::size_t>(size));
+        at += static_cast<std::size_t>(size);
+    }
     return true;
+}
+
+// The pixels of the pictures of `table` that are coded apart, one after the other.
+inline std::vector<std::uint8_t> decode_apart(const GifTable& table)
+{
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(table.apart));
+    std::vector<PalettePicture> pictures;
+    std::size_t at = 0;
+    for (const GifEntry& e : table.entries)
+        if (e.flags & kGifApart) {
+            pictures.push_back({std::span(pixels).subspan(at, e.pixels), e.width});
+            at += e.pixels;
+        }
+    decode_palette_pictures(table.palette_code, pictures, table.palette_bits);
+    return pixels;
+}
+
+// Puts those pixels in their places in the transformed input `t`, whose other
+// bytes stand at its end.
+inline void put_apart(const GifTable& table, std::span<const std::uint8_t> pixels, std::span<std::uint8_t> t)
+{
+    std::size_t from = pixels.size(), to = 0, taken = 0;  // of the bytes that move, and of the pixels
+    const auto keep = [&](std::size_t bytes) {
+        if (bytes != 0)
+            std::memmove(t.data() + to, t.data() + from, bytes);
+        to += bytes;
+        from += bytes;
+    };
+    for (const GifEntry& e : table.entries) {
+        if ((e.flags & kGifApart) == 0)
+            continue;
+        keep(e.at - to);
+        std::copy_n(pixels.begin() + static_cast<std::ptrdiff_t>(taken), e.pixels, t.begin() + static_cast<std::ptrdiff_t>(to));
+        to += e.pixels;
+        taken += e.pixels;
+    }
 }
 
 // Writes into `out` the input whose transformed input `t` and pictures are

@@ -115,13 +115,22 @@ themselves. Linux and Android libraries compress 2–9% smaller this way, the
 most where C++ exceptions are used.
 
 At the highest level of `-x` (and with `-smax`, and `-sN` where the time
-allows) the code of 64-bit Arm programs is coded by a model of instructions
-instead (kind 26, below), which follows the registers: it knows of each
-register how the value in it came to be, and foresees the fields of an
-instruction from that. The checksums of its pages that a signed Mac program
-carries are left out in every coding but the classic one and computed again.
-Programs for Alpha processors in the ECOFF format have their sections sorted by kind (kind
-27, below), and their code goes through the same model.
+allows) the code of programs for 64-bit Arm and for 32-bit and 64-bit x86 is
+coded by a model of instructions instead (kind 28, below), which follows the
+registers: it knows of each register how the value in it came to be, and
+foresees the fields of an instruction from that. The checksums of its pages
+that a signed Mac program carries, and the relocation table of a Windows
+program, are left out in every coding but the classic one and computed again.
+Programs for Alpha processors in the ECOFF format have their sections sorted
+by kind (kind 27, below), and their code goes through the same model as
+Arm's.
+
+In the same modes, other binary data (tables of records, databases, the data
+of programs) is coded byte by byte by its place in the records that the
+encoder finds in it (kind 29, below), where that is smaller than the context
+models; the pictures of GIF files by a model that looks at the pixels around
+(kind 25, below); and text that lies among other data is packed apart (kind
+30, below).
 
 XML documents (those that start with an XML declaration) are transformed
 too: a closing tag that closes the innermost open element becomes one byte,
@@ -411,26 +420,36 @@ whole program), against the fixed codings:
 | `-s128` | 37.96 MB | 59 s | | | |
 | `-s1000` | 36.79 MB | 134 s | `-x -m4` | 36.60 MB | 129 s |
 
-These figures were taken without the coding of programs (kinds 26 and 27,
-below), which changes one file of the corpus, mozilla, a tar file of 51.2 MB
+These figures were taken without the coding of programs, records, pictures and
+text apart (kinds 27 to 30 and the model of pictures of kind 25, below). They
+change mozilla most, a tar file of 51.2 MB
 with 134 programs and libraries for Alpha processors:
 
 | setting | mozilla without | with |
 |---|---|---|
 | `-s` | 12,667,635 | 11,160,781 |
-| `-s4` | 12,667,635 | 10,990,044 |
-| `-s16` | 12,667,635 | 10,599,743 |
-| `-s32` | 11,552,461 | 10,378,904 |
-| `-s128` | 11,552,461 | 6,854,586 |
-| `-s1000` | 11,552,461 | 6,736,321 |
+| `-s4` | 12,667,635 | 10,966,488 |
+| `-s16` | 12,667,635 | 10,605,800 |
+| `-s32` | 11,552,461 | 10,382,432 |
+| `-s128` | 11,552,461 | 6,828,475 |
+| `-s1000` | 11,552,461 | 6,419,411 |
 | `-y` | 12,663,920 | 11,158,981 |
 | `-x` | 11,480,383 | 10,193,647 |
-| `-x -m4` | 11,468,380 | 6,757,985 |
+| `-x -m4` | 11,468,380 | 6,419,345 |
 
-So the corpus packs to 31,887,059 bytes with `-x -m4`, where the table has
-36,597,454. The price is the time to unpack mozilla once its instructions are
-coded as such: about a minute, instead of 10 s, measured while other programs
-used the machine's memory.
+With `-x -m4` they change these files too:
+
+| file | what it is | without | with | unpack |
+|---|---|---|---|---|
+| ooffice | a Windows library, 32-bit x86 | 1,866,807 | 1,334,863 | 9.8 s |
+| sao | a star catalogue | 4,262,674 | 3,732,948 | 14.7 s |
+| osdb | a database | 2,354,006 | 2,065,461 | 18.9 s |
+| samba | a tar file of source, with GIF pictures | 2,321,417 | 2,156,395 | 24.0 s |
+| reymont | a PDF file | 740,708 | 737,213 | 2.6 s |
+
+So the corpus packs to 30,029,044 bytes with `-x -m4`, where the table has
+36,597,454. The price is the time to unpack: 46 s for mozilla instead of 10 s,
+and 208 s for the corpus instead of 129 s.
 
 No file of the corpus, nor of 20 files of every kind, took longer to unpack
 than its setting allows, from `-s4` up. `-s` on its own keeps its bytes; on
@@ -457,9 +476,9 @@ Where that second coding takes the word code, the separators recall the
 separators before too (flag 4 of the word code), which `-x -m4` leaves out
 for its time.
 
-On the Silesia corpus `-smax` gives 31,851,791 bytes, against 31,887,059
-with `-x -m4` and 31,969,246 with `-s1000` (36,583,850, 36,597,454 and
-36,785,386 without the coding of programs, which the comparison that follows
+On the Silesia corpus `-smax` gives 30,012,851 bytes, against 30,029,044
+with `-x -m4` and 30,131,606 with `-s1000` (36,583,850, 36,597,454 and
+36,785,386 without the kinds named above, which the comparison that follows
 does not have): the text files take the word
 code with the separators recalling too, 6,649 bytes smaller than with
 `-x -m4` (nearly all on the source code of Samba) in about a quarter more
@@ -503,16 +522,21 @@ at the high end of what was measured:
   byte per byte, the quick coder of raw photographs 16 MiB and a byte per
   byte, JPEG images 8 MiB and 24 bytes per byte, PNG pixels 16 MiB and twice
   their rows, video 160 MiB;
-* the model of instructions 64 bytes per slot bucket of its 16 contexts, 1 MiB
-  to 1 GiB by the number of instructions, 12 MiB and 48 bytes per instruction.
+* the model of instructions 64 bytes per slot bucket of each of its contexts
+  (16, or 24 for x86), 1 MiB to 1 GiB by the size of the code, 12 MiB, and 52
+  bytes per instruction of Arm or Alpha, or 14 per byte of x86; the relocation
+  tables 10 MiB and 8 bytes per byte of the largest;
+* the record coder the same per slot bucket of 24 contexts, 1.5 to 384 MiB,
+  and its lists of places; the model of pictures of 16 contexts, 1 to 256 MiB
+  and 14 MiB, of which it takes at most an eighth of the memory left.
 
 A coder that does not fit is left out, as one whose time does not fit; what
 opened data holds counts against what lies inside it. Where two streams
 unpack side by side, as the text and the rest of a PDF document do, each
 gets a share of the memory left, after their sizes. Token cells take fewer
 slots and a shorter window as far as they must, and the word code a lower
-scale, down to −6; the model of instructions takes fewer buckets, down to 2^10
-per context. Where the streams of machine code do not fit, 32-bit code
+scale, down to −6; the models of instructions, records and pictures take fewer
+buckets, down to 2^10 per context. Where the streams of machine code do not fit, 32-bit code
 is filtered in place and 64-bit code keeps its fields where they are; a
 source text that does not fit transformed is coded as it is.
 
@@ -530,10 +554,11 @@ program less the packed and the unpacked data, the largest of any one file):
 | `-s1000 -M64` | 45.41 MB | 16.5 s | 58 MiB |
 | xz -9e | 48.11 MB | 1.9 s | its window, up to 64 MiB |
 
-These too are without the coding of programs. With it, mozilla packs with
+These too are without the kinds named above. With them, mozilla packs with
 `-s16 -M64` to 12,662,616 bytes, against 14,157,975, unpacked with 61 MiB, and
-with `-s1000 -M256` to 11,167,803, against 12,725,789; with `-s1000` alone the
-model of its instructions, of 1 GiB, brings it to 1.6 GiB.
+with `-s1000 -M256` to 10,907,263, against 12,725,789; with `-s1000` alone the
+model of its instructions, of 1 GiB, brings it to 1.6 GiB. The corpus packs
+with `-s1000 -M256` to 35.13 MB.
 
 No file of the corpus, nor of 20 files of every kind, took more working
 memory than its limit. On the 20 files a limit costs less: `-s16 -M64` comes
@@ -942,8 +967,11 @@ with its arrays of binary samples coded as samples, 23 = the whole input, a
 text coded as words with classes, 24 = the whole input with the text of its PDF
 documents taken out, 25 = the whole input with its GIF pictures decompressed,
 26 = the whole input with the instructions of its programs coded by a model of
-their own, 27 = the whole input with the sections of its Alpha files sorted by
-kind, below),
+their own (an earlier form of 28, read but not written), 27 = the whole input
+with the sections of its Alpha files sorted by kind, 28 = the whole input with
+the instructions of its programs coded by models of their own and its
+relocation tables left out, 29 = the whole input, coded byte by byte by its
+place in records, 30 = the whole input with its text packed apart, below),
 its distance from the end of the region before (from the start of the data for
 the first) and its size. 64-bit Arm regions start and end on multiples of 4.
 Positions below are offsets in the whole unpacked data.
@@ -1883,12 +1911,18 @@ bytes kept as they are since the end of the picture before (or the start),
 counted in the transformed input, a varint with its number of pixels (one or
 more), its LZW minimum code size (2 to 8), a flags byte (1: the table is
 cleared one code earlier; 2: the places of shorter strings follow; 4, only
-with 2: a string with two codes is coded by the newer; the other bits 0), the
-length of its sub-blocks (1 to 255), and with flag 2 a varint with the number
+with 2: a string with two codes is coded by the newer; 8: its pixels are coded
+by a model of pictures; the other bits 0), the
+length of its sub-blocks (1 to 255), with flag 8 a varint with the pixels in a
+row, and with flag 2 a varint with the number
 of shorter strings, then per string a varint with its step (the number of
 strings before it, clear codes not counted) less that of the one before and a
-varint with its length. Then a whole packed stream, with its own byte 0, that unpacks to
-the transformed input; it never holds a region of kind 19, 20 or 25 itself,
+varint with its length. Where pictures have flag 8, a byte with *t*, the binary
+logarithm of the buckets per context of that model (10 to 18, and at most the
+bit length of the number of their pixels less 4), a varint with the size of
+the code of their pixels, and the code follow. Then a whole packed stream, with
+its own byte 0, that unpacks to
+the transformed input without the pixels of pictures with flag 8; it never holds a region of kind 19, 20 or 25 itself,
 while the stream inside a kind 20 region may be of kind 25. The decoder
 unpacks the transformed input and puts the input together: the bytes kept,
 then per picture its minimum code size and its LZW data written again from
@@ -1903,6 +1937,19 @@ string than the longest the table holds in places: at those steps the
 string is as long as the table says, and the entry it makes may give a
 string a second code, by which that string is coded from then on with flag 4
 (by its first code without).
+
+The model of pictures ([src/palette_coding.hpp](src/palette_coding.hpp)) codes
+the pixels one by one, picture after picture, with the engine of kind 28 (16
+contexts). First one decision: is the pixel the one that followed the last time
+when the 20 nearest pixels before it, to the left and in the three rows above,
+were the same, or, for a surrounding not seen yet, the 12 nearest, or the 4?
+Where not, the index itself is coded, with the pixels around as expected
+values. The contexts are 1 to 20 of the pixels around, the picture's number,
+and how often the first decisions were right. It takes 350 ns a pixel. The
+encoder uses it with context models at level 4 and where the time of `-sN`
+allows, when its code is smaller than what the context models make of the same
+pixels: with `-x -m4`, seven animated diagrams pack 15% to 20% smaller than
+without it, five other GIF files up to 12%, and Samba's tar file (below) 7%.
 
 The encoder looks for pictures in an input that holds `GIF8`, at every
 GIF87a or GIF89a signature whose blocks it can follow to the end of the
@@ -1919,20 +1966,24 @@ them gives it back. Where the unpacking time is held to a limit (`-s`), the
 pictures are decompressed only when writing their LZW data again (6 ns a
 pixel) and the byte codes of the larger input fit into it; the classic
 coding never decompresses them. The Silesia corpus's tar file of Samba's
-source holds 102 GIF files, of which 92 pictures are taken: with `-x -m4` it
-packs to 2,333,717 bytes, against 2,423,238 without (or 2,739,434 without
-word code version 4 either), and with `-s` 11.4% smaller (3,183,268 against
+source holds 102 GIF files, of which 92 pictures are taken: with `-x -m4`,
+before the model of pictures, it
+packed to 2,333,717 bytes, against 2,423,238 without, and with `-s` 11.4% smaller (3,183,268 against
 3,592,346), unpacked in 0.13 s; Mozilla's tar file, whose GIF files lie in
 ZIP archives, 1.1% smaller with `-x -m4`.
 
-**Programs (kind 26).** Byte 0 is 17 (byte codes and code regions) whatever
-the coding, and the table holds one region of kind 26, the whole unpacked
-data. Two parts of a program are written as zeros in the input that is packed
-on: machine code of fixed 32-bit instructions (64-bit Arm; Alpha, the
-processor of Tru64 UNIX), which a model of instructions codes instead, and
-the checksums in the signature of a Mac program, which follow from its pages.
+**Programs (kind 28).** Byte 0 is 17 (byte codes and code regions) whatever
+the coding, and the table holds one region of kind 28, the whole unpacked
+data. Three parts of a program are written as zeros in the input that is
+packed on: machine code (64-bit Arm; 32-bit and 64-bit x86; Alpha, the
+processor of Tru64 UNIX), which a model of instructions codes instead; the
+checksums in the signature of a Mac program, which follow from its pages; and
+the relocation table of a Windows program, which follows from its sections.
 [src/program_coding.hpp](src/program_coding.hpp) is the definition, with
-[src/instruction_coding.hpp](src/instruction_coding.hpp) for the model. The
+[src/field_model.hpp](src/field_model.hpp) for the engine of the models,
+[src/instruction_coding.hpp](src/instruction_coding.hpp) for Arm and Alpha,
+[src/x86_coding.hpp](src/x86_coding.hpp) for x86 and
+[src/relocation_coding.hpp](src/relocation_coding.hpp). The
 table: a varint with the number of lists of checksums; per list, in order, a
 varint with its distance from the end of the list before (or the start), a
 byte with the way in the low 2 bits (0 SHA-256, 1 SHA-256 cut to its first 20
@@ -1940,26 +1991,34 @@ bytes, 2 SHA-1, all of FIPS 180-4) and the binary logarithm of the page size (9
 to 24) above them, a varint with the distance from the start of the first page
 to the list, and a varint with the bytes the pages cover, the last page short
 where they do not fill it (no more than that distance, and the pages of all
-lists together at most 4 times the unpacked data); a varint with the number
-of sections of Arm code; per section, in order, a varint with its distance
-from the end of the one before (or the start), a varint with its number of
-instructions (one or more) and a varint with the address of the first one
-divided by 4; then, unless there are none, a byte with *t*, the binary
-logarithm of the buckets per context of the model, and a varint with the size
-of the sections' code; a varint with the number of Alpha files; per file, in
-order, a varint with its distance from the end of the one before (or the
-start) and a varint with its size; then, unless there are none, the same byte
-and varint; the code of the Arm sections; the code of the Alpha files. *t* is
-at least 10 and at most the bit length of the number of instructions less 2,
-kept within 10 and 20 (for Alpha files, whose code the table does not count,
-the number of whole instructions their sizes could hold). Then a whole packed
-stream, with its own byte 0, that unpacks to the input with the zeros; it
-never holds a region of kind 19, 20 or 26 itself, while the stream inside a
-kind 20 region may be of kind 26. The decoder unpacks that stream, and the
-Arm code beside it; writes the Arm instructions, least significant byte first;
-reads the tables of the Alpha files, which are complete then, and unpacks
-their code; and last computes the lists of checksums in order, as a list may
-lie in a page of a later one.
+lists together at most 4 times the unpacked data); for each of 64-bit Arm,
+32-bit x86 and 64-bit x86, in this order, a varint with the number of sections
+of its code; per section, in order, a varint with its distance from the end of
+the one before (or the start), a varint with its number of bytes (one or more)
+and a varint with the address of the first one, both divided by 4 for Arm;
+then, unless there are none, a byte with *t*, the binary logarithm of the
+buckets per context of the model, and a varint with the size of the sections'
+code; a varint with the number of Alpha files; per file, in order, a varint
+with its distance from the end of the one before (or the start) and a varint
+with its size; then, unless there are none, the same byte and varint; a varint
+with the number of files whose relocation table is left out, per file the same
+two varints, and, unless there are none, a varint with the size of the code of
+their tables; then the code of the Arm sections, of the 32-bit and of the
+64-bit x86 sections, of the Alpha files and of the relocation tables. *t* is
+at least 10 and at most what the size of the code allows
+(`program_detail::table_bits`): 20 for Arm and Alpha, 18 for x86. Then a whole
+packed stream, with its own byte 0, that unpacks to the input with the zeros;
+it never holds a region of kind 19, 20, 26 or 28 itself, while the stream
+inside a kind 20 region may be of kind 28. The decoder unpacks that stream and
+the code of each processor side by side, Alpha's after it, as its model reads
+the tables of the Alpha files, which are complete then; writes the code, then
+the relocation tables, which are found from the whole program; and last
+computes the lists of checksums in order, as a list may lie in a page of a
+later one.
+
+A region of kind 26 is the same without the x86 sections and the relocation
+tables in its table, and with the first settings of the models
+(`kFirstSettings`). It is read, not written.
 
 *The code of the instructions* is one stream of the binary range coder of the
 word code (kind 23) per processor, for all sections one after the other. An
@@ -1975,11 +2034,13 @@ the same last seven outcomes had, and the first again weighted by how often it
 was seen; and up to six votes for the bit that an expected value of the field
 has, as strong as such expectations have come true. The slots lie in buckets
 of 16 words with a check of 16 bits, 2^*t* per context, two neighbours looked
-in, the one seen less taken for a new context. Four sets of 16-bit weights (by
+in, the one seen less taken for a new context. Five sets of 16-bit weights (by
 the place in the field, by which expected values still agree, by how many
-contexts are known, by the operation) learn as fast as 512 / (512 + *n*)
-of the way from their first pace to their last after *n* decisions; a last
-mixer joins them, and two maps correct the result. The contexts follow the
+contexts are known, by the operation, by the bits of the field before) learn as
+fast as 512 / (512 + *n*) of the way from their first pace to their last after
+*n* decisions; a last mixer, with weights by the place and by which expected
+value still agrees, joins them, and two maps correct the result (kind 26 has
+no set by the bits before, one last mixer per place and a slower first pace). The contexts follow the
 registers: for each register the model keeps a hash of the instruction that
 wrote it and of how the values it read came to be, as far back as the last
 call or the start of the function, so that a displacement is foreseen from
@@ -1998,14 +2059,40 @@ pointer again after a call are foreseen from their place. The exact
 contexts, and the fields of every operation, are in the source; all of it is
 computed in whole numbers.
 
+*The code of x86* goes the same way, with 24 contexts and a sixth set of
+weights, by the opcode or by the field and the operands before it. An
+instruction has 1 to 15 bytes. It is coded as its prefixes, one by one, and
+its opcode, with a byte for each escape (0F, 0F 38, 0F 3A, VEX, EVEX); the REX
+prefix as whether there is one and whether it widens the operands, its other
+bits as the highest of the register numbers; the way of addressing, the
+registers and the scale; then the displacement and the immediate. Calls, jumps
+to other functions and operands relative to the instruction pointer are coded
+as the address they lead to, counted from the image's own addresses. Beside
+the registers, the model follows the stack: a value stored at a distance from
+the frame and read again later is known by how it came to be. What is no
+instruction is taken for one, so that every byte string has a code; an
+instruction cut off by the end of its section is followed by zeros.
+
+*The relocation table* of a Windows program (`.reloc`) lists the places that
+hold an address of the program, which the system corrects when it loads the
+program elsewhere. The decoder walks the sections of the unpacked program byte
+by byte; where a number lies between the start and the end of the image (32
+bits, or 64 bits for a 64-bit program), one decision says whether the place
+is listed, with 8 contexts of the bytes before, the section, and the distance
+from the place before. The table follows from the places. The encoder leaves
+out a table only when it comes back byte for byte: every place holds such an
+address, and the entries are in order, padded to 4 bytes, as linkers write
+them. The table of ooffice in the Silesia corpus, 222,376 bytes, takes 164.
+
 The encoder finds programs by their headers wherever they lie, so also in
 tar and ZIP archives, disk images and universal binaries
 ([src/program_files.hpp](src/program_files.hpp)). It takes a list of
 checksums (SHA-256 or SHA-1, in each code directory of a signature) when
 every checksum in it is that of its page. It codes the instructions of an
-input with 16 KiB of such code or more, with context models at level 4 and,
-with `-sN` and `-smax`, where the time allows 8 µs an instruction and the
-context models for the rest, and the memory at least the smallest tables; and
+input with 16 KiB or more of code for one processor, with context models at
+level 4 and, with `-sN` and `-smax`, where the time allows 8 µs an instruction
+of Arm or Alpha, or 2.6 µs a byte of x86, and the context models for the rest,
+and the memory at least the smallest tables; and
 it keeps them only when they are smaller than what the context models make of
 the same code. On 94 programs of macOS (every ninth of 849, of 40.0 MB) `-x
 -m4` packs 8.4% smaller so (6,569,341 bytes against 7,171,907), and `-y`,
@@ -2015,6 +2102,14 @@ system daemons) `-x -m4` packs 18.0% smaller (5,652,775 bytes against
 6,893,372), 12% to 22% each, and as one folder 20% smaller. Unpacking takes
 about 5 µs an instruction: 0.9 s instead of 0.25 s for a program of 0.8 MB, 14 s
 instead of 1.7 s for one of 10.8 MB.
+
+With `-x -m4`, ten x86 programs and libraries of 0.2 to 5.3 MB (for Linux: the
+C library, the C++ library and a cryptographic one; for Mac: an editor and a
+database shell; five for Windows) pack 14% to 28% smaller than with the
+transform of kinds 2 and 3 and the context models, their data coded as records
+(below) included; ooffice of the Silesia corpus, 6.2 MB, packs to 1,334,863 bytes,
+against 1,866,807. Unpacking takes about 2 µs a byte of code: 9.8 s for ooffice
+instead of 0.7 s.
 
 **Sections by kind (kind 27).** Byte 0 is 17 (byte codes and code regions)
 whatever the coding, and the table holds one region of kind 27, the whole
@@ -2027,8 +2122,8 @@ byte with the number of streams the decoder may unpack at once (1 to 4); for
 each of 15 streams a varint with its size and, unless it is 0, a varint with
 the size of its packed stream (sizes in all at most 5/4 of the unpacked data
 and 16 bytes); then the packed streams, each with its own byte 0. They never
-hold a region of kind 19, 20, 26 or 27 themselves, while the streams inside a
-kind 20 or 26 region may be of kind 27. The streams, in order: the bytes
+hold a region of kind 19, 20, 26, 27 or 28 themselves, while the streams inside
+a kind 20, 26 or 28 region may be of kind 27. The streams, in order: the bytes
 outside the sections; the layout; `.dynstr`; `.dynsym`; `.rel.dyn`; `.msym`;
 `.hash`; `.pdata`; `.xdata`; `.got`; `.rdata`; `.rconst`; `.data`; `.text`; and
 `.dynamic`, `.liblist`, `.sdata`, `.init`, `.fini` and `.conflic` together. The
@@ -2057,9 +2152,83 @@ size in 4 bytes. The changed forms, used when they give the same bytes back:
 Bytes after the last whole record stay at the end. All codings but the
 classic one take the files apart, whatever it gains. Mozilla's tar file in
 the Silesia corpus holds 134 such files beside its ZIP archives. With `-x -m4`
-it packs to 6,757,985 bytes, against 11,468,380 without kinds 26 and 27: the
-24,230,128 bytes of Alpha code take 3.12 MB of it. With `-y`, which has kind 27
+it packs to 6,419,345 bytes, against 11,468,380 without kinds 27 to 30: the
+24,230,128 bytes of Alpha code take 3.09 MB of it. With `-y`, which has kind 27
 alone, it packs to 11,158,981 bytes, against 12,663,920.
+
+**Records (kind 29).** Byte 0 is 17 (byte codes and code regions) whatever the
+coding, and the table holds one region of kind 29, the whole unpacked data: a
+table of records, a database, the data sections of a program.
+[src/record_coding.hpp](src/record_coding.hpp) is the definition. Every byte
+outside long runs of zeros is coded by itself, from its highest bit down, and
+nothing is copied. After the table: a byte with the layout (0 none, 1 records
+of one length, 2 records that start after a byte, 3 after two bytes), then
+the length less 1, the byte, or both bytes; a byte with *t* (10 to 18, and at
+most the bit length of the unpacked size less 5); a varint with the number of
+runs of zeros, per run a varint with its distance from the end of the one
+before (or the start) and a varint with its length; and the stream of the range
+coder. The runs lie in order inside the data, and are written as they are read.
+
+The engine is that of kind 28, with 24 contexts: the one to six and the eight
+bytes before; the column, that is the place in the record, alone, with the
+bytes before, and with the byte above (the one in the same column of the
+record before) and its neighbours; the byte above that; the high bits of the
+bytes before; and, for records of differing lengths and for none, the word of
+letters and digits that is being written, with the word before, and the classes
+of the bytes since the start of the record. Up to four expected values: what
+followed the last places with the same 24, 10 and 5 bytes before, and the byte
+above. One set of weights is chosen by the column, so that the model learns for
+every column which contexts are worth hearing: random bytes, sorted numbers and
+names each have their own.
+
+The encoder counts, over four parts of 32 KiB of the data, what adaptive
+counts per column and per byte above would spend on each byte, for every length
+from 2 to 256, for records after each of up to 120 pairs of bytes that are one
+in 8 to 250 of all, and for lines after a line feed; the best three are
+candidates, with none. Data
+of up to 1 MiB (runs of zeros of 512 bytes and more not counted) is coded whole
+in every candidate; of larger data four parts of 128 KiB are, and the best
+candidate goes on only where it comes near what the context models make of the
+same parts. The input is packed as any other beside it, and the smaller stream
+kept; records of more than 1 MiB of data only where they are 1/50 smaller, as
+they unpack at about 2 µs a byte, several times slower than the context models
+on data that packs well. Text, and inputs an eighth or more of which are
+photographs or pictures with coders of their own, are not tried. It takes
+context models at level 4, or with `-sN` time for 2.3 µs a byte and for the
+context models of everything else, which save more for their time.
+
+On the Silesia corpus the star catalogue sao packs to 3,732,948 bytes as records
+of 28 bytes, against 4,262,674 with the context models, and the database osdb to
+2,065,461 as records that start after the bytes 60 02, against 2,354,006, each
+unpacked in 15 to 19 s instead of 3 to 6 s. Of five databases and tables of macOS of
+0.9 to 6 MB, four pack 17% to 48% smaller, and one stays with the context models.
+
+**Text apart (kind 30).** Byte 0 is 17 (byte codes and code regions) whatever
+the coding, and the table holds one region of kind 30, the whole unpacked data:
+an archive of programs with their documents, a disk image.
+[src/text_split.hpp](src/text_split.hpp) is the definition. The input is looked
+at in blocks of 512 bytes; the table: a varint with the number of stretches of
+text; per stretch, in order, a varint with its distance from the end of the one
+before (or the start) and a varint with its length, both in blocks; a varint
+with the size of the packed stream of the text. Then that stream, which holds
+the stretches one after the other, and the packed stream of the input with
+zeros in their place, each with its own byte 0. They may hold a region of kind
+21, 23 or 29 but none of the kinds that stand before this one (18 to 20, 22, 24
+to 28 and 30). The decoder unpacks both side by side. So the words of all the
+text of an archive teach the word code together, and the rest reaches the
+coder of records without it.
+
+A stretch of text begins with a block of which 95% are text (tab, line ends
+and the characters from space to `~`), and goes on while 80% are; stretches
+with less than two blocks between them are one, and those of less than eight
+blocks are left. The encoder splits where both parts have 64 KiB or more, in
+the modes of kind 29 without a memory limit, and only where the other data
+repeats little of the text, which neither stream can copy from the other any
+more: the different strings of 16 bytes that stand in both are fewer than 1/31
+of the bytes of the other data that are not in runs of zeros. The rule comes
+from 13 archives of programs and libraries, packed both ways: of the six it
+splits, five are 0.6% to 1.8% smaller for it and one 0.4% larger; of the seven
+it leaves, none would be smaller, and one would be 12% larger.
 
 **PDF text (kind 24).** Byte 0 is 17 (byte codes and code regions) whatever
 the coding, and the table holds one region of kind 24, the whole unpacked
@@ -2452,10 +2621,17 @@ transforms are defined by [src/code_filter.hpp](src/code_filter.hpp) and
 [src/image_coding.hpp](src/image_coding.hpp), the PDF streams by
 [src/pdf_coding.hpp](src/pdf_coding.hpp), the ZIP and gzip members by
 [src/zip_coding.hpp](src/zip_coding.hpp), the numerals of kind 21 by
-[src/number_coding.hpp](src/number_coding.hpp), the programs of kinds 26 and 27
+[src/number_coding.hpp](src/number_coding.hpp), the programs of kinds 26 to 28
 by [src/program_coding.hpp](src/program_coding.hpp),
-[src/instruction_coding.hpp](src/instruction_coding.hpp) and
-[src/object_coding.hpp](src/object_coding.hpp), and the words of kind 23 by
+[src/field_model.hpp](src/field_model.hpp),
+[src/instruction_coding.hpp](src/instruction_coding.hpp),
+[src/x86_coding.hpp](src/x86_coding.hpp),
+[src/relocation_coding.hpp](src/relocation_coding.hpp) and
+[src/object_coding.hpp](src/object_coding.hpp), the pictures of GIF files by
+[src/gif_coding.hpp](src/gif_coding.hpp) and
+[src/palette_coding.hpp](src/palette_coding.hpp), the records of kind 29 by
+[src/record_coding.hpp](src/record_coding.hpp), the split of kind 30 by
+[src/text_split.hpp](src/text_split.hpp), and the words of kind 23 by
 [src/word_coding.hpp](src/word_coding.hpp). The pictures and mosaics of the
 quick coder are defined by [src/quick_picture.hpp](src/quick_picture.hpp).
 

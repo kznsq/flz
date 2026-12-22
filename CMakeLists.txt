@@ -49,11 +49,11 @@ if(BUILD_TESTING)
            COMMAND ${CMAKE_COMMAND} -DFLZ=$<TARGET_FILE:flz_cli> -DDATA=${CMAKE_CURRENT_SOURCE_DIR}/tests/data
                    -DWORK=${CMAKE_CURRENT_BINARY_DIR}/command_line_test -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/command_line.cmake)
   # The codings that promise the same output on every machine compute in
-  # whole numbers only: those of samples, of numbers, of words and of
-  # programs, the picture coders that the sample coding hands pictures to,
+  # whole numbers only: those of samples, of numbers, of words, of programs
+  # and of records, the picture coders that the sample coding hands pictures to,
   # and the estimates of unpacking times that some choices go by.
   add_test(NAME flz_integer_only
            COMMAND ${CMAKE_COMMAND}
-                   -DFILES=${CMAKE_CURRENT_SOURCE_DIR}/src/sample_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/number_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/image_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/pixel_network.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/sensor_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/quick_picture.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/unpack_time.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/unpack_memory.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/word_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/instruction_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/program_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/object_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/program_files.hpp
+                   -DFILES=${CMAKE_CURRENT_SOURCE_DIR}/src/sample_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/number_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/image_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/pixel_network.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/sensor_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/quick_picture.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/unpack_time.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/unpack_memory.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/word_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/field_model.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/instruction_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/x86_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/relocation_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/record_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/palette_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/text_split.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/program_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/object_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/program_files.hpp
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/integer_only.cmake)
 endif()

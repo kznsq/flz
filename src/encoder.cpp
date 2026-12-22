@@ -52,6 +52,7 @@
 #include "number_coding.hpp"
 #include "object_coding.hpp"
 #include "program_coding.hpp"
+#include "record_coding.hpp"
 #include "sample_coding.hpp"
 #include "video_coding.hpp"
 #include "word_coding.hpp"
@@ -59,6 +60,7 @@
 #include "png_coding.hpp"
 #include "raw_filter.hpp"
 #include "source_filter.hpp"
+#include "text_split.hpp"
 #include "xml_filter.hpp"
 #include "flz/flz.hpp"
 #include "format.hpp"
@@ -5041,6 +5043,222 @@ std::vector<std::uint8_t> encode_numbers(std::span<const std::uint8_t> input, co
     return encode_input(input, options, both_ways, pace);
 }
 
+// Whether unpacking may take as long as the slowest coders need: with the
+// context models at the highest level, or a pace with time over.
+bool goes_slowest(const CompressOptions& options, const Pace* pace)
+{
+    return pace == nullptr ? options.context_model && !options.token_cells && !options.byte_codes && options.level == kMaxLevel
+                           : pace->allowed > 100 && pace->slower;
+}
+
+// Whether a slow coder that takes `time` for `input` leaves the pace enough
+// for the context models of everything else: they save more for their time.
+bool leaves_enough(const Pace& pace, std::span<const std::uint8_t> input, std::int64_t time)
+{
+    return time + (pace.is_for(input) ? 0 : unpack_time::context_models(pace.packed())) <= pace.left();
+}
+
+// The size that the context models pack `bytes` to.
+std::size_t modelled_size(std::span<const std::uint8_t> bytes)
+{
+    CompressOptions models;
+    models.context_model = true;
+    models.level = kMaxLevel;
+    return encode_unfiltered(bytes, models).size();
+}
+
+// The parts of `input` that a sample of its bytes outside `zeros`, `live` of
+// them, is taken from: `count` parts of `size` bytes, spread evenly.
+std::vector<SampleRange> spread_parts(std::span<const std::uint8_t> input, const std::vector<SampleRange>& zeros, std::size_t live, std::size_t count, std::size_t size)
+{
+    size = std::min(size, live);
+    count = std::clamp<std::size_t>(live / std::max<std::size_t>(size, 1), 1, count);
+    std::vector<SampleRange> parts;
+    std::size_t next = 0, passed = 0;  // the runs of zeros before the part, and their bytes
+    for (std::size_t k = 0; k < count; ++k) {
+        std::size_t at = (count == 1 ? 0 : (live - size) / (count - 1) * k) + passed;
+        for (; next < zeros.size() && zeros[next].begin <= at; ++next) {
+            const std::size_t bytes = zeros[next].end - zeros[next].begin;
+            passed += bytes;
+            at += bytes;
+        }
+        parts.push_back({at, std::min(at + size, input.size())});
+    }
+    return parts;
+}
+
+// Whether photographs or images with coders of their own fill much of `input`.
+bool holds_pictures(std::span<const std::uint8_t> input, const CompressOptions& options)
+{
+    if (!sensor_regions_of(input, options.member_starts).empty())
+        return true;
+    std::uint64_t bytes = 0;
+    const std::vector<PngRegion> pngs = find_png_regions(input, {});
+    std::vector<JpegRegion> taken;
+    for (const PngRegion& r : pngs) {
+        taken.push_back({r.offset, r.size});
+        bytes += r.size;
+    }
+    for (const JpegRegion& r : find_jpeg_regions(input, taken))
+        bytes += r.size;
+    return bytes * 8 >= input.size();
+}
+
+// The packed stream of `input`, as encode_stream makes it once its arrays of
+// binary samples are taken out; `both_ways` as for encode_input. Where
+// unpacking may take long, data that is not all text is coded by the record
+// coder too (record_coding.hpp), beside the other coding, and the smaller
+// stream is kept. A large input is coded so only when a sample of it says that
+// this may be the smaller: the layouts that its bytes suggest (find_layouts)
+// are tried on the sample, as are the context models.
+std::vector<std::uint8_t> encode_binary(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
+{
+    constexpr std::size_t kMinRecords = 1024, kMaxRecords = std::size_t{1} << 30;
+    // Smaller inputs are coded whole in every layout found.
+    constexpr std::size_t kWholeInput = std::size_t{1} << 20;
+    constexpr std::size_t kParts = 4, kLayoutPart = std::size_t{1} << 15, kTriedPart = std::size_t{1} << 17;
+    const auto otherwise = [&](Pace* p) { return encode_numbers(input, options, both_ways, p); };
+    // With no limit at all, the coding beside the paced one tries the records.
+    const bool twice = pace != nullptr && pace->allowed == kNoTimeLimit && pace->memory == 0;
+    if (!goes_slowest(options, pace) || twice || input.size() < kMinRecords || input.size() > kMaxRecords || !may_transform(input, options))
+        return otherwise(pace);
+    // In text, few bytes are of other data; the rows of a database hold more, though most of it may be text.
+    const std::uint64_t text = text_bytes(input);
+    if (text * 100 >= std::uint64_t{input.size()} * 99)
+        return otherwise(pace);
+    const std::vector<SampleRange> zeros = record_detail::zero_runs(input);
+    std::size_t live = input.size();
+    for (const SampleRange& r : zeros)
+        live -= r.end - r.begin;
+    const std::int64_t time = static_cast<std::int64_t>(live) * unpack_time::kRecordByte;
+    int bits = record_detail::table_bits(live);
+    if (pace != nullptr)
+        while (bits > record_detail::kMinTableBits && !pace->memory_fits(record_detail::memory(input.size(), bits)))
+            --bits;
+    if (live < kMinRecords || (pace != nullptr && (!leaves_enough(*pace, input, time) || !pace->memory_fits(record_detail::memory(input.size(), bits)))) || holds_pictures(input, options))
+        return otherwise(pace);
+
+    const auto records = [&]() -> std::vector<std::uint8_t> {
+        std::vector<std::span<const std::uint8_t>> parts;
+        for (const SampleRange& p : spread_parts(input, zeros, live, kParts, kLayoutPart))
+            parts.push_back(input.subspan(p.begin, p.end - p.begin));
+        const std::vector<RecordLayout> layouts = record_detail::find_layouts(parts);
+        const bool whole = live <= kWholeInput;
+        // A sample for each layout: in parts that begin and end with a record.
+        const std::vector<SampleRange> tried = whole ? std::vector<SampleRange>{} : spread_parts(input, zeros, live, kParts, kTriedPart);
+        const auto sample_for = [&](const RecordLayout& layout) {
+            const std::size_t length = layout.kind == LayoutKind::kFixed ? layout.length : 1;
+            std::vector<std::uint8_t> sample;
+            for (const SampleRange& p : tried) {
+                const std::size_t begin = p.begin / length * length, bytes = (p.end - begin) / length * length;
+                sample.insert(sample.end(), input.begin() + static_cast<std::ptrdiff_t>(begin), input.begin() + static_cast<std::ptrdiff_t>(begin + bytes));
+            }
+            return sample;
+        };
+        struct Trial {
+            std::vector<std::uint8_t> code;
+            std::size_t bytes = 1;
+        };
+        std::vector<std::future<Trial>> trials;
+        for (const RecordLayout& layout : layouts)
+            trials.push_back(std::async(std::launch::async, [&] {
+                if (whole)
+                    return Trial{encode_records(input, layout, bits), 1};
+                const std::vector<std::uint8_t> sample = sample_for(layout);
+                return Trial{encode_records(sample, layout, std::min(bits, record_detail::table_bits(sample.size()))), sample.size()};
+            }));
+        const std::size_t models = whole ? 0 : modelled_size(sample_for({}));
+        std::size_t best = 0;
+        std::vector<Trial> done;
+        for (std::future<Trial>& t : trials)
+            done.push_back(t.get());
+        const auto smaller = [](const Trial& x, const Trial& y) { return std::uint64_t{x.code.size()} * y.bytes < std::uint64_t{y.code.size()} * x.bytes; };
+        for (std::size_t i = 1; i < done.size(); ++i)
+            if (smaller(done[i], done[best]))
+                best = i;
+        if (whole)
+            return std::move(done[best].code);
+        // The first layout, none, has the context models' sample. Beyond it
+        // both coders learn, not always alike: near ties are coded whole. For
+        // what is mostly text the other coder is the word code, ahead of the
+        // context models.
+        const std::uint64_t code = std::uint64_t{done[best].code.size()} * done[0].bytes / done[best].bytes;
+        const std::uint64_t most = text * 4 >= std::uint64_t{input.size()} * 3 ? 95 : 103;
+        if (code * 100 >= std::uint64_t{models} * most || code * 100 >= std::uint64_t{done[0].bytes} * 99)
+            return {};
+        return encode_records(input, layouts[best], bits);
+    };
+    Pace other_pace = pace != nullptr ? *pace : Pace{};
+    auto beside = std::async(std::launch::async, records);
+    std::vector<std::uint8_t> other = otherwise(pace != nullptr ? &other_pace : nullptr);
+    std::vector<std::uint8_t> code;
+    try {
+        code = beside.get();
+    } catch (const std::bad_alloc&) {
+        code.clear();  // no memory for the record coder: the stream already made
+    }
+    std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+    write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kRecords}});
+    // The context models unpack several times as fast on data that packs well:
+    // the records of a large input are kept only where they are a fiftieth
+    // smaller at least, unless time is of no concern.
+    const std::size_t least = live > kWholeInput && options.time_allowed != kNoTimeLimit ? other.size() / 50 : 0;
+    if (code.empty() || out.size() + code.size() >= other.size() - least) {
+        if (pace != nullptr)
+            *pace = other_pace;
+        return other;
+    }
+    out.insert(out.end(), code.begin(), code.end());
+    if (pace != nullptr)
+        pace->take(time);
+    return out;
+}
+
+// The packed stream of `input`, as encode_stream makes it once its arrays of
+// binary samples are taken out; `both_ways` as for encode_input. Where
+// unpacking may take long and the input holds text and other data in
+// quantity, the text is packed apart (text_split.hpp); the two streams are
+// packed, and unpacked, side by side. Not where the other data repeats much
+// of the text, as compiled scripts beside their sources do: of 13 archives of
+// programs and libraries, it repeated less than a 31st of its size in six, of
+// which five packed up to 1.8% smaller with the text apart and one 0.4%
+// larger; the other seven packed 0.4% to 12% larger.
+std::vector<std::uint8_t> encode_mixed(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
+{
+    constexpr std::size_t kMinPart = std::size_t{1} << 16, kMostRepeats = 31;
+    if (!goes_slowest(options, pace) || (pace != nullptr && pace->memory != 0) || input.size() < 2 * kMinPart || !may_transform(input, options))
+        return encode_binary(input, options, both_ways, pace);
+    const std::vector<SampleRange> stretches = find_text_stretches(input, [](std::span<const std::uint8_t> block) { return text_bytes(block); });
+    const std::vector<std::uint8_t> text = text_of(input, stretches);
+    if (text.size() < kMinPart || input.size() - text.size() < kMinPart)
+        return encode_binary(input, options, both_ways, pace);
+    const std::vector<std::uint8_t> other = without_text(input, stretches);
+    std::size_t rest = other.size();
+    for (const SampleRange& r : record_detail::zero_runs(other))
+        rest -= r.end - r.begin;
+    if (rest < kMinPart || repeats_of_text(text, other) * kMostRepeats >= rest)
+        return encode_binary(input, options, both_ways, pace);
+    CompressOptions quiet = options;
+    quiet.progress = {};
+    CompressOptions text_options = quiet;
+    text_options.member_starts.clear();
+    std::vector<std::uint8_t> packed_text, packed;
+    if (pace != nullptr) {
+        packed_text = encode_numbers(text, text_options, true, pace);
+        packed = encode_binary(other, quiet, both_ways, pace);
+    } else {
+        auto beside = std::async(std::launch::async, [&] { return encode_numbers(text, text_options, true); });
+        packed = encode_binary(other, quiet, both_ways);
+        packed_text = beside.get();
+    }
+    std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+    write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kTextApart}});
+    write_text_table(out, stretches, packed_text.size());
+    out.insert(out.end(), packed_text.begin(), packed_text.end());
+    out.insert(out.end(), packed.begin(), packed.end());
+    return out;
+}
+
 // The packed stream of `input`, as encode_stream makes it once the zlib
 // streams of PDF documents are decompressed; `both_ways` as for encode_input.
 // Arrays of binary samples (sample_coding.hpp: uncompressed sound and
@@ -5109,14 +5327,14 @@ std::vector<std::uint8_t> encode_samples(std::span<const std::uint8_t> input, co
             as_it_is.progress = {};
             std::future<std::vector<std::uint8_t>> whole;
             if (samples.doubtful)
-                whole = std::async(std::launch::async, [&] { return encode_numbers(input, as_it_is, both_ways, pace != nullptr ? &as_is_pace : nullptr); });
+                whole = std::async(std::launch::async, [&] { return encode_mixed(input, as_it_is, both_ways, pace != nullptr ? &as_is_pace : nullptr); });
             std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
             write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kSamples}});
             write_sample_table(out, samples);
             if (!samples.rest.empty()) {
                 CompressOptions inner = options;
                 inner.member_starts = std::move(samples.member_starts);
-                const std::vector<std::uint8_t> packed = encode_numbers(samples.rest, inner, both_ways, pace);
+                const std::vector<std::uint8_t> packed = encode_mixed(samples.rest, inner, both_ways, pace);
                 out.insert(out.end(), packed.begin(), packed.end());
             }
             if (whole.valid()) {
@@ -5127,7 +5345,7 @@ std::vector<std::uint8_t> encode_samples(std::span<const std::uint8_t> input, co
             return out;
         }
     }
-    return encode_numbers(input, options, both_ways, pace);
+    return encode_mixed(input, options, both_ways, pace);
 }
 
 // The packed stream of `input`, as encode_stream makes it once the text of
@@ -5286,11 +5504,41 @@ std::vector<std::uint8_t> encode_gifs(std::span<const std::uint8_t> input, const
         }
         if (!gifs.pictures.empty()) {
             CompressOptions inner = options;
+            std::uint64_t held = unpack_memory::gif(gifs.transformed.size());
+            std::vector<std::uint8_t> rest;
+            // The pixels by the model of pictures, where unpacking may take
+            // long and it codes them smaller than the context models do.
+            if (goes_slowest(options, pace)) {
+                const std::vector<PalettePicture> pictures = pictures_of(gifs);
+                std::vector<std::uint8_t> pixels;
+                for (const PalettePicture& p : pictures)
+                    pixels.insert(pixels.end(), p.pixels.begin(), p.pixels.end());
+                const std::int64_t time = static_cast<std::int64_t>(pixels.size()) * unpack_time::kPalettePixel;
+                // Its tables, which gain little from their size, leave most of
+                // the memory to the coder of what stands around the pictures.
+                const auto memory_fits = [&](int b) { return pace == nullptr || pace->memory == 0 || pace->memory_fits(held + palette_detail::memory(b) * 8); };
+                int bits = palette_detail::table_bits(pixels.size());
+                while (bits > palette_detail::kMinTableBits && !memory_fits(bits))
+                    --bits;
+                if (memory_fits(bits) && (pace == nullptr || leaves_enough(*pace, input, time))) {
+                    auto rival = std::async(std::launch::async, [&] { return modelled_size(pixels); });
+                    gifs.palette_code = encode_palette_pictures(pictures, bits);
+                    if (gifs.palette_code.size() < rival.get()) {
+                        gifs.palette_bits = bits;
+                        held += palette_detail::memory(bits);
+                        for (GifPicture& g : gifs.pictures)
+                            g.flags |= kGifApart;
+                        rest = without_pictures(gifs, gifs.member_starts);
+                        if (pace != nullptr)
+                            pace->take(time);
+                    }
+                }
+            }
             inner.member_starts = std::move(gifs.member_starts);
             std::vector<std::uint8_t> packed;
             {
-                const Holding holding(pace, unpack_memory::gif(gifs.transformed.size()));
-                packed = encode_documents(gifs.transformed, inner, both_ways, pace);
+                const Holding holding(pace, held);
+                packed = encode_documents(rest.empty() ? gifs.transformed : rest, inner, both_ways, pace);
             }
             std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
             write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kGif}});
@@ -5352,25 +5600,14 @@ std::vector<std::uint8_t> encode_objects(std::span<const std::uint8_t> input, co
     return out;
 }
 
-// The size that the context models pack `code` to, the machine code of
-// several sections one after the other, `arm` transformed as such.
-std::size_t modelled_code_size(std::vector<std::uint8_t> code, bool arm)
-{
-    CompressOptions models;
-    models.context_model = true;
-    models.level = kMaxLevel;
-    if (arm)
-        filter_code(code, {CodeRegion{0, code.size(), CodeKind::kArm64}}, true);
-    return encode_unfiltered(code, models).size();
-}
-
 // Programs (program_coding.hpp): the stream of the input with zeros in place
-// of the checksums that follow from its pages and, where unpacking may take
-// long (the context models at the highest level, or a pace with time over),
-// of its 64-bit Arm and Alpha code, after the table with the code of the
-// instructions. That is kept only where it is smaller than what the context
-// models make of the same code; the rest of the input, which nearly always
-// goes with it, is packed meanwhile.
+// of the checksums that follow from its pages, of the relocation tables that
+// follow from the programs and, where unpacking may take long (the context
+// models at the highest level, or a pace with time over), of its Arm, Intel
+// and Alpha code, after the table with the code of the instructions. The code
+// for a machine is kept only where it is smaller than what the context models
+// make of the same bytes; the rest of the input, which nearly always goes
+// with it, is packed meanwhile.
 std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
 {
     // Less code than this gains too little for a model of its own.
@@ -5390,17 +5627,53 @@ std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, c
         else
             t.sums.clear();
     }
-    const bool slowest = pace == nullptr ? options.context_model && !options.token_cells && !options.byte_codes && options.level == kMaxLevel
-                                         : pace->allowed > 100 && pace->slower;
-    std::vector<std::uint8_t> arm_bytes, alpha_bytes;
-    std::uint64_t held = 0;
+    std::uint64_t held = 0;  // the memory that unpacking what is coded here takes
+    t.relocations = find_relocations(input, programs);
+    if (!t.relocations.empty()) {
+        t.relocation_code = encode_relocations(input, t.relocations);
+        std::int64_t time = 0;
+        std::uint64_t largest = 0;
+        for (const FileRange& f : t.relocations) {
+            const FileRange table = relocation_table(input, f);
+            largest = std::max(largest, table.end - table.begin);
+            time += static_cast<std::int64_t>(f.end - f.begin) * unpack_time::kSearchedByte + static_cast<std::int64_t>((table.end - table.begin) / 2) * unpack_time::kRelocation;
+        }
+        if (pace != nullptr) {
+            if (time <= pace->left() && pace->memory_fits(relocation_detail::memory(largest))) {
+                pace->take(time);
+                held += relocation_detail::memory(largest);
+            } else {
+                t.relocations.clear();
+                t.relocation_code.clear();
+            }
+        }
+    }
+    // The code of one machine: the sections found by the headers of programs
+    // for the first of these, the Alpha files' for the last.
+    struct Part {
+        std::vector<std::uint8_t> bytes;
+        std::int64_t time = 0;
+        bool taken = false;
+        std::future<std::vector<std::uint8_t>> code;
+        std::future<std::size_t> rival;
+    };
+    constexpr std::size_t kAlpha = kMachines;
+    std::array<Part, kMachines + 1> parts;
+    const auto drop = [&](std::size_t k) {
+        parts[k].taken = false;
+        if (k == kAlpha) {
+            t.alpha.clear();
+            t.alpha_code.clear();
+        } else {
+            t.machines[k] = {};
+        }
+    };
     const Pace before = pace != nullptr ? *pace : Pace{};
-    const auto time_of = [](std::size_t bytes) { return static_cast<std::int64_t>(bytes / 4) * unpack_time::kInstruction; };
-    if (slowest) {
-        const auto gather = [&](const auto& sections) {
+    if (goes_slowest(options, pace) && !programs.empty()) {
+        const auto gather = [&](const auto& sections, std::uint64_t unit) {
             std::vector<std::uint8_t> bytes;
             for (const auto& s : sections) {
-                const std::span<const std::uint8_t> b = input.subspan(static_cast<std::size_t>(s.offset), static_cast<std::size_t>(s.size / 4 * 4));
+                const std::span<const std::uint8_t> b = input.subspan(static_cast<std::size_t>(s.offset), static_cast<std::size_t>(s.size / unit * unit));
                 bytes.insert(bytes.end(), b.begin(), b.end());
             }
             return bytes;
@@ -5408,31 +5681,38 @@ std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, c
         // Under a pace, the code is taken where the time left is enough for
         // it and for the context models of all the rest, and with the
         // largest tables that fit.
-        const auto take = [&](std::vector<std::uint8_t>& bytes, int& bits) {
-            const std::uint64_t instructions = bytes.size() / 4;
-            bits = program_detail::table_bits(instructions);
-            if (pace == nullptr)
-                return bytes.size() >= kMinCode;
-            const std::int64_t time = time_of(bytes.size());
-            while (bits > instruction_detail::kMinTableBits && !pace->memory_fits(held + program_detail::code_memory(instructions, bits)))
-                --bits;
-            if (bytes.size() < kMinCode || time + unpack_time::context_models(pace->packed()) > pace->left() ||
-                !pace->memory_fits(held + program_detail::code_memory(instructions, bits)))
+        const auto take = [&](Part& part, Machine machine, int& bits) {
+            const std::uint64_t size = part.bytes.size();
+            part.time = machine == Machine::kArm ? static_cast<std::int64_t>(size / 4) * unpack_time::kInstruction : static_cast<std::int64_t>(size) * unpack_time::kX86Byte;
+            bits = program_detail::table_bits(machine, size);
+            if (size < kMinCode)
                 return false;
-            pace->take(time);
-            held += program_detail::code_memory(instructions, bits);
+            if (pace == nullptr)
+                return true;
+            while (bits > program_detail::kMinTableBits && !pace->memory_fits(held + program_detail::code_memory(machine, size, bits)))
+                --bits;
+            if (part.time + unpack_time::context_models(pace->packed()) > pace->left() || !pace->memory_fits(held + program_detail::code_memory(machine, size, bits)))
+                return false;
+            pace->take(part.time);
+            held += program_detail::code_memory(machine, size, bits);
             return true;
         };
-        t.arm = find_arm_sections(input, programs);
-        arm_bytes = gather(t.arm);
-        if (!take(arm_bytes, t.arm_bits))
-            t.arm.clear();
+        auto sections = find_code_sections(input, programs);
+        for (std::size_t k = 0; k < kMachines; ++k) {
+            const auto machine = static_cast<Machine>(k);
+            parts[k].bytes = gather(sections[k], 1);
+            t.machines[k].sections = std::move(sections[k]);
+            parts[k].taken = take(parts[k], machine, t.machines[k].bits);
+        }
         for (const ProgramFile& f : programs)
             if (f.format == ProgramFormat::kEcoff)
                 t.alpha.push_back(f.range);
-        alpha_bytes = gather(find_alpha_code(input, t.alpha));
-        if (!take(alpha_bytes, t.alpha_bits))
-            t.alpha.clear();
+        // Instructions of 4 bytes, like Arm's.
+        parts[kAlpha].bytes = gather(find_alpha_code(input, t.alpha), 4);
+        parts[kAlpha].taken = take(parts[kAlpha], Machine::kArm, t.alpha_bits);
+        for (std::size_t k = 0; k < parts.size(); ++k)
+            if (!parts[k].taken)
+                drop(k);
     }
     if (t.empty())
         return encode_objects(input, options, both_ways, pace);
@@ -5441,45 +5721,61 @@ std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, c
         const Holding holding(pace, held);
         return encode_objects(rest, options, both_ways, pace);
     };
-    const std::int64_t arm_time = time_of(arm_bytes.size()), alpha_time = time_of(alpha_bytes.size());
-    std::future<std::vector<std::uint8_t>> arm, alpha;
-    std::future<std::size_t> arm_rival, alpha_rival;
-    if (!t.arm.empty()) {
-        arm = std::async(std::launch::async, [&] { return encode_arm(input, t.arm, t.arm_bits); });
-        arm_rival = std::async(std::launch::async, [&] { return modelled_code_size(std::move(arm_bytes), true); });
+    for (std::size_t k = 0; k < parts.size(); ++k) {
+        Part& part = parts[k];
+        if (!part.taken)
+            continue;
+        if (k == kAlpha)
+            part.code = std::async(std::launch::async, [&] { return encode_alpha(input, t.alpha, t.alpha_bits); });
+        else
+            part.code = std::async(std::launch::async, [&, k] { return encode_machine_code(static_cast<Machine>(k), t.machines[k], part.bytes); });
+        // The context models get Arm code transformed (code_filter.hpp), as in an input of its own.
+        part.rival = std::async(std::launch::async, [&, k] {
+            std::vector<std::uint8_t> bytes = part.bytes;
+            if (k == static_cast<std::size_t>(Machine::kArm))
+                filter_code(bytes, {CodeRegion{0, bytes.size(), CodeKind::kArm64}}, true);
+            return modelled_size(bytes);
+        });
     }
-    if (!t.alpha.empty()) {
-        alpha = std::async(std::launch::async, [&] { return encode_alpha(input, t.alpha, t.alpha_bits); });
-        alpha_rival = std::async(std::launch::async, [&] { return modelled_code_size(std::move(alpha_bytes), false); });
-    }
-    std::vector<std::uint8_t> packed = rest_of();
-    if (arm.valid())
-        t.arm_code = arm.get();
-    if (alpha.valid())
-        t.alpha_code = alpha.get();
-    const bool no_arm = arm_rival.valid() && t.arm_code.size() >= arm_rival.get();
-    const bool no_alpha = alpha_rival.valid() && t.alpha_code.size() >= alpha_rival.get();
-    if (no_arm) {
-        t.arm.clear();
-        t.arm_code.clear();
-    }
-    if (no_alpha) {
-        t.alpha.clear();
-        t.alpha_code.clear();
-    }
-    if (no_arm || no_alpha) {
-        if (pace != nullptr) {
-            *pace = before;
-            for (const auto& [sections, time] : {std::pair{!t.arm.empty(), arm_time}, std::pair{!t.alpha.empty(), alpha_time}})
-                if (sections)
-                    pace->take(time);
+    // Waits for the code, and leaves in the input what the context models make
+    // smaller, as they do of code of which there are several copies; whether
+    // any was.
+    const auto settle = [&] {
+        bool dropped = false;
+        for (std::size_t k = 0; k < parts.size(); ++k) {
+            Part& part = parts[k];
+            if (!part.taken)
+                continue;
+            std::vector<std::uint8_t>& code = k == kAlpha ? t.alpha_code : t.machines[k].code;
+            code = part.code.get();
+            if (code.size() >= part.rival.get()) {
+                drop(k);
+                dropped = true;
+            }
         }
+        if (dropped && pace != nullptr) {
+            *pace = before;
+            for (const Part& part : parts)
+                if (part.taken)
+                    pace->take(part.time);
+        }
+        return dropped;
+    };
+    // Little code is waited for, as packing the rest twice would take longer.
+    std::uint64_t code_bytes = 0;
+    for (const Part& part : parts)
+        code_bytes += part.taken ? part.bytes.size() : 0;
+    std::vector<std::uint8_t> packed;
+    const bool little = code_bytes * 8 <= input.size();
+    if (!little)
+        packed = rest_of();
+    if (settle() || little) {
         if (t.empty())
             return encode_objects(input, options, both_ways, pace);
         packed = rest_of();
     }
     std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
-    write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kPrograms}});
+    write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kMachineCode}});
     write_program_table(out, t);
     out.insert(out.end(), packed.begin(), packed.end());
     return out;

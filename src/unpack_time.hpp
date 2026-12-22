@@ -39,7 +39,12 @@ inline constexpr std::int64_t kVideoByte = 570;      // a byte of slice data (vi
 inline constexpr std::int64_t kPngByte = 3;          // a byte of a PNG file's rows, for its filters and checks
 inline constexpr std::int64_t kPdfText = 82;         // a byte of the text of a PDF document taken out, put back with byte codes (pdf_text_coding.hpp)
 inline constexpr std::int64_t kGifPixel = 6;         // a GIF picture's pixel, its LZW data written again (gif_coding.hpp)
+inline constexpr std::int64_t kPalettePixel = 350;    // and by the model of pictures (palette_coding.hpp)
+inline constexpr std::int64_t kRecordByte = 2300;     // a byte of binary data by the record coder (record_coding.hpp)
 inline constexpr std::int64_t kInstruction = 8000;   // an instruction of machine code by the model of instructions (instruction_coding.hpp), its tables far larger than the caches
+inline constexpr std::int64_t kX86Byte = 2600;       // a byte of Intel machine code by its model (x86_coding.hpp)
+inline constexpr std::int64_t kSearchedByte = 1;      // a byte of a Windows program searched for the places in its relocation table (relocation_coding.hpp)
+inline constexpr std::int64_t kRelocation = 200;      // and a place in that table
 inline constexpr std::int64_t kSummedByte = 4;        // a byte of the pages of a signed program, for their checksums, on one core (program_coding.hpp)
 // Coders that code a whole stream, on one core, beyond byte codes: per byte
 // that byte codes pack the stream to, and per byte of the stream. Their

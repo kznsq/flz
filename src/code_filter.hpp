@@ -88,8 +88,11 @@ enum class CodeKind : std::uint8_t {
     kWords = 23,   // a text coded as words whose classes the encoder chooses (word_coding.hpp), the only region
     kPdfText = 24, // an input whose PDF text operands are taken out into a text of their own (pdf_text_coding.hpp), the only region
     kGif = 25,     // an input whose GIF pictures' LZW data is decompressed in place (gif_coding.hpp), the only region
-    kPrograms = 26, // an input whose machine code is coded as instructions and whose page checksums are left out (program_coding.hpp), the only region
+    kPrograms = 26, // an input whose Arm and Alpha code is coded as instructions and whose page checksums are left out (program_coding.hpp), the only region; read, not written
     kObjects = 27, // an input whose Alpha ECOFF files have their sections sorted by kind (object_coding.hpp), the only region
+    kMachineCode = 28, // what kPrograms is, with more machines and relocation tables (program_coding.hpp), the only region
+    kRecords = 29, // binary data coded byte by byte by its place in records (record_coding.hpp), the only region
+    kTextApart = 30, // an input whose text and other data are packed apart (text_split.hpp), the only region
 };
 
 // Kinds of regions that come only with each other: parts of photographs and images.
@@ -314,7 +317,7 @@ inline void elf(const Bytes& b, std::vector<CodeRegion>& out)
             continue;
         if ((flags & kExecutable) != 0) {
             if (code)
-                add(out, b, 0, b.size(), offset, size, kind, wide ? b.le(s + 0x10, 8) : 0);
+                add(out, b, 0, b.size(), offset, size, kind, wide ? b.le(s + 0x10, 8) : b.le(s + 0xC, 4));
             continue;
         }
         if (name >= names_size)
@@ -345,6 +348,8 @@ inline void pe(const Bytes& b, std::vector<CodeRegion>& out)
         return;
     const std::uint64_t count = b.le(header + 6, 2);
     const std::uint64_t table = header + 24 + b.le(header + 20, 2);
+    constexpr std::uint64_t kWide = 0x20B;
+    const std::uint64_t base = b.le(header + 24, 2) == kWide ? b.le(header + 48, 8) : b.le(header + 52, 4);  // where the program lies in memory
     for (std::uint64_t i = 0; i < count; ++i) {
         const std::uint64_t s = table + i * 40;
         if (!b.has(s, 40))
@@ -352,7 +357,7 @@ inline void pe(const Bytes& b, std::vector<CodeRegion>& out)
         const std::uint64_t size = b.le(s + 16, 4), offset = b.le(s + 20, 4), flags = b.le(s + 36, 4);
         constexpr std::uint64_t kCode = 0x20, kExecute = 0x20000000;
         if ((flags & (kCode | kExecute)) != 0)
-            add(out, b, 0, b.size(), offset, size, kind, b.le(s + 12, 4));
+            add(out, b, 0, b.size(), offset, size, kind, base + b.le(s + 12, 4));
     }
 }
 
@@ -1112,7 +1117,7 @@ inline bool read_code_regions(std::span<const std::uint8_t> in, std::size_t& at,
             return false;
         const std::uint8_t kind = in[at++];
         std::uint64_t gap = 0, length = 0;
-        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kObjects) ||
+        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kTextApart) ||
             !read_varint(in, at, gap) || !read_varint(in, at, length) || length == 0 || gap > size - end ||
             length > size - end - gap)
             return false;

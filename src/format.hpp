@@ -124,25 +124,42 @@
 // with the code of the numbers between the strings follows, then a varint
 // of the size of the packed stream of the rest, that stream, and the packed
 // stream of the text, which never hold a region of kind kPdf, kVideo, kZip or
-// kPdfText themselves but may hold one of kind kNumbers, kSamples or kWords.
+// kPdfText themselves but may hold one of kind kNumbers, kSamples, kWords,
+// kRecords or kTextApart.
 // A region of kind kGif (an input whose GIF pictures' LZW data is
 // decompressed in place, gif_coding.hpp) is again the only region, covering
 // the whole unpacked data, under byte 0 = kByteCodes | kCodeRegions; the
 // table of the pictures follows, then a whole packed stream of the
 // transformed input, which may hold any region but one of kind kGif, kVideo
 // or kZip; the packed stream inside a kZip region may hold a kGif region.
-// A region of kind kPrograms (an input whose machine code is coded as
-// instructions and whose page checksums are left out, program_coding.hpp) is
-// again the only region, covering the whole unpacked data, under byte 0 =
-// kByteCodes | kCodeRegions; the table with the code of the instructions
-// follows, then a whole packed stream of the input with zeros in their
-// place, which may hold any region but one of kind kPrograms, kVideo or kZip.
+// A region of kind kMachineCode (an input whose machine code is coded as
+// instructions and whose page checksums and relocation tables are left out,
+// program_coding.hpp) is again the only region, covering the whole unpacked
+// data, under byte 0 = kByteCodes | kCodeRegions; the table with the code of
+// the instructions follows, then a whole packed stream of the input with zeros
+// in their place, which may hold any region but one of kind kMachineCode,
+// kPrograms, kVideo or kZip. A region of kind kPrograms is the same without
+// the machines and tables added since; it is read, not written.
 // A region of kind kObjects (an input whose Alpha ECOFF files have their
 // sections sorted by kind, object_coding.hpp) is again the only region,
 // covering the whole unpacked data, under byte 0 = kByteCodes | kCodeRegions;
 // the sizes of the streams follow, then the packed streams, which may hold
-// any region but one of kind kObjects, kPrograms, kVideo or kZip. The packed
-// stream inside a kZip region may hold either, any other neither.
+// any region but one of kind kObjects, kMachineCode, kPrograms, kVideo or
+// kZip. The packed stream inside a kZip region may hold any of the three, any
+// other none.
+// A region of kind kTextApart (an input whose text and other data are packed
+// apart, text_split.hpp) is again the only region, covering the whole unpacked
+// data, under byte 0 = kByteCodes | kCodeRegions; the table of the stretches
+// of text follows, then the packed streams of the text and of the input with
+// zeros in its place, which may hold a region of kind kNumbers, kWords or
+// kRecords but none of any other of these kinds. It stands in a stream inside
+// a region of kind kZip, kMachineCode, kObjects, kGif, kPdf, kPdfText or
+// kSamples, or in none.
+// A region of kind kRecords (binary data coded byte by byte by its place in
+// records, record_coding.hpp) is again the only region, covering the whole
+// unpacked data, under byte 0 = kByteCodes | kCodeRegions; the record code
+// follows to the end, and holds no other stream. It stands where a region of
+// kind kWords may.
 #pragma once
 
 #include <array>
