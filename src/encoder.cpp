@@ -50,6 +50,8 @@
 #include "pdf_text_coding.hpp"
 #include "gif_coding.hpp"
 #include "number_coding.hpp"
+#include "object_coding.hpp"
+#include "program_coding.hpp"
 #include "sample_coding.hpp"
 #include "video_coding.hpp"
 #include "word_coding.hpp"
@@ -5300,6 +5302,189 @@ std::vector<std::uint8_t> encode_gifs(std::span<const std::uint8_t> input, const
     return encode_documents(input, options, both_ways, pace);
 }
 
+// The ECOFF files of Alpha programs in `input` (object_coding.hpp): the
+// streams of their sections by kind, each coded as an input of its own, up to
+// four at once. Under a pace they are coded one after the other, as each
+// takes its time off it; under a memory limit they are unpacked so too.
+std::vector<std::uint8_t> encode_objects(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
+{
+    std::optional<ObjectStreams> streams;
+    if (may_transform(input, options))
+        streams = split_objects(input, find_programs(input));
+    std::uint64_t held = 0;
+    if (streams)
+        for (const std::vector<std::uint8_t>& stream : *streams)
+            held += stream.size();
+    if (!streams || (pace != nullptr && !pace->memory_fits(unpack_memory::byte_codes_with(held))))
+        return encode_gifs(input, options, both_ways, pace);
+    CompressOptions inner = options;
+    inner.member_starts.clear();
+    inner.progress = {};
+    std::array<std::vector<std::uint8_t>, kObjectStreams> packed;
+    std::atomic<std::size_t> next{0};
+    const auto work = [&] {
+        for (std::size_t n; (n = next++) < kObjectStreams;) {
+            const std::size_t k = object_detail::kStreamOrder[n];
+            if (!(*streams)[k].empty())
+                packed[k] = encode_gifs((*streams)[k], inner, both_ways, pace);
+        }
+    };
+    {
+        const Holding holding(pace, held);
+        std::vector<std::future<void>> others;
+        if (pace == nullptr)
+            for (std::size_t t = 1; t < kMaxObjectThreads; ++t)
+                others.push_back(std::async(std::launch::async, work));
+        work();
+        for (std::future<void>& f : others)
+            f.get();
+    }
+    std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+    write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kObjects}});
+    out.push_back(pace != nullptr && pace->memory != 0 ? std::uint8_t{1} : kMaxObjectThreads);
+    for (std::size_t k = 0; k < kObjectStreams; ++k) {
+        write_varint(out, (*streams)[k].size());
+        if (!(*streams)[k].empty())
+            write_varint(out, packed[k].size());
+    }
+    for (const std::vector<std::uint8_t>& p : packed)
+        out.insert(out.end(), p.begin(), p.end());
+    return out;
+}
+
+// The size that the context models pack `code` to, the machine code of
+// several sections one after the other, `arm` transformed as such.
+std::size_t modelled_code_size(std::vector<std::uint8_t> code, bool arm)
+{
+    CompressOptions models;
+    models.context_model = true;
+    models.level = kMaxLevel;
+    if (arm)
+        filter_code(code, {CodeRegion{0, code.size(), CodeKind::kArm64}}, true);
+    return encode_unfiltered(code, models).size();
+}
+
+// Programs (program_coding.hpp): the stream of the input with zeros in place
+// of the checksums that follow from its pages and, where unpacking may take
+// long (the context models at the highest level, or a pace with time over),
+// of its 64-bit Arm and Alpha code, after the table with the code of the
+// instructions. That is kept only where it is smaller than what the context
+// models make of the same code; the rest of the input, which nearly always
+// goes with it, is packed meanwhile.
+std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
+{
+    // Less code than this gains too little for a model of its own.
+    constexpr std::uint64_t kMinCode = std::uint64_t{1} << 14;
+    if (!may_transform(input, options))
+        return encode_objects(input, options, both_ways, pace);
+    const std::vector<ProgramFile> programs = find_programs(input);
+    ProgramTable t;
+    t.sums = find_page_sums(input, programs);
+    if (pace != nullptr && !t.sums.empty()) {
+        std::uint64_t covered = 0;
+        for (const program_detail::PageSums& s : t.sums)
+            covered += s.covered;
+        const std::int64_t time = static_cast<std::int64_t>(covered) * unpack_time::kSummedByte / unpack_time::kCores;
+        if (time <= pace->left())
+            pace->take(time);
+        else
+            t.sums.clear();
+    }
+    const bool slowest = pace == nullptr ? options.context_model && !options.token_cells && !options.byte_codes && options.level == kMaxLevel
+                                         : pace->allowed > 100 && pace->slower;
+    std::vector<std::uint8_t> arm_bytes, alpha_bytes;
+    std::uint64_t held = 0;
+    const Pace before = pace != nullptr ? *pace : Pace{};
+    const auto time_of = [](std::size_t bytes) { return static_cast<std::int64_t>(bytes / 4) * unpack_time::kInstruction; };
+    if (slowest) {
+        const auto gather = [&](const auto& sections) {
+            std::vector<std::uint8_t> bytes;
+            for (const auto& s : sections) {
+                const std::span<const std::uint8_t> b = input.subspan(static_cast<std::size_t>(s.offset), static_cast<std::size_t>(s.size / 4 * 4));
+                bytes.insert(bytes.end(), b.begin(), b.end());
+            }
+            return bytes;
+        };
+        // Under a pace, the code is taken where the time left is enough for
+        // it and for the context models of all the rest, and with the
+        // largest tables that fit.
+        const auto take = [&](std::vector<std::uint8_t>& bytes, int& bits) {
+            const std::uint64_t instructions = bytes.size() / 4;
+            bits = program_detail::table_bits(instructions);
+            if (pace == nullptr)
+                return bytes.size() >= kMinCode;
+            const std::int64_t time = time_of(bytes.size());
+            while (bits > instruction_detail::kMinTableBits && !pace->memory_fits(held + program_detail::code_memory(instructions, bits)))
+                --bits;
+            if (bytes.size() < kMinCode || time + unpack_time::context_models(pace->packed()) > pace->left() ||
+                !pace->memory_fits(held + program_detail::code_memory(instructions, bits)))
+                return false;
+            pace->take(time);
+            held += program_detail::code_memory(instructions, bits);
+            return true;
+        };
+        t.arm = find_arm_sections(input, programs);
+        arm_bytes = gather(t.arm);
+        if (!take(arm_bytes, t.arm_bits))
+            t.arm.clear();
+        for (const ProgramFile& f : programs)
+            if (f.format == ProgramFormat::kEcoff)
+                t.alpha.push_back(f.range);
+        alpha_bytes = gather(find_alpha_code(input, t.alpha));
+        if (!take(alpha_bytes, t.alpha_bits))
+            t.alpha.clear();
+    }
+    if (t.empty())
+        return encode_objects(input, options, both_ways, pace);
+    const auto rest_of = [&] {
+        const std::vector<std::uint8_t> rest = without_programs(input, t);
+        const Holding holding(pace, held);
+        return encode_objects(rest, options, both_ways, pace);
+    };
+    const std::int64_t arm_time = time_of(arm_bytes.size()), alpha_time = time_of(alpha_bytes.size());
+    std::future<std::vector<std::uint8_t>> arm, alpha;
+    std::future<std::size_t> arm_rival, alpha_rival;
+    if (!t.arm.empty()) {
+        arm = std::async(std::launch::async, [&] { return encode_arm(input, t.arm, t.arm_bits); });
+        arm_rival = std::async(std::launch::async, [&] { return modelled_code_size(std::move(arm_bytes), true); });
+    }
+    if (!t.alpha.empty()) {
+        alpha = std::async(std::launch::async, [&] { return encode_alpha(input, t.alpha, t.alpha_bits); });
+        alpha_rival = std::async(std::launch::async, [&] { return modelled_code_size(std::move(alpha_bytes), false); });
+    }
+    std::vector<std::uint8_t> packed = rest_of();
+    if (arm.valid())
+        t.arm_code = arm.get();
+    if (alpha.valid())
+        t.alpha_code = alpha.get();
+    const bool no_arm = arm_rival.valid() && t.arm_code.size() >= arm_rival.get();
+    const bool no_alpha = alpha_rival.valid() && t.alpha_code.size() >= alpha_rival.get();
+    if (no_arm) {
+        t.arm.clear();
+        t.arm_code.clear();
+    }
+    if (no_alpha) {
+        t.alpha.clear();
+        t.alpha_code.clear();
+    }
+    if (no_arm || no_alpha) {
+        if (pace != nullptr) {
+            *pace = before;
+            for (const auto& [sections, time] : {std::pair{!t.arm.empty(), arm_time}, std::pair{!t.alpha.empty(), alpha_time}})
+                if (sections)
+                    pace->take(time);
+        }
+        if (t.empty())
+            return encode_objects(input, options, both_ways, pace);
+        packed = rest_of();
+    }
+    std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+    write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kPrograms}});
+    write_program_table(out, t);
+    out.insert(out.end(), packed.begin(), packed.end());
+    return out;
+}
+
 // ZIP and gzip files (zip_coding.hpp): the stream of the input with the
 // deflate data of its members decompressed in place, after the table that
 // writes them again; the transformed input is coded the same way, looking
@@ -5333,7 +5518,7 @@ std::vector<std::uint8_t> encode_members(std::span<const std::uint8_t> input, co
             out.insert(out.end(), packed.begin(), packed.end());
             // As in encode_documents.
             if (pace != nullptr && pace->was_short()) {
-                std::vector<std::uint8_t> other = encode_gifs(input, options, layer > 0, &as_it_is);
+                std::vector<std::uint8_t> other = encode_programs(input, options, layer > 0, &as_it_is);
                 if (other.size() <= out.size()) {
                     *pace = as_it_is;
                     return other;
@@ -5342,7 +5527,7 @@ std::vector<std::uint8_t> encode_members(std::span<const std::uint8_t> input, co
             return out;
         }
     }
-    return encode_gifs(input, options, layer > 0, pace);
+    return encode_programs(input, options, layer > 0, pace);
 }
 
 // The packed stream of `input` with the slices of its H.264 videos coded by

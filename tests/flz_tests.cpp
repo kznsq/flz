@@ -40,7 +40,11 @@
 #include "pdf_coding.hpp"
 #include "pdf_text_coding.hpp"
 #include "gif_coding.hpp"
+#include "instruction_coding.hpp"
 #include "number_coding.hpp"
+#include "object_coding.hpp"
+#include "program_coding.hpp"
+#include "program_files.hpp"
 #include "sample_coding.hpp"
 #include "zip_coding.hpp"
 #include "png_coding.hpp"
@@ -7782,6 +7786,386 @@ void test_primed_words(const fs::path& dir)
     CHECK(!d::decode_words(code, shorter) && !d::decode_words(code, longer));
 }
 
+// A signed 64-bit Arm Mach-O program: the image of mach_o() with a signature
+// of two lists of page checksums after it, SHA-1 and SHA-256, whose last page
+// is not full. `wrong` changes a byte of the last checksum.
+Bytes signed_program(std::size_t code, std::uint32_t seed, bool wrong = false)
+{
+    using flz::detail::program_detail::Checksum;
+    std::mt19937 rng(seed);
+    Bytes b;
+    mach_o(b, 0, true, code, rng);
+    put(b, b.size() + 499, 7, 1);  // the last page is not full
+    while (b.size() % 16 != 0)
+        b.push_back(0);
+    const std::size_t place = b.size();
+    const std::size_t pages = (place + 4095) / 4096;
+    const std::size_t first = 28, second = first + 44 + pages * 20, size = second + 44 + pages * 32;
+    put(b, 16, 2, 4);  // one more command
+    const std::size_t command = 32 + 72 + 2 * 80;
+    put(b, 20, 72 + 2 * 80 + 16, 4);
+    put(b, command, 0x1d, 4);
+    put(b, command + 4, 16, 4);
+    put(b, command + 8, place, 4);
+    put(b, command + 12, size, 4);
+    put_be(b, place, 0xfade0cc0u);
+    put_be(b, place + 4, static_cast<std::uint32_t>(size));
+    put_be(b, place + 8, 2);
+    put_be(b, place + 16, static_cast<std::uint32_t>(first));
+    put_be(b, place + 20, 0x1000);
+    put_be(b, place + 24, static_cast<std::uint32_t>(second));
+    b.resize(place + size);
+    for (const auto& [at, way] : {std::pair{place + first, Checksum::kSha1}, std::pair{place + second, Checksum::kSha256}}) {
+        const std::size_t bytes = Checksum::bytes(way);
+        put_be(b, at, 0xfade0c02u);
+        put_be(b, at + 4, static_cast<std::uint32_t>(44 + pages * bytes));
+        put_be(b, at + 8, 0x20100);
+        put_be(b, at + 16, 44);
+        put_be(b, at + 28, static_cast<std::uint32_t>(pages));
+        put_be(b, at + 32, static_cast<std::uint32_t>(place));
+        put(b, at + 36, bytes, 1);
+        put(b, at + 37, way == Checksum::kSha1 ? 1 : 2, 1);
+        put(b, at + 39, 12, 1);
+        for (std::size_t k = 0; k < pages; ++k)
+            Checksum::write(way, std::span<const std::uint8_t>(b).subspan(k * 4096, std::min<std::size_t>(4096, place - k * 4096)), &b[at + 44 + k * bytes]);
+    }
+    if (wrong)
+        b.back() ^= 1;
+    return b;
+}
+
+// A shared library for Alpha processors in ECOFF: names, symbols, the hash
+// tables of the names, relocations, procedures, addresses and code that loads
+// them. `odd` spoils the hash tables, which then do not follow from the names.
+Bytes alpha_library(std::size_t functions, std::uint32_t seed, bool odd = false)
+{
+    std::mt19937 rng(seed);
+    constexpr std::size_t kGlobals = 5, kBuckets = 37;
+    const std::uint64_t text_at = 0x3ff80000000, data_at = 0x3ffc0000000, table_at = data_at + 0x4000, pointer = table_at + 0x8000 - 0x10;
+    const auto name_hash = [](const std::string& s) {
+        std::uint32_t h = 0;
+        for (const char c : s) {
+            h = (h << 4) + static_cast<std::uint8_t>(c);
+            h ^= (h & 0xf0000000u) >> 24;
+            h &= 0x0fffffffu;
+        }
+        return h;
+    };
+    const std::size_t words = functions * 24;
+    Bytes strings(1, 0), symbols(24, 0), second(8, 0), relocations(16, 0), procedures, unwind, addresses(16, 0), dynamic, code, data;
+    std::vector<std::vector<std::uint32_t>> buckets(kBuckets);
+    std::vector<std::uint32_t> next(functions + 1);
+    for (std::uint32_t i = 1; i <= functions; ++i) {
+        const std::string name = "library_function_" + std::to_string(rng() % 100000) + (i % 3 == 0 ? "_init" : "");
+        append(symbols, strings.size(), 4);
+        append(symbols, 0, 4);
+        append(symbols, i % 7 == 0 ? 0 : text_at + 0x1000 + std::uint64_t{i - 1} * 96, 8);
+        append(symbols, 96, 4);
+        append(symbols, 0x00010012, 4);
+        strings.insert(strings.end(), name.begin(), name.end());
+        strings.push_back(0);
+        const std::uint32_t h = name_hash(name);
+        append(second, odd ? h + 1 : h, 4);
+        append(second, i * 4 + 1, 4);
+        buckets[h % kBuckets].push_back(i);
+        if (i >= kGlobals)
+            append(addresses, text_at + 0x1000 + std::uint64_t{i - 1} * 96, 8);
+        append(relocations, table_at + 8 * std::uint64_t{i}, 8);
+        append(relocations, i << 8 | 2, 4);
+        append(relocations, 0, 4);
+        append(unwind, 0x00080201 + (rng() % 3 << 24), 4);
+        append(unwind, 0x04000082, 4);
+    }
+    Bytes hash(8 + 4 * (kBuckets + functions + 1), 0);
+    put(hash, 0, kBuckets, 4);
+    put(hash, 4, functions + 1, 4);
+    for (std::size_t k = 0; k < kBuckets; ++k)
+        for (std::size_t j = 0; j < buckets[k].size(); ++j)
+            put(hash, 4 * (j == 0 ? 2 + k : 2 + kBuckets + buckets[k][j - 1]), buckets[k][j], 4);
+    if (odd)
+        hash.back() ^= 1;
+    append(dynamic, 0x7000000a, 8);
+    append(dynamic, 2, 8);  // local entries
+    append(dynamic, 0x70000013, 8);
+    append(dynamic, kGlobals, 8);
+    for (std::size_t i = 0; i < words; ++i) {
+        const std::uint32_t entry = 2 + rng() % static_cast<std::uint32_t>(functions - kGlobals);
+        std::uint32_t w = 0;
+        switch (i % 24 == 0 ? 8 : rng() % 8) {
+            case 8: w = 0x27bb0000u | 0x2000; break;                                                               // ldah gp
+            case 0: w = 0xa77d0000u | (static_cast<std::uint32_t>(table_at + 8 * entry - pointer) & 0xffff); break;  // ldq pv, name(gp)
+            case 1: w = 0x6b5b4000u; break;                                                                        // jsr ra, (pv)
+            case 2: w = 0xd3400000u | ((24 * (rng() % 20) - static_cast<std::uint32_t>(i) - 1) & 0x1fffff); break;   // bsr
+            case 3: w = 0xe4000000u | (rng() % 8) << 21 | (rng() % 12); break;                                      // beq
+            case 4: w = 0xa41e0000u | (rng() % 8) << 21 | 8 * (rng() % 8); break;                                   // ldq from the stack
+            case 5: w = 0x40000000u | (rng() % 8) << 21 | (rng() % 8) << 16 | 0x20 << 5 | (rng() % 8); break;        // addq
+            case 6: w = 0x47ff0400u | (rng() % 8); break;                                                          // clr
+            default: w = 0xb41e0000u | (rng() % 8) << 21 | 8 * (rng() % 8); break;                                  // stq
+        }
+        append(code, w, 4);
+    }
+    for (int i = 0; i < 3000; ++i)
+        data.push_back(static_cast<std::uint8_t>("some data"[i % 9]));
+    struct Section {
+        const char* name;
+        const Bytes* bytes;
+        std::uint64_t address;
+    };
+    const std::uint64_t procedures_at = text_at + 0x800000;
+    for (std::size_t i = 0; i < functions; ++i) {
+        append(procedures, text_at + 0x1000 + 96 * i - procedures_at, 4);
+        append(procedures, i % 5 == 4 ? 0 : 0x9000 + 8 * i, 4);
+    }
+    const Bytes zeros(256, 0);
+    const Section sections[] = {{".dynamic", &dynamic, text_at + 0x100}, {".hash", &hash, text_at + 0x200},     {".dynsym", &symbols, text_at + 0x300},
+                                {".dynstr", &strings, text_at + 0x400},  {".rel.dyn", &relocations, text_at + 0x500}, {".msym", &second, text_at + 0x600},
+                                {".text", &code, text_at + 0x1000},      {".pdata", &procedures, procedures_at}, {".xdata", &unwind, data_at},
+                                {".data", &data, data_at + 0x1000},      {".got", &addresses, table_at},         {".sdata", &zeros, data_at + 0x9000}};
+    Bytes b;
+    put(b, 0, 0x183, 2);
+    put(b, 2, std::size(sections), 2);
+    put(b, 20, 80, 2);
+    put(b, 24, 0x107, 2);
+    put(b, 24 + 72, pointer, 8);
+    std::size_t at = (24 + 80 + 64 * std::size(sections) + 127) / 128 * 128, header = 24 + 80;
+    for (const Section& s : sections) {
+        for (std::size_t k = 0; s.name[k] != 0; ++k)
+            put(b, header + k, static_cast<std::uint8_t>(s.name[k]), 1);
+        put(b, header + 16, s.address, 8);
+        put(b, header + 24, s.bytes->size(), 8);
+        put(b, header + 32, at, 8);
+        header += 64;
+        b.resize(std::max(b.size(), at));
+        b.insert(b.end(), s.bytes->begin(), s.bytes->end());
+        b.resize((b.size() + 15) / 16 * 16);
+        at = b.size();
+    }
+    return b;
+}
+
+// The coders of instructions alone: code like that of programs, words of
+// random bits (every instruction there is) and none at all, in one section and
+// in several, with the smallest tables and larger ones. Damaged code unpacks
+// to some words.
+void test_instruction_coding()
+{
+    using namespace flz::detail::instruction_detail;
+    std::mt19937 rng(71);
+    const auto words_of = [](const Bytes& b) {
+        std::vector<std::uint32_t> w(b.size() / 4);
+        for (std::size_t i = 0; i < w.size(); ++i)
+            w[i] = flz::detail::code_detail::load_le(&b[4 * i]);
+        return w;
+    };
+    Bytes likely, any(60000);
+    arm64_code(likely, 0, 30000, rng);
+    for (std::uint8_t& v : any)
+        v = static_cast<std::uint8_t>(rng());
+    const Bytes library = alpha_library(1200, 5);
+    AlphaSection tables;
+    tables.address = 0x3ff80001000;
+    tables.global_pointer = 0x3ffc000bff0;
+    for (std::uint32_t i = 0; i < 1000; ++i)
+        tables.names.emplace_back((0x8010 + 8 * i) & 0xffff, rng() | 1);
+    for (std::uint32_t i = 0; i < 500; ++i)
+        tables.starts.push_back(i * 24);
+    for (const Bytes& input : {likely, any, library, Bytes(4, 0xFF), Bytes(), Bytes(40000, 0)})
+        for (const int bits : {kMinTableBits, 14}) {
+            const std::vector<std::uint32_t> words = words_of(input);
+            for (const bool alpha : {false, true}) {
+                const auto run = [&]<bool kDecode>(std::bool_constant<kDecode>, std::vector<std::uint32_t>& w, Bytes* out, std::span<const std::uint8_t> packed) {
+                    const auto model = std::make_unique<FieldModel<kDecode>>(bits, out, packed);
+                    const std::size_t half = w.size() / 2;
+                    const auto sections = [&](auto& coder) {
+                        for (const auto& [part, address] : {std::pair{std::span(w).first(half), std::uint64_t{0x100004000}}, std::pair{std::span(w).subspan(half), std::uint64_t{0x3ff80001000}}}) {
+                            if constexpr (std::is_same_v<std::decay_t<decltype(coder)>, ArmCoder<kDecode>>) {
+                                coder.section(part, address);
+                            } else {
+                                AlphaSection s = tables;
+                                s.words = part;
+                                coder.section(s);
+                            }
+                        }
+                    };
+                    if (alpha) {
+                        const auto coder = std::make_unique<AlphaCoder<kDecode>>(*model, w.size());
+                        sections(*coder);
+                    } else {
+                        const auto coder = std::make_unique<ArmCoder<kDecode>>(*model, w.size());
+                        sections(*coder);
+                    }
+                    if constexpr (!kDecode)
+                        model->finish();
+                };
+                Bytes packed;
+                std::vector<std::uint32_t> from = words, back(words.size());
+                run(std::false_type{}, from, &packed, {});
+                CHECK(from == words);
+                run(std::true_type{}, back, nullptr, packed);
+                CHECK(back == words);
+                CHECK(packed.size() <= input.size() + input.size() / 16 + 16);
+                for (int trial = 0; trial < 3 && !packed.empty(); ++trial) {
+                    packed[rng() % packed.size()] ^= static_cast<std::uint8_t>(1u << rng() % 8);
+                    run(std::true_type{}, back, nullptr, trial == 2 ? std::span<const std::uint8_t>(packed).first(packed.size() / 2) : std::span<const std::uint8_t>(packed));
+                }
+            }
+        }
+}
+
+// Programs: checksums of known messages; programs found at odd places and
+// among damaged headers; lists of checksums left out where all of them follow
+// from the pages; Alpha files taken apart and joined; and all of it through
+// every coding, a time and a memory limit, whole and damaged.
+void test_program_coding(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    using d::program_detail::Checksum;
+    std::mt19937 rng(73);
+    {
+        const auto sum = [](std::uint8_t way, const std::string& message) {
+            std::array<std::uint8_t, 32> to{};
+            Checksum::write(way, std::span(reinterpret_cast<const std::uint8_t*>(message.data()), message.size()), to.data());
+            std::string hex;
+            for (std::size_t i = 0; i < Checksum::bytes(way); ++i)
+                for (const int v : {to[i] >> 4, to[i] & 15})
+                    hex.push_back("0123456789abcdef"[v]);
+            return hex;
+        };
+        // The examples of FIPS 180-4.
+        const std::string two = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        CHECK(sum(Checksum::kSha256, "abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        CHECK(sum(Checksum::kSha256, "") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        CHECK(sum(Checksum::kSha256, two) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+        CHECK(sum(Checksum::kSha256, std::string(1000000, 'a')) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+        CHECK(sum(Checksum::kSha256Short, "abc") == "ba7816bf8f01cfea414140de5dae2223b00361a3");
+        CHECK(sum(Checksum::kSha1, "abc") == "a9993e364706816aba3e25717850c26c9cd0d89d");
+        CHECK(sum(Checksum::kSha1, two) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+        CHECK(sum(Checksum::kSha1, std::string(1000000, 'a')) == "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
+    }
+    const Bytes program = signed_program(60000, 1), library = alpha_library(1500, 2), odd = alpha_library(700, 3, true);
+    // Several programs in noise.
+    Bytes many(777);
+    for (std::uint8_t& v : many)
+        v = static_cast<std::uint8_t>(rng());
+    std::vector<std::size_t> places;
+    for (const Bytes* b : std::initializer_list<const Bytes*>{&program, &library, &odd, &program, &library}) {
+        places.push_back(many.size());
+        many.insert(many.end(), b->begin(), b->end());
+        many.resize(many.size() + 1 + rng() % 90, 0x5A);
+    }
+    {
+        const std::vector<d::ProgramFile> found = d::find_programs(many);
+        CHECK(found.size() == places.size());
+        for (std::size_t i = 0; i < std::min(found.size(), places.size()); ++i)
+            CHECK(found[i].range.begin == places[i] && found[i].format == (i % 3 == 0 ? d::ProgramFormat::kMachO : d::ProgramFormat::kEcoff));
+        CHECK(d::find_page_sums(many, found).size() == 4);
+        CHECK(d::find_page_sums(signed_program(60000, 1, true), d::find_programs(signed_program(60000, 1, true))).size() == 1);
+        const std::optional<d::ObjectStreams> streams = d::split_objects(many, found);
+        Bytes back(many.size());
+        CHECK(streams && d::join_objects(*streams, back) && back == many);
+        // The tables of names are kept only where they do not follow from the names.
+        if (streams)
+            CHECK((*streams)[static_cast<std::size_t>(d::ObjectStream::kHash)].size() == 2 * 4 + 8 + 4 * (37 + 701));
+        Bytes small(many.size() - 1);
+        CHECK(!streams || !d::join_objects(*streams, small));
+        for (int trial = 0; streams && trial < 400; ++trial) {
+            d::ObjectStreams bad = *streams;
+            Bytes& s = bad[trial % 2 == 0 ? static_cast<std::size_t>(d::ObjectStream::kLayout) : rng() % d::kObjectStreams];
+            if (s.empty())
+                continue;
+            if (trial % 8 == 7)
+                s.resize(rng() % s.size());
+            else
+                s[rng() % s.size()] ^= static_cast<std::uint8_t>(1u << rng() % 8);
+            (void)d::join_objects(bad, back);
+        }
+    }
+    // Damaged headers are read inside the input.
+    for (int trial = 0; trial < 3000; ++trial) {
+        Bytes bad = trial % 2 == 0 ? program : library;
+        for (int k = 0; k < 6; ++k)
+            bad[4 + rng() % 900] = static_cast<std::uint8_t>(rng() % 3 == 0 ? 0xFF : rng());
+        if (trial % 5 == 0)
+            bad.resize(rng() % 2000);
+        std::vector<d::FileRange> files;
+        const std::vector<d::ProgramFile> found = d::find_programs(bad);
+        for (const d::ProgramFile& f : found) {
+            CHECK(f.range.begin < f.range.end && f.range.end <= bad.size());
+            if (f.format == d::ProgramFormat::kEcoff)
+                files.push_back(f.range);
+        }
+        (void)d::find_arm_sections(bad, found);
+        if (trial % 10 == 0)
+            (void)d::find_page_sums(bad, found);
+        for (const d::AlphaCode& c : d::find_alpha_code(bad, files))
+            CHECK(c.offset + c.size <= bad.size());
+    }
+    struct Way {
+        const char* name;
+        flz::CompressOptions options;
+        std::vector<d::CodeKind> many_kinds, program_kinds;
+    };
+    std::vector<Way> ways(6);
+    const std::vector<d::CodeKind> programs{d::CodeKind::kPrograms};
+    ways[0].name = "context models at the highest level";
+    ways[0].options.context_model = true;
+    ways[0].options.level = flz::kMaxLevel;
+    ways[1].name = "context models";
+    ways[1].options.context_model = true;
+    ways[2].name = "byte codes";
+    ways[2].options.byte_codes = true;
+    ways[3].name = "token cells";
+    ways[3].options.token_cells = true;
+    ways[4].name = "no time limit";
+    ways[4].options.byte_codes = ways[4].options.xz_speed = true;
+    ways[4].options.time_allowed = flz::kNoTimeLimit;
+    ways[5].name = "a memory limit";
+    ways[5].options = ways[4].options;
+    ways[5].options.memory_allowed = 24u << 20;
+    for (const Way& w : ways)
+        for (const Bytes* input : std::initializer_list<const Bytes*>{&many, &program, &library, &odd}) {
+            const Bytes packed = flz::compress(*input, w.options);
+            CHECK(flz::decompress(packed) == *input);
+            const std::vector<d::CodeKind> kinds = region_kinds(packed, input->size());
+            const bool sections_only = input != &many && input != &program && (&w == &ways[1] || &w == &ways[2] || &w == &ways[3]);
+            if (kinds != std::vector<d::CodeKind>{sections_only ? d::CodeKind::kObjects : d::CodeKind::kPrograms}) {
+                std::fprintf(stderr, "programs of %zu bytes are not coded as such with %s\n", input->size(), w.name);
+                ++g_failures;
+            }
+            if (&w == &ways[0])
+                CHECK(flz::compress(*input, w.options) == packed);
+        }
+    // Archives fixed when the coding was introduced: a signed program and an
+    // Alpha library, with the instructions coded as such and without.
+    for (const char* mode : {"_m4x.flz", "_m3y.flz"}) {
+        CHECK(flz::decompress(read_file(dir / (std::string("programs") + mode))) == signed_program(20000, 9));
+        CHECK(flz::decompress(read_file(dir / (std::string("alpha") + mode))) == alpha_library(300, 10));
+    }
+    CHECK(flz::describe(read_file(dir / "programs_m4x.flz")).find("Arm code (1), page checksums (2) > ") != std::string::npos);
+    CHECK(flz::describe(read_file(dir / "alpha_m4x.flz")).find("Alpha code (1) > Alpha sections") != std::string::npos);
+    // Damaged archives of programs are refused or give some bytes.
+    for (const Way* w : {&ways[0], &ways[2]}) {
+        const Bytes small = [&] {
+            Bytes b = signed_program(20000, 9);
+            const Bytes l = alpha_library(300, 10);
+            b.insert(b.end(), l.begin(), l.end());
+            return b;
+        }();
+        const Bytes good = flz::compress(small, w->options);
+        for (int trial = 0; trial < 400; ++trial) {
+            Bytes bad = good;
+            if (trial % 4 == 3)
+                bad.resize(8 + rng() % (bad.size() - 8));
+            else
+                bad[8 + rng() % (trial % 2 == 0 ? 90 : bad.size() - 8)] ^= static_cast<std::uint8_t>(1u << rng() % 8);
+            try {
+                (void)flz::decompress(bad);
+            } catch (const flz::Error&) {
+            }
+        }
+    }
+}
+
 void test_corrupt_input(const fs::path& dir)
 {
     std::mt19937 rng(1);
@@ -7794,6 +8178,7 @@ void test_corrupt_input(const fs::path& dir)
                              "video_m3y.flz", "video_m3x.flz", "zip_m3y.flz", "zip_m3x.flz", "numbers_m3y.flz", "numbers_m3x.flz",
                              "samples_m3y.flz", "samples_m3x.flz", "samples_shared_m3y.flz", "samples_shared_m3x.flz", "samples_speed.flz", "records_m3y.flz", "columns_m3y.flz", "kinds_m3y.flz", "words_v5.flz",
                              "words_m4x.flz", "words2_m4x.flz", "words3_m4x.flz", "words4_m4x.flz", "words6_m4x.flz", "words6_all_m4x.flz", "pdf_text_m3x.flz", "gif_m3x.flz",
+                             "programs_m4x.flz", "programs_m3y.flz", "alpha_m4x.flz", "alpha_m3y.flz",
                              "raw_speed.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
@@ -8359,6 +8744,8 @@ int main(int argc, char* argv[])
         {"pdf coding", test_pdf_coding},
         {"pdf text", test_pdf_text},
         {"gif coding", test_gif_coding},
+        {"instruction coding", [](const fs::path&) { test_instruction_coding(); }},
+        {"program coding", test_program_coding},
         {"describe", test_describe},
         {"cabac engine", [](const fs::path&) { test_cabac_engine(); }},
         {"video coding", test_video_coding},

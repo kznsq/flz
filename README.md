@@ -33,17 +33,17 @@ each of them from the start.
 | `-y` | byte codes for everything: finds repeats and codes the rest with Huffman codes, which give frequent bytes short codes | unpacks text 7 to 16 times as fast as with no option, but text packs a tenth to a half larger; other files come out the same |
 | `-x` | finds repeats, then predicts every bit from what came before it and spends bits by how sure the prediction was | the smallest output, 1% smaller than with no option, but slow to unpack (3 to 16 MB/s on text, executables and network models) |
 | `-s` | byte codes, and in the time they leave over the quickest coders that know the data: uncompressed pictures, sound, raw photographs | unpacks no slower than xz on four cores or more, and packs uncompressed pictures, sound and raw photographs far smaller than xz does |
-| `-sN` | as `-s`, with N times as much time to unpack as xz would need: more of the coders that know the data, then for whole streams token cells, context models and the word code, as far as the time reaches | one setting from xz's unpacking time up to the smallest output: on the Silesia corpus 45.1 MB unpacked in 0.85 s with `-s`, 43.3 MB in 4.9 s with `-s16`, 36.8 MB in 134 s with `-s1000` (xz: 48.1 MB in 1.9 s) |
-| `-smax` | as `-sN` with no limit on the time, and each stream coded as with `-x -m4` too, the smaller kept | the smallest output: on the Silesia corpus 36.58 MB, a little smaller than `-x -m4` (36.60 MB) and 0.6% smaller than `-s1000`; 0.7% smaller than `-x -m4` on 20 files of every kind. Packs both codings at once: on 12 cores a quarter longer than `-x -m4`, with two and a half times the processor time and up to twice the memory |
-| `-MN` | with `-s`, `-sN` or `-smax`: unpacking takes at most N MiB of memory besides the data itself (a MiB, mebibyte, is 1,048,576 bytes; an MB, megabyte, 1,000,000); coders that would take more are left out, and the word code and token cells take smaller tables | with about xz's memory, smaller and as fast: on the Silesia corpus 46.2 MB unpacked in 1.7 s with `-s16 -M64`, with at most 52 MiB besides the data (xz: 48.1 MB in 1.9 s, with its 64 MiB window); 38.5 MB with `-s1000 -M256`. The packed and unpacked data are still held whole, which xz streams |
+| `-sN` | as `-s`, with N times as much time to unpack as xz would need: more of the coders that know the data, then for whole streams token cells, context models and the word code, as far as the time reaches | one setting from xz's unpacking time up to the smallest output: on the Silesia corpus 43.6 MB unpacked in 0.85 s with `-s`, 41.2 MB with `-s16`, 32.0 MB in about three minutes with `-s1000` (xz: 48.1 MB in 1.9 s) |
+| `-smax` | as `-sN` with no limit on the time, and each stream coded as with `-x -m4` too, the smaller kept | the smallest output: on the Silesia corpus 31.85 MB, a little smaller than `-x -m4` (31.89 MB) and 0.4% smaller than `-s1000`; 0.7% smaller than `-x -m4` on 20 files of every kind. Packs both codings at once: on 12 cores a quarter longer than `-x -m4`, with two and a half times the processor time and up to twice the memory |
+| `-MN` | with `-s`, `-sN` or `-smax`: unpacking takes at most N MiB of memory besides the data itself (a MiB, mebibyte, is 1,048,576 bytes; an MB, megabyte, 1,000,000); coders that would take more are left out, and the word code and token cells take smaller tables | with about xz's memory, smaller and as fast: on the Silesia corpus 44.7 MB unpacked in under 2 s with `-s16 -M64`, with at most 61 MiB besides the data (xz: 48.1 MB in 1.9 s, with its 64 MiB window); 37.0 MB with `-s1000 -M256`. The packed and unpacked data are still held whole, which xz streams |
 | `-r` | as `-s`, but the sensor data of every raw photograph by the quick coder, what the camera compressed undone first and done again when unpacking | raw photographs unpack at hundreds of megabytes a second, packed only a few percent larger than with the slow coders |
 | `-1` | the format of FLZ 1.0, the first version: repeats and bytes written in plain bit fields, with no statistics | the fastest to unpack (234 MB/s), but the largest output; for programs that read only FLZ 1.0 |
 
 `-z` means the same as no option. Levels run from `-m0` (fastest) to `-m4`
 (smallest); the default is 3.
 
-**Models for each kind of data**: executables, XML, program source, raw
-photographs, JPEG and PNG images, PDF documents, H.264 videos, ZIP and gzip
+**Models for each kind of data**: executables and their instructions, XML,
+program source, raw photographs, JPEG and PNG images, PDF documents, H.264 videos, ZIP and gzip
 files, text that is largely numbers and uncompressed sound and pictures,
 described
 [below](#models-for-each-kind-of-data).
@@ -326,6 +326,28 @@ mode but `-1`, with no further option.
   an error, are predicted from the functions themselves. A 64-bit Arm
   application packs about a third smaller this way, x86 libraries 15–30%
   smaller.
+- **Instructions of 64-bit Arm programs**, with `-x -m4`, `-smax` and, where
+  the time allows, `-sN`. A model reads the code as the processor does: it
+  takes each instruction apart and follows the registers, that is, it keeps
+  for each of them how the value in it came to be. Where a program loads a
+  field of an object, the model knows where the pointer to the object came
+  from, and so which fields are likely. Code of 16 KB and more, in whatever
+  file, archive or disk image it lies. Eight Mac
+  programs of 0.7 to 10.8 MB pack 18% smaller than without it. Unpacking takes
+  about 5 µs for each instruction (4 bytes), so 14 s for the largest of them.
+- **Checksums in signed Mac programs**. The signature of a Mac program holds a
+  checksum of every 4 KB (or 16 KB) of it, 20 or 32 bytes that nothing can
+  predict. FLZ leaves them out and computes them again when unpacking, in
+  every mode but `-1`. On its own this makes Mac programs 2.9% smaller with
+  `-y`.
+- **Programs for Alpha processors** (the ECOFF files of Tru64 UNIX, as in
+  Mozilla's tar file in the Silesia corpus). Their sections are sorted by
+  kind, so that the symbol tables of all files stand together, the tables that
+  find a function by its name are left out and built again from the names, and
+  with `-x -m4`, `-smax` and `-sN` the instructions are coded by the same
+  model as Arm's; a load through the table of addresses is known by the name
+  it stands for. Mozilla's tar file packs to 6.76 MB with `-x -m4`, where
+  `xz -9e` makes 13.38 MB, and to 11.16 MB with `-y`.
 - **XML documents** coded with byte codes or context models (XML is text that
   marks its parts with tags such as `<name>` and `</name>`). A closing tag
   repeats the name of the tag it closes, so FLZ writes it as one byte.

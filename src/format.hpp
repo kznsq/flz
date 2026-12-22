@@ -131,6 +131,18 @@
 // table of the pictures follows, then a whole packed stream of the
 // transformed input, which may hold any region but one of kind kGif, kVideo
 // or kZip; the packed stream inside a kZip region may hold a kGif region.
+// A region of kind kPrograms (an input whose machine code is coded as
+// instructions and whose page checksums are left out, program_coding.hpp) is
+// again the only region, covering the whole unpacked data, under byte 0 =
+// kByteCodes | kCodeRegions; the table with the code of the instructions
+// follows, then a whole packed stream of the input with zeros in their
+// place, which may hold any region but one of kind kPrograms, kVideo or kZip.
+// A region of kind kObjects (an input whose Alpha ECOFF files have their
+// sections sorted by kind, object_coding.hpp) is again the only region,
+// covering the whole unpacked data, under byte 0 = kByteCodes | kCodeRegions;
+// the sizes of the streams follow, then the packed streams, which may hold
+// any region but one of kind kObjects, kPrograms, kVideo or kZip. The packed
+// stream inside a kZip region may hold either, any other neither.
 #pragma once
 
 #include <array>

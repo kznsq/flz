@@ -88,6 +88,8 @@ enum class CodeKind : std::uint8_t {
     kWords = 23,   // a text coded as words whose classes the encoder chooses (word_coding.hpp), the only region
     kPdfText = 24, // an input whose PDF text operands are taken out into a text of their own (pdf_text_coding.hpp), the only region
     kGif = 25,     // an input whose GIF pictures' LZW data is decompressed in place (gif_coding.hpp), the only region
+    kPrograms = 26, // an input whose machine code is coded as instructions and whose page checksums are left out (program_coding.hpp), the only region
+    kObjects = 27, // an input whose Alpha ECOFF files have their sections sorted by kind (object_coding.hpp), the only region
 };
 
 // Kinds of regions that come only with each other: parts of photographs and images.
@@ -131,6 +133,7 @@ struct CodeRegion {
     std::uint64_t offset = 0;
     std::uint64_t size = 0;
     CodeKind kind = CodeKind::kArm64;
+    std::uint64_t address = 0;  // at which a code section found by its headers runs; not written
 };
 
 namespace code_detail {
@@ -180,7 +183,7 @@ private:
 // Adds the part of [offset, offset + size) inside the file, relative to `base`
 // and inside [base, base + limit).
 inline void add(std::vector<CodeRegion>& out, const Bytes& b, std::uint64_t base, std::uint64_t limit, std::uint64_t offset,
-                std::uint64_t size, CodeKind kind)
+                std::uint64_t size, CodeKind kind, std::uint64_t address = 0)
 {
     if (offset >= limit || size == 0)
         return;
@@ -188,7 +191,7 @@ inline void add(std::vector<CodeRegion>& out, const Bytes& b, std::uint64_t base
     const std::uint64_t start = base + offset;
     if (start >= b.size())
         return;
-    out.push_back({start, std::min(size, b.size() - start), kind});
+    out.push_back({start, std::min(size, b.size() - start), kind, address});
 }
 
 constexpr std::uint64_t kMaxCommands = 65536;
@@ -226,7 +229,7 @@ inline void mach_o_64(const Bytes& b, std::uint64_t base, std::uint64_t size, st
                 constexpr std::uint64_t kInstructions = 0x80000000u | 0x400u;  // pure or some instructions
                 const bool zero_fill = type == 0x01 || type == 0x0C || type == 0x12;
                 if ((flags & kInstructions) != 0 && !zero_fill && offset != 0)
-                    add(out, b, base, size, offset, section_size, kind);
+                    add(out, b, base, size, offset, section_size, kind, b.le(s + 32, 8));
             }
         }
         at += command_size;
@@ -311,7 +314,7 @@ inline void elf(const Bytes& b, std::vector<CodeRegion>& out)
             continue;
         if ((flags & kExecutable) != 0) {
             if (code)
-                add(out, b, 0, b.size(), offset, size, kind);
+                add(out, b, 0, b.size(), offset, size, kind, wide ? b.le(s + 0x10, 8) : 0);
             continue;
         }
         if (name >= names_size)
@@ -349,7 +352,7 @@ inline void pe(const Bytes& b, std::vector<CodeRegion>& out)
         const std::uint64_t size = b.le(s + 16, 4), offset = b.le(s + 20, 4), flags = b.le(s + 36, 4);
         constexpr std::uint64_t kCode = 0x20, kExecute = 0x20000000;
         if ((flags & (kCode | kExecute)) != 0)
-            add(out, b, 0, b.size(), offset, size, kind);
+            add(out, b, 0, b.size(), offset, size, kind, b.le(s + 12, 4));
     }
 }
 
@@ -736,7 +739,7 @@ inline std::vector<CodeRegion> find_code_regions(std::span<const std::uint8_t> i
         }
         if (end <= start)
             continue;
-        regions.push_back({start, end - start, r.kind});
+        regions.push_back({start, end - start, r.kind, r.address + (start - r.offset)});
         covered = end;
     }
     std::erase_if(regions, [&](const CodeRegion& r) {
@@ -1109,7 +1112,7 @@ inline bool read_code_regions(std::span<const std::uint8_t> in, std::size_t& at,
             return false;
         const std::uint8_t kind = in[at++];
         std::uint64_t gap = 0, length = 0;
-        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kGif) ||
+        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kObjects) ||
             !read_varint(in, at, gap) || !read_varint(in, at, length) || length == 0 || gap > size - end ||
             length > size - end - gap)
             return false;

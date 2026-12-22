@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <future>
 #include <optional>
@@ -11,6 +12,8 @@
 #include "pdf_text_coding.hpp"
 #include "gif_coding.hpp"
 #include "number_coding.hpp"
+#include "object_coding.hpp"
+#include "program_coding.hpp"
 #include "word_coding.hpp"
 #include "sample_coding.hpp"
 #include "video_coding.hpp"
@@ -658,6 +661,35 @@ bool is_gif_table(std::span<const std::uint8_t> packed, std::size_t at)
     return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kGif);
 }
 
+// Whether the region table at `at` is that of an input whose machine code is
+// coded as instructions or whose page checksums are left out: one region, of
+// kind kPrograms.
+bool is_program_table(std::span<const std::uint8_t> packed, std::size_t at)
+{
+    return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kPrograms);
+}
+
+// Whether the region table at `at` is that of an input whose Alpha files
+// have their sections sorted by kind: one region, of kind kObjects.
+bool is_object_table(std::span<const std::uint8_t> packed, std::size_t at)
+{
+    return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kObjects);
+}
+
+// Whether `inner`, the packed stream inside a transform, opens with the table
+// of a transform that only a ZIP table may stand before, or no other: of an
+// H.264 video, of ZIP members or of programs.
+bool holds_outer(std::span<const std::uint8_t> inner)
+{
+    return inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && (is_video_table(inner, 1) || is_zip_table(inner, 1) || is_program_table(inner, 1));
+}
+
+// Whether `inner` opens with the table of sections sorted by kind.
+bool holds_objects(std::span<const std::uint8_t> inner)
+{
+    return inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && is_object_table(inner, 1);
+}
+
 // Whether `inner`, the packed stream inside a transform, opens with the table
 // of GIF pictures decompressed in place.
 bool holds_gifs(std::span<const std::uint8_t> inner)
@@ -673,11 +705,11 @@ bool holds_pdf_text(std::span<const std::uint8_t> inner)
 }
 
 // Whether `inner`, the packed stream inside a transform, opens with the table
-// of a transform itself: of PDF documents, of an H.264 video or of ZIP members.
+// of a transform itself: of PDF documents, of an H.264 video, of ZIP members,
+// of programs or of sections sorted by kind.
 bool holds_transform(std::span<const std::uint8_t> inner)
 {
-    return inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) &&
-           (is_pdf_table(inner, 1) || is_video_table(inner, 1) || is_zip_table(inner, 1));
+    return holds_outer(inner) || holds_objects(inner) || (inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && is_pdf_table(inner, 1));
 }
 
 // Whether `inner`, the packed stream inside a transform, opens with the table
@@ -772,7 +804,7 @@ void decode_gifs(std::span<const std::uint8_t> packed, std::size_t at, std::span
         regions[0].offset != 0 || regions[0].size != output.size() || !read_gif_table(packed, at, output.size(), transformed, entries))
         corrupt("bad GIF table");
     const std::span<const std::uint8_t> inner = packed.subspan(at);
-    if (holds_gifs(inner) || (inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && (is_video_table(inner, 1) || is_zip_table(inner, 1))))
+    if (holds_gifs(inner) || holds_outer(inner) || holds_objects(inner))
         corrupt("bad GIF table");
     std::vector<std::uint8_t> t(static_cast<std::size_t>(transformed));
     decode_stream(inner, t);
@@ -851,6 +883,79 @@ void decode_video(std::span<const std::uint8_t> packed, std::size_t at, std::spa
     decode_stream(inner, reduced);
     if (!restore_video(table, reduced, output))
         corrupt("video slices do not fit the input");
+}
+
+// Unpacks into `output` an input whose Alpha ECOFF files have their sections
+// sorted by kind (object_coding.hpp): the region table at `at` (its one
+// region must cover the whole output), the sizes of the streams, then the
+// packed streams, as many side by side as the table allows, which never hold
+// the table of an H.264 video, of ZIP members, of programs or of sections.
+void decode_objects(std::span<const std::uint8_t> packed, std::size_t at, std::span<std::uint8_t> output)
+{
+    std::vector<CodeRegion> regions;
+    if (!read_code_regions(packed, at, output.size(), regions) || regions.size() != 1 || regions[0].kind != CodeKind::kObjects ||
+        regions[0].offset != 0 || regions[0].size != output.size() || at >= packed.size() || packed[at] < 1 || packed[at] > kMaxObjectThreads)
+        corrupt("bad section table");
+    const std::size_t threads = packed[at++];
+    ObjectStreams streams;
+    std::array<std::span<const std::uint8_t>, kObjectStreams> inner;
+    std::array<std::uint64_t, kObjectStreams> sizes{};
+    std::uint64_t total = 0;
+    for (std::size_t k = 0; k < kObjectStreams; ++k) {
+        std::uint64_t size = 0;
+        if (!read_varint(packed, at, size) || size > max_object_stream(k, output.size()) || size > max_object_streams(output.size()) - total ||
+            (size != 0 && !read_varint(packed, at, sizes[k])))
+            corrupt("bad section table");
+        total += size;
+        streams[k].resize(static_cast<std::size_t>(size));
+    }
+    for (std::size_t k = 0; k < kObjectStreams; ++k) {
+        if (sizes[k] > packed.size() - at)
+            corrupt("bad section table");
+        inner[k] = packed.subspan(at, static_cast<std::size_t>(sizes[k]));
+        at += static_cast<std::size_t>(sizes[k]);
+        if (holds_outer(inner[k]) || holds_objects(inner[k]))
+            corrupt("bad section table");
+    }
+    if (at != packed.size())
+        corrupt("bad section table");
+    std::atomic<std::size_t> next{0};
+    const auto work = [&] {
+        for (std::size_t k; (k = next++) < kObjectStreams;)
+            decode_stream(inner[object_detail::kStreamOrder[k]], streams[object_detail::kStreamOrder[k]]);
+    };
+    std::vector<std::future<void>> others;
+    for (std::size_t t = 1; t < threads; ++t)
+        others.push_back(std::async(std::launch::async, work));
+    work();
+    for (std::future<void>& f : others)
+        f.get();
+    if (!join_objects(streams, output))
+        corrupt("sections do not fit the input");
+}
+
+// Unpacks into `output` an input whose machine code was coded as instructions
+// and whose page checksums were left out (program_coding.hpp): the region
+// table at `at` (its one region must cover the whole output), the table with
+// the code of the instructions, then the packed stream of the input without
+// them, which never holds the table of an H.264 video, of ZIP members or of
+// programs. The Arm code is unpacked beside that stream, the Alpha code after
+// it, as it needs the tables around it.
+void decode_programs(std::span<const std::uint8_t> packed, std::size_t at, std::span<std::uint8_t> output)
+{
+    std::vector<CodeRegion> regions;
+    ProgramTable table;
+    if (!read_code_regions(packed, at, output.size(), regions) || regions.size() != 1 || regions[0].kind != CodeKind::kPrograms ||
+        regions[0].offset != 0 || regions[0].size != output.size() || !read_program_table(packed, at, output.size(), table))
+        corrupt("bad program table");
+    const std::span<const std::uint8_t> inner = packed.subspan(at);
+    if (holds_outer(inner))
+        corrupt("bad program table");
+    std::future<std::vector<std::uint32_t>> arm;
+    if (!table.arm.empty())
+        arm = std::async(std::launch::async, [&] { return decode_arm(table); });
+    decode_stream(inner, output);
+    restore_programs(table, arm.valid() ? arm.get() : std::vector<std::uint32_t>{}, output);
 }
 
 // Unpacks into `output` an input whose ZIP and gzip deflate members were
@@ -961,6 +1066,18 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                 decode_pdf(packed, start, output);
                 return;
             }
+            if (is_program_table(packed, start)) {
+                if (header_flags != (kByteCodes | kCodeRegions))
+                    corrupt("bad program table");
+                decode_programs(packed, start, output);
+                return;
+            }
+            if (is_object_table(packed, start)) {
+                if (header_flags != (kByteCodes | kCodeRegions))
+                    corrupt("bad section table");
+                decode_objects(packed, start, output);
+                return;
+            }
             if (is_sample_table(packed, start)) {
                 if (header_flags != (kByteCodes | kCodeRegions))
                     corrupt("bad sample table");
@@ -1003,7 +1120,7 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                             [](const CodeRegion& r) {
                                 return r.kind == CodeKind::kSource || r.kind == CodeKind::kPdf || r.kind == CodeKind::kVideo ||
                                        r.kind == CodeKind::kZip || r.kind == CodeKind::kNumbers || r.kind == CodeKind::kSamples ||
-                                       r.kind == CodeKind::kWords || r.kind == CodeKind::kPdfText || r.kind == CodeKind::kGif;
+                                       r.kind == CodeKind::kWords || r.kind >= CodeKind::kPdfText;
                             }))
                 corrupt("bad code region table");
             header_flags &= static_cast<std::uint8_t>(~kCodeRegions);
@@ -1419,6 +1536,8 @@ const char* kind_name(CodeKind k)
     case CodeKind::kWords: return "words";
     case CodeKind::kPdfText: return "PDF text";
     case CodeKind::kGif: return "GIF pictures";
+    case CodeKind::kPrograms: return "programs";
+    case CodeKind::kObjects: return "Alpha sections";
     }
     return "regions";
 }
@@ -1486,6 +1605,19 @@ std::string describe_stream(std::span<const std::uint8_t> s, std::uint64_t size,
                 return with_count(kind_name(k), entries.size()) + " > " + inner(transformed);
             break;
         }
+        case CodeKind::kPrograms: {
+            ProgramTable t;
+            if (read_program_table(s, at, size, t)) {
+                std::string what;
+                for (const auto& [name, count] : {std::pair{"Arm code", t.arm.size()}, std::pair{"Alpha code", t.alpha.size()}, std::pair{"page checksums", t.sums.size()}})
+                    if (count != 0)
+                        what += (what.empty() ? "" : ", ") + with_count(name, count);
+                return what + " > " + inner(size);
+            }
+            break;
+        }
+        case CodeKind::kObjects:
+            return kind_name(k);
         case CodeKind::kVideo: {
             VideoTable t;
             if (read_video_table(s, at, size, t))
