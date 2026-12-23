@@ -27,6 +27,8 @@
 // and mixes contexts of bytes, of words and of classes with what followed
 // the same bytes before (field_model.hpp). A type that comes for the first
 // time has a class the decoder cannot know: it is coded after the token.
+// After the primer it asks the list of words (word_list.hpp) before every
+// byte of a word.
 #pragma once
 
 #include <algorithm>
@@ -40,6 +42,7 @@
 
 #include "decision_coding.hpp"
 #include "field_model.hpp"
+#include "word_list.hpp"
 
 namespace flz::detail {
 namespace mixing_detail {
@@ -282,7 +285,7 @@ template <class... T> constexpr std::uint64_t mixed(T... values)
 inline constexpr std::size_t kMaxTokenBytes = 32;  // of a word or a separator
 inline constexpr int kClassBits = 9;               // of the class of a type that comes first
 inline constexpr field_detail::FieldSettings kTokenSettings{
-    .contexts = 32, .last_pace = 6, .first_pace = 200, .node_fields = 32, .by_choice = true, .field_in_contexts = false, .refiner_bits = 16, .fine = true, .others = 6, .first_weight = 800};
+    .contexts = 32, .last_pace = 6, .first_pace = 200, .node_fields = 32, .by_choice = true, .field_in_contexts = false, .refiner_bits = 16, .fine = true, .others = 6, .first_weight = 800, .advised = true};
 
 // The fields of a text and what stood in each the last time: in markup what
 // follows a tag, by the tag's name; elsewhere, a line's cells, by how many of
@@ -371,7 +374,7 @@ public:
     // `split`: a capital after a small letter starts a word.
     // Tables of 2^bits buckets per context, for a text of `size` bytes.
     TokenBytes(std::size_t size, int bits, const std::array<bool, 256>& is_word, bool split, Port& port)
-        : is_word_(is_word), split_(split), model_(bits, Handle{&port}), far_(20, place_bits(size)), middle_(9, place_bits(size)), near_(5, place_bits(size))
+        : is_word_(is_word), split_(split), model_(bits, Handle{&port, &unseen_}), far_(20, place_bits(size)), middle_(9, place_bits(size)), near_(5, place_bits(size))
     {
         text_.reserve(size);
     }
@@ -387,6 +390,9 @@ public:
         return field_detail::FieldModel<false, kTokenSettings, Handle>::bytes(bits) + (std::uint64_t{12} << place_bits(size)) + size;
     }
 
+    // From here on, before the first token: asks the list of words (word_list.hpp) what comes next in a word.
+    void ask_word_list() { unseen_.set_up(); }
+
     // How long the bytes before are known from an earlier place, below 32.
     std::size_t matched() const
     {
@@ -399,11 +405,22 @@ public:
         if (reading)
             token.clear();
         start_ = text_.size();
+        const bool asks = word && unseen_.is_set_up();
+        const std::size_t place = asks && starts_sentence() ? 1 : 0;
+        if (asks)
+            unseen_.begin(new_word_, capital_[place] >> 8);
         for (std::size_t part = 0; part < kMaxTokenBytes; ++part) {
             const bool ends = !reading && part == token.size();
+            if (asks)
+                unseen_.next(kEndValue);
             const int c = step(word, part, ends ? kEnd : reading ? 0 : static_cast<std::uint8_t>(token[part]));
-            if (c == kEnd)
+            if (c == kEnd) {
+                if (asks)
+                    strike(place);
                 return;
+            }
+            if (asks)
+                unseen_.follow(static_cast<std::uint32_t>(c));
             if (reading)
                 token.push_back(static_cast<char>(static_cast<std::uint8_t>(c)));
         }
@@ -458,11 +475,44 @@ private:
     // The model holds a port of its own by value: this one stands for the shared one.
     struct Handle {
         Port* port;
-        int code(int bit, int chance) { return port->code(bit, chance); }
+        word_list::Unseen* unseen;
+        int code(int bit, int chance)
+        {
+            bit = port->code(bit, chance);
+            if (unseen->asked())
+                unseen->learn(bit, chance);
+            return bit;
+        }
+        word_list::Unseen::Votes advice(std::uint32_t node, int left) { return unseen->asked() ? unseen->votes(node, left) : word_list::Unseen::Votes{}; }
         void finish() {}
     };
     static constexpr int kEnd = 256;
     static constexpr std::uint32_t kEndValue = 128, kHighValue = 127;  // of a decision: the token ends; a byte of 127 and more in a word
+
+    // Whether the word that comes starts a sentence or a line.
+    bool starts_sentence() const
+    {
+        std::size_t i = text_.size();
+        const std::size_t least = i > kMaxTokenBytes ? i - kMaxTokenBytes : 0;
+        while (i > least && text_[i - 1] == ' ')
+            --i;
+        const std::uint8_t c = i > 0 ? text_[i - 1] : std::uint8_t{'\n'};
+        return c == '.' || c == '!' || c == '?' || c == '\n' || c == '"';
+    }
+    // After a word: strikes it off the list, and learns how often the list has the next one, and how often with a capital.
+    void strike(std::size_t place)
+    {
+        const auto learn = [](std::uint32_t& chance, bool came, int pace) {
+            chance = static_cast<std::uint32_t>(static_cast<int>(chance) + (((came ? 65535 : 0) - static_cast<int>(chance)) >> pace));
+        };
+        const bool capital = start_ < text_.size() && text_[start_] >= 'A' && text_[start_] <= 'Z', fresh = unseen_.strike();
+        learn(new_word_, fresh, 8);
+        new_word_ = std::max(new_word_, 256u);
+        if (fresh) {
+            learn(capital_[place], capital, 6);
+            capital_[place] = std::clamp(capital_[place], 256u, 65535u - 256u);
+        }
+    }
 
     static int place_bits(std::size_t size) { return std::clamp(static_cast<int>(std::bit_width(size)), 12, 22); }
 
@@ -537,6 +587,7 @@ private:
             for (std::uint64_t& h : model_.context)
                 h = mixed(h, 77);
             model_.expected = {};
+            unseen_.pass();
             c = 128 | model_.code(field, 7, static_cast<std::uint32_t>(now) & 127);
         }
         follow_byte(static_cast<std::uint8_t>(c));
@@ -603,6 +654,9 @@ private:
 
     std::array<bool, 256> is_word_;
     bool split_;
+    word_list::Unseen unseen_;
+    std::uint32_t new_word_ = 3277;                        // the chance, of 65536, that a word is one of the list that has not come
+    std::array<std::uint32_t, 2> capital_{13107, 52429};  // that such a word starts with a capital letter: inside a sentence, at its start
     field_detail::FieldModel<false, kTokenSettings, Handle> model_;
     std::vector<std::uint8_t> text_;
     field_detail::Match far_, middle_, near_;

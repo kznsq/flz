@@ -8645,7 +8645,10 @@ void test_primed_words(const fs::path& dir)
     for (const auto& [name, data] : generated_inputs(3000, 45))
         inputs.push_back(data);
     for (const Bytes& data : inputs)
-        CHECK(exact(data, d::encode_words(data, d::kScaleBySize, w::kPrimedVersion)));
+        for (const bool list : {true, false}) {
+            const Bytes code = d::encode_words(data, d::kScaleBySize, w::kPrimedVersion, 0, false, false, list);
+            CHECK(exact(data, code) && ((code[1] & w::kWordList) != 0) == list);
+        }
     const Bytes source = generated_source(60000, 41);
     for (const int scale : {w::kMinScale, -2, 1, w::kMaxScale})
         CHECK(exact(source, d::encode_words(source, scale, w::kPrimedVersion)));
@@ -8736,10 +8739,38 @@ void test_primed_words(const fs::path& dir)
     const Bytes line(letter.begin(), letter.begin() + 511);
     CHECK(version(flz::compress(line, options), line.size()) == 0);
     CHECK(version(flz::compress(letter, models), letter.size()) == 0);
-    // An archive fixed when the primer was introduced, made again byte for byte on every machine.
-    const Bytes fixed = read_file(dir / "words7_m4x.flz");
-    CHECK(flz::decompress(fixed) == letter);
-    CHECK(packed == fixed);
+    // Archives fixed when the primer was introduced, and when the list of
+    // words was; their codes are made again byte for byte on every machine.
+    const Bytes fixed = read_file(dir / "words7_m4x.flz"), fixed_list = read_file(dir / "words7_list_m4x.flz");
+    CHECK(flz::decompress(fixed) == letter && flz::decompress(fixed_list) == letter);
+    CHECK(packed == fixed_list);
+    const Bytes without_list = d::encode_words(letter, d::kScaleBySize, w::kPrimedVersion, 0, false, false, false);
+    CHECK(fixed.size() > without_list.size() && std::equal(without_list.begin(), without_list.end(), fixed.end() - static_cast<std::ptrdiff_t>(without_list.size())));
+    CHECK(packed.size() * 100 < fixed.size() * 98);
+    // A text too long to be coded with and without the primer at the same time.
+    {
+        std::vector<std::string> words;
+        std::string word;
+        for (const std::uint8_t b : letter)
+            if (b == ' ' || b == '\n') {
+                words.push_back(word + static_cast<char>(b));
+                word.clear();
+            } else {
+                word += static_cast<char>(b);
+            }
+        std::mt19937 rng(77);
+        Bytes text;
+        while (text.size() < (std::size_t{2} << 20) + 5000) {
+            const std::size_t from = rng() % (words.size() - 8);
+            for (std::size_t k = 0; k < 8; ++k)
+                text.insert(text.end(), words[from + k].begin(), words[from + k].end());
+        }
+        flz::CompressOptions models;
+        models.context_model = true;
+        models.level = 4;
+        const Bytes code = flz::compress(text, models);
+        CHECK(code.size() * 8 < text.size() && flz::decompress(code) == text);
+    }
     // Any byte of the code changed: refused or other text, never a fault.
     const Bytes code = d::encode_words(letter, d::kScaleBySize, w::kPrimedVersion);
     CHECK(exact(letter, code));
@@ -8759,7 +8790,7 @@ void test_primed_words(const fs::path& dir)
 // without the primer, over several blocks, at any scale and under a memory
 // limit; smaller than the word coder alone on source text; taken by the
 // slowest coding and never by the highest level of the context models.
-void test_mixed_words()
+void test_mixed_words(const fs::path& dir)
 {
     namespace d = flz::detail;
     namespace w = d::word_detail;
@@ -8818,7 +8849,9 @@ void test_mixed_words()
         Bytes back(data.size());
         return !code.empty() && d::decode_words(code, back) && back == data;
     };
-    const auto mixed = [](const Bytes& data, bool primed, int scale = 0, bool recall = false) { return d::encode_words(data, scale, w::kMixedVersion, 0, recall, primed); };
+    const auto mixed = [](const Bytes& data, bool primed, int scale = 0, bool recall = false, bool list = true) {
+        return d::encode_words(data, scale, w::kMixedVersion, 0, recall, primed, list);
+    };
     std::string all, wrapped;
     for (int b = 0; b < 256; ++b)
         all += static_cast<char>(b);
@@ -8848,7 +8881,12 @@ void test_mixed_words()
             CHECK(exact(data, code));
             CHECK(code[0] == w::kMixedVersion || (!primed && code[0] == w::kWordModelVersion));
             kept_mixed += code[0] == w::kMixedVersion;
+            CHECK(((code[1] & w::kWordList) != 0) == primed);
         }
+    for (std::size_t i = 0; i < inputs.size(); i += 4) {
+        const Bytes code = mixed(inputs[i], true, 0, false, false);
+        CHECK(exact(inputs[i], code) && (code[1] & w::kWordList) == 0);
+    }
     CHECK(kept_mixed > static_cast<int>(inputs.size()));
     // Names whole or split, whichever a sample says; both decode.
     const Bytes source = generated_source(60000, 69);
@@ -8896,11 +8934,19 @@ void test_mixed_words()
         Bytes shorter(data.size() - 1), longer(data.size() + 1);
         CHECK(!d::decode_words(code, shorter) && !d::decode_words(code, longer));
     }
-    for (const std::uint8_t flag : {w::kWholeNames, w::kAfterPrimer}) {
+    for (const std::uint8_t flag : {w::kWholeNames, w::kAfterPrimer, w::kWordList}) {
         Bytes older = d::encode_words(prose);
         older[1] = static_cast<std::uint8_t>(older[1] | flag);
         Bytes back(prose.size());
         CHECK(!d::decode_words(older, back));
+    }
+    // Only codes after the primer ask the list of words.
+    {
+        const Bytes data = generated_source(50000, 64);
+        Bytes code = mixed(data, false), back(data.size());
+        CHECK(code[0] == w::kMixedVersion && d::decode_words(code, back));
+        code[1] = static_cast<std::uint8_t>(code[1] | w::kWordList);
+        CHECK(!d::decode_words(code, back));
     }
     // Which codings take it.
     const auto version = [](const Bytes& packed, std::size_t size) {
@@ -8919,6 +8965,116 @@ void test_mixed_words()
     const Bytes by_level = flz::compress(prose, highest), by_time = flz::compress(prose, slowest);
     CHECK(version(by_level, prose.size()) != 0 && version(by_level, prose.size()) != w::kMixedVersion && flz::decompress(by_level) == prose);
     CHECK(version(by_time, prose.size()) == w::kMixedVersion && by_time.size() < by_level.size() && flz::decompress(by_time) == prose);
+    // An archive fixed when the list of words was introduced, made again byte for byte on every machine.
+    const Bytes fixed = read_file(dir / "words8_list_slow.flz"), letter = flz::decompress(read_file(dir / "words7_m4x.flz"));
+    CHECK(version(fixed, letter.size()) == w::kMixedVersion && flz::decompress(fixed) == letter && flz::compress(letter, slowest) == fixed);
+}
+
+// The list of English words (word_list.hpp): it never changes; a tree is
+// read as it was written; a word is struck off once, and what is left of the
+// list says what may come next.
+void test_word_list()
+{
+    namespace d = flz::detail;
+    namespace l = d::word_list;
+    std::uint64_t sum = 14695981039346656037u;
+    const auto add = [&](std::uint64_t v, int bytes) {
+        for (int k = 0; k < bytes; ++k)
+            sum = (sum ^ (v >> (8 * k) & 255)) * 1099511628211u;
+    };
+    for (const std::uint64_t v : l::kPacked)
+        add(v, 8);
+    const std::uint64_t packed_sum = sum;
+    const l::List& list = l::list();
+    CHECK(list.tree.letter.size() == l::kNodes && list.tree.nodes[0] == l::kNodes);
+    std::vector<std::string> words;
+    std::uint32_t weight = 0;
+    {
+        std::string path;
+        std::vector<std::size_t> ends;
+        for (std::size_t i = 1; i < l::kNodes; ++i) {
+            while (!ends.empty() && i >= ends.back()) {
+                ends.pop_back();
+                path.pop_back();
+            }
+            path += static_cast<char>('a' - 1 + list.tree.letter[i]);
+            ends.push_back(i + list.tree.nodes[i]);
+            add(list.tree.letter[i], 1);
+            add(list.tree.level[i], 1);
+            if (list.tree.level[i] != 0)
+                words.push_back(path);
+            weight += l::kWeights[list.tree.level[i]];
+        }
+    }
+    if (packed_sum != 1248517134162219650u || sum != 165430683007971488u) {
+        std::fprintf(stderr, "the list of words changed: %llu %llu\n", static_cast<unsigned long long>(packed_sum), static_cast<unsigned long long>(sum));
+        ++g_failures;
+    }
+    CHECK(words.size() == l::kWords && std::is_sorted(words.begin(), words.end()) && std::adjacent_find(words.begin(), words.end()) == words.end());
+    CHECK(list.sums[0] == weight);
+    for (const char* word : {"the", "of", "harbour", "lighthouse"})
+        CHECK(std::binary_search(words.begin(), words.end(), word));
+    CHECK(!std::binary_search(words.begin(), words.end(), "zyxgor"));
+    // Written and read again.
+    {
+        Bytes code;
+        l::Tree tree = list.tree, back;
+        d::word_detail::BitEncoder encoder(code);
+        l::walk<false>(tree, tree.letter.size(), [&](int bit, int p) {
+            encoder.encode(bit, p);
+            return bit;
+        });
+        encoder.finish();
+        d::word_detail::BitDecoder decoder(code);
+        l::walk<true>(back, tree.letter.size(), [&](int, int p) { return decoder.decode(p); });
+        CHECK(back.letter == tree.letter && back.level == tree.level && back.nodes == tree.nodes);
+        CHECK(code.size() <= l::kPacked.size() * 8);
+    }
+    // Follows `word` (then `end`) as a coder does that finds every bit as
+    // likely as the other; `right`: the votes on its last byte that agree.
+    l::Unseen unseen;
+    CHECK(!unseen.is_set_up() && !unseen.asked());
+    unseen.set_up();
+    int asked = 0, right = 0;
+    const auto take = [&](const std::string& word, std::uint32_t end, std::uint32_t capital) {
+        asked = right = 0;
+        unseen.begin(30000, capital);
+        for (std::size_t at = 0; at <= word.size(); ++at) {
+            const std::uint32_t value = at < word.size() ? static_cast<std::uint8_t>(word[at]) : end;
+            unseen.next(end);
+            if (unseen.asked()) {
+                std::uint32_t node = 1;
+                for (int left = 7; left >= 0; --left) {
+                    const l::Unseen::Votes v = unseen.votes(node, left);
+                    const int bit = static_cast<int>(value >> left & 1);
+                    if (at == word.size() && v.level != 0) {
+                        ++asked;
+                        right += (v.counted > 0) == (bit != 0);
+                    }
+                    unseen.learn(bit, 32768);
+                    node = node << 1 | static_cast<std::uint32_t>(bit);
+                }
+            }
+            if (at < word.size())
+                unseen.follow(value);
+        }
+        return unseen.strike();
+    };
+    // Letters that only one word has: its end is certain.
+    CHECK(take("lighthouses", 128, 100) && asked == 8 && right == 8);
+    CHECK(!take("lighthouses", 128, 100));
+    CHECK(take("Lighthouse", 128, 100) && !take("lighthouse", 0, 0));
+    CHECK(take("HARBOUR", 128, 1) && !take("Harbour", 128, 255) && take("harbours", 0, 0));
+    CHECK(!take("", 128, 100) && !take("", 0, 0) && !take("zyxgor", 128, 100) && !take("th3", 0, 0) && !take("\xff\x80", 0, 0) && !take(std::string(32, 'a'), 128, 100));
+    // Once all have come, it says nothing more.
+    std::size_t struck = 0;
+    for (const std::string& word : words)
+        struck += take(word, (struck & 1) != 0 ? 128 : 0, (struck & 1) != 0 ? 128 : 0) ? 1 : 0;
+    CHECK(struck == words.size() - 4);
+    CHECK(!take("the", 128, 100));
+    unseen.begin(30000, 128);
+    unseen.next(128);
+    CHECK(!unseen.asked());
 }
 
 // A signed 64-bit Arm Mach-O program: the image of mach_o() with a signature
@@ -9785,7 +9941,7 @@ void test_corrupt_input(const fs::path& dir)
     // of data coded by the slower models takes about as long, a tenth of a
     // second: fewer of them.
     const std::size_t slower = archives.size();
-    for (const char* name : {"words7_m4x.flz", "programs_m4x.flz", "alpha_m4x.flz", "programs2_m4x.flz", "alpha2_m4x.flz", "windows_m4x.flz", "windows64_m4x.flz", "gif_m4x.flz", "records_m4x.flz", "mixed_m4x.flz",
+    for (const char* name : {"words7_m4x.flz", "words7_list_m4x.flz", "words8_list_slow.flz", "programs_m4x.flz", "alpha_m4x.flz", "programs2_m4x.flz", "alpha2_m4x.flz", "windows_m4x.flz", "windows64_m4x.flz", "gif_m4x.flz", "records_m4x.flz", "mixed_m4x.flz",
                              "slow_molecules.flz", "slow_stars.flz", "slow_rows.flz", "slow_text.flz", "slow_scan.flz", "slow_arm.flz", "slow_x86.flz", "slow_x86_64.flz",
                              "slow_alpha.flz", "slow_gif.flz", "slow_records.flz"})
         archives.push_back(read_file(dir / name));
@@ -10028,6 +10184,120 @@ bool same_tree(const fs::path& a, const fs::path& b)
             return false;
     }
     return true;
+}
+
+// A scanned page of one bit a pixel: rows of 216 bytes, each much like the one above.
+Bytes generated_scan(std::size_t rows, std::uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    Bytes out, row(216, 0);
+    for (std::size_t y = 0; y < rows; ++y) {
+        const std::uint32_t changes = rng() % 4;
+        for (std::uint32_t k = 0; k < changes; ++k) {
+            const std::uint32_t at = rng() % 216, bit = rng() % 8;
+            row[at] ^= static_cast<std::uint8_t>(0xFFu << bit);
+        }
+        out.insert(out.end(), row.begin(), row.end());
+    }
+    return out;
+}
+
+// A table of records of 14 bytes: a number that counts, one that wanders, and a kind.
+Bytes generated_table(std::size_t records, std::uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    Bytes out;
+    std::uint32_t count = 1000 * seed, level = 1u << 20;
+    for (std::size_t i = 0; i < records; ++i) {
+        ++count;
+        level += rng() % 512;
+        level -= 255;
+        const std::uint32_t kind = rng() % 5;
+        for (int k = 0; k < 4; ++k)
+            out.push_back(static_cast<std::uint8_t>(count >> (8 * k)));
+        for (int k = 0; k < 4; ++k)
+            out.push_back(static_cast<std::uint8_t>(level >> (8 * k)));
+        out.insert(out.end(), {static_cast<std::uint8_t>(kind), 0, 9, static_cast<std::uint8_t>(kind * 3), 0, 0xFF});
+    }
+    return out;
+}
+
+// Binary files that have little in common are packed in pieces of their own,
+// files of a kind in one, and neither way makes an archive larger.
+void test_archive_parts()
+{
+    const fs::path base = fs::temp_directory_path() / ("flz_archive_parts_" + std::to_string(::getpid()));
+    fs::remove_all(base);
+    const fs::path unlike = base / "unlike", alike = base / "alike";
+    const Bytes scan = generated_scan(1200, 3), table = generated_table(12000, 5);
+    Bytes noise(20000);
+    std::mt19937 rng(41);
+    for (std::uint8_t& b : noise)
+        b = static_cast<std::uint8_t>(rng() % 11 * 23);
+    write_bytes(unlike / "page", scan);
+    write_bytes(unlike / "rows", table);
+    write_bytes(unlike / "tiny", Bytes{1, 2, 3, 0, 0, 7});
+    write_bytes(unlike / "values", noise);
+    write_bytes(unlike / "nothing", {});
+    for (std::uint32_t k = 0; k < 24; ++k)
+        write_bytes(alike / ("table" + std::to_string(k) + ".tab"), generated_table(500, 100 + k));
+    struct Packed {
+        std::uintmax_t size = 0;
+        std::size_t pieces = 0, files = 0;
+    };
+    int round = 0;
+    const auto pack = [&](const fs::path& dir, const flz_archive::PackOptions& how) {
+        Packed p;
+        flz_archive::PackOptions options = how;
+        options.report = [&p](const std::string& line) {
+            p.pieces += line.find("binary, piece") != std::string::npos ? 1 : 0;
+            p.files += line.rfind("  ", 0) == 0 && line.rfind("  coding", 0) != 0 ? 1 : 0;
+        };
+        const std::string name = "round" + std::to_string(round++);
+        flz_archive::pack_directory(dir, base / (name + ".flza"), options);
+        flz_archive::unpack_archive(base / (name + ".flza"), base / name);
+        CHECK(same_tree(dir, base / name));
+        p.size = fs::file_size(base / (name + ".flza"));
+        return p;
+    };
+    flz_archive::PackOptions usual, models, fast, slowest, spread;
+    models.smallest = true;
+    models.level = 4;
+    slowest = models;
+    slowest.xz_speed = true;
+    slowest.time_allowed = flz::kNoTimeLimit;
+    fast.xz_speed = true;
+    // The coders that follow one length of records gain by the cuts, byte
+    // codes lose by them on these files; the smaller is kept.
+    Bytes joined = scan;
+    joined.insert(joined.end(), {1, 2, 3, 0, 0, 7});
+    joined.insert(joined.end(), table.begin(), table.end());
+    joined.insert(joined.end(), noise.begin(), noise.end());
+    for (const flz_archive::PackOptions& options : {usual, models, fast, slowest}) {
+        const bool cut = options.smallest;
+        flz::CompressOptions whole;
+        whole.level = options.level;
+        whole.context_model = options.smallest;
+        whole.byte_codes = !options.smallest;
+        whole.xz_speed = options.xz_speed;
+        whole.time_allowed = options.time_allowed;
+        const std::size_t as_one = flz::compress(joined, whole).size();
+        const Packed apart = pack(unlike, options), together = pack(alike, options);
+        CHECK(apart.pieces >= (cut ? 2u : 1u) && apart.pieces <= 4 && apart.files == 4);
+        CHECK(apart.size < as_one + (cut ? 0 : 300));  // an archive holds the names too
+        CHECK(together.pieces == 1 && together.files == 24);
+    }
+    // Levels for speed join them; pieces shorter than the files hold up too.
+    flz_archive::PackOptions quick;
+    quick.level = 1;
+    CHECK(pack(unlike, quick).pieces == 1);
+    spread.piece_size = 64 * 1024;
+    const Packed short_pieces = pack(unlike, spread);
+    CHECK(short_pieces.pieces >= 7 && short_pieces.files == 4);
+    // The same files make the same archive.
+    (void)pack(unlike, usual);
+    CHECK(read_file(base / ("round" + std::to_string(round - 1) + ".flza")) == read_file(base / "round0.flza"));
+    fs::remove_all(base);
 }
 
 bool unpack_fails(const fs::path& archive)
@@ -10413,7 +10683,8 @@ int main(int argc, char* argv[])
         {"literal contexts", test_literal_contexts},
         {"word coding", test_word_coding},
         {"primed words", test_primed_words},
-        {"mixed words", [](const fs::path&) { test_mixed_words(); }},
+        {"mixed words", test_mixed_words},
+        {"word list", [](const fs::path&) { test_word_list(); }},
         {"quick pictures", [](const fs::path&) { test_quick_pictures(); }},
         {"trained pictures", [](const fs::path&) { test_trained_pictures(); }},
         {"molecules", [](const fs::path&) { test_molecule_coding(); }},
@@ -10438,6 +10709,7 @@ int main(int argc, char* argv[])
         {"float runs", [](const fs::path&) { test_float_runs(); }},
         {"anchors", [](const fs::path&) { test_anchors(); }},
         {"archives", [](const fs::path&) { test_archive(); }},
+        {"archive parts", [](const fs::path&) { test_archive_parts(); }},
     };
     for (const auto& t : tests) {
         if (argc == 3 && std::string(argv[2]) != t.name)

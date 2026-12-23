@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -562,6 +563,134 @@ private:
     std::uint64_t written_ = 0;
 };
 
+// A file in a piece: where it starts, and the extension of its name.
+struct FileStart {
+    std::size_t at = 0;
+    std::string extension;
+};
+
+constexpr std::size_t kPieceCost = 24;  // bytes a piece takes besides its data, about
+
+// log2 of `x` (1 or more) in 256ths, rounded down.
+std::uint64_t log2_in_256ths(std::uint64_t x)
+{
+    const int whole = std::bit_width(x) - 1;
+    std::uint64_t m = whole <= 31 ? x << (31 - whole) : x >> (whole - 31);  // 1.0 is 2^31
+    std::uint64_t log = static_cast<std::uint64_t>(whole);
+    for (int k = 0; k < 8; ++k) {
+        m = m * m >> 31;
+        const std::uint64_t bit = m >> 32;
+        m >>= bit;
+        log = log << 1 | bit;
+    }
+    return log;
+}
+
+// Which byte follows which how often in a run of files, and about what coding
+// it takes with these counts, in 256ths of a bit, 16 bits for each of the
+// counts that is not zero included.
+struct BytePairs {
+    std::vector<std::uint32_t> count = std::vector<std::uint32_t>(std::size_t{1} << 16, 0);
+
+    explicit BytePairs(std::span<const std::uint8_t> data)
+    {
+        for (std::size_t i = 1; i < data.size(); ++i)
+            ++count[std::size_t{data[i - 1]} << 8 | data[i]];
+    }
+    BytePairs& operator+=(const BytePairs& other)
+    {
+        for (std::size_t k = 0; k < count.size(); ++k)
+            count[k] += other.count[k];
+        return *this;
+    }
+    static std::uint64_t term(std::uint64_t n)
+    {
+        static const std::vector<std::uint32_t> few = [] {
+            std::vector<std::uint32_t> t(4096, 0);
+            for (std::uint32_t k = 1; k < t.size(); ++k)
+                t[k] = static_cast<std::uint32_t>(k * log2_in_256ths(k));
+            return t;
+        }();
+        return n < few.size() ? few[static_cast<std::size_t>(n)] : n * log2_in_256ths(n);
+    }
+    // The cost of the two joined; of one, joined with nothing.
+    static std::uint64_t cost(const BytePairs& a, const BytePairs* b = nullptr)
+    {
+        constexpr std::uint64_t kCount = 16 * 256;
+        std::uint64_t bits = 0;
+        for (std::size_t before = 0; before < 256; ++before) {
+            std::uint64_t total = 0, terms = 0, counts = 0;
+            for (std::size_t k = before << 8; k < (before + 1) << 8; ++k)
+                if (const std::uint64_t n = std::uint64_t{a.count[k]} + (b != nullptr ? b->count[k] : 0); n != 0) {
+                    total += n;
+                    terms += term(n);
+                    ++counts;
+                }
+            bits += term(total) - std::min(terms, term(total)) + counts * kCount;
+        }
+        return bits;
+    }
+};
+
+// Several coders follow one length of records or one kind of samples through
+// all that they are given, so binary files that have little in common pack
+// smaller apart, while files of a kind pack smaller joined. This guesses for
+// `data`, the joined `files`, how to cut it: where its parts start, the first
+// at 0. Neighbours of the same extension go together into units, and so do
+// files of very few bytes with the next; then the neighbours whose bytes are
+// the most alike (BytePairs) are joined, as long as that saves anything.
+std::vector<std::size_t> likely_parts(std::span<const std::uint8_t> data, const std::vector<FileStart>& files)
+{
+    constexpr std::size_t kUnits = 32, kMostUnits = 64, kUnit = std::size_t{64} << 10, kFewBytes = 4096;
+    std::vector<std::size_t> starts{0};
+    const std::string* before = nullptr;
+    const std::size_t most = std::max(kUnit, data.size() / kUnits);
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        const std::size_t end = i + 1 < files.size() ? files[i + 1].at : data.size();
+        const bool same = before != nullptr && *before == files[i].extension && end - starts.back() <= most;
+        if (files[i].at - starts.back() >= kFewBytes && !same)
+            starts.push_back(files[i].at);
+        before = &files[i].extension;
+    }
+    const auto end_of = [&](std::size_t unit) { return unit + 1 < starts.size() ? starts[unit + 1] : data.size(); };
+    while (starts.size() > kMostUnits) {
+        std::size_t least = 1;
+        for (std::size_t k = 2; k < starts.size(); ++k)
+            if (end_of(k) - starts[k - 1] < end_of(least) - starts[least - 1])
+                least = k;
+        starts.erase(starts.begin() + static_cast<std::ptrdiff_t>(least));
+    }
+    std::vector<BytePairs> pairs;
+    std::vector<std::uint64_t> alone, joined;  // the cost of each, and with the next
+    for (std::size_t k = 0; k < starts.size(); ++k) {
+        pairs.emplace_back(data.subspan(starts[k], end_of(k) - starts[k]));
+        alone.push_back(BytePairs::cost(pairs[k]));
+        if (k > 0)
+            joined.push_back(BytePairs::cost(pairs[k - 1], &pairs[k]));
+    }
+    while (starts.size() > 1) {
+        const auto change = [&](std::size_t k) { return static_cast<std::int64_t>(joined[k]) - static_cast<std::int64_t>(alone[k] + alone[k + 1]); };
+        std::size_t best = 0;
+        for (std::size_t k = 1; k < joined.size(); ++k)
+            if (change(k) < change(best))
+                best = k;
+        if (change(best) > 0)
+            break;
+        const auto next = static_cast<std::ptrdiff_t>(best + 1);
+        pairs[best] += pairs[best + 1];
+        alone[best] = joined[best];
+        pairs.erase(pairs.begin() + next);
+        alone.erase(alone.begin() + next);
+        starts.erase(starts.begin() + next);
+        joined.erase(joined.begin() + next - 1);
+        if (best < joined.size())
+            joined[best] = BytePairs::cost(pairs[best], &pairs[best + 1]);
+        if (best > 0)
+            joined[best - 1] = BytePairs::cost(pairs[best - 1], &pairs[best]);
+    }
+    return starts;
+}
+
 class PieceWriter {
 public:
     // `spare_time`: see CompressOptions, over all pieces of the archive.
@@ -573,18 +702,21 @@ public:
     }
 
     // Starts the file `name` of `size` bytes at the stream's alignment, in
-    // this piece when its first byte fits, else in the next.
-    void start_file(const std::string& name, std::uint64_t size)
+    // this piece when its first byte fits, else in the next. With `apart`, a
+    // piece may be cut before it.
+    void start_file(const std::string& name, std::uint64_t size, bool apart)
     {
         if (size == 0)
             return;
         const std::uint64_t aligned = align_up(buffer_.size(), stream_.alignment);
         if (!buffer_.empty() && aligned >= limit_)
             flush();
-        if (options_.report)
-            names_.push_back("  " + name + ": " + std::to_string(size) + " bytes");
         buffer_.resize(static_cast<std::size_t>(align_up(buffer_.size(), stream_.alignment)), 0);
+        if (options_.report)
+            names_.push_back({buffer_.size(), "  " + name + ": " + std::to_string(size) + " bytes"});
         starts_.push_back(buffer_.size());
+        if (apart)
+            files_.push_back({buffer_.size(), extension_of(name)});
     }
 
     void append(std::span<const std::uint8_t> data)
@@ -609,11 +741,90 @@ public:
             flush();
     }
 
+    // Writes what was collected: as one piece, or, where binary files pack
+    // smaller apart, as several.
     void flush()
     {
         if (buffer_.empty())
             return;
         const auto start = std::chrono::steady_clock::now();
+        const std::vector<std::size_t> parts = may_part() ? likely_parts(buffer_, files_) : std::vector<std::size_t>{0};
+        std::vector<Part> pieces;
+        if (parts.size() == 1) {
+            pieces = pack({0}, spare_time_);
+        } else {
+            // Beside each other where that takes no more memory than a large piece does.
+            constexpr std::size_t kBeside = std::size_t{64} << 20;
+            std::int64_t joined_time = spare_time_, parted_time = spare_time_;
+            std::future<std::vector<Part>> parted =
+                std::async(buffer_.size() <= kBeside ? std::launch::async : std::launch::deferred, [&] { return pack(parts, parted_time); });
+            pieces = pack({0}, joined_time);
+            std::vector<Part> other = parted.get();
+            const bool smaller = size_of(other) < size_of(pieces);
+            if (smaller)
+                pieces = std::move(other);
+            spare_time_ = smaller ? parted_time : joined_time;
+        }
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        for (const Part& part : pieces) {
+            const std::span<const std::uint8_t> data = part.data;
+            Piece p;
+            p.raw = data.size();
+            p.check = checksum(data);
+            p.stored = part.packed.size() >= data.size();
+            p.packed = p.stored ? data.size() : part.packed.size();
+            out_.write(p.stored ? data : std::span<const std::uint8_t>(part.packed));
+            stream_.pieces.push_back(p);
+            if (!options_.report)
+                continue;
+            const std::size_t end = static_cast<std::size_t>(data.data() - buffer_.data()) + data.size();
+            while (!names_.empty() && names_.front().at < end) {
+                options_.report(names_.front().line);
+                names_.pop_front();
+            }
+            char line[200];
+            std::snprintf(line, sizeof line, "%s, piece %zu: %llu -> %llu bytes%s, %.1f s", kKindNames[static_cast<int>(stream_.kind)],
+                          stream_.pieces.size(), static_cast<unsigned long long>(p.raw),
+                          static_cast<unsigned long long>(p.packed), p.stored ? " (stored)" : "", seconds);
+            options_.report(line);
+            options_.report("  coding: " + (p.stored ? std::string("stored as it is") : flz::describe(part.packed)));
+        }
+        buffer_.clear();
+        buffer_.shrink_to_fit();
+        starts_.clear();
+        files_.clear();
+    }
+
+private:
+    struct Part {
+        std::span<const std::uint8_t> data;
+        Bytes packed;
+    };
+
+    struct Name {
+        std::size_t at;  // where the file starts in the piece
+        std::string line;
+    };
+
+    // Whether this piece may be cut between its files. Levels below the usual
+    // one are for speed.
+    bool may_part() const
+    {
+        return (stream_.kind == Kind::kSmall || stream_.kind == Kind::kLarge) && (options_.smallest || options_.level >= flz::kDefaultLevel) &&
+               files_.size() + (!files_.empty() && files_[0].at != 0 ? 1 : 0) >= 2;
+    }
+
+    static std::uint64_t size_of(const std::vector<Part>& parts)
+    {
+        std::uint64_t size = 0;
+        for (const Part& p : parts)
+            size += std::min(p.packed.size(), p.data.size()) + kPieceCost;
+        return size;
+    }
+
+    // The buffer cut at `starts`, each part packed by itself.
+    std::vector<Part> pack(const std::vector<std::size_t>& starts, std::int64_t& spare_time) const
+    {
         flz::CompressOptions o;
         o.level = stream_.level;
         o.context_model = (stream_.coding & kContextModel) != 0;
@@ -623,40 +834,18 @@ public:
         o.raw_speed = options_.raw_speed;
         o.time_allowed = options_.time_allowed;
         o.memory_allowed = options_.memory_allowed;
-        o.spare_time = options_.xz_speed ? &spare_time_ : nullptr;
+        o.spare_time = options_.xz_speed ? &spare_time : nullptr;
         if (stream_.kind == Kind::kCode || stream_.kind == Kind::kRaw)
             o.member_starts = starts_;
-        Bytes packed = flz::compress(buffer_, o);
-        Piece p;
-        p.raw = buffer_.size();
-        p.check = checksum(buffer_);
-        if (packed.size() >= buffer_.size()) {
-            p.stored = true;
-            p.packed = buffer_.size();
-            out_.write(buffer_);
-        } else {
-            p.packed = packed.size();
-            out_.write(packed);
+        std::vector<Part> parts;
+        for (std::size_t k = 0; k < starts.size(); ++k) {
+            const std::size_t end = k + 1 < starts.size() ? starts[k + 1] : buffer_.size();
+            const std::span<const std::uint8_t> data = std::span<const std::uint8_t>(buffer_).subspan(starts[k], end - starts[k]);
+            parts.push_back({data, flz::compress(data, o)});
         }
-        stream_.pieces.push_back(p);
-        if (options_.report) {
-            for (const std::string& name : names_)
-                options_.report(name);
-            names_.clear();
-            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-            char line[200];
-            std::snprintf(line, sizeof line, "%s, piece %zu: %llu -> %llu bytes%s, %.1f s", kKindNames[static_cast<int>(stream_.kind)],
-                          stream_.pieces.size(), static_cast<unsigned long long>(p.raw),
-                          static_cast<unsigned long long>(p.packed), p.stored ? " (stored)" : "", seconds);
-            options_.report(line);
-            options_.report("  coding: " + (p.stored ? std::string("stored as it is") : flz::describe(packed)));
-        }
-        buffer_.clear();
-        buffer_.shrink_to_fit();
-        starts_.clear();
+        return parts;
     }
 
-private:
     Stream& stream_;
     Output& out_;
     const PackOptions& options_;
@@ -664,7 +853,8 @@ private:
     std::uint64_t limit_;
     Bytes buffer_;
     std::vector<std::uint64_t> starts_;
-    std::vector<std::string> names_;  // with a report: the files that start in this piece
+    std::vector<FileStart> files_;  // those that a piece may be cut before
+    std::deque<Name> names_;        // with a report: the files that start in this piece
 };
 
 struct FileInfo {
@@ -848,7 +1038,7 @@ void pack_directory(const fs::path& dir, const fs::path& archive, const PackOpti
             for (std::uint32_t e : group) {
                 s.files.push_back(e);
                 const Entry& entry = c.entries[e];
-                pieces.start_file(entry.path, entry.size);
+                pieces.start_file(entry.path, entry.size, e == group.front());
                 if (entry.size == 0)
                     continue;
                 Bytes data = read_file(dir / entry.path, entry.size);

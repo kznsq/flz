@@ -74,7 +74,7 @@ on prose, 0.9% on source code) in about 28% more time to pack and to unpack;
 with `-smax` the separators recall theirs too, 0.08% smaller again in about a
 third more time.
 
-Text of 512 bytes to 2 MiB is coded as words after a primer too (version 7),
+Text of 512 bytes to 8 MiB is coded as words after a primer too (version 7),
 and the smaller of the two is kept: both ends first code the same built-in text
 of 105 KB, to nowhere, and start on the real text with the words, their
 classes, the tables, the network and the recall that this leaves. A short text
@@ -88,6 +88,31 @@ not at all); and on texts of 1 MB 0% to 4%. An archive has one such text, or
 two when it holds PDF documents, however many files it packs, so the primer's
 time (0.13 to 0.17 s) is spent once or twice. Primers of 53, 101, 200 and 397 KB
 saved 10.1%, 11.8%, 13.1% and 14.9%; its time grows as its size.
+
+After the primer the coders ask a list of 71,950 English words too
+([src/word_list.hpp](src/word_list.hpp)). A word costs most when it comes for
+the first time and is spelled (20 to 30 bits in prose), and the primer has few
+of the words that a text will bring. The list is a tree of letters; a word that
+has come, in the primer or in the text, is struck off it, and what is left
+below the letters so far gives the chances of the next letter or of the end.
+Two votes from them join the mixing of the spelling, and with `-smax` that of
+the coder of bytes, which asks at every word, as it does not know which are
+new. Smaller by, with `-x -m4` / `-smax`, one piece of each text: a novel of
+50 KB 7.6 / 7.0%, 250 KB 5.4 / 5.1%, 1 MB 2.9 / 2.8%; a dictionary 8.0 / 7.7%,
+6.2 / 6.0%, 4.4 / 4.2%; manual pages and HTML 0.9 to 2.5%; C headers 0.9 to 1.9%;
+a Polish novel not at all (23 bytes larger at most). On 55 text files of 2 to 200
+KB from a Mac's system folders 1.9% on average with either. The list is counted
+from 500 MB of the English Wikipedia and takes 109 KB in the program, 45 to 60 ms
+to unpack, once, and 4 to 5 MB of memory. With it the primer still pays on
+texts of some megabytes: `-x -m4` / `-smax` pack a yearbook of 2.5 MB 2.6 / 2.5%
+smaller than without both, an XML dictionary of 5.3 MB 0.3 / 2.4%, HTML of 5.6 MB
+0.9% (`-x -m4`), and a Bible of 4 MB, a Polish text and logs no smaller (the smaller code
+is kept). In longer texts new words are a smaller part (0.2 to 0.3% on a novel
+of 10 MB), and coding both ways takes the memory of both: there neither is
+used. `-smax` codes texts of over 2 MiB first the one way, then the other, for
+the same reason, in up to twice the time. What does not pay: the order of word classes in general
+English beside the list (0.06 to 0.17% more), and finer steps of how common a
+word is than the four there are (none at all cost 0.2 to 0.7%).
 
 On eleven text files of 5 to 41 MB `-x -m4` packs 13–34% smaller than without
 it; the five text files of the Silesia corpus pack to 8,960,667 bytes, against
@@ -390,7 +415,9 @@ slowest coder for whole streams whose unpacking fits into what is left:
 * for text, the word code beside its coder of bytes (from about 630 times xz's
   time on prose), else alone (from about 130 times on prose; from
   about 100 times without its recall of the words before; after the primer,
-  for texts of 512 bytes to 2 MiB, where 0.17 s more fit), else the
+  for texts of 512 bytes to 8 MiB, where 0.22 s more fit; a text of over 2 MiB
+  inside a larger file only where that is at most a 64th of the time left, as the
+  other parts gain more by it), else the
   context models (from about 20 times), else token cells (from about 6 times);
 * for other data, the context models.
 
@@ -419,9 +446,9 @@ whole program), against the fixed codings:
 | `-s4` | 41.53 MB | 1.53 s | `-y` | 43.00 MB | 1.14 s |
 | `-s16` | 37.54 MB | 11.8 s | `-z` | 41.87 MB | 6.0 s |
 | `-s32` | 35.26 MB | 26.5 s | `-x` | 39.02 MB | 18.1 s |
-| `-s128` | 28.57 MB | 114 s | `-x -m4` | 26.67 MB | 168 s |
-| `-s1000` | 25.59 MB | 508 s | | | |
-| `-smax` | 25.54 MB | 563 s | | | |
+| `-s128` | 28.57 MB | 114 s | `-x -m4` | 26.67 MB | 170 s |
+| `-s1000` | 25.59 MB | 510 s | | | |
+| `-smax` | 25.53 MB | 580 s | | | |
 
 What the models of programs, records, molecules, rules and pictures (kinds 25
 and 27 to 32, below) do shows in the single files, with `-x -m4`:
@@ -438,9 +465,9 @@ and 27 to 32, below) do shows in the single files, with `-x -m4`:
 | x-ray | an X-ray picture | 3,573,440 | 3,455,127 | 1.2 s |
 | reymont | a PDF file | 740,708 | 737,213 | 2.4 s |
 
-So the corpus packs to 26,672,672 bytes with `-x -m4`, where it would take
+So the corpus packs to 26,671,727 bytes with `-x -m4`, where it would take
 36,597,454 without them. The price is the time to unpack: 41 s for mozilla
-instead of 10 s, and 168 s for the corpus instead of 129 s.
+instead of 10 s, and 170 s for the corpus instead of 129 s.
 
 No file of the corpus took longer to unpack than its setting allows, from
 `-s4` up, nor any of 45 files of every kind with `-s16`. `-s` on its own keeps
@@ -470,8 +497,8 @@ Where that second coding takes the word code, the separators recall the
 separators before too (flag 4 of the word code), which `-x -m4` leaves out
 for its time.
 
-On the Silesia corpus `-smax` gives 25,539,293 bytes, against 26,672,672
-with `-x -m4` and 25,593,454 with `-s1000`. The most comes from the text's two
+On the Silesia corpus `-smax` gives 25,533,040 bytes, against 26,671,727
+with `-x -m4` and 25,592,469 with `-s1000`. The most comes from the text's two
 coders side by side: the dictionary webster packs 7% smaller than with `-x -m4`,
 the source code of Samba 14%, the novels of Dickens 2%. The wide models of
 instructions and records take 5% off mozilla and 3% off ooffice. On 45 files of
@@ -479,9 +506,9 @@ every kind `-smax` is 0.8% smaller than `-x -m4`: texts 9%, XML documents 8%,
 executables 4%, network models and pictures 0.7%, and raw photographs, JPEG and
 PNG images the same.
 
-The price is time and memory. Over the corpus packing takes 591 s on 12 cores,
-against 254 s with `-x -m4`, and 3.3 times the processor time; unpacking takes
-563 s against 168 s. The largest file, mozilla of 51 MB, needs 12.6 GB to pack
+The price is time and memory. Over the corpus packing takes 651 s on 12 cores,
+against 259 s with `-x -m4`, and 3.5 times the processor time; unpacking takes
+580 s against 170 s. The largest file, mozilla of 51 MB, needs 14.1 GB to pack
 and 5.7 GB to unpack (4.7 GB and 2.3 GB with `-x -m4`), a text of 41 MB 4.7 GB
 and 3.3 GB.
 
@@ -504,7 +531,8 @@ at the high end of what was measured:
 * the word code its tables exactly, as the decoder sizes them from the
   number of tokens and the scale, plus a byte per byte and 4 MiB (measured
   within 1 to 10 MiB); after the primer, its bytes and tokens count too, and
-  4 MiB more: 78 MiB for the shortest text, 56 MiB at the smallest scale;
+  9 MiB more, 5 of them for the list of words: 84 MiB for the shortest text, 61
+  MiB at the smallest scale;
 * data opened while unpacking, held whole while the files are written
   again: ZIP and gzip members 96 MiB and 1.25 times their opened size, PDF
   streams 8 MiB and 1.75 times, GIF pictures 8 MiB and twice;
@@ -546,7 +574,7 @@ program less the packed and the unpacked data, the largest of any one file):
 | `-s16 -M256` | 38.44 MB | 7.0 s | 138 MiB |
 | `-s16 -M64` | 42.02 MB | 1.70 s | 54 MiB |
 | `-s16 -M16` | 49.15 MB | 0.88 s | 14 MiB |
-| `-s1000` | 25.59 MB | 508 s | 5,350 MiB |
+| `-s1000` | 25.59 MB | 510 s | 5,350 MiB |
 | `-s1000 -M256` | 31.79 MB | 142 s | 236 MiB |
 | `-s1000 -M64` | 40.08 MB | 28.9 s | 64 MiB |
 | xz -9e | 48.11 MB | 1.9 s | its window, up to 64 MiB |
@@ -586,6 +614,25 @@ every compressed file likewise starts
 a new piece when it would not fit. Byte codes code every kind, except text,
 which takes token cells; with `-x`, context models code machine code, text and
 small binary data, at the cost of slow unpacking.
+
+Binary files that have little in common pack smaller apart: several coders
+follow one length of records or one kind of samples through all that they are
+given, and byte codes have one set of tables for a block. Files of a kind pack
+smaller joined, by up to a third. So a piece of small or of large binary data
+may be cut between its files, from level 3 on (with `-x` at any level).
+Neighbours with the same extension go together up to 64 KB or a 32nd of the
+piece; for these units it is counted how often each byte follows each other
+byte, and the neighbours whose joined counts take the fewest bits more than
+their own do (16 bits for every count that is not zero) are joined, one pair
+after the other, while that saves anything. Where more than one group is left,
+the piece is coded whole and in these groups, side by side up to 64 MiB, and
+the smaller is kept, so no archive grows by it. The format is the same as
+before: a cut is the end of a piece. As one folder, the three binary files of
+the Canterbury corpus take 48,000 bytes with `-smax` instead of 62,000, and the
+four of the Calgary corpus 9% less; of eleven folders of programs, sounds, colour
+profiles and games six get 0.1 to 1% smaller without an option, and five stay as
+they were. Packing takes 0 to 2 seconds longer there, `-x -m4` and `-smax` up
+to twice as long.
 
 A network is often shipped twice, with 32-bit weights and with the same
 weights rounded to 16 bits. The archive finds such twins by content (anchors
@@ -1856,7 +1903,8 @@ the tokens before, 4 before scales below zero, 3 before the structure of the
 text, 2 before the network, 1 before the scale and the second spelling, all
 still read); a flag byte (1: line breaks that stand for a space are flagged
 after the next word; 2: line breaks are CR LF; 4, from version 6 on: the
-separators recall the separators before as the words recall the words); from
+separators recall the separators before as the words recall the words; 32, only
+after the primer: the list of words is asked); from
 version 2 on, a byte with the scale (0 to 6): the limits of the tables' sizes
 are raised by that many doublings; from version 5 on a signed byte (−6 to 6),
 which below zero lowers them by that many doublings, for unpacking in less
@@ -1876,7 +1924,11 @@ then its words, that change their class for this text: a varint with their
 number, then, in bits, per move the types passed since the last one, plus one,
 in Elias's gamma code, and the class in as many bits as the largest class
 needs, filled up to a whole byte. The encoder moves a word that has a class
-only if that saves 24 bits or more, by the pairs of neighbouring classes. The
+only if that saves 24 bits or more, by the pairs of neighbouring classes. With
+flag 32, which codes of version 8 after the primer may have too, both coders ask
+the list of words ([src/word_list.hpp](src/word_list.hpp), its packed form
+[src/word_list_data.hpp](src/word_list_data.hpp), part of the format, which a
+test holds to its sums) from the first word of the primer on. The
 text is separators and words in turn; a token is its class code, its place in
 the class (or a new type, which is then spelled; a rare type is always
 spelled), and for a word in lower case its case form; all decisions are mixed
@@ -2809,7 +2861,8 @@ by [src/program_coding.hpp](src/program_coding.hpp),
 [src/rule_coding.hpp](src/rule_coding.hpp) and
 [src/soft_double.hpp](src/soft_double.hpp), and the words of kind 23 by
 [src/word_coding.hpp](src/word_coding.hpp),
-[src/word_primer.hpp](src/word_primer.hpp) and
+[src/word_primer.hpp](src/word_primer.hpp),
+[src/word_list.hpp](src/word_list.hpp) and
 [src/text_mixing.hpp](src/text_mixing.hpp). What the models that decide bit by
 bit have in common stands in
 [src/decision_coding.hpp](src/decision_coding.hpp). The pictures and mosaics of

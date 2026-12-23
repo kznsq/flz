@@ -10,7 +10,7 @@ if(APPLE AND NOT CMAKE_OSX_ARCHITECTURES)
   endif()
 endif()
 
-project(flz VERSION 2.0 LANGUAGES CXX)
+project(flz VERSION 2.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -55,6 +55,6 @@ if(BUILD_TESTING)
   # and the estimates of unpacking times that some choices go by.
   add_test(NAME flz_integer_only
            COMMAND ${CMAKE_COMMAND}
-                   -DFILES=${CMAKE_CURRENT_SOURCE_DIR}/src/sample_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/number_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/image_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/pixel_network.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/sensor_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/quick_picture.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/unpack_time.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/unpack_memory.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/word_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/decision_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/text_mixing.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/trained_picture.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/molecule_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/rule_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/soft_double.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/field_model.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/instruction_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/x86_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/relocation_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/record_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/palette_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/text_split.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/program_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/object_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/program_files.hpp
+                   -DFILES=${CMAKE_CURRENT_SOURCE_DIR}/src/sample_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/number_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/image_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/pixel_network.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/sensor_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/quick_picture.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/unpack_time.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/unpack_memory.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/word_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/decision_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/text_mixing.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/word_list.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/trained_picture.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/molecule_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/rule_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/soft_double.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/field_model.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/instruction_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/x86_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/relocation_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/record_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/palette_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/text_split.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/program_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/object_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/program_files.hpp
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/integer_only.cmake)
 endif()

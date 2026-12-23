@@ -24,7 +24,7 @@ constexpr std::string_view kExtension = ".flz";
 constexpr std::string_view kArchiveExtension = ".flza";
 
 // The version of the program; the same as the project's in CMakeLists.txt.
-constexpr const char* kVersion = "2.0";
+constexpr const char* kVersion = "2.1";
 
 void usage()
 {

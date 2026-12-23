@@ -21,7 +21,7 @@ pictures, sound, documents and raw photographs), `flz` with no option packs to
 58.4%. FLZ's output is 14% smaller than xz's; FLZ packs 1.2 times as fast as xz
 and unpacks about as fast. Where time does not matter, `flz -smax` packs them to
 44.3%, and the twelve files of the Silesia corpus, on which compressors are
-usually compared, to 25,539,293 bytes: less than any program on
+usually compared, to 25,533,040 bytes: less than any program on
 [the public list](https://mattmahoney.net/dc/silesia.html) of 23 December 2026,
 whose first has 25,578,391. [SILESIA.md](SILESIA.md) has the numbers of every
 file, and how to repeat them.
@@ -40,7 +40,7 @@ each of them from the start.
 | `-x` | finds repeats, then predicts every bit from what came before it and spends bits by how sure the prediction was | the smallest output, 1% smaller than with no option, but slow to unpack (3 to 16 MB/s on text, executables and network models) |
 | `-s` | byte codes, and in the time they leave over the quickest coders that know the data: uncompressed pictures, sound, raw photographs | unpacks no slower than xz on four cores or more, and packs uncompressed pictures, sound and raw photographs far smaller than xz does |
 | `-sN` | as `-s`, with N times as much time to unpack as xz would need: more of the coders that know the data, then for whole streams token cells, context models and the word code, as far as the time reaches | one setting from xz's unpacking time up to the smallest output: on the Silesia corpus 43.5 MB unpacked in 0.8 s with `-s`, 37.5 MB in 12 s with `-s16`, 28.6 MB in 114 s with `-s128`, 25.6 MB in eight and a half minutes with `-s1000` (xz: 48.1 MB in 1.9 s) |
-| `-smax` | no limit on the time: every slow coder there is, each stream coded as with `-x -m4` too, the smaller kept | the smallest output: on the Silesia corpus 25.54 MB, 4% smaller than `-x -m4` (26.67 MB). Texts gain most, 2% to 14%. Packs 2.3 times as long as `-x -m4` on 12 cores, unpacks 3.3 times as long, and a file of 51 MB took 12.6 GB of memory to pack and 5.7 GB to unpack |
+| `-smax` | no limit on the time: every slow coder there is, each stream coded as with `-x -m4` too, the smaller kept | the smallest output: on the Silesia corpus 25.53 MB, 4% smaller than `-x -m4` (26.67 MB). Texts gain most, 2% to 14%. Packs 2.5 times as long as `-x -m4` on 12 cores, unpacks 3.4 times as long, and a file of 51 MB took 14.1 GB of memory to pack and 5.7 GB to unpack |
 | `-MN` | with `-s`, `-sN` or `-smax`: unpacking takes at most N MiB of memory besides the data itself (a MiB, mebibyte, is 1,048,576 bytes; an MB, megabyte, 1,000,000); coders that would take more are left out, and the word code and token cells take smaller tables | with about xz's memory, smaller and as fast: on the Silesia corpus 42.0 MB unpacked in 1.7 s with `-s16 -M64`, with at most 54 MiB besides the data (xz: 48.1 MB in 1.9 s, with its 64 MiB window); 31.8 MB with `-s1000 -M256`. The packed and unpacked data are still held whole, which xz streams |
 | `-r` | as `-s`, but the sensor data of every raw photograph by the quick coder, what the camera compressed undone first and done again when unpacking | raw photographs unpack at hundreds of megabytes a second, packed only a few percent larger than with the slow coders |
 | `-1` | the format of FLZ 1.0, the first version: repeats and bytes written in plain bit fields, with no statistics | the fastest to unpack (249 MB/s), but the largest output; for programs that read only FLZ 1.0 |
@@ -218,13 +218,20 @@ itself may have been seen twice.
   files, for about 28% more time; `-smax` lets the punctuation and spaces
   between the words recall theirs too, a little smaller again.
 - **A primer for short texts.** What the coder learns of a language, a short
-  text has to pay for word by word. So for text of 512 bytes to 2 MiB, both
+  text has to pay for word by word. So for text of 512 bytes to 8 MiB, both
   sides first read the same built-in text of 105 KB (prose, technical writing,
   markup, data, program source, and a little of seven other languages) and
   start with what they learned from it. Sixty text files of 2 to 200 KB from a
   Mac's system folders pack 19% smaller on average (longer texts gain less,
   and a Polish novel nothing), and take about 0.15 seconds longer to unpack,
   once per archive.
+- **A list of English words for short texts.** A word costs most the first time,
+  when it is spelled. After the primer, both coders can ask a built-in list of
+  72,000 English words (109 KB in the program) which letters may come next: a
+  word that has come is struck off, so the list always says what is still new.
+  English prose of 50 KB packs 7% smaller, of 250 KB 5%, of 1 MB 3%, a dictionary
+  8%, 6% and 4%, everyday system files (source, manuals, web pages) 2%, a Polish
+  novel no smaller, for less than a tenth of a second more to unpack.
 - **Two coders at once (`-smax`, and `-sN` where the time allows).** A second
   coder spells the same words byte by byte and learns with the first. Each word
   is written by one of the two, and a trick called bits back makes it cost as
@@ -590,7 +597,9 @@ data), and each kind is packed as one stream, so a repeat between two files is
 found as easily as a repeat within one file, while every executable, raw
 photograph, JPEG and PNG image, PDF document, H.264 video and ZIP or gzip file
 still gets its own model, and the numbers of text files are coded as numbers
-where a tenth or more of a file is digits.
+where a tenth or more of a file is digits. Binary files that have little in
+common, such as a scanned page beside a table, are packed apart where that is
+smaller.
 Neural network weights shipped twice, once as 32-bit numbers and once rounded
 to 16 bits, are found by their content, and for the 32-bit copy only the bits
 that the rounding dropped are coded. Unpacking decodes several pieces at once

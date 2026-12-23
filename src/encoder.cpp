@@ -1317,11 +1317,32 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
         const std::size_t n = g.size();
         std::vector<bool> alive(n, true);
         std::vector<std::int64_t> cost(n * n, 0);
+        // n_log2_n of each count of a group, and which counts are not zero. A
+        // merge changes the sum of the n_log2_n only where both have a count.
+        struct Terms {
+            std::array<std::int64_t, 256> each;
+            std::array<std::uint64_t, 4> present;
+        };
+        std::vector<Terms> terms(n);
+        const auto find_terms = [&](std::size_t i) {
+            terms[i].present = {};
+            for (std::size_t k = 0; k < 256; ++k) {
+                terms[i].each[k] = n_log2_n(g[i].count[k]);
+                terms[i].present[k >> 6] |= std::uint64_t{g[i].count[k] != 0} << (k & 63);
+            }
+        };
+        for (std::size_t i = 0; i < n; ++i)
+            find_terms(i);
         const auto pair_cost = [&](std::size_t i, std::size_t j) {
-            std::array<std::uint32_t, 256> c;
-            for (std::size_t k = 0; k < 256; ++k)
-                c[k] = g[i].count[k] + g[j].count[k];
-            return size_of(c, g[i].total + g[j].total) - g[i].bits - g[j].bits;
+            const Terms &a = terms[i], &b = terms[j];
+            std::int64_t change = 0;
+            for (std::size_t w = 0; w < 4; ++w)
+                for (std::uint64_t both = a.present[w] & b.present[w]; both != 0; both &= both - 1) {
+                    const std::size_t k = w << 6 | static_cast<std::size_t>(std::countr_zero(both));
+                    change += n_log2_n(std::uint64_t{g[i].count[k]} + g[j].count[k]) - a.each[k] - b.each[k];
+                }
+            // A group's bits are n_log2_n(total) less the sum of its terms.
+            return n_log2_n(g[i].total + g[j].total) - n_log2_n(g[i].total) - n_log2_n(g[j].total) - change;
         };
         for (std::size_t i = 0; i < n; ++i)
             for (std::size_t j = i + 1; j < n; ++j)
@@ -1354,6 +1375,7 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
             x.bits = size_of(x.count, x.total);
             x.coded = -1;
             x.members.insert(x.members.end(), y.members.begin(), y.members.end());
+            find_terms(bi);
             alive[bj] = false;
             for (std::size_t k = 0; k < n; ++k)
                 if (alive[k] && k != bi)
@@ -1443,20 +1465,25 @@ LiteralGrouping group_literal_contexts(const std::vector<std::array<std::uint32_
     }
     std::vector<std::size_t> table_of(counts.size(), 0);
     std::vector<bool> used(chosen.size(), false);
+    std::vector<std::size_t> present;  // the bytes that the context holds
     for (std::size_t c = 0; c < counts.size(); ++c) {
+        present.clear();
+        for (std::size_t k = 0; k < 256; ++k)
+            if (counts[c][k])
+                present.push_back(k);
+        if (present.empty())
+            continue;  // no literals: table 0 is as good as any
         std::int64_t low = -1;
         for (std::size_t t = 0; t < chosen.size(); ++t) {
             std::int64_t bits = 0;
-            for (std::size_t k = 0; k < 256; ++k)
-                if (counts[c][k])
-                    bits += counts[c][k] * cost_of[t][k];
+            for (const std::size_t k : present)
+                bits += counts[c][k] * cost_of[t][k];
             if (low < 0 || bits < low) {
                 low = bits;
                 table_of[c] = t;
             }
         }
-        if (std::any_of(counts[c].begin(), counts[c].end(), [](std::uint32_t x) { return x != 0; }))
-            used[table_of[c]] = true;
+        used[table_of[c]] = true;
     }
     std::vector<std::size_t> id(chosen.size(), 0);
     best.tables = 0;
@@ -4521,7 +4548,16 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
 // The sizes of the texts that are coded as words after the primer too
 // (word_coding.hpp, kPrimedVersion): shorter ones save too few bytes for the
 // time the primer takes, and longer ones learn more from classes of their own.
-constexpr std::size_t kMinPrimedText = 512, kMaxPrimedText = std::size_t{2} << 20;
+constexpr std::size_t kMinPrimedText = 512, kMaxPrimedText = std::size_t{8} << 20;
+// Up to this size a text is coded with and without the primer at the same
+// time where the coder of the tokens' bytes takes part too, which needs the
+// most memory; longer ones first the one way, then the other.
+constexpr std::size_t kPrimedBeside = std::size_t{2} << 20;
+// Under a pace, a text longer than this that is only a part of its input is
+// coded after the primer where that takes no more than this share of the time
+// left: such a text gains little, and the other parts need the time too.
+constexpr std::size_t kMaxPrimedPart = std::size_t{2} << 20;
+constexpr std::int64_t kPrimedPartShare = 64;
 
 // With time over in `pace` (CompressOptions::time_allowed), the stream of
 // `input` coded by the slowest coder for whole streams whose unpacking fits
@@ -4555,15 +4591,17 @@ std::optional<std::vector<std::uint8_t>> encode_slower(std::span<const std::uint
         // recall of the words before: unpacked in about three quarters of the time.
         // Before all of them, beside the coder of the tokens' bytes: in four to
         // five times the time of the word code alone.
-        const bool short_text = text && n >= kMinPrimedText && n <= kMaxPrimedText, mixed = !pace.beside_another;
+        constexpr std::int64_t primer_time = unpack_time::kPrimer + unpack_time::kWordList;
+        const bool time_for_primer = n <= kMaxPrimedPart || pace.is_for(input) || primer_time <= pace.left() / kPrimedPartShare;
+        const bool short_text = text && n >= kMinPrimedText && n <= kMaxPrimedText && time_for_primer, mixed = !pace.beside_another;
         const auto mixed_time = static_cast<std::int64_t>(n) * unpack_time::kMixedWordByte;
         const auto word_memory = [&](std::uint8_t version, bool primed) { return word_detail::unpack_memory(n, 2 * n, word_detail::kMinScale, version, primed); };
         if (short_text && mixed)
-            ways.push_back({mixed_time + unpack_time::kPrimer * 7 / 2, true, false, true, word_memory(word_detail::kMixedVersion, true), true, true, true});
+            ways.push_back({mixed_time + unpack_time::kPrimer * 7 / 2 + unpack_time::kWordList, true, false, true, word_memory(word_detail::kMixedVersion, true), true, true, true});
         if (text && mixed && n >= (std::uint64_t{1} << 14) && n <= kMaxWordInput)
             ways.push_back({mixed_time, true, false, true, word_memory(word_detail::kMixedVersion, false), true, false, true});
         if (short_text)
-            ways.push_back({unpack_time::word_code(n, true) + unpack_time::kPrimer, true, false, true, word_memory(word_detail::kPrimedVersion, true), true, true});
+            ways.push_back({unpack_time::word_code(n, true) + primer_time, true, false, true, word_memory(word_detail::kPrimedVersion, true), true, true});
         if (n < kMinSlower)
             return ways;
         if (text && n >= (std::uint64_t{1} << 14) && n <= kMaxWordInput)
@@ -4712,7 +4750,7 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
         const auto word_code = [&] {
             std::future<std::vector<std::uint8_t>> after_primer;
             if (primed)
-                after_primer = std::async(std::launch::async, [&] {
+                after_primer = std::async(!mixed || input.size() <= kPrimedBeside ? std::launch::async : std::launch::deferred, [&] {
                     return encode_words(input, kScaleBySize, mixed ? word_detail::kMixedVersion : word_detail::kPrimedVersion, memory, slowest, true);
                 });
             std::vector<std::uint8_t> code;

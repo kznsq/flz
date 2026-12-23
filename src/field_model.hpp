@@ -51,6 +51,7 @@ struct FieldSettings {
     bool fine = false;
     std::size_t others = 0;             // sets of weights by further choices (`others`), at most 6; fine only
     int first_weight = 2560;            // that every weight starts at, with 13 fractional bits
+    bool advised = false;               // the port has votes of its own on some decisions (`advice`), in place of the last two expected values
 
     bool operator==(const FieldSettings&) const = default;
     constexpr std::size_t sets() const { return 4 + (node_fields != 0 ? 1 : 0) + (by_choice ? 1 : 0) + others; }
@@ -455,6 +456,13 @@ private:
                 xe[e] = (expected[e].value >> left & 1) != 0 ? vote : -vote;
                 agreeing |= std::size_t{1} << e;
             }
+        std::size_t advised = 0;  // a further choice among the weights by the expected values
+        if constexpr (kSettings.advised) {
+            const auto advice = port_.advice(node, left);
+            xe[5] = advice.learned;
+            xe[7] = advice.counted;
+            advised = (advice.level + 1) / 2 << 3;
+        }
         store(&x[3 * kContexts], {xe[0], xe[1], xe[2], xe[3]});
         store(&x[3 * kContexts + 4], {xe[4], xe[5], xe[6], xe[7]});
 
@@ -463,7 +471,7 @@ private:
         std::array<std::int32_t, kSets> said;
         const auto mix = [&](Weights& w, std::size_t set) { return w.template mix<kInputs, kFine>(x.data(), set, &by_place_); };
         said[0] = by_place_.template mix<kInputs, kFine>(x.data(), place);
-        said[1] = mix(by_expected_, (field << kExpected) + agreeing);
+        said[1] = mix(by_expected_, (field << kExpected) + agreeing + advised);
         said[2] = mix(by_known_, field * (kContexts + 1) + known);
         said[3] = mix(by_kind_, field * kKinds + kind);
         std::size_t set = 4;
