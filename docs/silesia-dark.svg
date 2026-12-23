@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 338" width="860" role="img" aria-label="Size of the packed Silesia corpus in megabytes, by program">
+<g font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" fill="#e6edf3">
+<text x="178" y="24" text-anchor="end" font-weight="600">FLZ -smax</text>
+<path d="M190 9h273.1a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4H190z" fill="#4493f8"/>
+<text x="477.1" y="24" font-weight="600">25.54 MB</text>
+<text x="178" y="54" text-anchor="end">silesia-hybrid v3</text>
+<path d="M190 39h273.6a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4H190z" fill="#59636e"/>
+<text x="477.6" y="54">25.58 MB</text>
+<text x="178" y="84" text-anchor="end" font-weight="600">FLZ -x -m4</text>
+<path d="M190 69h285.4a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4H190z" fill="#4493f8"/>
+<text x="489.4" y="84" font-weight="600">26.67 MB</text>
+<text x="178" y="114" text-anchor="end">paq8px_v218</text>
+<path d="M190 99h294.9a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4H190z" fill="#59636e"/>
+<text x="498.9" y="114">27.54 MB</text>
+<text x="178" y="144" text-anchor="end">precomp + cmix v21</text>
+<path d="M190 129h302.7a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4H190z" fill="#59636e"/>
+<text x="506.7" y="144">28.26 MB</text>
+<text x="178" y="174" text-anchor="end" font-weight="600">FLZ -s16</text>
+<path d="M190 159h403.3a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4H190z" fill="#4493f8"/>
+<text x="607.3" y="174" font-weight="600">37.54 MB</text>
+<text x="178" y="204" text-anchor="end" font-weight="600">FLZ -s</text>
+<path d="M190 189h468.2a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4H190z" fill="#4493f8"/>
+<text x="672.2" y="204" font-weight="600">43.52 MB</text>
+<text x="178" y="234" text-anchor="end">7-Zip PPMd</text>
+<path d="M190 219h513.4a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4H190z" fill="#59636e"/>
+<text x="717.4" y="234">47.68 MB</text>
+<text x="178" y="264" text-anchor="end">xz -9e</text>
+<path d="M190 249h518.1a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4H190z" fill="#59636e"/>
+<text x="722.1" y="264">48.11 MB</text>
+<text x="178" y="294" text-anchor="end">Brotli -q11</text>
+<path d="M190 279h533.8a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4H190z" fill="#59636e"/>
+<text x="737.8" y="294">49.56 MB</text>
+<text x="178" y="324" text-anchor="end">Zstandard -22</text>
+<path d="M190 309h566.0a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4H190z" fill="#59636e"/>
+<text x="770.0" y="324">52.53 MB</text>
+</g>
+</svg>

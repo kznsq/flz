@@ -22,8 +22,9 @@ pictures, sound, documents and raw photographs), `flz` with no option packs to
 and unpacks about as fast. Where time does not matter, `flz -smax` packs them to
 44.3%, and the twelve files of the Silesia corpus, on which compressors are
 usually compared, to 25,539,293 bytes: less than any program on
-[the public list](http://mattmahoney.net/dc/silesia.html) of 23 December 2026,
-whose first has 25,578,391.
+[the public list](https://mattmahoney.net/dc/silesia.html) of 23 December 2026,
+whose first has 25,578,391. [SILESIA.md](SILESIA.md) has the numbers of every
+file, and how to repeat them.
 
 ## What it can do
 
