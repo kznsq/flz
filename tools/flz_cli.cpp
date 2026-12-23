@@ -23,11 +23,13 @@ namespace {
 constexpr std::string_view kExtension = ".flz";
 constexpr std::string_view kArchiveExtension = ".flza";
 
+// The version of the program; the same as the project's in CMakeLists.txt.
+constexpr const char* kVersion = "2.0";
+
 void usage()
 {
+    std::fprintf(stderr, "FLZ %s  Copyright (c) 2003-2026 Andrii Frolov aka kznsq\n\n", kVersion);
     std::fputs(
-        "FLZ 1.0  Copyright (c) 2003-2026 Andrii Frolov aka kznsq\n"
-        "\n"
         "Usage: flz [options] <input> [output]\n"
         "  Compresses <input> to <input>.flz, or decompresses <input>.flz to <input>.\n"
         "  Unless -y, -x, -s or -1 asks for another coding, each input gets the coding that\n"
@@ -119,7 +121,8 @@ void usage()
         "              about half the memory and twice the time\n"
         "  -f          overwrite an existing output file\n"
         "  -v          print sizes, timings, the files of an archive and how\n"
-        "              each file or piece was coded\n",
+        "              each file or piece was coded\n"
+        "  --version   print the version\n",
         stderr);
 }
 
@@ -329,6 +332,9 @@ int main(int argc, char* argv[])
             verbose = true;
         else if (a == "-h" || a == "--help") {
             usage();
+            return 0;
+        } else if (a == "--version") {
+            std::printf("FLZ %s\n", kVersion);
             return 0;
         } else if (a.size() > 1 && a[0] == '-') {
             std::fprintf(stderr, "flz: unknown option %s\n", argv[i]);

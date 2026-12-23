@@ -1,7 +1,7 @@
 # Checks of the command-line tool: the coding it picks without options, the
 # options that pick one, unpacking, and the arguments it refuses. CTest runs
-# this script with FLZ (the tool), DATA (tests/data) and WORK (an empty
-# directory of its own) defined.
+# this script with FLZ (the tool), DATA (tests/data), WORK (an empty directory
+# of its own), VERSION (the project's) and README (the file) defined.
 
 file(REMOVE_RECURSE "${WORK}")
 file(MAKE_DIRECTORY "${WORK}")
@@ -130,6 +130,23 @@ file(COPY "${DATA}/sample.txt" "${DATA}/sample.bin" DESTINATION "${WORK}/dir")
 run(2 -1 "${WORK}/dir")
 run(0 "${WORK}/dir")
 run(0 -t "${WORK}/dir.flza")
+
+# The version is the project's, and the README shows the usage text as it is.
+execute_process(COMMAND "${FLZ}" --version RESULT_VARIABLE result OUTPUT_VARIABLE version)
+if(NOT result EQUAL 0 OR NOT version STREQUAL "FLZ ${VERSION}\n")
+  message(FATAL_ERROR "flz --version: exit code ${result}, \"${version}\", expected FLZ ${VERSION}")
+endif()
+execute_process(COMMAND "${FLZ}" --help RESULT_VARIABLE result ERROR_VARIABLE help)
+string(FIND "${help}" "Usage: " start)
+if(NOT result EQUAL 0 OR start EQUAL -1)
+  message(FATAL_ERROR "flz --help: exit code ${result}, or no usage text")
+endif()
+string(SUBSTRING "${help}" ${start} -1 help)
+file(READ "${README}" readme)
+string(FIND "${readme}" "${help}" found)
+if(found EQUAL -1)
+  message(FATAL_ERROR "README.md does not show the usage text of flz --help")
+endif()
 
 run(2 -q "${WORK}/sample.bin")
 run(1 "${WORK}/sample.bin")

@@ -214,7 +214,9 @@ d8f54d78105079775f32d76dc55fc671  reymont
 
 ## How it was measured
 
-- **Version**: commit [8a50440](https://github.com/kznsq/flz/commit/8a50440), 23 December 2026.
+- **Version**: FLZ 2.0. The numbers were measured on 23 December 2026 with commit
+  [8a50440](https://github.com/kznsq/flz/commit/8a50440), which has the same
+  coders.
 - **Machine**: Apple M3 Pro (6 performance and 6 efficiency cores, 36 GB),
   macOS 26.2, Apple Clang 21.
 - **Times** are wall-clock times of the whole program, one file at a time: one

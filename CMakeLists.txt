@@ -10,7 +10,7 @@ if(APPLE AND NOT CMAKE_OSX_ARCHITECTURES)
   endif()
 endif()
 
-project(flz VERSION 1.0 LANGUAGES CXX)
+project(flz VERSION 2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -47,7 +47,8 @@ if(BUILD_TESTING)
   set_tests_properties(flz_tests PROPERTIES TIMEOUT 7200)
   add_test(NAME flz_command_line
            COMMAND ${CMAKE_COMMAND} -DFLZ=$<TARGET_FILE:flz_cli> -DDATA=${CMAKE_CURRENT_SOURCE_DIR}/tests/data
-                   -DWORK=${CMAKE_CURRENT_BINARY_DIR}/command_line_test -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/command_line.cmake)
+                   -DWORK=${CMAKE_CURRENT_BINARY_DIR}/command_line_test -DVERSION=${PROJECT_VERSION}
+                   -DREADME=${CMAKE_CURRENT_SOURCE_DIR}/README.md -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/command_line.cmake)
   # The codings that promise the same output on every machine compute in
   # whole numbers only: those of samples, of numbers, of words, of programs
   # and of records, the picture coders that the sample coding hands pictures to,

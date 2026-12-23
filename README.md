@@ -820,7 +820,7 @@ unpacks to a new directory `photos`; archives choose by kind in the same way
 ```
 Usage: flz [options] <input> [output]
   Compresses <input> to <input>.flz, or decompresses <input>.flz to <input>.
-  Unless -y, -x or -1 asks for one coding, each input gets the coding that
+  Unless -y, -x, -s or -1 asks for another coding, each input gets the coding that
   packs it best for the time it takes: text of 256 KiB or more as whole
   words, through tables of what followed the same words before; all else
   with byte codes, whole bytes through Huffman tables; XML documents both
@@ -843,6 +843,28 @@ Options:
   -x          code every symbol through context models: smallest, slower
               to compress, much slower to decompress; with -m4, text is
               smaller still and decompresses over twice as slowly
+  -s          unpacks no slower than xz does, on four cores or more, and
+              packs as small as that allows: byte codes, with quick or
+              slower coders for pictures, sound, raw photographs, numbers,
+              JPEG and PNG images, PDF and ZIP files and videos as far as
+              the time reaches that xz would need
+  -sN         as -s, but unpacking may take N times as long as xz's
+              (N from 1 to 100000, such as -s4 or -s2.5): more of the
+              coders above, then for whole streams token cells for text
+              (from about -s6), context models (about -s20) and the word
+              code for text (about -s100), as far as the time reaches
+  -smax       the smallest output, however long unpacking takes: as -sN
+              without a limit, and each stream coded as with -x -m4 too,
+              the smaller kept (packs both at once: twice the memory and
+              more than twice the processor time of -x -m4)
+  -MN         with -s, -sN or -smax: unpacking takes at most N MiB of memory
+              besides the packed and the unpacked data (such as -M64):
+              coders that would take more are left out, and the word
+              code and token cells take smaller tables (byte codes take
+              about 4 MiB and are always left)
+  -r          as -s, but raw photographs unpack as fast as their sizes
+              allow: their sensor data always by the quick coder, what
+              the camera compressed undone and done again when unpacking
   -1          write the FLZ 1.0 format, which FLZ 1.0 can read: fastest
               to decompress, but far larger, slower to compress and in
               much more memory; not for archives
@@ -860,7 +882,26 @@ Options:
               no model takes that hardly shrinks (Canon CR3 among it) is
               kept as it is; JPEG images, sequential and progressive, the
               previews of raw files among them, are coded through their
-              coefficients)
+              coefficients; PNG images through their pixels, their
+              compressed data written again byte for byte; the compressed
+              streams of PDF documents are decompressed in place and
+              written again byte for byte too, without those that
+              decompress into 8 times their size or more, which only -x
+              takes; and so are the compressed members of ZIP files (zip,
+              jar, docx, xlsx, apk, whl, epub and the like) and of gzip
+              files, all of them; in H.264 videos (MP4, QuickTime and plain
+              streams), the decisions of the arithmetic coder of every
+              CABAC slice are coded by a model and written back byte for
+              byte; in text of which a tenth or more is digits (tables,
+              logs, colour tables), the numbers are taken out and each
+              is coded by how far it is from what the numbers around it
+              predict, when that packs smaller; uncompressed sound and
+              pictures and other arrays of binary numbers of 1 to 4 bytes
+              and of 32-bit floats (WAV, AIFF, BMP, TIFF, PPM and the
+              like) are found in any file and coded number by number, by
+              how far each is from what its neighbours predict, pictures
+              of 8 and 16 bits as those of PNG files are, where that
+              packs smaller)
   -d          decompress (the default when <input> ends with .flz)
   -c          compress (the default otherwise)
   -t          test: decompress <input> and report, without writing a file
@@ -869,6 +910,7 @@ Options:
   -f          overwrite an existing output file
   -v          print sizes, timings, the files of an archive and how
               each file or piece was coded
+  --version   print the version
 ```
 
 Archives keep folders, symbolic links, permissions and modification times (to
