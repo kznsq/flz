@@ -65,10 +65,11 @@ result of each row is in bold.
 | xml | 262,614 | **216 K** | 244 K | 233 K |
 | **All twelve** | **25,539,293** | 25,578,391 | 27,541,219 | 28,261,094 |
 
-FLZ is first in total, not on every file. It leads on the molecules (nci), the
-star catalogue (sao) and the scan (mr), and shares the first place on dickens.
-On long text others are well ahead: the best results for webster and samba are
-474 KB and 199 KB smaller than FLZ's.
+FLZ is first in total, not on every file. Against all 327 rows of the list it is
+smallest on three: the molecules (nci), the star catalogue (sao) and the scan
+(mr). On the other nine the best result of the list is smaller, most of all on
+webster (4,271 K), samba (1,563 K), ooffice (1,169 K) and dickens (1,796 K); some
+of these are from programs further down the list.
 
 ## All settings
 
