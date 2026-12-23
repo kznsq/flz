@@ -31,7 +31,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <initializer_list>
 #include <span>
 #include <vector>
 
@@ -50,16 +49,18 @@ using instruction_detail::Repeats;
 using instruction_detail::Unread;
 using word_detail::hash;
 
+// The model of the instructions: a wide one, and one that takes two thirds of its time.
+inline constexpr FieldSettings kWideX86Settings{.contexts = 48, .by_choice = true, .refiner_bits = 16, .fine = true, .first_weight = 800};
 inline constexpr FieldSettings kX86Settings{.contexts = 24, .by_choice = true, .refiner_bits = 16};
 
 // The code of the sections of one input that are for the same mode of the
 // processor: 64 bits (`kLong`) or 32.
-template <bool kDecode, bool kLong> class X86Coder {
+template <bool kDecode, bool kLong, FieldSettings kSettings> class X86Coder {
     using u32 = std::uint32_t;
     using u64 = std::uint64_t;
 
 public:
-    using Model = FieldModel<kDecode, kX86Settings>;
+    using Model = FieldModel<kDecode, kSettings>;
 
     // For sections of `bytes` bytes together.
     X86Coder(Model& model, std::size_t bytes) : model_(model), repeats_(bytes / 3 + 16), short_way_(bytes / 3), long_way_(bytes / 3)
@@ -80,7 +81,7 @@ public:
     }
 
 private:
-    static constexpr std::size_t kContexts = Model::kContexts;
+    static constexpr std::size_t kContexts = Model::kContexts, kOwnContexts = 24;  // the latter: those of each field by itself
     enum Field : std::size_t {
         kOpcode, kSecond, kRegister, kOperand, kIndex, kDisplacement8, kFrame8, kStack8, kDisplacement32, kAddress, kImmediate8, kImmediate16, kImmediate32, kPushed,
         kShort, kCall, kJump, kConditional, kWide, kVector, kSpare, kHigh, kOwn, kRegisterMore, kOperandMore, kIndexMore
@@ -125,8 +126,6 @@ private:
     u32 field(std::size_t f, int bits, u32 value)
     {
         const std::size_t bytes = static_cast<std::size_t>(bits + 7) / 8;
-        for (std::size_t k = 0; k < kContexts; ++k)
-            model_.context[k] = H(base_[k], current_ + k);
         std::array<u32, Repeats::kSearches> guess{};
         for (std::size_t q = 0; q < Repeats::kSearches; ++q) {
             if (trust_[q] >= 0)
@@ -135,6 +134,10 @@ private:
             from_[q] += bytes;
             model_.expected[q] = {guess[q], trust_[q]};
         }
+        if constexpr (kContexts > kOwnContexts)
+            widen();
+        for (std::size_t k = 0; k < kContexts; ++k)
+            model_.context[k] = H(base_[k], current_ + k);
         model_.choice = (f == kOpcode ? opcodes_[0] : head_ ^ f * 37) & 255;
         const u32 v = model_.code(f, bits, value);
         model_.expected[3].trust = model_.expected[4].trust = model_.expected[5].trust = -1;
@@ -145,6 +148,40 @@ private:
             history_.push_back(static_cast<std::uint8_t>(v >> (8 * k)));
         plain_ = H(plain_, v);
         return v;
+    }
+    // The contexts of the wide model that are the same for every field: what
+    // the repeats expect of it (model_.expected), what is known of this
+    // instruction so far, and more of those before.
+    void widen()
+    {
+        const auto guess = [&](std::size_t q) { return model_.expected[q].trust >= 0 ? u64{model_.expected[q].value} + 1 : 0; };
+        const u64 first = guess(0), second = guess(1);
+        const std::array<u64, 24> more{H(1, first),
+                                       H(2, first, second),
+                                       H(3, first, plains_[0]),
+                                       H(4, first, static_cast<u64>(model_.expected[0].trust + 1)),
+                                       H(5, plain_, plains_[0]),
+                                       H(6, plain_, plains_[0], plains_[1]),
+                                       H(7, plain_, opcodes_[0], opcodes_[1]),
+                                       H(8, heads_[1], heads_[2]),
+                                       H(9, plain_, plains_[1]),
+                                       H(10, plain_),
+                                       H(11, plains_[1], plains_[2]),
+                                       H(12, plains_[0], plains_[1], plains_[2], plains_[3], plains_[4]),
+                                       H(13, plain_, deep_[written_[0]]),
+                                       H(14, plain_, unread_.last()),
+                                       H(15, plain_, arguments_),
+                                       H(16, first, second, guess(2), heads_[0]),
+                                       H(17, plains_[0], heads_[1], heads_[2]),
+                                       H(18, heads_[0], plains_[1]),
+                                       H(19, heads_[1], heads_[2], heads_[3]),
+                                       H(H(20, opcodes_[0], opcodes_[1], opcodes_[2]), opcodes_[3], opcodes_[4], opcodes_[5], opcodes_[6]),
+                                       H(21, depth_, heads_[0]),
+                                       H(22, plain_, heads_[0], call_),
+                                       H(23, plain_, written_[0], written_[1], opcodes_[0]),
+                                       H(24, plain_, plains_[2])};
+        static_assert(kContexts == kOwnContexts || kContexts == kOwnContexts + more.size());
+        std::copy(more.begin(), more.end(), base_.begin() + kOwnContexts);
     }
     // A field that is `bytes` whole bytes of the section, as they are.
     u32 whole(std::size_t f, std::size_t bytes)
@@ -691,7 +728,9 @@ private:
         calls_ = {target, calls_[0]};
         call_ = target;
         since_call_ = 0;
-        for (const std::size_t r : kLong ? std::initializer_list<std::size_t>{1, 2, 6, 7, 8, 9, 10, 11} : std::initializer_list<std::size_t>{1, 2}) {
+        // The registers that a function may leave changed.
+        static constexpr std::array<std::size_t, 8> kLost{1, 2, 6, 7, 8, 9, 10, 11};
+        for (const std::size_t r : std::span(kLost).first(kLong ? 8 : 2)) {
             deep_[r] = H(r, 555);
             flat_[r] = H(r, 556);
         }

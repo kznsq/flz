@@ -93,6 +93,8 @@ enum class CodeKind : std::uint8_t {
     kMachineCode = 28, // what kPrograms is, with more machines and relocation tables (program_coding.hpp), the only region
     kRecords = 29, // binary data coded byte by byte by its place in records (record_coding.hpp), the only region
     kTextApart = 30, // an input whose text and other data are packed apart (text_split.hpp), the only region
+    kMolecules = 31, // an input whose tables of molecules are taken out and coded (molecule_coding.hpp), the only region
+    kRules = 32,   // an input whose tables hold numbers that a rule makes short (rule_coding.hpp), the only region
 };
 
 // Kinds of regions that come only with each other: parts of photographs and images.
@@ -1117,7 +1119,7 @@ inline bool read_code_regions(std::span<const std::uint8_t> in, std::size_t& at,
             return false;
         const std::uint8_t kind = in[at++];
         std::uint64_t gap = 0, length = 0;
-        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kTextApart) ||
+        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kRules) ||
             !read_varint(in, at, gap) || !read_varint(in, at, length) || length == 0 || gap > size - end ||
             length > size - end - gap)
             return false;

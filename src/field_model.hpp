@@ -7,9 +7,14 @@
 // with a class of trust for each (`expected`), and what else chooses among
 // the weights (`kind`, `choice`), then has it coded. Per bit, every context
 // gives the probability its slot learned, what usually follows the last bits
-// that slot saw, and how sure it is; four to six sets of weights mix all of
-// that and the expected values, a last one mixes them, and two tables refine
-// the result. The model computes in whole numbers only.
+// that slot saw, and how sure it is; four to twelve sets of weights mix all
+// of that and the expected values, a last one mixes them, and two tables
+// refine the result. The model computes in whole numbers only.
+//
+// Coders with the setting `fine` keep more bits of every probability, go
+// nearer to certainty, and start weights that are used for the first time
+// from the general ones; the others keep to coarser steps, which their
+// formats are defined by.
 #pragma once
 
 #include <algorithm>
@@ -18,10 +23,12 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
+#include "decision_coding.hpp"
 #include "model.hpp"
-#include "word_coding.hpp"
 
 namespace flz::detail {
 namespace field_detail {
@@ -41,8 +48,12 @@ struct FieldSettings {
     bool by_agreeing = true;            // the last weights by which expected values still agree
     bool field_in_contexts = true;      // whether a context says something else for each field
     int refiner_bits = 12;
+    bool fine = false;
+    std::size_t others = 0;             // sets of weights by further choices (`others`), at most 6; fine only
+    int first_weight = 2560;            // that every weight starts at, with 13 fractional bits
 
-    constexpr std::size_t sets() const { return 4 + (node_fields != 0 ? 1 : 0) + (by_choice ? 1 : 0); }
+    bool operator==(const FieldSettings&) const = default;
+    constexpr std::size_t sets() const { return 4 + (node_fields != 0 ? 1 : 0) + (by_choice ? 1 : 0) + others; }
 };
 
 // Four 32-bit numbers written at once. The mixer reads its inputs back as
@@ -51,6 +62,7 @@ struct FieldSettings {
 using Four = std::int32_t __attribute__((vector_size(16)));
 using FourShort = std::int16_t __attribute__((vector_size(8)));
 using Eight = std::int32_t __attribute__((vector_size(32)));
+using EightPlain = std::uint32_t __attribute__((vector_size(32)));
 using EightShort = std::int16_t __attribute__((vector_size(16)));
 FLZ_ALWAYS_INLINE void store(std::int32_t* to, const std::array<std::int32_t, 4>& v)
 {
@@ -79,45 +91,68 @@ template <int kLast, int kFirst> inline constexpr std::array<std::int32_t, 4096>
     return a;
 }();
 
+// How much a slot seen n times counts by itself.
+inline constexpr std::array<std::int32_t, 256> kSure = [] {
+    constexpr std::int32_t first[16]{0, 4, 7, 10, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24};
+    std::array<std::int32_t, 256> a{};
+    for (std::size_t i = 0; i < a.size(); ++i)
+        a[i] = first[std::min<std::size_t>(i, 15)];
+    return a;
+}();
+
 // Sets of 16-bit weights, with 13 fractional bits, for the same inputs.
 template <int kLast, int kFirst> class PacedWeights {
 public:
-    void set_up(std::size_t inputs, std::size_t sets)
+    void set_up(std::size_t inputs, std::size_t sets, int first = FieldSettings{}.first_weight)
     {
-        inputs_ = inputs;
-        weights_.assign(inputs * sets, 65536 * 5 / 16 / 8);
+        weights_.assign(inputs * sets, static_cast<std::int16_t>(first));
         seen_.assign(sets, 0);
     }
-    // The weighted sum of `x` under the weights of `set`, within +-2047.
-    template <std::size_t kInputs> FLZ_ALWAYS_INLINE int mix(const std::int16_t* x, std::size_t set)
+    // The weighted sum of `x` under the weights of `set`, within +-2047, or
+    // +-kFineMost with `kFine`. The sum is taken in 32 bits, and the format has
+    // what it wraps around to. With `kFine`, weights not used yet start as those
+    // that `heir_of` mixed with last.
+    template <std::size_t kInputs, bool kFine = false> FLZ_ALWAYS_INLINE int mix(const std::int16_t* x, std::size_t set, const PacedWeights* heir_of = nullptr)
     {
         now_ = weights_.data() + set * kInputs;
         times_ = &seen_[set];
+        if constexpr (kFine)
+            if (*times_ == 0 && heir_of != nullptr)
+                std::memcpy(now_, heir_of->now_, kInputs * sizeof(std::int16_t));
         const std::int16_t* const w = now_;
 #if defined(__GNUC__)
-        Eight total{};
+        EightPlain total{};
         for (std::size_t i = 0; i < kInputs; i += 8) {
             EightShort a, b;
             std::memcpy(&a, w + i, sizeof a);
             std::memcpy(&b, x + i, sizeof b);
-            total += __builtin_convertvector(a, Eight) * __builtin_convertvector(b, Eight);
+            total += __builtin_convertvector(__builtin_convertvector(a, Eight) * __builtin_convertvector(b, Eight), EightPlain);
         }
-        const std::int32_t sum = total[0] + total[1] + total[2] + total[3] + total[4] + total[5] + total[6] + total[7];
+        std::uint32_t wrapped = 0;
+        for (int k = 0; k < 8; ++k)
+            wrapped += total[k];
 #else
-        std::int32_t sum = 0;
+        std::uint32_t wrapped = 0;
         for (std::size_t i = 0; i < kInputs; ++i)
-            sum += std::int32_t{w[i]} * x[i];
+            wrapped += static_cast<std::uint32_t>(std::int32_t{w[i]} * x[i]);
 #endif
-        said_ = std::clamp(sum >> 13, -2047, 2047);
-        chance_ = squash16(said_) >> 4;
+        const auto sum = static_cast<std::int32_t>(wrapped);
+        if constexpr (kFine) {
+            said_ = std::clamp(sum >> 13, -word_detail::kFineMost, word_detail::kFineMost);
+            chance_ = word_detail::squash22(said_) >> 6;
+        } else {
+            said_ = std::clamp(sum >> 13, -2047, 2047);
+            chance_ = squash16(said_) >> 4;
+        }
         return said_;
     }
     // Moves the weights mixed last towards `target`, 0 or 4096. `dither`, a
     // different number below 65536 each time, rounds steps smaller than a
     // unit up as often as they are large.
-    template <std::size_t kInputs> FLZ_ALWAYS_INLINE void learn(const std::int16_t* x, int target, std::int32_t dither)
+    template <std::size_t kInputs, bool kFine = false> FLZ_ALWAYS_INLINE void learn(const std::int16_t* x, int target, std::int32_t dither)
     {
-        const auto error = static_cast<std::int16_t>((target - chance_) * kPace<kLast, kFirst>[*times_] >> 5);
+        const std::int32_t pace = kPace<kLast, kFirst>[*times_];
+        const auto error = static_cast<std::int16_t>(kFine ? std::clamp((target * 16 - chance_) * pace >> 9, -32767, 32767) : (target - chance_) * pace >> 5);
         *times_ = static_cast<std::uint16_t>(*times_ + (*times_ < kPace<kLast, kFirst>.size() - 1));
         std::int16_t* const w = now_;
 #if defined(__clang__)
@@ -131,12 +166,11 @@ public:
     int said() const { return said_; }
 
 private:
-    std::size_t inputs_ = 0;
     std::vector<std::int16_t> weights_;
     std::vector<std::uint16_t> seen_;
     std::int16_t* now_ = nullptr;
     std::uint16_t* times_ = nullptr;
-    int said_ = 0, chance_ = 0;
+    int said_ = 0, chance_ = 0;  // the latter of 4096, or of 65536 when fine
 };
 
 // A value a field may have, and the class of trust in it (below 32; -1: none).
@@ -145,34 +179,143 @@ struct Expected {
     int trust = -1;
 };
 
+// What followed the last place that had the same `need` bytes before it. A
+// place followed for long is kept over single differences.
+class Match {
+public:
+    Match(std::size_t need, int bits) : need_(need), shift_(64 - bits), heads_(std::size_t{1} << bits) {}
+
+    // After the byte before `here`, which the bytes of `data` before it are known up to.
+    void next(const std::uint8_t* data, std::size_t here)
+    {
+        if (length_ > 0) {
+            if (data[place_] == data[here - 1]) {
+                ++length_;
+                ++place_;
+                if (missed_ != 0 && length_ % 16 == 0)
+                    --missed_;
+            } else if (length_ >= 32 && missed_ < 8) {
+                ++missed_;
+                ++place_;
+                length_ = 8 + length_ / 4;
+            } else {
+                length_ = 0;
+            }
+        }
+        if (here < need_)
+            return;
+        std::uint64_t h = 0;
+        for (std::size_t k = 1; k <= need_; ++k)
+            h = (h + data[here - k] + 1) * 0x9E3779B97F4A7C15ULL;
+        std::uint32_t& head = heads_[static_cast<std::size_t>(((h ^ h >> 29) * 0xD6E8FEB86659FD93ULL) >> shift_)];
+        if (length_ == 0 && head != 0) {
+            const std::size_t place = head;
+            std::uint32_t n = 0;
+            while (n < kLongest && place > n && data[place - 1 - n] == data[here - 1 - n])
+                ++n;
+            if (n >= need_) {
+                place_ = place;
+                length_ = n;
+                missed_ = 0;
+            }
+        }
+        head = static_cast<std::uint32_t>(here);
+    }
+    bool found() const { return length_ > 0; }
+    std::uint32_t length() const { return length_; }
+    std::size_t place() const { return place_; }
+    int trust() const
+    {
+        const std::uint32_t n = length_;
+        const int c = n < 6 ? 0 : n < 8 ? 1 : n < 12 ? 2 : n < 16 ? 3 : n < 24 ? 4 : n < 32 ? 5 : n < 64 ? 6 : 7;
+        return c * 4 + static_cast<int>(std::min<std::uint32_t>(missed_, 3));
+    }
+
+private:
+    static constexpr std::uint32_t kLongest = 400;
+    std::size_t need_;
+    int shift_;
+    std::vector<std::uint32_t> heads_;
+    std::size_t place_ = 0;
+    std::uint32_t length_ = 0, missed_ = 0;
+};
+
+// The class of a byte: zero, control, space, punctuation, digit, capital, small letter, above.
+constexpr std::uint32_t class_of(std::uint64_t c)
+{
+    return c == 0 ? 0 : c < 32 ? 1 : c == 32 ? 2 : c < 48 ? 3 : c < 58 ? 4 : c < 65 ? 3 : c < 91 ? 5 : c < 97 ? 3 : c < 123 ? 6 : 7;
+}
+
+// Where a model's decisions go and come from: the arithmetic coder.
+template <bool kDecode> class CodePort {
+public:
+    CodePort(std::vector<std::uint8_t>* out, std::span<const std::uint8_t> in) : encoder_(out != nullptr ? *out : unused_), decoder_(in) {}
+    // Codes `bit`, or returns the bit that was coded.
+    int code(int bit, int chance)
+    {
+        if constexpr (kDecode) {
+            return decoder_.decode(chance);
+        } else {
+            encoder_.encode(bit, chance);
+            return bit;
+        }
+    }
+    void finish() { encoder_.finish(); }
+
+private:
+    std::vector<std::uint8_t> unused_;
+    word_detail::BitEncoder encoder_;
+    word_detail::BitDecoder decoder_;
+};
+
 // Codes fields, bit by bit. The slots of a context for up to four bits lie in
 // one bucket of 16 words (word_detail::Buckets): each holds a probability in
 // its high 16 bits, how often it was seen in its low 8, and between them the
-// last bits it saw, from a leading 1.
-template <bool kDecode, FieldSettings kSettings> class FieldModel {
+// last bits it saw, from a leading 1. The decisions pass through a `Port`.
+template <bool kDecode, FieldSettings kSettings, class Port = CodePort<kDecode>> class FieldModel {
 public:
     static constexpr std::size_t kContexts = kSettings.contexts, kExpected = 6;
-    static constexpr std::size_t kFields = 32, kMaxFieldBits = 32, kKinds = 64, kChoices = 256;
+    static constexpr std::size_t kFields = 32, kMaxFieldBits = 32, kKinds = 64, kChoices = 256, kOtherChoices = 2048;
+    static constexpr bool kFine = kSettings.fine;
 
     std::array<std::uint64_t, kContexts> context{};
     std::array<Expected, kExpected> expected{};
     std::size_t kind = 0;    // of what is coded, below kKinds: chooses weights
     std::size_t choice = 0;  // the same, below kChoices, where the settings ask for it
+    std::array<std::size_t, kSettings.others> others{};  // further choices, each below kOtherChoices
+    bool whole_words = true;  // fields of 32 bits follow the values expected of them; if not, 0 only
+    // Where not every value may stand, by the bits so far from a leading 1: 1
+    // when a 0 may follow, plus 2 when a 1 may. What only one bit may follow
+    // costs nothing.
+    const std::uint8_t* may_follow = nullptr;
 
     // Buckets: 2^bits per context.
-    FieldModel(int bits, std::vector<std::uint8_t>* out, std::span<const std::uint8_t> in) : shift_(64 - bits), encoder_(out), decoder_(in)
+    FieldModel(int bits, std::vector<std::uint8_t>* out, std::span<const std::uint8_t> in)
+        requires std::is_same_v<Port, CodePort<kDecode>>
+        : FieldModel(bits, std::in_place, out, in)
+    {
+    }
+    explicit FieldModel(int bits, const Port& port)
+        requires(!std::is_same_v<Port, CodePort<kDecode>>)
+        : FieldModel(bits, std::in_place, port)
+    {
+    }
+    template <class... Parts> FieldModel(int bits, std::in_place_t, Parts&&... parts) : shift_(64 - bits), port_(std::forward<Parts>(parts)...)
     {
         words_.allocate((kContexts * 16) << bits);
         for (std::size_t i = 0; i < kContexts; ++i)
             buckets_[i] = words_.data() + ((i * 16) << bits);
-        by_place_.set_up(kInputs, kFields * kMaxFieldBits);
-        by_expected_.set_up(kInputs, kFields << kExpected);
-        by_known_.set_up(kInputs, kFields * (kContexts + 1));
-        by_kind_.set_up(kInputs, kFields * kKinds);
+        const auto set_up = [](auto& weights, std::size_t sets) { weights.set_up(kInputs, sets, kSettings.first_weight); };
+        set_up(by_place_, kFields * kMaxFieldBits);
+        set_up(by_expected_, kFields << kExpected);
+        set_up(by_known_, kFields * (kContexts + 1));
+        set_up(by_kind_, kFields * kKinds);
         if constexpr (kSettings.node_fields != 0)
-            by_node_.set_up(kInputs, kSettings.node_fields * 256);
+            set_up(by_node_, kSettings.node_fields * 256);
         if constexpr (kSettings.by_choice)
-            by_choice_.set_up(kInputs, kChoices * 8);
+            set_up(by_choice_, kChoices * 8);
+        for (Weights& w : by_other_)
+            set_up(w, kOtherChoices);
         last_.assign(kFields * kMaxFieldBits * kAgreeing * kSets, 65536 / static_cast<std::int32_t>(kSets));
         first_refiner_.set_up(kFields * kMaxFieldBits * 2);
         second_refiner_.set_up(std::size_t{1} << kRefinerBits);
@@ -180,18 +323,23 @@ public:
         history_.assign((kFields * 3 * kContexts) << 8, 0);
     }
     // The bytes a model of 2^bits buckets per context takes.
-    static constexpr std::uint64_t bytes(int bits) { return (std::uint64_t{kContexts * 64} << bits) + (std::uint64_t{8} << 20); }
+    static constexpr std::uint64_t bytes(int bits)
+    {
+        const std::uint64_t others = kFine ? word_detail::FineRefiner::bytes(std::uint64_t{1} << kRefinerBits) + (kSettings.others * kInputs * kOtherChoices + 512 * 96 * kContexts) * 2 : 0;
+        return (std::uint64_t{kContexts * 64} << bits) + (std::uint64_t{8} << 20) + others;
+    }
 
-    void finish() { encoder_.finish(); }
+    void finish() { port_.finish(); }
 
     // Codes the lowest `bits` bits of `value` as `field`, and returns them.
-    std::uint32_t code(std::size_t field, int bits, std::uint32_t value)
+    // With `kMayEnd`, a leading 1 is all of the value: nothing follows it.
+    template <bool kMayEnd = false> std::uint32_t code(std::size_t field, int bits, std::uint32_t value)
     {
         std::uint32_t node = 1;  // the bits before, from a leading 1
         int left = bits;
         std::array<bool, kExpected> alive{};
         for (std::size_t e = 0; e < kExpected; ++e)
-            alive[e] = expected[e].trust >= 0 && (expected[e].value >> bits) == 0;
+            alive[e] = expected[e].trust >= 0 && (bits < 32 ? expected[e].value >> bits == 0 : whole_words || expected[e].value == 0);
         while (left > 0) {
             const int group = left % 4 != 0 ? left % 4 : 4;
             std::array<std::uint32_t*, kContexts> bucket;
@@ -199,7 +347,16 @@ public:
             std::uint32_t slot = 1;
             for (int k = 0; k < group; ++k) {
                 --left;
-                const int bit = code_bit(field, bits, left, node, value >> left & 1, bucket, slot, alive);
+                int bit = 0;
+                if (may_follow != nullptr && may_follow[node] != 3) {
+                    bit = may_follow[node] == 2 ? 1 : 0;
+                    for (std::size_t e = 0; e < kExpected; ++e)
+                        alive[e] = alive[e] && (expected[e].value >> left & 1) == static_cast<std::uint32_t>(bit);
+                } else {
+                    bit = code_bit(field, bits, left, node, value >> left & 1, bucket, slot, alive);
+                }
+                if (kMayEnd && bit != 0 && left == bits - 1)
+                    return std::uint32_t{1} << left;
                 node = node << 1 | static_cast<std::uint32_t>(bit);
                 slot = slot << 1 | static_cast<std::uint32_t>(bit);
             }
@@ -208,20 +365,15 @@ public:
     }
 
 private:
+    using Weights = PacedWeights<kSettings.last_pace, kSettings.first_pace>;
+    using Refiner = std::conditional_t<kFine, word_detail::FineRefiner, word_detail::Refiner>;
     static constexpr std::size_t kInputs = 3 * kContexts + 8;  // three per context, one per expected value, a constant, one spare
     static constexpr std::size_t kSets = kSettings.sets(), kAgreeing = kSettings.by_agreeing ? 4 : 1;
     static constexpr int kRefinerBits = kSettings.refiner_bits;
     static constexpr std::int32_t kLimit = 250;  // a slot seen this often adapts no slower
-    // How much a slot seen n times counts by itself.
-    static constexpr std::array<std::int32_t, 256> kSure = [] {
-        constexpr std::int32_t first[16]{0, 4, 7, 10, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24};
-        std::array<std::int32_t, 256> a{};
-        for (std::size_t i = 0; i < a.size(); ++i)
-            a[i] = first[std::min<std::size_t>(i, 15)];
-        return a;
-    }();
     static_assert(kExpected + 2 == 8 && kContexts % 8 == 0);
     static_assert(kSettings.node_fields == 0 || kFields % kSettings.node_fields == 0);
+    static_assert(kSettings.others <= 6 && (kFine || kSettings.others == 0));
 
     // The bucket of every context for the bits that follow `node`. A context
     // has two neighbouring buckets to look in; when neither is its own, the
@@ -309,42 +461,48 @@ private:
         const std::size_t alike = kAgreeing == 1 || agreeing == 0 ? 0u : (agreeing & 1) != 0 ? 1u : (agreeing & 2) != 0 ? 2u : 3u;
         std::int32_t* const last = &last_[(place * kAgreeing + alike) * kSets];
         std::array<std::int32_t, kSets> said;
-        said[0] = by_place_.template mix<kInputs>(x.data(), place);
-        said[1] = by_expected_.template mix<kInputs>(x.data(), (field << kExpected) + agreeing);
-        said[2] = by_known_.template mix<kInputs>(x.data(), field * (kContexts + 1) + known);
-        said[3] = by_kind_.template mix<kInputs>(x.data(), field * kKinds + kind);
+        const auto mix = [&](Weights& w, std::size_t set) { return w.template mix<kInputs, kFine>(x.data(), set, &by_place_); };
+        said[0] = by_place_.template mix<kInputs, kFine>(x.data(), place);
+        said[1] = mix(by_expected_, (field << kExpected) + agreeing);
+        said[2] = mix(by_known_, field * (kContexts + 1) + known);
+        said[3] = mix(by_kind_, field * kKinds + kind);
+        std::size_t set = 4;
         if constexpr (kSettings.node_fields != 0)
-            said[4] = by_node_.template mix<kInputs>(x.data(), field % kSettings.node_fields * 256 + (node < 256 ? node : 0));
+            said[set++] = mix(by_node_, field % kSettings.node_fields * 256 + (node < 256 ? node : 0));
         if constexpr (kSettings.by_choice)
-            said[kSets - 1] = by_choice_.template mix<kInputs>(x.data(), choice * 8 + (static_cast<std::size_t>(left) & 7));
+            said[set++] = mix(by_choice_, choice * 8 + (static_cast<std::size_t>(left) & 7));
+        for (std::size_t o = 0; o < kSettings.others; ++o)
+            said[set++] = mix(by_other_[o], others[o]);
         std::int32_t sum = 0;
         for (std::size_t i = 0; i < kSets; ++i)
             sum += (last[i] >> 4) * said[i];
-        const int d = std::clamp(sum >> 12, -2047, 2047), mixed = squash16(d);
+        constexpr int kMost = kFine ? word_detail::kFineMost : 2047;
+        const int d = std::clamp(sum >> 12, -kMost, kMost), mixed = kFine ? word_detail::squash22(d) : squash16(d);
         const std::uint64_t exact = (context[0] + node * 0x9E3779B97F4A7C15ULL + field) * 0xD6E8FEB86659FD93ULL;
         const int first = first_refiner_.refine(d, place * 2 + (agreeing != 0));
         const int second = second_refiner_.refine(d, static_cast<std::size_t>(exact >> (64 - kRefinerBits)));
-        const int chance = std::clamp((mixed * 2 + first + second) >> 2, 24, 65535 - 24);
-        int bit = 0;
-        if constexpr (kDecode) {
-            bit = decoder_.decode(chance);
-        } else {
-            bit = static_cast<int>(now);
-            encoder_.encode(bit, chance);
-        }
+        constexpr int kLeast = kFine ? word_detail::kFineLeast : 24;
+        const int chance = std::clamp((mixed * 2 + first + second) >> (kFine ? 8 : 2), kLeast, 65535 - kLeast);
+        const int bit = port_.code(static_cast<int>(now), chance);
 
-        const int target = bit << 12, error = target - (mixed >> 4);
+        const int target = bit << 12;
         turn_ = static_cast<std::uint16_t>(turn_ + 0x9E37);
-        by_place_.template learn<kInputs>(x.data(), target, turn_);
-        by_expected_.template learn<kInputs>(x.data(), target, turn_);
-        by_known_.template learn<kInputs>(x.data(), target, turn_);
-        by_kind_.template learn<kInputs>(x.data(), target, turn_);
+        const auto learn = [&](Weights& w) { w.template learn<kInputs, kFine>(x.data(), target, turn_); };
+        learn(by_place_);
+        learn(by_expected_);
+        learn(by_known_);
+        learn(by_kind_);
         if constexpr (kSettings.node_fields != 0)
-            by_node_.template learn<kInputs>(x.data(), target, turn_);
+            learn(by_node_);
         if constexpr (kSettings.by_choice)
-            by_choice_.template learn<kInputs>(x.data(), target, turn_);
+            learn(by_choice_);
+        for (Weights& w : by_other_)
+            learn(w);
+        // The error of the last mixing, of 4096, or of 65536 when fine.
+        constexpr int kErrorBits = kFine ? 17 : 13;
+        const int error = kFine ? target * 16 - (mixed >> 6) : target - (mixed >> 4);
         for (std::size_t i = 0; i < kSets; ++i)
-            last[i] = std::clamp(last[i] + ((said[i] * error + 4096) >> 13), -(1 << 19), (1 << 19) - 1);
+            last[i] = std::clamp(last[i] + ((said[i] * error + (1 << (kErrorBits - 1))) >> kErrorBits), -(1 << 19), (1 << 19) - 1);
         first_refiner_.learn(bit);
         second_refiner_.learn(bit);
         const std::int32_t goal = bit != 0 ? 65535 : 0;
@@ -370,24 +528,16 @@ private:
         return bit;
     }
 
-    struct Encoder {
-        explicit Encoder(std::vector<std::uint8_t>* out) : coder(out != nullptr ? *out : unused) {}
-        std::vector<std::uint8_t> unused;
-        word_detail::BitEncoder coder;
-        void encode(int bit, int chance) { coder.encode(bit, chance); }
-        void finish() { coder.finish(); }
-    };
-
     int shift_;
     word_detail::ZeroedWords words_;
     std::array<std::uint32_t*, kContexts> buckets_{};
-    PacedWeights<kSettings.last_pace, kSettings.first_pace> by_place_, by_expected_, by_known_, by_kind_, by_node_, by_choice_;
+    Weights by_place_, by_expected_, by_known_, by_kind_, by_node_, by_choice_;
+    std::array<Weights, kSettings.others> by_other_;
     std::vector<std::int32_t> last_;
-    word_detail::Refiner first_refiner_, second_refiner_;
+    Refiner first_refiner_, second_refiner_;
     std::vector<std::uint32_t> trust_, history_;
     std::uint16_t turn_ = 0;
-    Encoder encoder_;
-    word_detail::BitDecoder decoder_;
+    Port port_;
 };
 
 }  // namespace field_detail

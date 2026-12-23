@@ -68,8 +68,10 @@ using field_detail::Expected;
 using field_detail::FieldModel;
 using field_detail::FieldSettings;
 
-// The model of the instructions, and the one of the regions of kind
-// kPrograms, which are read and no longer written (program_coding.hpp).
+// The model of the instructions: a wide one, and one that takes two thirds of
+// its time; and the one of the regions of kind kPrograms, which are read and
+// not written (program_coding.hpp).
+inline constexpr FieldSettings kWideSettings{.contexts = 32, .by_choice = true, .fine = true, .first_weight = 800};
 inline constexpr FieldSettings kInstructionSettings{};
 inline constexpr FieldSettings kFirstSettings{.first_pace = 104, .node_fields = 0, .by_agreeing = false};
 
@@ -275,7 +277,7 @@ private:
 // What the coders of both kinds of code share.
 template <bool kDecode, FieldSettings kSettings> class InstructionCoder {
 protected:
-    static constexpr std::size_t kContexts = FieldModel<kDecode, kSettings>::kContexts;
+    static constexpr std::size_t kContexts = FieldModel<kDecode, kSettings>::kContexts, kOwnContexts = 16;  // the latter: those of each field by itself
     static constexpr std::uint32_t kFloating = 32;  // the first floating-point (or vector) register
 
     InstructionCoder(FieldModel<kDecode, kSettings>& model, std::size_t instructions) : model_(model), repeats_(instructions), short_way_(instructions), long_way_(instructions)
@@ -314,10 +316,14 @@ protected:
     std::uint32_t field(std::size_t f, int bits, std::uint32_t value, int shift)
     {
         const std::uint32_t mask = static_cast<std::uint32_t>((std::uint64_t{1} << bits) - 1);
-        for (std::size_t k = 0; k < kContexts; ++k)
-            model_.context[k] = H(base_[k], current_ + k);
         for (std::size_t q = 0; q < Repeats::kSearches; ++q)
             model_.expected[q] = {shift >= 0 ? guess_[q] >> shift & mask : 0, shift >= 0 ? trust_[q] : -1};
+        if constexpr (kContexts > kOwnContexts) {
+            widen();
+            model_.choice = heads_[0] >> 11 & 63;
+        }
+        for (std::size_t k = 0; k < kContexts; ++k)
+            model_.context[k] = H(base_[k], current_ + k);
         const std::uint32_t r = model_.code(f, bits, value);
         model_.expected[3].trust = model_.expected[4].trust = model_.expected[5].trust = -1;
         if (shift >= 0)
@@ -325,6 +331,37 @@ protected:
                 if (trust_[q] >= 0 && (guess_[q] >> shift & mask) != r)
                     trust_[q] = -1;
         return r;
+    }
+
+    // The contexts of the wide model that are the same for every field: what
+    // the repeats expect of it (model_.expected), and more of the instructions before.
+    void widen()
+    {
+        const auto h = [](auto... parts) {
+            std::uint64_t z = 77;
+            ((z = H(z, static_cast<std::uint64_t>(parts))), ...);
+            return z;
+        };
+        const auto guess = [&](std::size_t q) { return model_.expected[q].trust >= 0 ? std::uint64_t{model_.expected[q].value} + 1 : 0; };
+        const std::uint64_t first = guess(0), second = guess(1);
+        const std::array<std::uint64_t, 16> more{h(1, first),
+                                                 h(2, first, second),
+                                                 h(3, first, plains_[0]),
+                                                 h(4, first, model_.expected[0].trust + 1),
+                                                 h(5, plains_[0], plains_[1], plains_[2], plains_[3]),
+                                                 h(6, plains_[0], plains_[1], plains_[2], plains_[3], plains_[4]),
+                                                 h(7, heads_[0], heads_[1], heads_[2], heads_[3]),
+                                                 h(8, heads_[1], heads_[2]),
+                                                 h(9, plains_[1]),
+                                                 h(10, plains_[1], plains_[2]),
+                                                 h(11, plains_[2]),
+                                                 h(12, deep_[written_[0]], deep_[written_[1]]),
+                                                 h(13, arguments_, call_),
+                                                 h(14, unread_hash_, heads_[0]),
+                                                 h(15, heads_[0], heads_[1], written_[0]),
+                                                 h(16, first, second, guess(2), heads_[0])};
+        static_assert(kContexts == kOwnContexts || kContexts == kOwnContexts + more.size());
+        std::copy(more.begin(), more.end(), base_.begin() + kOwnContexts);
     }
 
     void fresh_registers()

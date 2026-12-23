@@ -62,7 +62,7 @@
 // each sample of a pixel on. The stretch is taken only if that code is at
 // most 15/16 of what the general coder makes of the same part (and of a
 // rough size of that part, which spares asking the coder about arrays it
-// clearly packs better). Of the runs of each width the four longest are
+// clearly packs better); a picture with trained filters needs 63/64 only. Of the runs of each width the four longest are
 // judged first, and the others only if one of those is taken. A part shows
 // nothing of bytes that come again far away, which a general coder gets
 // for next to nothing. So nothing is taken where the stretches are expected
@@ -106,6 +106,11 @@
 // writes) share one code and one model, in order, their weights and
 // histories starting afresh with every stretch.
 //
+// Trained pictures. Where unpacking may take longer, an array coded as a
+// picture is coded once more, whole, with filters trained on it
+// (trained_picture.hpp), and the smaller of that code and its pieces' is
+// kept.
+//
 // Table, after a code region table whose one region, of kind kSamples,
 // covers the whole input: a varint with the size of the rest; a varint with
 // the number of stretches; per stretch a varint with the bytes of the rest
@@ -114,12 +119,14 @@
 // byte comes first; bit 3: signed; bits 4-5: the channels less one; bit 6:
 // coded by the picture coder; bit 7: floats), a byte (bits 0-5: the number
 // of low bits left out of every value; bit 7: the stretch has a code of its
-// own, and a picture is the quick coder's; bit 6: it follows the latest stretch before it that has a code of its
-// own and follows none, which is of the same kind), a varint with its row,
+// own, and a picture is the quick coder's; bit 6: it follows the latest
+// stretch before it that has a code of its own and follows none, which is of
+// the same kind, and a picture, which has not bit 7 too, is one coded with
+// trained filters), a varint with its row,
 // and for a picture or a stretch with a code of its own a varint with the
 // size of that code; a varint with the size of the code the other stretches
-// share, and that code; then the stretches' own codes, in order. Then, unless the rest is empty, the packed stream of
-// the rest, with its own byte 0; it may hold the table of numerals coded as
+// share, and that code; then the stretches' own codes, in order. Then, unless the
+// rest is empty, the packed stream of the rest, with its own byte 0; it may hold the table of numerals coded as
 // numbers but never that of another transform of the whole input.
 #pragma once
 
@@ -141,6 +148,8 @@
 #include "image_coding.hpp"
 #include "model.hpp"
 #include "quick_picture.hpp"
+#include "trained_picture.hpp"
+#include "unpack_memory.hpp"
 #include "unpack_time.hpp"
 
 namespace flz::detail {
@@ -181,6 +190,7 @@ struct Stretch {
     bool is_float = false;  // samples of 4 bytes read as floating-point numbers of 32 bits
     int shift = 0;          // the low bits of every value that are 0 and left out of the code
     bool own = false;       // no picture, and its code is its own: one that no other stretch's samples run through
+    bool trained = false;   // a picture coded with filters trained on it (trained_picture.hpp)
     bool follows = false;   // with a code of its own: starts from what the stretch it follows had learned at its end
     std::uint64_t saved = 0;    // for the encoder only: the bytes its code is expected to save against the general coder
     std::uint64_t general = 0;  // and the bytes that coder is expected to make of it
@@ -711,6 +721,43 @@ inline std::uint64_t lane_cost(const std::int32_t* sample, std::size_t count, st
     return total / 1024 / (count - 3 * lanes);
 }
 
+// What coding `count` samples costs in a picture whose sample above each is
+// `stride` samples before it, in 64ths of a bit per sample: the cheapest of
+// the sample above, the mean of it and the sample before in the channel, and
+// the plane through both, for up to kMaxChannels channels, each at the sizes
+// of its misses plus the entropy of those sizes. `at(i)` gives sample i, down
+// to -stride - kMaxChannels.
+template <class F> std::uint64_t row_cost(F&& at, std::size_t count, std::size_t stride)
+{
+    if (count == 0)
+        return ~std::uint64_t{0};
+    constexpr std::size_t kSizes = 28, kWays = 1 + 2 * static_cast<std::size_t>(kMaxChannels);
+    std::array<std::array<std::uint32_t, kSizes>, kWays> seen{};
+    const auto size = [](std::int64_t miss) { return static_cast<std::size_t>(bit_length(size_of(miss))); };
+    const auto up = static_cast<std::ptrdiff_t>(stride);
+    for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(count); ++i) {
+        const std::int64_t x = at(i), above = at(i - up);
+        ++seen[0][size(x - above)];
+        for (std::ptrdiff_t c = 1; c <= kMaxChannels; ++c) {
+            const std::int64_t before = at(i - c);
+            ++seen[static_cast<std::size_t>(2 * c - 1)][size(x - (before + above) / 2)];
+            ++seen[static_cast<std::size_t>(2 * c)][size(x - before - above + at(i - up - c))];
+        }
+    }
+    std::uint64_t cheapest = ~std::uint64_t{0};
+    const std::uint64_t all = count * std::uint64_t{log2_16(static_cast<std::uint32_t>(count))};
+    for (const auto& sizes : seen) {
+        std::uint64_t bits = 0, parts = 0;  // in 65536ths of a bit
+        for (std::size_t z = 0; z < kSizes; ++z)
+            if (sizes[z]) {
+                bits += std::uint64_t{sizes[z]} * z << 16;
+                parts += std::uint64_t{sizes[z]} * log2_16(sizes[z]);
+            }
+        cheapest = std::min(cheapest, bits + (all > parts ? all - parts : 0));
+    }
+    return cheapest / 1024 / count;
+}
+
 // The distance, in samples of any channel, at which the samples of a
 // stretch are nearest to each other again: the length of a picture's row. 0
 // when no distance comes within a bit of the nearest samples. `data` holds
@@ -806,31 +853,47 @@ inline ImageLayout picture_layout(const Stretch& s)
     return layout;
 }
 
-// The code the picture coder makes of a stretch of whole rows at `data`. Its
-// samples are counted from 0: signed ones are moved up by half their range.
+// The samples of a picture at `data`, counted from 0: signed ones are moved
+// up by half their range.
+inline std::int32_t lowest_sample(const Stretch& s)
+{
+    return s.is_signed ? -(std::int32_t{1} << (8 * s.width - 1)) : 0;
+}
+inline std::vector<std::uint16_t> picture_samples(const std::uint8_t* data, const Stretch& s)
+{
+    const auto width = static_cast<std::size_t>(s.width);
+    const std::int32_t lowest = lowest_sample(s);
+    std::vector<std::uint16_t> samples(static_cast<std::size_t>(s.frames) * static_cast<std::size_t>(s.channels));
+    for (std::size_t k = 0; k < samples.size(); ++k)
+        samples[k] = static_cast<std::uint16_t>(read_sample(data + k * width, s.width, s.big, s.is_signed) - lowest);
+    return samples;
+}
+
+// Writes samples of a picture at `target`.
+inline void write_picture(const std::vector<std::uint16_t>& samples, const Stretch& s, std::uint8_t* target)
+{
+    const auto width = static_cast<std::size_t>(s.width);
+    const std::int32_t lowest = lowest_sample(s);
+    for (std::size_t k = 0; k < samples.size(); ++k)
+        write_sample(target + k * width, s.width, s.big, static_cast<std::int32_t>(samples[k]) + lowest);
+}
+
+// The code the picture coder makes of a stretch of whole rows at `data`.
 // Pictures of 8 bits are coded with the pixel networks, as those of PNG
 // files are.
 inline std::vector<std::uint8_t> code_picture(const std::uint8_t* data, const Stretch& s)
 {
-    const auto width = static_cast<std::size_t>(s.width);
-    const std::int32_t lowest = s.is_signed ? -(std::int32_t{1} << (8 * s.width - 1)) : 0;
-    std::vector<std::uint16_t> samples(static_cast<std::size_t>(s.frames) * static_cast<std::size_t>(s.channels));
-    for (std::size_t k = 0; k < samples.size(); ++k)
-        samples[k] = static_cast<std::uint16_t>(read_sample(data + k * width, s.width, s.big, s.is_signed) - lowest);
-    return encode_image(samples, picture_layout(s), s.width == 1);
+    return encode_image(picture_samples(data, s), picture_layout(s), s.width == 1);
 }
 
 // Writes at `target` the stretch whose picture code is given; false when
 // the code does not fit it.
 inline bool restore_picture(std::span<const std::uint8_t> code, const Stretch& s, std::uint8_t* target)
 {
-    const auto width = static_cast<std::size_t>(s.width);
-    const std::int32_t lowest = s.is_signed ? -(std::int32_t{1} << (8 * s.width - 1)) : 0;
     std::vector<std::uint16_t> samples(static_cast<std::size_t>(s.frames) * static_cast<std::size_t>(s.channels));
     if (!decode_image(code, picture_layout(s), samples, s.width == 1))
         return false;
-    for (std::size_t k = 0; k < samples.size(); ++k)
-        write_sample(target + k * width, s.width, s.big, static_cast<std::int32_t>(samples[k]) + lowest);
+    write_picture(samples, s, target);
     return true;
 }
 
@@ -929,6 +992,186 @@ struct SampleRange {
     std::uint64_t begin = 0, end = 0;
 };
 
+// Whether pictures are coded with trained filters too, and with how much:
+// with `widest`, once more with many filters of many taps, and in larger
+// bands, which take longer. The unpacking may take `memory` bytes, 0: any.
+struct TrainedPictures {
+    bool tried = false, widest = false;
+    std::uint64_t memory = 0;
+};
+
+namespace sample_detail {
+
+// How a picture is coded with trained filters, its bands, and whether it may
+// be, with the memory there is.
+struct TrainedWay {
+    trained_detail::Training how;
+    trained_detail::Bands bands;
+    bool possible = false;
+};
+inline TrainedWay trained_way(const Stretch& s, const TrainedPictures& pictures)
+{
+    TrainedWay way;
+    const ImageLayout layout = picture_layout(s);
+    way.how.band_bits = (s.channels > 1 ? 21 : 20) + (pictures.widest ? 2 : 0);
+    if (!pictures.tried || !s.picture || s.bytes() > UINT32_MAX || !trained_detail::takes(layout))
+        return way;
+    way.bands = trained_detail::bands_of(layout, way.how.band_bits);
+    way.possible = pictures.memory == 0 || unpack_memory::samples(s.bytes()) + unpack_memory::trained(way.bands.count, std::uint64_t{way.bands.rows} * layout.width * layout.channels, layout.channels) <= pictures.memory;
+    return way;
+}
+
+// Rows of fewer samples may be those of a table of records, not of a picture.
+inline constexpr std::size_t kLeastStride = 128;
+
+// What `rows` rows at `at` cost as rows of a picture's, the row above them
+// at hand, in 64ths of a bit per byte.
+inline std::uint64_t rows_cost(std::span<const std::uint8_t> input, std::uint64_t at, std::uint64_t rows, const Stretch& s)
+{
+    const std::uint8_t* const p = input.data() + at;
+    const std::size_t line = static_cast<std::size_t>(s.row) * static_cast<std::size_t>(s.channels);
+    const std::ptrdiff_t first = -static_cast<std::ptrdiff_t>(at / static_cast<std::uint64_t>(s.width));
+    const auto sample = [&](std::ptrdiff_t i) { return i < first ? 0 : read_sample(p + i * s.width, s.width, s.big, s.is_signed); };
+    return row_cost(sample, static_cast<std::size_t>(rows) * line, line) / static_cast<std::uint64_t>(s.width);
+}
+
+// Lets the pictures among `found` reach further. Noise hides a picture from
+// a look at single blocks, whose bytes seem cheap; next to a known picture
+// it is enough that the rows go on. A picture takes the picture after it,
+// of the same width of samples and row, which is a part of it that was seen
+// in another byte order or step. Then its rows are made to start at the
+// picture's own left edge, where the largest steps lie. Pictures stay
+// outside the ranges of `skip` and the other stretches.
+inline void grow_pictures(std::span<const std::uint8_t> input, const std::vector<SampleRange>& skip, std::vector<Stretch>& found)
+{
+    std::vector<std::size_t> order;
+    for (std::size_t k = 0; k < found.size(); ++k)
+        if (found[k].picture)
+            order.push_back(k);
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t x, std::size_t y) { return found[x].saved > found[y].saved; });
+    for (const std::size_t k : order) {
+        Stretch& s = found[k];
+        if (s.frames == 0 || s.shift != 0 || s.row * static_cast<std::size_t>(s.channels) < kLeastStride)
+            continue;
+        const std::uint64_t line = std::uint64_t{s.row} * static_cast<std::uint64_t>(s.channels) * static_cast<std::uint64_t>(s.width), before = s.bytes();
+        const std::uint64_t step = std::max<std::uint64_t>(16384 / line, 1);
+        std::uint64_t lower = 0, upper = input.size();
+        for (const SampleRange& range : skip) {
+            if (range.end <= s.begin)
+                lower = std::max(lower, range.end);
+            else if (range.begin >= s.begin)
+                upper = std::min(upper, range.begin);
+        }
+        std::uint64_t begin = s.begin, end = s.begin + s.bytes();
+        // Of samples of two bytes one step off, in the other byte order, the
+        // cost along rows may be the same where noise fills the low byte:
+        // both are coded, on rows from the middle.
+        if (s.width == 2) {
+            Stretch part = s;
+            part.trained = part.own = false;
+            const std::uint64_t rows = std::min<std::uint64_t>(s.frames / s.row - 1, std::max<std::uint64_t>((std::uint64_t{1} << 19) / line, 8));
+            if (rows >= 2) {
+                part.frames = rows * s.row;
+                const std::uint64_t at = begin + (s.frames / s.row - rows) / 2 * line;
+                const std::size_t as_it_is = code_picture(input.data() + at, part).size();
+                part.big = !part.big;
+                if (code_picture(input.data() + at + 1, part).size() < as_it_is) {
+                    s.big = !s.big;
+                    if (end < upper && (k + 1 >= found.size() || end < found[k + 1].begin)) {
+                        ++begin;
+                        ++end;
+                    } else {
+                        ++begin;
+                        end -= line - 1;
+                    }
+                }
+            }
+        }
+        // Whether `rows` rows at `at` go on with those above them: they cost
+        // no more than their bytes do by how often each comes, and what this
+        // plain look at the rows falls short of the coder by; and less than
+        // random bytes.
+        const std::uint64_t slack = 40 / static_cast<std::uint64_t>(s.width);
+        const auto goes_on = [&](std::uint64_t at, std::uint64_t rows) {
+            return rows_cost(input, at, rows, s) <= std::min<std::uint64_t>(byte_cost(input.data() + at, static_cast<std::size_t>(rows * line)) + slack, 15 * 32);
+        };
+        std::size_t next = k + 1;
+        for (std::uint64_t rows = step; rows != 0;) {
+            while (next < found.size() && found[next].frames == 0)
+                ++next;
+            const std::uint64_t limit = next < found.size() ? std::min(upper, found[next].begin) : upper;
+            if (limit - end >= rows * line && goes_on(end, rows)) {
+                end += rows * line;
+                continue;
+            }
+            rows = rows > 1 ? rows / 2 : 0;
+            if (rows == 0 && next < found.size() && found[next].begin - end < line) {
+                // The next picture, if it is a part of this one.
+                const Stretch& other = found[next];
+                const std::uint64_t there = end + line, count = (other.begin + other.bytes() - there) / line;
+                if (other.picture && other.width == s.width && other.row * static_cast<std::uint32_t>(other.channels) == s.row * static_cast<std::uint32_t>(s.channels) &&
+                    other.begin + other.bytes() <= upper && count >= 2) {
+                    const std::uint64_t some = std::min<std::uint64_t>(count - 1, 4 * step);
+                    std::uint64_t own = 0, others = 0;
+                    for (std::uint64_t part = 0; part < 8; ++part) {
+                        const std::uint64_t row = (count - some) * part / 8;
+                        own += rows_cost(input, there + row * line, some, s);
+                        others += rows_cost(input, there + row * line + (other.begin + line - there % line) % line, some > 1 ? some - 1 : 1, other);
+                    }
+                    if (own * 64 <= others * 65) {
+                        end = there + count * line;
+                        found[next].frames = 0;
+                        rows = step;
+                    }
+                }
+            }
+        }
+        std::size_t previous = k;
+        while (previous > 0 && found[previous - 1].frames == 0)
+            --previous;
+        if (previous > 0)
+            lower = std::max(lower, found[previous - 1].begin + found[previous - 1].bytes());
+        for (std::uint64_t rows = step; rows != 0;) {
+            // Backwards, whether the rows known so far go on with these.
+            if (begin - lower >= rows * line && goes_on(begin - (rows - 1) * line, rows))
+                begin -= rows * line;
+            else
+                rows /= 2;
+        }
+        // The left edge: the place in the row with the largest steps from
+        // the sample before, if they are larger by a bit than most.
+        const std::uint64_t rows = (end - begin) / line, looked = std::min<std::uint64_t>(rows, 256);
+        const auto unit = static_cast<std::uint64_t>(s.width) * static_cast<std::uint64_t>(s.channels);
+        std::vector<std::uint32_t> steps(s.row, 0);
+        for (std::uint64_t y = 0; y < looked; ++y) {
+            const std::uint8_t* const row = input.data() + begin + rows * y / looked * line;
+            for (std::uint32_t x = y == 0 ? 1 : 0; x < s.row; ++x) {
+                const std::uint8_t* const p = row + x * unit;
+                steps[x] += static_cast<std::uint32_t>(bit_length(size_of(std::int64_t{read_sample(p, s.width, s.big, s.is_signed)} - read_sample(p - unit, s.width, s.big, s.is_signed))));
+            }
+        }
+        const auto edge = static_cast<std::uint32_t>(std::max_element(steps.begin(), steps.end()) - steps.begin());
+        std::vector<std::uint32_t> sorted = steps;
+        std::nth_element(sorted.begin(), sorted.begin() + s.row / 2, sorted.end());
+        if (edge != 0 && steps[edge] > sorted[s.row / 2] + looked) {
+            const std::uint64_t limit = next < found.size() ? std::min(upper, found[next].begin) : upper;
+            begin += edge * unit;
+            if (begin - lower >= line)
+                begin -= line;
+            if (limit - end >= edge * unit)
+                end += edge * unit;
+            end = begin + (end - begin) / line * line;
+        }
+        s.begin = begin;
+        s.frames = (end - begin) / unit;
+        s.saved = s.saved * (s.bytes() / 1024) / (before / 1024);
+        s.general = s.general * (s.bytes() / 1024) / (before / 1024);
+    }
+    found.erase(std::remove_if(found.begin(), found.end(), [](const Stretch& s) { return s.frames == 0; }), found.end());
+}
+
+}  // namespace sample_detail
+
 // The size in bytes of what the general coder makes of some bytes.
 using GeneralSize = std::function<std::size_t(std::span<const std::uint8_t>)>;
 
@@ -940,11 +1183,16 @@ using TimeLeft = std::function<std::int64_t()>;
 // trial code at most 15/16 of what `general` makes of the same bytes. With
 // `quick`, pictures are tried with the quick picture coder, not with the
 // adaptive one, and rows of samples go to it unless the sample coder makes
-// them a tenth smaller or more.
+// them a tenth smaller or more. Where pictures are `trained` on, samples of
+// one or two bytes are looked for by what lies above them in a picture too:
+// it takes longer, and finds pictures whose noise hides them from a look
+// along the row; and with `quick`, a stretch that is worth taking only with
+// trained filters is marked so.
 inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const std::uint8_t> input, const std::vector<SampleRange>& skip,
-                                                                 const GeneralSize& general, bool quick = false)
+                                                                 const GeneralSize& general, bool quick = false, const TrainedPictures& trained = {})
 {
     using namespace sample_detail;
+    const bool by_rows = trained.tried;
     std::vector<Stretch> found;
     const std::size_t blocks = input.size() / kSampleBlock;
     if (blocks < kMinBlocks)
@@ -967,6 +1215,29 @@ inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const
     constexpr std::uint32_t kNever = std::uint32_t{1} << 24;
     std::vector<std::uint32_t> cost(blocks * states);
     std::vector<std::int32_t> probe(kSampleProbe), probe_float(kSampleProbe / 4);
+    // The rows that parts of the input have as samples of each kind of one or
+    // two bytes, in samples, 0 where none of kLeastStride or more is seen.
+    constexpr std::size_t kLook = std::size_t{1} << 20, kMostParts = 32;
+    struct Look {
+        int width = 1;
+        bool big = false;
+        std::size_t part = 0, stride = 0;
+    };
+    std::vector<Look> looks;
+    const std::size_t part_size = std::max<std::size_t>(input.size() / kMostParts + 1, 2 * kLook);
+    if (by_rows)
+        for (std::size_t part = 0; part * part_size < input.size(); ++part)
+            for (int way = 0; way < 3; ++way)
+                looks.push_back({way == 0 ? 1 : 2, way == 2, part, 0});
+    sensor_detail::for_each_band(by_rows ? looks.size() : 0, [&](std::size_t k) {
+        Look& l = looks[k];
+        const std::size_t begin = l.part * part_size, size = std::min(part_size, input.size() - begin), seen = std::min(size, kLook);
+        Stretch s;
+        s.width = l.width;
+        s.big = l.big;
+        const std::size_t stride = find_stride(input.data() + begin + (size - seen) / 2 / 2 * 2, seen / static_cast<std::size_t>(l.width), s);
+        l.stride = stride >= kLeastStride ? stride : 0;
+    });
     // The price of `bytes` bytes at `at` as plain bytes and as samples of a
     // kind, for the best number of channels.
     const auto as_bytes = [&](std::size_t at, std::size_t bytes) { return std::min<std::uint64_t>(byte_cost(input.data() + at, bytes) * 7 / 8, 7 * 64); };
@@ -995,7 +1266,13 @@ inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const
         if (kind.width < 4) {
             for (std::size_t i = 0; i < count; ++i)
                 probe[i] = read_sample(p + i * width, kind.width, kind.big, false);
-            return cheapest(probe.data(), 8 * kind.width) / width;
+            std::uint64_t by_row = kDear;
+            if (kind.width <= 2 && !looks.empty()) {
+                const std::size_t stride = looks[at / part_size * 3 + (kind.width == 1 ? 0 : kind.big ? 2 : 1)].stride;
+                if (stride != 0 && at + start >= (stride + kMaxChannels) * width)
+                    by_row = row_cost([&](std::ptrdiff_t i) { return read_sample(p + i * static_cast<std::ptrdiff_t>(width), kind.width, kind.big, false); }, count, stride);
+            }
+            return std::min(by_row, cheapest(probe.data(), 8 * kind.width)) / width;
         }
         // Samples of four bytes are priced only where the byte that leads a
         // sample is steadier, by a bit of entropy, than one of the other
@@ -1055,7 +1332,7 @@ inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const
     }
     // The cheapest way through the blocks.
     std::vector<std::uint64_t> total(states), next(states);
-    std::vector<std::uint8_t> from(blocks * states);
+    std::vector<std::uint8_t> came_from(blocks * states);
     for (std::size_t k = 0; k < states; ++k)
         total[k] = cost[k];
     for (std::size_t b = 1; b < blocks; ++b) {
@@ -1066,7 +1343,7 @@ inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const
         for (std::size_t k = 0; k < states; ++k) {
             const bool stay = total[k] <= total[cheapest] + kChange;
             next[k] = (stay ? total[k] : total[cheapest] + kChange) + cost[b * states + k];
-            from[b * states + k] = static_cast<std::uint8_t>(stay ? k : cheapest);
+            came_from[b * states + k] = static_cast<std::uint8_t>(stay ? k : cheapest);
         }
         total.swap(next);
     }
@@ -1077,7 +1354,7 @@ inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const
             state = k;
     for (std::size_t b = blocks; b-- > 0;) {
         kind_of[b] = static_cast<std::uint8_t>(state);
-        state = from[b * states + state];
+        state = came_from[b * states + state];
     }
     // Where bytes of one kind give way to bytes of another between `from`
     // and `to`, to kChunk bytes: the cut that leaves the cheapest whole, with
@@ -1238,6 +1515,7 @@ inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const
         const auto try_from = [&](std::size_t from) {
             const auto size_of_code = [data, middle](const Way& w) {
                 return w.t.quick()     ? code_quick_picture(data + middle + w.skip, w.t).size()
+                       : w.t.trained ? encode_trained(picture_samples(data + middle + w.skip, w.t), picture_layout(w.t), {}).size()
                        : w.t.picture ? code_picture(data + middle + w.skip, w.t).size()
                                      : trial(data + middle + w.skip, w.t);
             };
@@ -1343,21 +1621,48 @@ inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const
                         ways.push_back(w);
                 }
             try_from(sample_ways);
+            // The smallest of these with trained filters too.
+            const std::size_t picture_ways = ways.size();
+            if (by_rows && picture_ways > sample_ways) {
+                Way w = *std::min_element(ways.begin() + static_cast<std::ptrdiff_t>(sample_ways), ways.end(),
+                                          [&](const Way& x, const Way& y) { return counted(x) < counted(y); });
+                w.t.trained = true;
+                w.t.own = false;
+                w.t.shift = 0;
+                Stretch all = w.t;
+                all.frames = run.whole / (width * static_cast<std::uint64_t>(w.t.channels)) / w.t.row * w.t.row;
+                if (trained_way(all, trained).possible) {
+                    ways.push_back(w);
+                    try_from(picture_ways);
+                }
+            }
         }
         // The smallest code. Samples that do not beat a rough size of the
         // part as bytes are not taken: the general coder need not be asked.
         const auto smaller = [&](const Way& x, const Way& y) { return counted(x) < counted(y); };
+        // Of quick pictures and the rest, the quickest unless it is larger
+        // by more than a ninth.
         const auto rank = [&](const Way& x, const Way& y) { return x.t.quick() != y.t.quick() ? x.t.quick() : smaller(x, y); };
+        const Way* const trial = by_rows && ways.back().t.trained ? &ways.back() : nullptr;  // the one with trained filters
         const Way& least = *std::min_element(ways.begin(), ways.end(), smaller);
         const Way& quickest = *std::min_element(ways.begin(), ways.end(), rank);
-        const Way& best = quickest.t.quick() && counted(quickest) * 9 <= counted(least) * 10 ? quickest : least;
-        const std::uint64_t smallest = counted(best);
+        const Way* chosen = quickest.t.quick() && counted(quickest) * 9 <= counted(least) * 10 ? &quickest : &least;
+        const auto beats = [&](const Way& w, std::uint64_t size) {
+            const std::uint64_t parts = w.t.trained ? 64 : 16;  // smaller by one of these, or not taken
+            return counted(w) * parts <= size * (parts - 1);
+        };
         const std::size_t waited = at_once ? packed.get() : 0;
-        if (smallest * 16 > rough * 15)
+        if (!beats(*chosen, rough))
+            chosen = trial;
+        if (chosen == nullptr || !beats(*chosen, rough))
             return;
         const std::uint64_t rival_size = at_once ? waited : rival();
-        if (smallest * 16 > rival_size * 15)
+        if (!beats(*chosen, rival_size))
+            chosen = trial;
+        if (chosen == nullptr || !beats(*chosen, rival_size))
             return;
+        const Way& best = *chosen;
+        const std::uint64_t smallest = counted(best);
         // Whole frames, in step with those of the way, as far as the
         // samples reach (those with their low bits 0, where the way leaves
         // bits out); a picture is whole rows. The bytes before and after
@@ -1370,6 +1675,8 @@ inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const
         const std::uint64_t begin = s.begin + start;
         s = best.t;
         s.begin = begin;
+        s.trained = best.t.trained && quick;  // elsewhere decided for the whole array
+        s.own = s.own || s.trained;
         s.frames = s.picture ? frames / s.row * s.row : frames;
         s.saved = (rival_size - smallest) * s.bytes() / part;
         s.general = rival_size * s.bytes() / part;
@@ -1423,6 +1730,8 @@ inline std::vector<sample_detail::Stretch> find_sample_stretches(std::span<const
     for (const Run& run : runs)
         if (run.s.frames != 0)
             found.push_back(run.s);
+    if (by_rows)
+        grow_pictures(input, skip, found);
     return found;
 }
 
@@ -1536,7 +1845,7 @@ inline Cut cut_of(const Stretch& s, bool quick)
 // Keeps of `stretches` those that unpack in the time `spare`, the ones that
 // save the most for their time first, and returns the time they take. The
 // time the general coder would need for them counts as gained.
-inline std::int64_t keep_in_time(std::vector<Stretch>& stretches, std::int64_t spare)
+inline std::int64_t keep_in_time(std::vector<Stretch>& stretches, std::int64_t spare, const TrainedPictures& trained)
 {
     struct Work {
         std::size_t index = 0;
@@ -1545,11 +1854,12 @@ inline std::int64_t keep_in_time(std::vector<Stretch>& stretches, std::int64_t s
     std::vector<Work> works;
     for (std::size_t k = 0; k < stretches.size(); ++k) {
         const Stretch& s = stretches[k];
-        const auto sample = s.quick() ? unpack_time::kQuickSample : s.is_float ? unpack_time::kFloatSample : unpack_time::kLaneSample;
+        const auto sample = s.trained   ? unpack_time::kTrainedSample
+                            : s.quick() ? unpack_time::kQuickSample : s.is_float ? unpack_time::kFloatSample : unpack_time::kLaneSample;
         Work w;
         w.index = k;
         w.all = static_cast<std::int64_t>(s.frames) * s.channels * sample;
-        w.largest = static_cast<std::int64_t>(std::min(cut_of(s, true).each, s.frames)) * s.channels * sample;
+        w.largest = static_cast<std::int64_t>(std::min(s.trained ? std::uint64_t{trained_way(s, trained).bands.rows} * s.row : cut_of(s, true).each, s.frames)) * s.channels * sample;
         w.gained = unpack_time::byte_codes(s.general, s.bytes());
         works.push_back(w);
     }
@@ -1578,18 +1888,81 @@ inline std::int64_t keep_in_time(std::vector<Stretch>& stretches, std::int64_t s
 
 }  // namespace sample_detail
 
+namespace sample_detail {
+
+// Codes again, with trained filters, those of the arrays that are pictures
+// and whose pieces, pieces[k] to pieces[k + 1], lie one after another in
+// `out`; one whose code is smaller that way becomes one stretch. With
+// `spare` only where the longer time fits.
+inline void train_pictures(std::span<const std::uint8_t> input, const std::vector<Stretch>& arrays, const std::vector<std::size_t>& pieces,
+                           const TrainedPictures& how, const TimeLeft* spare, SampleTransform& out)
+{
+    std::vector<Stretch> stretches;
+    std::vector<std::vector<std::uint8_t>> codes;
+    std::int64_t left = spare != nullptr ? (*spare)() - out.time : 0;
+    for (std::size_t k = 0; k < arrays.size(); ++k) {
+        Stretch s = arrays[k];
+        const bool counted = s.trained;  // its time is
+        s.own = false;
+        s.shift = 0;
+        TrainedWay way = trained_way(s, how);
+        std::vector<std::uint8_t> best;
+        std::int64_t time = 0;
+        if (way.possible) {
+            if (spare != nullptr && !counted) {
+                const auto samples = static_cast<std::int64_t>(s.frames) * s.channels, band = static_cast<std::int64_t>(way.bands.rows) * s.row * s.channels;
+                time = unpack_time::spread(samples * unpack_time::kTrainedSample, band * unpack_time::kTrainedSample);
+            }
+            if (time <= left || spare == nullptr || counted) {
+                const std::vector<std::uint16_t> picture = picture_samples(input.data() + s.begin, s);
+                const ImageLayout layout = picture_layout(s);
+                best = encode_trained(picture, layout, way.how);
+                if (how.widest) {
+                    way.how.filters = 24;
+                    way.how.taps = 112;
+                    way.how.samples = std::uint64_t{1} << 23;
+                    std::vector<std::uint8_t> wide = encode_trained(picture, layout, way.how);
+                    if (wide.size() < best.size())
+                        best = std::move(wide);
+                }
+            }
+        }
+        std::size_t size = 0;
+        for (std::size_t j = pieces[k]; j < pieces[k + 1]; ++j)
+            size += out.codes[j].size() + 6;  // and its entry in the table
+        if (!best.empty() && best.size() < size) {
+            s.trained = true;
+            stretches.push_back(s);
+            codes.push_back(std::move(best));
+            left -= time;
+            out.time += time;
+            continue;
+        }
+        for (std::size_t j = pieces[k]; j < pieces[k + 1]; ++j) {
+            stretches.push_back(out.stretches[j]);
+            codes.push_back(std::move(out.codes[j]));
+        }
+    }
+    out.stretches = std::move(stretches);
+    out.codes = std::move(codes);
+}
+
+}  // namespace sample_detail
+
 // Takes the arrays of samples out of `input`; `skip` and `general` as for
 // find_sample_stretches, `member_starts` as in CompressOptions. With `spare`,
 // which is asked when there are any, those only that unpack in so much time
-// (unpack_time.hpp), pictures by the quick picture coder.
+// (unpack_time.hpp), pictures by the quick picture coder, or with trained
+// filters where `trained` says so and the time that is left allows it.
 inline SampleTransform transform_samples(std::span<const std::uint8_t> input, const std::vector<std::uint64_t>& member_starts,
-                                         const std::vector<SampleRange>& skip, const GeneralSize& general, const TimeLeft* spare = nullptr)
+                                         const std::vector<SampleRange>& skip, const GeneralSize& general, const TimeLeft* spare = nullptr,
+                                         const TrainedPictures& trained = {})
 {
     using namespace sample_detail;
     SampleTransform out;
-    out.stretches = find_sample_stretches(input, skip, general, spare != nullptr);
+    out.stretches = find_sample_stretches(input, skip, general, spare != nullptr, trained);
     const std::size_t found = out.stretches.size();
-    const std::int64_t time = spare != nullptr && found != 0 ? keep_in_time(out.stretches, (*spare)()) : 0;
+    const std::int64_t time = spare != nullptr && found != 0 ? keep_in_time(out.stretches, (*spare)(), trained) : 0;
     out.left_out = out.stretches.size() < found;
     if (out.stretches.empty())
         return out;
@@ -1613,6 +1986,7 @@ inline SampleTransform transform_samples(std::span<const std::uint8_t> input, co
     // had learned at its end, which costs far less than starting afresh. A
     // picture's pieces are pictures of their own.
     std::vector<Stretch> pieces;
+    std::vector<std::size_t> first_piece{0};
     for (const Stretch& s : out.stretches) {
         const std::uint64_t unit = static_cast<std::uint64_t>(s.width) * static_cast<std::uint64_t>(s.channels), line = s.row ? s.row : 1;
         const std::uint64_t each = cut_of(s, spare != nullptr).each;
@@ -1625,10 +1999,13 @@ inline SampleTransform transform_samples(std::span<const std::uint8_t> input, co
             piece.frames = frames;
             piece.own = !s.picture || s.quick();
             piece.follows = !s.picture && at != 0;
+            piece.trained = false;
             pieces.push_back(piece);
             at += frames;
         }
+        first_piece.push_back(pieces.size());
     }
+    const std::vector<Stretch> arrays = std::move(out.stretches);
     out.stretches = std::move(pieces);
     const std::size_t n = out.stretches.size();
     std::size_t at = 0;
@@ -1673,6 +2050,8 @@ inline SampleTransform transform_samples(std::span<const std::uint8_t> input, co
         code_stretch(coder, *model, input.data() + s.begin, nullptr, s, &learned[leader[k]]);
         out.codes[k] = coder.finish();
     });
+    if (trained.tried)
+        train_pictures(input, arrays, first_piece, trained, spare, out);
     // Where each joined file starts in the rest: its start less the bytes
     // taken before it. One that starts inside a stretch starts where the
     // stretch stood.
@@ -1699,7 +2078,7 @@ inline void write_sample_table(std::vector<std::uint8_t>& out, const SampleTrans
         write_varint(out, s.frames);
         out.push_back(static_cast<std::uint8_t>((s.width - 1) | (s.big ? 4 : 0) | (s.is_signed ? 8 : 0) | (s.channels - 1) << 4 | (s.picture ? 64 : 0) |
                                                 (s.is_float ? 128 : 0)));
-        out.push_back(static_cast<std::uint8_t>(s.shift | (s.follows ? 64 : 0) | (s.own ? 128 : 0)));
+        out.push_back(static_cast<std::uint8_t>(s.shift | (s.follows || s.trained ? 64 : 0) | (s.own ? 128 : 0)));
         write_varint(out, s.row);
         if (s.picture || s.own)
             write_varint(out, t.codes[k].size());
@@ -1766,8 +2145,12 @@ inline bool read_sample_table(std::span<const std::uint8_t> packed, std::size_t&
         s.row = static_cast<std::uint32_t>(row);
         // A stretch follows one of the same kind, the latest that has a
         // code of its own and follows no other; a picture does neither. A
-        // picture marked as having its own code is the quick coder's.
-        if (s.follows && (!s.own || s.picture))
+        // picture marked as having its own code is the quick coder's, one
+        // marked as following is one with trained filters.
+        s.trained = s.picture && s.follows;
+        if (s.trained)
+            s.follows = false;
+        if ((s.follows && !s.own) || (s.trained && (s.own || !row || s.bytes() > UINT32_MAX || !trained_detail::takes(picture_layout(s)))))
             return false;
         if (s.follows) {
             if (leads == 0)
@@ -1843,20 +2226,40 @@ inline bool restore_samples(const SampleTable& t, std::span<const std::uint8_t> 
         if (any ? coder.overrun() != 0 : !t.code.empty())
             return false;
     }
-    // The others on all threads: first the pictures and the stretches that
-    // follow no other, then those that follow them.
-    std::vector<std::size_t> first, others;
+    // The others on all threads: first the pictures, those with trained
+    // filters band by band, and the stretches that follow no other, then
+    // those that follow them.
+    struct Work {
+        std::size_t stretch = 0, band = 0;
+    };
+    std::vector<Work> first;
+    std::vector<std::size_t> others;
+    std::vector<TrainedCode> trained(n);
     for (std::size_t k = 0; k < n; ++k)
-        if (t.stretches[k].follows)
+        if (t.stretches[k].trained) {
+            if (!trained[k].read(t.codes[k], picture_layout(t.stretches[k])))
+                return false;
+            for (std::size_t b = 0; b < trained[k].bands(); ++b)
+                first.push_back({k, b});
+        } else if (t.stretches[k].follows) {
             others.push_back(k);
-        else if (t.stretches[k].picture || t.stretches[k].own)
-            first.push_back(k);
+        } else if (t.stretches[k].picture || t.stretches[k].own) {
+            first.push_back({k, 0});
+        }
     std::vector<std::unique_ptr<Model>> models(n);
     std::vector<std::vector<Lane>> learned(n);
     std::atomic<bool> good{true};
     sensor_detail::for_each_band(first.size(), [&](std::size_t i) {
-        const std::size_t k = first[i];
+        const std::size_t k = first[i].stretch;
         const Stretch& s = t.stretches[k];
+        if (s.trained) {
+            std::vector<std::uint16_t> samples;
+            if (good && trained[k].decode(first[i].band, samples))
+                write_picture(samples, s, output.data() + s.begin + trained[k].band_begin(first[i].band) * static_cast<std::size_t>(s.width));
+            else
+                good = false;
+            return;
+        }
         if (s.picture) {
             if (!(s.quick() ? restore_quick_picture(t.codes[k], s, output.data() + s.begin) : restore_picture(t.codes[k], s, output.data() + s.begin)))
                 good = false;

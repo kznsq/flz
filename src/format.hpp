@@ -160,6 +160,20 @@
 // unpacked data, under byte 0 = kByteCodes | kCodeRegions; the record code
 // follows to the end, and holds no other stream. It stands where a region of
 // kind kWords may.
+// A region of kind kMolecules (an input whose tables of molecules are taken
+// out and coded, molecule_coding.hpp) is again the only region, covering the
+// whole unpacked data, under byte 0 = kByteCodes | kCodeRegions; the table
+// with the molecules' code follows, then the packed stream of the rest of the
+// text, which may hold a region of kind kNumbers or kWords but none of any
+// other of these kinds. It stands where a region of kind kTextApart may, but
+// not inside one of kind kSamples.
+// A region of kind kRules (an input whose tables hold numbers that a rule
+// makes short, rule_coding.hpp) is again the only region, covering the whole
+// unpacked data, under byte 0 = kByteCodes | kCodeRegions; the tables with
+// their rules and the code of the lists follow, then the packed stream of the
+// rest, which may hold a region of kind kSamples, kNumbers, kWords, kRecords
+// or kTextApart but none of any other of these kinds. It stands where a region
+// of kind kMolecules may.
 #pragma once
 
 #include <array>

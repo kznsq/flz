@@ -19,6 +19,7 @@
 #include <atomic>
 #include <bit>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +27,7 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <random>
 #include <string>
@@ -44,6 +46,7 @@
 #include "gif_coding.hpp"
 #include "field_model.hpp"
 #include "instruction_coding.hpp"
+#include "molecule_coding.hpp"
 #include "number_coding.hpp"
 #include "object_coding.hpp"
 #include "palette_coding.hpp"
@@ -51,7 +54,9 @@
 #include "program_files.hpp"
 #include "record_coding.hpp"
 #include "relocation_coding.hpp"
+#include "rule_coding.hpp"
 #include "sample_coding.hpp"
+#include "soft_double.hpp"
 #include "zip_coding.hpp"
 #include "png_coding.hpp"
 #include "raw_filter.hpp"
@@ -61,6 +66,7 @@
 #include "table_coding.hpp"
 #include "text_split.hpp"
 #include "token_coding.hpp"
+#include "trained_picture.hpp"
 #include "unpack_memory.hpp"
 #include "video_coding.hpp"
 #include "word_coding.hpp"
@@ -4424,27 +4430,35 @@ void test_gif_coding(const fs::path& dir)
         const std::vector<std::uint64_t> starts{0, 700, joined.size() - 3};
         const d::GifTransform t = d::transform_gifs(joined, starts);
         CHECK(t.pictures.size() == 4 && t.member_starts.size() == 3);  // none of those with a start inside
-        for (const std::vector<std::uint64_t>& places : {starts, std::vector<std::uint64_t>{0, joined.size() - 3}}) {
+        for (const std::vector<std::uint64_t>& places : {starts, std::vector<std::uint64_t>{0, joined.size() - 3}, starts}) {
             d::GifTransform some = d::transform_gifs(joined, places);
-            std::vector<d::PalettePicture> pictures = d::pictures_of(some);
-            some.palette_bits = d::palette_detail::kMinTableBits;
-            some.palette_code = d::encode_palette_pictures(pictures, some.palette_bits);
             for (d::GifPicture& g : some.pictures)
                 g.flags |= d::kGifApart;
             std::vector<std::uint64_t> moved = some.member_starts;
             const Bytes rest = d::without_pictures(some, moved);
+            std::vector<d::PalettePicture> pictures = d::pictures_of(some, rest);
+            CHECK(!pictures.empty() && std::none_of(pictures.begin(), pictures.end(), [](const d::PalettePicture& q) { return q.palette.empty(); }));
+            some.colours = places.size() == 3;
+            some.palette_bits = d::palette_detail::kMinTableBits;
+            some.palette_code = d::encode_palette_pictures(pictures, some.palette_bits, some.colours);
             CHECK(moved.size() == places.size() && std::is_sorted(moved.begin(), moved.end()) && moved.front() == 0 && moved.back() == rest.size() - 3);
             Bytes table;
             d::write_gif_table(table, some);
             std::size_t at = 0;
             d::GifTable read;
             CHECK(d::read_gif_table(table, at, joined.size(), read) && at == table.size() && read.apart + rest.size() == some.transformed.size());
+            CHECK(read.colours == some.colours);
             Bytes whole(static_cast<std::size_t>(read.apart));
             whole.insert(whole.end(), rest.begin(), rest.end());
-            d::put_apart(read, d::decode_apart(read), whole);
+            d::put_apart(read, d::decode_apart(read, rest), whole);
             CHECK(whole == some.transformed);
             Bytes back(joined.size());
             CHECK(d::restore_gifs(read.entries, whole, back) && back == joined);
+            // Without the bytes that hold the palettes, or with others, it gives some pixels.
+            Bytes others = rest;
+            for (std::uint8_t& v : others)
+                v = static_cast<std::uint8_t>(v ^ 0x5A);
+            CHECK(d::decode_apart(read, {}).size() == read.apart && d::decode_apart(read, others).size() == read.apart);
         }
     }
     flz::CompressOptions smallest;
@@ -4452,7 +4466,7 @@ void test_gif_coding(const fs::path& dir)
     smallest.level = flz::kMaxLevel;
     const Bytes drawn = generated_gif(3, 5, 255, false, false, false, true), apart = flz::compress(drawn, smallest);
     CHECK(flz::decompress(apart) == drawn && flz::decompress(flz::compress(joined, smallest)) == joined);
-    CHECK(flz::describe(apart).find("GIF pictures (3), by the model of pictures > ") == 0);
+    CHECK(flz::describe(apart).find("GIF pictures (3), by the model of pictures, as colours > ") == 0);
     CHECK(flz::describe(read_file(dir / "gif_m4x.flz")).find("GIF pictures (3), by the model of pictures > ") == 0);
     CHECK(flz::decompress(read_file(dir / "gif_m4x.flz")) == generated_gif(3, 71, 254, false, false, false, true));
 }
@@ -4477,26 +4491,35 @@ void test_palette_coding()
         pixels.push_back(p);
         widths.push_back(s.width);
     }
+    // Palettes of all lengths: none, some colours, all, with colours twice, and with half a colour at the end.
+    std::vector<Bytes> palettes;
+    for (const std::size_t size : {std::size_t{12}, std::size_t{768}, std::size_t{100}, std::size_t{0}, std::size_t{6}, std::size_t{12}}) {
+        Bytes p(size);
+        for (std::size_t i = 0; i < size; ++i)
+            p[i] = i >= 30 && i % 5 == 0 ? p[i - 30] : static_cast<std::uint8_t>(rng());
+        palettes.push_back(p);
+    }
+    palettes[5] = palettes[0];
     const auto as_pictures = [&](std::vector<Bytes>& from) {
         std::vector<d::PalettePicture> pictures;
         for (std::size_t i = 0; i < from.size(); ++i)
-            pictures.push_back({from[i], widths[i]});
+            pictures.push_back({from[i], widths[i], palettes[i]});
         return pictures;
     };
-    for (const int bits : {d::palette_detail::kMinTableBits, 13}) {
+    for (const auto& [bits, colours] : {std::pair{d::palette_detail::kMinTableBits, false}, std::pair{13, false}, std::pair{d::palette_detail::kMinTableBits, true}, std::pair{13, true}}) {
         std::vector<Bytes> from = pixels, back = pixels;
-        const Bytes code = d::encode_palette_pictures(as_pictures(from), bits);
+        const Bytes code = d::encode_palette_pictures(as_pictures(from), bits, colours);
         CHECK(from == pixels);
         for (Bytes& b : back)
             std::fill(b.begin(), b.end(), std::uint8_t{0});
-        d::decode_palette_pictures(code, as_pictures(back), bits);
+        d::decode_palette_pictures(code, as_pictures(back), bits, colours);
         CHECK(back == pixels);
         for (int trial = 0; trial < 20; ++trial) {
             Bytes bad = code;
             bad[rng() % bad.size()] ^= static_cast<std::uint8_t>(1u << rng() % 8);
             if (trial % 4 == 0)
                 bad.resize(rng() % bad.size());
-            d::decode_palette_pictures(bad, as_pictures(back), bits);
+            d::decode_palette_pictures(bad, as_pictures(back), bits, colours);
         }
     }
 }
@@ -6513,6 +6536,768 @@ void test_literal_contexts(const fs::path& dir)
     CHECK(best.size() <= flz::compress(mixed, codes).size());
 }
 
+// The samples of a scan-like picture: clouds, a slope that differs by the
+// channel, noise, a dark frame at its left, and values spread by a tone
+// curve so that some never come.
+std::vector<std::uint16_t> generated_scan(const flz::detail::ImageLayout& layout, std::uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    constexpr std::uint32_t kCell = 8;
+    const std::uint32_t across = layout.width / kCell + 2, down = layout.height / kCell + 2;
+    std::vector<int> cloud(std::size_t{across} * down);
+    for (int& v : cloud)
+        v = static_cast<int>(rng() % 80);
+    const int top = layout.depth == 8 ? 255 : 65535, unit = layout.depth == 8 ? 1 : 64;
+    std::vector<std::uint16_t> samples;
+    for (std::uint32_t y = 0; y < layout.height; ++y)
+        for (std::uint32_t x = 0; x < layout.width; ++x) {
+            const std::size_t cell = std::size_t{y / kCell} * across + x / kCell;
+            const int right = static_cast<int>(x % kCell), low = static_cast<int>(y % kCell), full = static_cast<int>(kCell);
+            const int clouds = ((cloud[cell] * (full - right) + cloud[cell + 1] * right) * (full - low) +
+                                (cloud[cell + across] * (full - right) + cloud[cell + across + 1] * right) * low) / (full * full);
+            const int shared = static_cast<int>(rng() % 5);
+            for (int c = 0; c < layout.channels; ++c) {
+                const int own = static_cast<int>(rng() % 4);
+                const int level = 60 + clouds + static_cast<int>(x) * c / 16 + shared + own;
+                samples.push_back(static_cast<std::uint16_t>(x < layout.width / 8 ? 0 : std::min(level * unit * 5 / 4, top)));
+            }
+        }
+    return samples;
+}
+// Damages `packed`, which unpacks to `input`, in `times` places, one at a
+// time, half of them near its start, where the tables stand: it must be
+// refused or unpack to something else, and never read outside itself.
+void check_damage(const Bytes& packed, const Bytes& input, int times, std::uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    for (int k = 0; k < times; ++k) {
+        Bytes bad = packed;
+        const std::size_t reach = k % 2 == 0 ? std::min<std::size_t>(packed.size(), 200) : packed.size();
+        const std::size_t at = rng() % reach;
+        const auto by = static_cast<std::uint8_t>(1 + rng() % 255);
+        bad[at] = static_cast<std::uint8_t>(bad[at] ^ by);
+        if (k % 8 == 7)
+            bad.resize(at);
+        try {
+            CHECK(flz::decompress(bad) != input || bad.size() == packed.size());
+        } catch (const flz::Error&) {
+        }
+    }
+}
+
+
+// Pictures coded with trained filters: exact at every shape, depth and number
+// of channels, over bands, with few filters and many; smaller than the
+// general picture coder's; no damaged code read outside its picture. In a
+// file, a picture is found where it lies, to its first row and pixel, also
+// between other data, in the right byte order, and within limits of time and
+// memory.
+void test_trained_pictures()
+{
+    namespace d = flz::detail;
+    namespace t = d::trained_detail;
+    // The solver: x = 3, -2 and 1/2 of whole-number equations.
+    {
+        std::vector<t::Real> x;
+        CHECK(t::solve({8, 2, 4, 22, 0, 10, 2, -13, 0, 0, 20, 18}, 3, x) && x.size() == 3);
+        CHECK(x[0].rounded(10, 1 << 20) == 3 << 10 && x[1].rounded(10, 1 << 20) == -(2 << 10) && x[2].rounded(10, 1 << 20) == 1 << 9);
+        CHECK(!t::solve({0, 1, 1, 1, 4, 5}, 2, x));
+        CHECK(t::Real(7).rounded(0, 5) == 5 && t::Real(-7).rounded(1, 100) == -14 && (t::Real(1) / t::Real(3)).rounded(2, 100) == 1 && t::Real(0).rounded(60, 9) == 0);
+        CHECK((t::Real(INT64_MAX) * t::Real(INT64_MAX)).rounded(-63, INT64_MAX) > INT64_MAX - 8 && (t::Real(1) - t::Real(INT64_MAX)).rounded(0, INT64_MAX) == -INT64_MAX);
+    }
+    // The logarithms rise, and the ones of powers of two are even steps.
+    {
+        const t::Logarithm& log = t::Logarithm::get();
+        bool rises = true;
+        for (std::int64_t v = 1; v < 20000; ++v)
+            rises = rises && log.odds(v + 1, v) >= 0 && log.odds(v, v) == 0;
+        CHECK(rises && log.odds(2, 1) == 177 && log.odds(1024, 1) == 1774 && log.odds(1, 1024) == -1774 && log.odds(std::int64_t{1} << 60, 1) == 2047);
+    }
+    const auto layout_of = [](std::uint32_t width, std::uint32_t height, int channels, int depth) {
+        d::ImageLayout l;
+        l.width = width;
+        l.height = height;
+        l.channels = static_cast<std::uint8_t>(channels);
+        l.depth = static_cast<std::uint8_t>(depth);
+        return l;
+    };
+    const auto decoded = [](const Bytes& code, const d::ImageLayout& layout, std::vector<std::uint16_t>& back) {
+        d::TrainedCode read;
+        back.assign(std::size_t{layout.width} * layout.height * layout.channels, 0);
+        if (!read.read(code, layout))
+            return false;
+        for (std::size_t b = read.bands(); b-- > 0;) {
+            std::vector<std::uint16_t> samples;
+            if (!read.decode(b, samples))
+                return false;
+            const std::size_t begin = read.band_begin(b);
+            CHECK(begin + samples.size() <= back.size());
+            std::copy(samples.begin(), samples.end(), back.begin() + static_cast<std::ptrdiff_t>(begin));
+        }
+        return true;
+    };
+    struct Shape {
+        std::uint32_t width, height;
+        int channels, depth;
+        t::Training how;
+    };
+    const std::vector<Shape> shapes{{8, 1, 1, 8, {}},           {8, 2, 4, 16, {}},           {9, 40, 3, 8, {1, 1, 1, 16, 1 << 20}}, {300, 200, 1, 16, {}},
+                                    {301, 97, 3, 8, {5, 33, 3}}, {128, 130, 2, 16, {7, 128, 2}}, {500, 400, 1, 8, {32, 9, 2, 16, 1 << 14}}, {90, 300, 4, 8, {3, 20, 2}}};
+    for (const Shape& shape : shapes) {
+        const d::ImageLayout layout = layout_of(shape.width, shape.height, shape.channels, shape.depth);
+        std::vector<std::uint16_t> samples = generated_scan(layout, 5), back;
+        CHECK(t::takes(layout));
+        const Bytes code = d::encode_trained(samples, layout, shape.how);
+        CHECK(decoded(code, layout, back) && back == samples);
+        CHECK(code == d::encode_trained(samples, layout, shape.how));
+        // The extremes: noise over the whole range, one value, the highest one.
+        std::mt19937 rng(8);
+        for (std::uint16_t& v : samples)
+            v = static_cast<std::uint16_t>(shape.depth == 8 ? rng() & 255 : rng() % 3 == 0 ? 65535 : rng() & 65535);
+        CHECK(decoded(d::encode_trained(samples, layout, shape.how), layout, back) && back == samples);
+        std::fill(samples.begin(), samples.end(), static_cast<std::uint16_t>(shape.depth == 8 ? 255 : 65535));
+        CHECK(decoded(d::encode_trained(samples, layout, shape.how), layout, back) && back == samples);
+    }
+    CHECK(!t::takes(layout_of(7, 100, 1, 8)) && !t::takes(layout_of(100, 0, 1, 8)) && !t::takes(layout_of(100, 100, 5, 8)) && !t::takes(layout_of(100, 100, 1, 12)) &&
+          !t::takes(layout_of(1 << 17, 1 << 15, 1, 8)));
+    // Bands cover every row once.
+    for (const std::uint32_t height : {1u, 2u, 5u, 99u, 1000u, 7777u})
+        for (const int bits : {16, 20, 26}) {
+            const t::Bands bands = t::bands_of(layout_of(1000, height, 3, 8), bits);
+            CHECK(bands.rows >= 1 && (bands.count - 1) * bands.rows < height && bands.count * bands.rows >= height);
+        }
+    // Damage: refused, or other samples in range, never more.
+    {
+        const d::ImageLayout layout = layout_of(120, 90, 1, 8);
+        const std::vector<std::uint16_t> samples = generated_scan(layout, 6);
+        const Bytes code = d::encode_trained(samples, layout, {});
+        std::vector<std::uint16_t> back;
+        for (std::size_t at = 0; at < code.size(); at += at < 8 ? 1 : 101)
+            for (const int turn : {1, 0x80, 0xFF}) {
+                Bytes bad = code;
+                bad[at] = static_cast<std::uint8_t>(bad[at] ^ turn);
+                if (decoded(bad, layout, back))
+                    CHECK(std::all_of(back.begin(), back.end(), [](std::uint16_t v) { return v <= 255; }));
+            }
+        for (std::size_t size = 0; size < 12; ++size)
+            (void)decoded(Bytes(code.begin(), code.begin() + static_cast<std::ptrdiff_t>(size)), layout, back);
+        CHECK(!decoded(Bytes(code.begin(), code.begin() + 4), layout, back) && !decoded(code, layout_of(7, 90, 1, 8), back));
+        (void)decoded(code, layout_of(60, 180, 1, 8), back);
+        (void)decoded(code, layout_of(40, 90, 3, 8), back);
+    }
+    // In files: text, a big-endian picture of 16 bits, one of 8 bits in
+    // three channels, noise.
+    const auto bytes_of = [](const std::vector<std::uint16_t>& samples, int depth) {
+        Bytes out;
+        for (const std::uint16_t v : samples) {
+            if (depth == 16)
+                out.push_back(static_cast<std::uint8_t>(v >> 8));
+            out.push_back(static_cast<std::uint8_t>(v));
+        }
+        return out;
+    };
+    const auto join = [](std::initializer_list<Bytes> parts) {
+        Bytes all;
+        for (const Bytes& p : parts)
+            all.insert(all.end(), p.begin(), p.end());
+        return all;
+    };
+    const d::ImageLayout gray = layout_of(500, 330, 1, 16), color = layout_of(300, 310, 3, 8);
+    const std::vector<std::uint16_t> scan = generated_scan(gray, 9), photo = generated_scan(color, 10);
+    const Bytes text = generated_text(40001, 12), noise = generated_inputs(20000, 13)[0].second;
+    const Bytes file = join({text, bytes_of(scan, 16), bytes_of(photo, 8), noise});
+    {
+        const d::GeneralSize general = [](std::span<const std::uint8_t> part) { return part.size(); };
+        d::TrainedPictures how;
+        how.tried = true;
+        const d::SampleTransform taken = d::transform_samples(file, {}, {}, general, nullptr, how);
+        const std::size_t begin[2] = {text.size(), text.size() + 500 * 330 * 2}, row[2] = {1000, 900};
+        CHECK(taken.stretches.size() == 2);
+        for (std::size_t k = 0; k < std::min<std::size_t>(taken.stretches.size(), 2); ++k) {
+            const d::sample_detail::Stretch& s = taken.stretches[k];
+            CHECK(s.trained && s.picture && !s.own && !s.follows && s.row * static_cast<std::size_t>(s.channels) * static_cast<std::size_t>(s.width) == row[k]);
+            CHECK(s.width == (k == 0 ? 2 : 1) && s.big == (k == 0) && s.begin + row[k] >= begin[k] && s.begin <= begin[k] + row[k]);
+        }
+        Bytes table, back(file.size());
+        d::write_sample_table(table, taken);
+        d::SampleTable read;
+        std::size_t at = 0;
+        CHECK(d::read_sample_table(table, at, file.size(), read) && at == table.size() && d::restore_samples(read, taken.rest, back) && back == file);
+        // The marks of a stretch: none but the encoder's reads as trained filters for samples they do not take.
+        for (std::size_t k = 0; k < 24; ++k)
+            for (int bit = 0; bit < 8; ++bit) {
+                Bytes bad = table;
+                bad[k] = static_cast<std::uint8_t>(bad[k] ^ (1 << bit));
+                at = 0;
+                if (d::read_sample_table(bad, at, file.size(), read))
+                    (void)d::restore_samples(read, taken.rest, back);
+            }
+    }
+    flz::CompressOptions slowest;
+    slowest.level = flz::kMaxLevel;
+    slowest.context_model = true;
+    flz::CompressOptions quicker = slowest;
+    quicker.level = 3;
+    const Bytes packed = flz::compress(file, slowest);
+    CHECK(flz::decompress(packed) == file);
+    check_damage(packed, file, 60, 43);
+    const Bytes plainly = flz::compress(file, quicker);
+    CHECK(flz::decompress(plainly) == file && packed.size() < plainly.size());
+    flz::CompressOptions held;
+    held.xz_speed = true;
+    held.time_allowed = flz::kNoTimeLimit;
+    held.memory_allowed = std::uint64_t{24} << 20;
+    const Bytes small = flz::compress(file, held);
+    CHECK(flz::decompress(small) == file && small.size() < plainly.size());
+    held.time_allowed = 2000 * 100;
+    held.memory_allowed = 0;
+    const Bytes timed = flz::compress(file, held);
+    CHECK(flz::decompress(timed) == file && timed.size() < plainly.size());
+}
+
+// A file of molecules as chemical databases give them: chains and rings of
+// bonds of one length, hydrogens at the end that most atoms hold, small
+// errors of the last digit, names and properties between the tables. Some
+// molecules have two parts, an atom far off, a coordinate of minus zero, or
+// a table that no drawing in a plane has.
+std::string generated_molecules(std::size_t count, std::uint32_t seed, bool crlf)
+{
+    std::mt19937 rng(seed);
+    const std::string end = crlf ? "\r\n" : "\n";
+    // The corners of a hexagon of sides of 1, and two steps out from each, in ten-thousandths.
+    constexpr int kX[6] = {10000, 5000, -5000, -10000, -5000, 5000}, kY[6] = {0, 8660, 8660, 0, -8660, -8660};
+    std::string out;
+    for (std::size_t n = 0; n < count; ++n) {
+        struct Atom {
+            int x, y;
+            const char* kind;
+        };
+        struct Bond {
+            std::size_t a, b;
+            int order;
+        };
+        std::vector<Atom> atoms;
+        std::vector<Bond> bonds;
+        const std::size_t rings = 1 + rng() % 3;
+        for (std::size_t r = 0; r < rings; ++r) {
+            const std::size_t first = atoms.size();
+            const int left = static_cast<int>(r) * 40000 + 30000;
+            for (std::size_t k = 0; k < 6; ++k) {
+                const std::uint32_t which = rng() % 12;
+                atoms.push_back({left + kX[k], kY[k], which == 0 ? " N " : which == 1 ? " O " : " C "});
+                if (k > 0)
+                    bonds.push_back({first + k - 1, first + k, k % 2 == 0 ? 1 : 2});
+            }
+            bonds.push_back({first, first + 5, 1});
+            if (r > 0 && rng() % 8 != 0) {  // two atoms between this ring and the one before
+                atoms.push_back({left - 20000, 0, " C "});
+                bonds.push_back({first - (r > 1 ? 7 : 6), first + 6, 1});
+                bonds.push_back({first + 3, first + 6, 1});
+            } else if (r > 0) {
+                atoms.push_back({left, 25000, "Cl "});
+            }
+        }
+        const std::size_t heavy = atoms.size();
+        for (std::size_t k = 0; k < heavy; ++k)
+            if (rng() % 3 != 0) {
+                const std::size_t ring = k % 7;
+                const int dx = ring < 6 ? kX[ring] * 62 / 100 : 0, dy = ring < 6 ? kY[ring] * 62 / 100 : 6200;
+                bonds.push_back({k, atoms.size(), 1});
+                atoms.push_back({atoms[k].x + dx, atoms[k].y + dy, " H "});
+            }
+        const std::uint32_t odd = rng() % 24;
+        for (Atom& a : atoms) {
+            a.x += static_cast<int>(rng() % 12 == 0);
+            a.y -= static_cast<int>(rng() % 12 == 0);
+        }
+        if (odd == 0)
+            atoms.back().x = 3999999;
+        if (odd == 1)
+            atoms.back().x = -900000;
+        char line[128];
+        std::snprintf(line, sizeof line, "%zu", 100 + n * 3);
+        out += line + end + "  -Drawn-" + end + end;
+        std::snprintf(line, sizeof line, "%3zu%3zu  0     0  0  0  0  0  0999 V2000", atoms.size(), bonds.size() + (odd == 2 ? 1 : 0));
+        out += line + end;
+        for (std::size_t k = 0; k < atoms.size(); ++k) {
+            const Atom& a = atoms[k];
+            const bool minus = a.y == 0 && rng() % 5 == 0;
+            std::string y;
+            std::snprintf(line, sizeof line, "%s%d.%04d", a.y < 0 || minus ? "-" : "", std::abs(a.y) / 10000, std::abs(a.y) % 10000);
+            y = line;
+            y.insert(0, 10 - y.size(), ' ');
+            std::string x;
+            std::snprintf(line, sizeof line, "%s%d.%04d", a.x < 0 ? "-" : "", std::abs(a.x) / 10000, std::abs(a.x) % 10000);
+            x = line;
+            x.insert(0, 10 - x.size(), ' ');
+            out += x + y + (odd == 3 && k == 1 ? "    0.5000" : "    0.0000") + " " + a.kind + "  0  0  0  0  0  0  0  0  0  0  0  0" + end;
+        }
+        for (const Bond& b : bonds) {
+            std::snprintf(line, sizeof line, "%3zu%3zu%3d  0  0  0  0", b.a + 1, b.b + 1, b.order);
+            out += line + end;
+        }
+        out += "M  END" + end + ">  <WEIGHT>" + end;
+        std::snprintf(line, sizeof line, "%u", static_cast<unsigned>(rng() % 500));
+        out += line + end + end + "$$$$" + end;
+    }
+    return out;
+}
+
+// Tables of molecules, taken out of a text and put back: exact, with lines
+// that end either way, atoms far off and tables that are no drawing left in
+// the text; nothing taken from a text that holds the mark's byte or few
+// tables; no damaged code read as more than a refusal or another text.
+void test_molecule_coding()
+{
+    namespace d = flz::detail;
+    namespace m = d::molecule_detail;
+    const auto bytes_of = [](const std::string& s) { return Bytes(s.begin(), s.end()); };
+    // Angles come back from vectors, and roots from squares.
+    for (std::uint32_t k = 0; k < 4000; ++k) {
+        const std::uint32_t angle = k * 1073747u;
+        const m::Vec v = m::along(angle, 10000 * m::kOne);
+        const auto off = static_cast<std::int32_t>(m::angle_of(v) - angle);
+        if (std::abs(off) > 4000 || std::abs(m::square_root(v.x * v.x + v.y * v.y) - 10000 * m::kOne) > 2) {
+            CHECK(!"angles and lengths come back");
+            break;
+        }
+    }
+    for (std::uint32_t q = 0; q < m::kTurns; ++q)
+        CHECK(m::nearest_turn(m::turn_angle(q)) == q);
+    CHECK(m::square_root(0) == 0 && m::square_root(99) == 9 && m::square_root(100) == 10);
+    // Numbers as they are written.
+    {
+        std::string line;
+        for (const auto& [v, minus] : {std::pair{0, false}, {0, true}, {5, false}, {-5, false}, {123456, false}, {-4000000, false}, {4000000, false}})
+            m::put_coordinate(line, v, minus);
+        CHECK(line == "    0.0000   -0.0000    0.0005   -0.0005   12.3456 -400.0000  400.0000");
+        for (std::size_t k = 0; k < line.size(); k += 10) {
+            int v = 1;
+            bool minus = false;
+            std::string again;
+            CHECK(m::coordinate_at(line.data() + k, v, minus));
+            m::put_coordinate(again, v, minus);
+            CHECK(again == line.substr(k, 10));
+        }
+        int v = 0;
+        bool minus = false;
+        CHECK(!m::coordinate_at("    0,0000", v, minus) && !m::coordinate_at("  400.0001", v, minus) && !m::coordinate_at("    0. 000", v, minus));
+        CHECK(m::count_at(" 12") == 12 && m::count_at("  0") == 0 && m::count_at("255") == 255 && m::count_at("   ") == -1 && m::count_at("1 2") == -1 && m::count_at("-12") == -1);
+    }
+    const auto put_back = [](const d::MoleculeTransform& t, std::size_t size, Bytes& back) {
+        Bytes table;
+        d::write_molecule_table(table, t);
+        d::MoleculeTable read;
+        d::MoleculeText text;
+        std::size_t at = 0;
+        back.assign(size, 0);
+        return d::read_molecule_table(table, at, size, read) && at == table.size() && d::decode_molecules(read, size, text) && d::put_molecules(text, t.rest, back);
+    };
+    for (const bool crlf : {false, true}) {
+        const Bytes file = bytes_of(generated_molecules(300, 21, crlf));
+        const std::uint64_t half = std::string(file.begin(), file.end()).find(crlf ? "$$$$\r\n" : "$$$$\n", file.size() / 2) + (crlf ? 6 : 5);
+        const d::MoleculeTransform t = d::take_molecules(file, {0, half});
+        Bytes back;
+        CHECK(t.count > 260 && t.count < 300 && t.bytes > file.size() / 2 && t.kinds[1] == 2 && put_back(t, file.size(), back) && back == file);
+        CHECK(t.code.size() * 25 < t.bytes);
+        // The joined files' starts: the first, and one after as many marks as tables before it.
+        CHECK(t.member_starts.size() == 2 && t.member_starts[0] == 0);
+        if (t.member_starts.size() == 2) {
+            const auto cut = static_cast<std::ptrdiff_t>(t.member_starts[1]);
+            CHECK(cut >= 6 && t.rest[static_cast<std::size_t>(cut) - (crlf ? 3 : 2)] == '$' && t.rest[static_cast<std::size_t>(cut) - 1] == '\n');
+        }
+    }
+    // Atoms with many bonds, an atom bound twice to another, all of them one kind of plain hydrogen, no bonds at all.
+    {
+        std::string star = "\n\n\n 13 16  0     0  0  0  0  0  0999 V2000\n";
+        for (int k = 0; k < 13; ++k) {
+            char line[96];
+            std::snprintf(line, sizeof line, "%10.4f%10.4f    0.0000 C   0\n", 3 + k % 4 * 1.25, k / 4 * 0.75);
+            star += line;
+        }
+        for (int k = 1; k < 13; ++k) {
+            char line[32];
+            std::snprintf(line, sizeof line, "  1%3d  1  0\n", k + 1);
+            star += line;
+        }
+        star += "  3  1  2  0\n 13 12  1  0\n 12 13  1  0\n  2  9  1  0\n";
+        const std::string lone = "\n\n\n  2  0  0     0  0  0  0  0  0999 V2000\n    7.0000    7.0000    0.0000 H   0  0\n   -7.0000  300.0000    0.0000 H   0  0\n";
+        const Bytes file = bytes_of(star + lone + star);
+        const d::MoleculeTransform t = d::take_molecules(file, {});
+        Bytes back;
+        CHECK(t.count == 3 && put_back(t, file.size(), back) && back == file);
+    }
+    const Bytes file = bytes_of(generated_molecules(120, 22, false));
+    const d::MoleculeTransform t = d::take_molecules(file, {});
+    {
+        Bytes marked = file;
+        marked[2] = m::kMark;
+        CHECK(d::take_molecules(marked, {}).count == 0);
+        Bytes little = generated_text(file.size() * 5, 4);
+        little.insert(little.end(), file.begin(), file.end());
+        CHECK(d::take_molecules(little, {}).count == 0 && d::take_molecules({}, {}).count == 0 && d::take_molecules(bytes_of("V2000\n"), {}).count == 0);
+        const Bytes cut(file.begin(), file.begin() + static_cast<std::ptrdiff_t>(file.size() - 700));
+        Bytes back;
+        const d::MoleculeTransform part = d::take_molecules(cut, {});
+        CHECK(part.count >= t.count - 1 && put_back(part, cut.size(), back) && back == cut);
+    }
+    // Damage.
+    for (std::size_t at = 0; at < t.code.size(); at += at < 40 ? 3 : 211) {
+        d::MoleculeTransform bad = t;
+        bad.code[at] = static_cast<std::uint8_t>(bad.code[at] ^ 0x25);
+        Bytes back;
+        CHECK(!put_back(bad, file.size(), back) || back != file);
+        bad = t;
+        bad.code.resize(at);
+        CHECK(!put_back(bad, file.size(), back) || back != file);
+    }
+    {
+        Bytes back;
+        for (const int part : {0, 1, 2})
+            for (const int more : {-1, 1}) {
+                d::MoleculeTransform bad = t;
+                bad.kinds[static_cast<std::size_t>(part)] = static_cast<std::size_t>(static_cast<int>(bad.kinds[static_cast<std::size_t>(part)]) + more);
+                CHECK(!put_back(bad, file.size(), back) || back != file);
+            }
+        d::MoleculeTransform bad = t;
+        ++bad.count;
+        CHECK(!put_back(bad, file.size(), back));
+        bad = t;
+        bad.rest.push_back(m::kMark);
+        CHECK(!put_back(bad, file.size(), back) && !put_back(t, file.size() - 1, back) && !put_back(t, file.size() + 1, back));
+    }
+    // In the codings that unpack slowly, far smaller than without; within limits; joined with other files.
+    flz::CompressOptions slowest;
+    slowest.level = flz::kMaxLevel;
+    slowest.context_model = true;
+    flz::CompressOptions quicker = slowest;
+    quicker.level = 3;
+    const Bytes packed = flz::compress(file, slowest), plainly = flz::compress(file, quicker);
+    CHECK(flz::decompress(packed) == file && flz::decompress(plainly) == file && packed.size() * 3 < plainly.size() * 2);
+    CHECK(flz::describe(packed).find("molecules") != std::string::npos && flz::describe(plainly).find("molecules") == std::string::npos);
+    check_damage(packed, file, 120, 41);
+    flz::CompressOptions held;
+    held.xz_speed = true;
+    held.time_allowed = flz::kNoTimeLimit;
+    held.memory_allowed = std::uint64_t{40} << 20;
+    const Bytes small = flz::compress(file, held);
+    CHECK(flz::decompress(small) == file && flz::describe(small).find("molecules") != std::string::npos);
+    held.memory_allowed = std::uint64_t{8} << 20;
+    const Bytes least = flz::compress(file, held);
+    CHECK(flz::decompress(least) == file && flz::describe(least).find("molecules") == std::string::npos);
+}
+
+// Sums, products and quotients in whole numbers give the bits that the
+// processor gives, and so do the nearest numbers of 32 bits and whole ones.
+void test_soft_double()
+{
+    using flz::detail::SoftDouble;
+    std::mt19937_64 rng(19);
+    const auto soft = [](double v) { return SoftDouble::from_bits(std::bit_cast<std::uint64_t>(v), 64); };
+    const auto draw = [&] {
+        const std::uint64_t kind = rng(), bits = rng();
+        if (kind % 8 == 0)
+            return static_cast<double>(static_cast<std::int64_t>(bits % 4001) - 2000);
+        const std::uint64_t cut = kind % 3 == 0 ? ~std::uint64_t{0} << (kind >> 8) % 52 : ~std::uint64_t{0};
+        return std::bit_cast<double>((bits & 0x800FFFFFFFFFFFFF & (cut | std::uint64_t{1} << 63)) | (std::uint64_t{963} + (kind >> 16) % 120) << 52);
+    };
+    std::size_t wrong = 0;
+    for (int k = 0; k < 300000; ++k) {
+        const double a = draw(), near = 1 + static_cast<double>(static_cast<int>(rng() % 9) - 4) / 4503599627370496.0;
+        const double other = draw();
+        volatile double b = k % 3 == 0 ? a * near : other;
+        if (a == 0 || b == 0)
+            continue;
+        const SoftDouble x = *soft(a), y = *soft(b);
+        volatile double sum = a + b, difference = a - b, product = a * b, quotient = a / b;
+        volatile float brief = static_cast<float>(a);
+        const auto same = [](const SoftDouble& r, double v) { return v == 0 ? r.zero() : r.bits(64) == std::bit_cast<std::uint64_t>(v); };
+        wrong += !same(x + y, sum) || !same(x - y, difference) || !same(x * y, product) || !same(x / y, quotient) || x.bits(32) != std::bit_cast<std::uint32_t>(static_cast<float>(brief));
+        wrong += std::fabs(a) < 1e15 && x.nearest() != std::llround(a);
+        wrong += smaller(x, y) != (std::fabs(a) < std::fabs(static_cast<double>(b)));
+    }
+    CHECK(wrong == 0);
+    const double inf = std::numeric_limits<double>::infinity(), tiny = std::numeric_limits<double>::denorm_min();
+    CHECK(!soft(inf) && !soft(-inf) && !soft(std::numeric_limits<double>::quiet_NaN()) && !soft(tiny) && soft(-0.0)->minus() && soft(-0.0)->zero());
+    CHECK(!soft(1e300)->bits(32) && !soft(1e-300)->bits(32) && !(*soft(1e300) * *soft(1e300)).bits(64) && !(*soft(1e-300) * *soft(1e-300)).bits(64) && !soft(1e300)->nearest());
+    CHECK(SoftDouble(-3).bits(64) == std::bit_cast<std::uint64_t>(-3.0) && SoftDouble(0).bits(64) == 0u);
+}
+
+template <class T> void put_bytes(Bytes& out, T v, bool high_first = false)
+{
+    std::array<std::uint8_t, sizeof(T)> bytes;
+    std::memcpy(bytes.data(), &v, sizeof v);
+    if (high_first)
+        std::reverse(bytes.begin(), bytes.end());
+    out.insert(out.end(), bytes.begin(), bytes.end());
+}
+
+// A catalogue of stars as programs write them: places in the sky in radians,
+// which came from hours, degrees, minutes and seconds in one number each, how
+// they move in floats, a class of two letters and a brightness; a few numbers fit no rule.
+Bytes generated_stars(std::size_t count, std::uint32_t seed, bool high_first)
+{
+    std::mt19937 rng(seed);
+    Bytes out(28, 7);
+    std::int64_t time = 4000;
+    const auto turned = [](std::int64_t k, std::int64_t parts) {
+        const std::int64_t minute = 60 * parts, degree = 60 * minute;
+        volatile double d = static_cast<double>(k / degree), m = static_cast<double>(k / minute % 60), s = static_cast<double>(k % minute);
+        s = s / static_cast<double>(parts);
+        volatile double a = m / 100;
+        a = d + a;
+        volatile double b = s / 10000;
+        volatile double packed = a + b;
+        s = (packed - d) * 100;
+        s = (s - m) * 100;
+        a = m / 60;
+        a = d + a;
+        b = s / 3600;
+        a = a + b;
+        a = a * 0.0174532925199433;
+        return static_cast<double>(a);
+    };
+    for (std::size_t n = 0; n < count; ++n) {
+        time += rng() % 700;
+        volatile double hours = turned(time, 1000);
+        hours = hours * 15;
+        const std::int64_t north = static_cast<std::int64_t>(rng() % 9000000) - 1000000;
+        const double height = north < 0 ? -turned(-north, 100) : turned(north, 100);
+        put_bytes(out, n == 777 ? 0.123456789012345 : static_cast<double>(hours), high_first);
+        put_bytes(out, n == 1234 ? std::numeric_limits<double>::quiet_NaN() : height, high_first);
+        out.push_back(static_cast<std::uint8_t>("OBAFGKM"[rng() % 7]));
+        out.push_back(static_cast<std::uint8_t>('0' + rng() % 10));
+        put_bytes(out, static_cast<std::int16_t>(300 + rng() % 700), high_first);
+        for (int k = 0; k < 2; ++k) {
+            const int by = static_cast<int>(rng() % 401) - 200;
+            volatile float moves = static_cast<float>(by * 7.27220521664304e-9);
+            put_bytes(out, by == 0 && n % 2 == 0 ? -0.0f : static_cast<float>(moves), high_first);
+        }
+    }
+    out.insert(out.end(), 11, std::uint8_t{9});
+    return out;
+}
+
+// `v` in an order that follows from `rng` alone (std::shuffle takes its
+// numbers differently in every library).
+void shuffle(std::vector<std::uint32_t>& v, std::mt19937& rng)
+{
+    for (std::size_t k = v.size(); k > 1; --k)
+        std::swap(v[k - 1], v[rng() % k]);
+}
+
+// Rows of a table as a database sends them: the bytes 60 02, a key from a
+// shuffled list, a number from another whose steps are not whole, texts after
+// their lengths and numbers between them.
+Bytes generated_rows(std::size_t count, std::uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    std::vector<std::uint32_t> keys, others;
+    for (std::uint32_t k = 0; keys.size() < count; ++k)
+        if (k % 97 != 5)
+            keys.push_back(k + 2);
+    for (std::uint32_t k = 0; others.size() < count; ++k)
+        if (k % 89 != 7)
+            others.push_back(static_cast<std::uint32_t>(10001 + (std::uint64_t{k} * 100001) / 10) + (k % 61 == 3 ? 1 : 0));
+    shuffle(keys, rng);
+    shuffle(others, rng);
+    constexpr std::array<const char*, 6> kNames = {"North Quay", "Mill Lane 4", "Old Harbour Road", "Elm", "", "St. Anne"};
+    Bytes out{3, 0, 0x60};
+    const auto text = [&](const std::string& t) {
+        out.push_back(static_cast<std::uint8_t>(t.size()));
+        out.insert(out.end(), t.begin(), t.end());
+    };
+    for (std::size_t n = 0; n < count; ++n) {
+        out.insert(out.end(), {0, 0x4f, 1, 0x60, 2});
+        put_bytes(out, keys[n]);
+        put_bytes(out, others[n]);
+        put_bytes(out, static_cast<std::uint16_t>(rng() % 50));
+        text(kNames[rng() % kNames.size()]);
+        out.push_back(static_cast<std::uint8_t>(rng() % 4));
+        out.push_back(static_cast<std::uint8_t>(200 + rng() % 3));
+        const std::uint32_t day = 1 + rng() % 28;
+        text(std::to_string(day) + "/" + std::to_string(1 + day % 12) + "/19" + std::to_string(10 + rng() % 90));
+        put_bytes(out, static_cast<std::uint32_t>(rng() % 5 * 1000));
+        if (n == count / 2)
+            out.insert(out.end(), {0x60, 2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 9});  // looks like a start, and is none
+    }
+    return out;
+}
+
+// Numbers that follow a rule: every kind of unit found and every table and
+// list put back exactly, what fits no rule too, nothing found in random
+// numbers, no damage read as more than a refusal or other numbers.
+void test_rule_coding()
+{
+    namespace d = flz::detail;
+    namespace r = d::rule_detail;
+    const auto put_back = [](const d::RuleTransform& t, std::size_t size, Bytes& back) {
+        Bytes table;
+        d::write_rule_table(table, t);
+        d::RuleTable read;
+        std::vector<std::vector<std::uint32_t>> lists;
+        std::size_t at = 0;
+        back.assign(size, 0);
+        return d::read_rule_table(table, at, size, read) && at == table.size() && read.rest_size == t.rest.size() && read.numbers == t.numbers && d::decode_lists(read, lists) &&
+               d::put_rules(read, lists, t.rest, back);
+    };
+    // The unit of each kind.
+    {
+        std::mt19937 rng(8);
+        const auto found = [&](auto number) {
+            std::vector<std::uint64_t> bits;
+            for (int k = 0; k < 2000; ++k) {
+                const auto v = number(static_cast<std::int64_t>(rng() % 60000));
+                if constexpr (sizeof v == 8)
+                    bits.push_back(std::bit_cast<std::uint64_t>(v));
+                else
+                    bits.push_back(std::bit_cast<std::uint32_t>(v));
+            }
+            return r::find_rule(bits, sizeof(number(std::int64_t{1})) * 8);
+        };
+        const auto cents = found([](std::int64_t k) { return static_cast<double>(k) / 100; });
+        CHECK(cents && cents->form == r::Form::kDecimal && cents->digits == 2 && cents->exact == 2000);
+        const auto fives = found([](std::int64_t k) { return static_cast<double>(20000000 + 5 * k) / 1000; });
+        CHECK(fives && fives->form == r::Form::kDecimal && fives->digits == 3 && fives->unit.bits(64) == std::bit_cast<std::uint64_t>(5.0) && fives->exact == 2000);
+        const auto odd = found([](std::int64_t k) { return static_cast<double>(k) * 0.0312345678901; });
+        CHECK(odd && odd->form == r::Form::kProduct && odd->unit.bits(64) == std::bit_cast<std::uint64_t>(0.0312345678901) && odd->exact == 2000);
+        const auto brief = found([](std::int64_t k) { return static_cast<float>(static_cast<double>(k) * 0.0312345678901); });
+        CHECK(brief && brief->exact > 1990);
+        CHECK(!found([&](std::int64_t k) { return static_cast<double>(k) * 0.01 + static_cast<double>(rng()) * 1e-13; }));
+        CHECK(!found([&](std::int64_t k) { return static_cast<float>(static_cast<double>(k) + static_cast<double>(rng() % 100000) * 1e-5); }));
+    }
+    for (const bool high_first : {false, true}) {
+        const Bytes stars = generated_stars(5000, 31, high_first);
+        const std::uint64_t middle = 28 + 2500 * 28;
+        const d::RuleTransform t = d::take_rules(stars, {}, std::vector<std::uint64_t>{0, middle});
+        Bytes back;
+        CHECK(t.tables.size() == 1 && t.tables[0].length == 28 && t.tables[0].columns.size() == 4 && t.tables[0].rows >= 4999 && put_back(t, stars.size(), back) && back == stars);
+        if (t.tables.size() != 1 || t.tables[0].columns.size() != 4)
+            continue;
+        CHECK(t.member_starts.size() == 2 && t.member_starts[0] == 0 && t.member_starts[1] > t.rest.size() / 3 && t.member_starts[1] < t.rest.size() * 2 / 3);
+        std::size_t hours = 0, degrees = 0;
+        for (const r::Column& c : t.tables[0].columns) {
+            CHECK(c.high_first == high_first);
+            hours += c.form == r::Form::kHours && c.digits == 3 && c.steps && !c.errors;
+            degrees += c.form == r::Form::kDegrees && c.digits == 2 && !c.errors;
+        }
+        CHECK(hours == 1 && degrees == 1 && t.tables[0].listed.size() >= 2 && t.tables[0].listed.size() < 8 && t.tables[0].short_length() <= 19);
+    }
+    const Bytes rows = generated_rows(9000, 32);
+    const std::array<std::uint32_t, 2> markers = {0x1234, 0x6002};
+    const d::RuleTransform lists = d::take_rules(rows, markers, std::vector<std::uint64_t>{0, rows.size() / 2});
+    {
+        Bytes back;
+        CHECK(lists.rows && lists.rows->marker == 0x6002 && lists.rows->lists.size() == 2 && lists.rows->count == 9000 && lists.rows->others.size() == 1 && put_back(lists, rows.size(), back) && back == rows);
+        CHECK(lists.member_starts[1] < rows.size() / 2 && lists.rest.size() == rows.size() - 9000 * 8);
+        // The order of n numbers takes the logarithm of 1 * 2 ... * n: 13,000 bytes, and which they are hardly any.
+        CHECK(lists.rows && lists.rows->lists[0].code.size() < 13600 && lists.rows->lists[1].code.size() < 13600);
+        // Both kinds at once, and a start with nothing after it.
+        Bytes both = generated_stars(3000, 33, false);
+        both.insert(both.end(), rows.begin(), rows.end());
+        both.insert(both.end(), {0x60, 2});
+        const d::RuleTransform t = d::take_rules(both, markers, {});
+        CHECK(t.tables.size() == 1 && t.rows && put_back(t, both.size(), back) && back == both);
+        // Random numbers, small inputs, text.
+        const Bytes text = generated_text(100000, 3);
+        CHECK(d::take_rules(text, markers, {}).numbers == 0 && d::take_rules({}, markers, {}).numbers == 0 && d::take_rules(Bytes(100, 1), {}, {}).numbers == 0);
+        std::mt19937 rng(9);
+        Bytes noise;
+        std::normal_distribution<double> normal;
+        for (int k = 0; k < 20000; ++k)
+            put_bytes(noise, normal(rng));
+        CHECK(d::take_rules(noise, markers, {}).numbers == 0);
+    }
+    // Damage.
+    const Bytes stars = generated_stars(2000, 34, false);
+    const d::RuleTransform table = d::take_rules(stars, {}, {});
+    for (const auto& [input, t] : {std::pair{&rows, &lists}, std::pair{&stars, &table}}) {
+        Bytes written;
+        d::write_rule_table(written, *t);
+        for (std::size_t at = 0; at < written.size(); at += at < 120 ? 1 : 997)
+            for (const int with : {0x01, 0x80, 0xff}) {
+                Bytes bad = written;
+                bad[at] = static_cast<std::uint8_t>(bad[at] ^ with);
+                d::RuleTable read;
+                std::vector<std::vector<std::uint32_t>> numbers;
+                std::size_t from = 0;
+                Bytes back(input->size());
+                if (d::read_rule_table(bad, from, input->size(), read) && read.rest_size == t->rest.size() && d::decode_lists(read, numbers))
+                    CHECK(!d::put_rules(read, numbers, t->rest, back) || back != *input || from != bad.size() || bad[at] != written[at]);
+                bad.resize(at);
+                from = 0;
+                d::RuleTable part;
+                CHECK(!d::read_rule_table(bad, from, input->size(), part));
+            }
+    }
+    // Through the program: smaller by far, and within limits.
+    flz::CompressOptions slowest;
+    slowest.level = flz::kMaxLevel;
+    slowest.context_model = true;
+    flz::CompressOptions quicker = slowest;
+    quicker.level = 3;
+    for (const Bytes* const input : {&rows, &stars}) {
+        const Bytes packed = flz::compress(*input, slowest), plainly = flz::compress(*input, quicker);
+        CHECK(flz::decompress(packed) == *input && packed.size() * 10 < plainly.size() * 9);
+        CHECK(flz::describe(packed).find("numbers by rules") != std::string::npos && flz::describe(plainly).find("numbers by rules") == std::string::npos);
+        check_damage(packed, *input, 60, 42);
+        flz::CompressOptions held;
+        held.xz_speed = true;
+        held.time_allowed = 100000;
+        held.memory_allowed = std::uint64_t{64} << 20;
+        const Bytes within = flz::compress(*input, held);
+        CHECK(flz::decompress(within) == *input && flz::describe(within).find("numbers by rules") != std::string::npos);
+        held.time_allowed = 100;
+        CHECK(flz::decompress(flz::compress(*input, held)) == *input);
+    }
+}
+
+// Rows with texts of any length in them: the places of their lengths are
+// found, the rows are smaller for it, and come back, damaged ones as other data.
+void test_rows_with_texts()
+{
+    namespace d = flz::detail;
+    const Bytes rows = generated_rows(6000, 35);
+    const std::span<const std::uint8_t> all = rows;
+    const d::RecordLayout plain{d::LayoutKind::kAfterPair, 0, 0x6002};
+    const std::optional<d::RecordLayout> found = d::record_detail::with_texts(plain, std::span(&all, 1));
+    CHECK(found && found->count == 2 && found->texts[0] == 10 && found->texts[1] == 10 + 1 + found->room + 2);
+    if (!found)
+        return;
+    const int bits = d::record_detail::table_bits(rows.size());
+    const Bytes with = d::encode_records(rows, *found, bits, false), without = d::encode_records(rows, plain, bits, false), wide = d::encode_records(rows, *found, bits, true);
+    CHECK(with.size() < without.size());
+    CHECK(d::describe_records(with) == "records after 60 02 with 2 texts");
+    Bytes back(rows.size());
+    CHECK(d::decode_records(with, back) && back == rows);
+    std::fill(back.begin(), back.end(), std::uint8_t{0});
+    CHECK(d::decode_records(wide, back) && back == rows);
+    for (std::size_t at = 0; at < with.size(); at += at < 16 ? 1 : 4001) {
+        Bytes bad = with;
+        bad[at] = static_cast<std::uint8_t>(bad[at] ^ 0x15);
+        CHECK(!d::decode_records(bad, back) || back != rows);
+        bad.resize(at);
+        CHECK(!d::decode_records(bad, back) || back != rows);
+    }
+    // Texts longer than the rows, with columns past the last one kept.
+    Bytes noise(20000);
+    std::mt19937 rng(5);
+    for (std::uint8_t& v : noise)
+        v = static_cast<std::uint8_t>(rng());
+    d::RecordLayout any{d::LayoutKind::kAfterByte, 0, 7};
+    any.kind = d::LayoutKind::kAfterPairTexts;
+    any.marker = static_cast<std::uint32_t>(noise[100] << 8 | noise[101]);
+    any.room = 255;
+    any.count = 3;
+    any.texts = {0, 1, 255};
+    const Bytes code = d::encode_records(noise, any, d::record_detail::kMinTableBits, false);
+    Bytes again(noise.size());
+    CHECK(d::decode_records(code, again) && again == noise);
+    const Bytes text = generated_text(100000, 6);
+    const std::span<const std::uint8_t> words = text;
+    CHECK(!d::record_detail::with_texts({d::LayoutKind::kAfterPair, 0, static_cast<std::uint32_t>('e' << 8 | ' ')}, std::span(&words, 1)));
+}
+
 // The quick picture coder (quick_picture.hpp): pictures of one to four
 // channels and mosaics, of 2 to 16 bits, of every shape down to one pixel,
 // smooth, noisy, flat and with extreme steps, come back exactly; their rows
@@ -6751,11 +7536,12 @@ void test_memory_allowed(const fs::path& dir)
     }
 }
 
-// Without a limit on the time: each input comes out as the smaller of the
-// paced coding at the largest time and the coding with context models at
-// the highest level with the slowest word code, byte for byte; with a
-// memory limit, as the paced coding alone. Input that packs over kMaxExpansion times smaller comes back with
-// every paced setting.
+// Without a limit on the time: no input comes out larger than by the coding
+// with context models at the highest level with the slowest coders, nor by
+// more than a trifle than by the paced coding at the largest time; with a
+// memory limit it comes out as the paced coding alone, byte for byte. Input
+// that packs over kMaxExpansion times smaller comes back with every paced
+// setting.
 void test_no_time_limit(const fs::path& dir)
 {
     flz::CompressOptions most, top, models;
@@ -6775,7 +7561,9 @@ void test_no_time_limit(const fs::path& dir)
         most.memory_allowed = top.memory_allowed = 0;
         const Bytes smallest = flz::compress(data, most), paced = flz::compress(data, top), other = flz::compress(data, models);
         most.memory_allowed = top.memory_allowed = std::uint64_t{64} << 20;
-        if (smallest != (other.size() < paced.size() ? other : paced) || flz::decompress(smallest) != data ||
+        // Never larger than without a pace; and the slow coders, which work
+        // there alone, make it hardly larger than the longest time does.
+        if (smallest.size() > other.size() || smallest.size() > paced.size() + paced.size() / 1000 + 16 || flz::decompress(smallest) != data ||
             flz::compress(data, most) != flz::compress(data, top)) {
             std::fprintf(stderr, "no time limit: %s\n", name.c_str());
             ++g_failures;
@@ -7628,20 +8416,20 @@ void test_word_coding(const fs::path& dir)
             Bytes back(data.size());
             CHECK(d::decode_words(code, back) && back == data);
         }
-        std::size_t last = w::Coder::table_bytes(1u << 24, 0, w::kWordModelVersion);
+        std::size_t last = w::Coder<w::Predictor>::table_bytes(1u << 24, 0, w::kWordModelVersion);
         for (const int scale : {-1, -3, w::kMinScale}) {
             const Bytes code = d::encode_words(data, scale);
             CHECK(code[0] == w::kWordModelVersion && static_cast<std::int8_t>(code[2]) == scale);
             Bytes back(data.size());
             CHECK(d::decode_words(code, back) && back == data);
-            const std::size_t bytes = w::Coder::table_bytes(1u << 24, scale, w::kWordModelVersion);
+            const std::size_t bytes = w::Coder<w::Predictor>::table_bytes(1u << 24, scale, w::kWordModelVersion);
             CHECK(bytes < last);
             last = bytes;
             Bytes older = code;
             older[0] = w::kFourthVersion;
             CHECK(!d::decode_words(older, back));
         }
-        CHECK(w::Coder::table_bytes(1u << 24, w::kMinScale, w::kWordModelVersion) * 10 < w::Coder::table_bytes(1u << 24, 0, w::kWordModelVersion));
+        CHECK(w::Coder<w::Predictor>::table_bytes(1u << 24, w::kMinScale, w::kWordModelVersion) * 10 < w::Coder<w::Predictor>::table_bytes(1u << 24, 0, w::kWordModelVersion));
         Bytes lowest = d::encode_words(data, w::kMinScale);
         lowest[2] = static_cast<std::uint8_t>(w::kMinScale - 1);
         Bytes refused(data.size());
@@ -7942,7 +8730,7 @@ void test_primed_words(const fs::path& dir)
     for (const std::uint64_t mib : {100u, 40u}) {
         limited.memory_allowed = mib << 20;
         const Bytes held = flz::compress(letter, limited);
-        CHECK((version(held, letter.size()) == w::kPrimedVersion) == (mib == 100) && flz::decompress(held) == letter);
+        CHECK((version(held, letter.size()) >= w::kPrimedVersion) == (mib == 100) && flz::decompress(held) == letter);
     }
     // Texts of fewer than 512 bytes do not take it, nor do the other codings.
     const Bytes line(letter.begin(), letter.begin() + 511);
@@ -7964,6 +8752,173 @@ void test_primed_words(const fs::path& dir)
     }
     Bytes shorter(letter.size() - 1), longer(letter.size() + 1);
     CHECK(!d::decode_words(code, shorter) && !d::decode_words(code, longer));
+}
+
+// The word coder beside the coder of its tokens' bytes (word_coding.hpp,
+// kMixedVersion; text_mixing.hpp): exact on texts of every shape, with and
+// without the primer, over several blocks, at any scale and under a memory
+// limit; smaller than the word coder alone on source text; taken by the
+// slowest coding and never by the highest level of the context models.
+void test_mixed_words()
+{
+    namespace d = flz::detail;
+    namespace w = d::word_detail;
+    namespace m = d::mixing_detail;
+    const auto text = [](const std::string& s) { return Bytes(s.begin(), s.end()); };
+    // The costs: whole bits are exact, and a cost gives its chance back.
+    {
+        const m::Costs& costs = m::Costs::get();
+        for (int k = 0; k <= 16; ++k)
+            CHECK(costs.of(std::uint32_t{65536} >> k) == std::int64_t{k} << 16);
+        for (int k = 0; k <= 29; ++k)
+            CHECK(costs.chance(std::int64_t{k} << 16) == std::uint64_t{1} << (30 - k));
+        CHECK(costs.chance(std::int64_t{30} << 16) == 0);
+        bool close = true, falls = true;
+        for (std::uint32_t p = 1; p < 65536; ++p) {
+            const std::uint64_t back = costs.chance(costs.of(p)), exact = std::uint64_t{p} << 14;
+            close = close && back + (exact >> 14) + 2 >= exact && back <= exact + (exact >> 14) + 2;
+            falls = falls && costs.of(p + 1) <= costs.of(p);
+        }
+        CHECK(close && falls);
+    }
+    // The stack gives back what was pushed, last first, and choices that were
+    // popped from it while it was filled come back when they are pushed again.
+    {
+        std::mt19937 rng(61);
+        struct Step {
+            int bit, choice;
+            std::uint32_t chance, prior, posterior;
+        };
+        std::vector<Step> steps(20000);
+        m::Stack stack;
+        for (Step& s : steps) {
+            s.chance = 1 + rng() % 65535;
+            s.prior = 1 + rng() % 65535;
+            s.posterior = 1 + rng() % 65535;
+            s.bit = static_cast<int>(rng() & 1);
+        }
+        for (std::size_t i = steps.size(); i-- > 0;) {
+            steps[i].choice = stack.pop(steps[i].posterior);
+            stack.push(steps[i].bit, steps[i].chance);
+            stack.push(steps[i].choice, steps[i].prior);
+        }
+        Bytes written;
+        stack.write(written);
+        CHECK(written.size() == stack.bytes());
+        m::Stack back(written);
+        bool same = true;
+        for (const Step& s : steps) {
+            same = same && back.pop(s.prior) == s.choice;
+            same = same && back.pop(s.chance) == s.bit;
+            back.push(s.choice, s.posterior);
+        }
+        CHECK(same);
+    }
+    const auto exact = [](const Bytes& data, const Bytes& code) {
+        Bytes back(data.size());
+        return !code.empty() && d::decode_words(code, back) && back == data;
+    };
+    const auto mixed = [](const Bytes& data, bool primed, int scale = 0, bool recall = false) { return d::encode_words(data, scale, w::kMixedVersion, 0, recall, primed); };
+    std::string all, wrapped;
+    for (int b = 0; b < 256; ++b)
+        all += static_cast<char>(b);
+    {
+        std::mt19937 rng(62);
+        for (int line = 0; line < 1500; ++line) {
+            std::string l;
+            for (std::uint32_t n = 9 + rng() % 4; n > 0; --n)
+                l += rng() % 5 == 0 ? "Word " : rng() % 7 == 0 ? "WORDS " : "word ";
+            l.pop_back();
+            constexpr std::array<const char*, 6> kEnds{"\r\n", " \r\n", ",\r\n", ".  \r\n", "\n", "\r\n\r\n"};
+            wrapped += l + kEnds[rng() % kEnds.size()];
+        }
+    }
+    std::vector<Bytes> inputs = {
+        text("a"), text(" "), text("\n"), text(std::string(32, 'a')), text(std::string(33, 'a')), text(std::string(33, 'A') + std::string(65, ' ')), text(all + all), text(wrapped),
+        text("I A AB Ab aB ABc A1 1A McDonald iPhone HTMLParser getFooBar max_len_x __init__ _x_ X_ \xc3\x84rger \xc3\xa4RGER I'm O'Neil U.S.A. a.B\n"),
+        text(std::string("x@A y@@A z A A A @A@ 0\0\0a\0 \x01\x02\x7f\x7f A\x03 \xff\x80\x7f", 38)),
+        generated_text(50000, 63), generated_source(50000, 64), generated_xml(50000, 65), generated_prose(50000, 66, true), generated_prose(50000, 67, false),
+    };
+    for (const auto& [name, data] : generated_inputs(3000, 68))
+        inputs.push_back(data);
+    int kept_mixed = 0;
+    for (const Bytes& data : inputs)
+        for (const bool primed : {false, true}) {
+            const Bytes code = mixed(data, primed);
+            CHECK(exact(data, code));
+            CHECK(code[0] == w::kMixedVersion || (!primed && code[0] == w::kWordModelVersion));
+            kept_mixed += code[0] == w::kMixedVersion;
+        }
+    CHECK(kept_mixed > static_cast<int>(inputs.size()));
+    // Names whole or split, whichever a sample says; both decode.
+    const Bytes source = generated_source(60000, 69);
+    for (const bool split : {false, true}) {
+        const Bytes code = w::encode_split(source, split, {.scale = 0, .version = w::kMixedVersion});
+        CHECK(exact(source, code) && (code[0] != w::kMixedVersion || ((code[1] & w::kWholeNames) == 0) == split));
+    }
+    for (const int scale : {w::kMinScale, -2, 1, 3})
+        CHECK(exact(source, mixed(source, false, scale)) && exact(source, mixed(source, true, scale)));
+    CHECK(exact(source, mixed(source, false, 0, true)) && exact(source, mixed(source, true, 0, true)));
+    // Several blocks: more text than two of them hold.
+    {
+        Bytes longer;
+        for (std::uint32_t part = 0; longer.size() < 2 * m::kBlockBytes + 1000; ++part) {
+            const Bytes more = generated_source(40000, 70 + part);
+            longer.insert(longer.end(), more.begin(), more.end());
+        }
+        CHECK(exact(longer, mixed(longer, true)));
+    }
+    // Under a memory limit the scale goes down until unpacking fits; the
+    // coder of the bytes counts.
+    {
+        const std::size_t tokens = w::tokenize(source, true).type.size();
+        for (const bool primed : {false, true}) {
+            const std::size_t needs = w::unpack_memory(source.size(), tokens, 0, w::kMixedVersion, primed);
+            CHECK(needs > w::unpack_memory(source.size(), tokens, 0, primed ? w::kPrimedVersion : w::kWordModelVersion));
+            const Bytes fitted = d::encode_words(source, 0, w::kMixedVersion, needs - 1, false, primed);
+            CHECK(exact(source, fitted) && static_cast<std::int8_t>(fitted[2]) < 0);
+            CHECK(d::encode_words(source, 0, w::kMixedVersion, 1u << 20, false, primed).empty());
+        }
+    }
+    // Any byte of the code changed: refused or other text, never a fault. The
+    // new flags are refused in codes of the versions before.
+    const Bytes prose = generated_prose(20000, 71, false);
+    for (const bool primed : {false, true}) {
+        const Bytes data = primed ? Bytes(prose.begin(), prose.begin() + 5000) : generated_source(50000, 64), code = mixed(data, primed);
+        CHECK(code[0] == w::kMixedVersion);
+        Bytes back(data.size());
+        for (std::size_t at = 0; at < code.size(); at += primed ? (at < 24 ? 5 : 499) : at < 40 ? 1 : 97) {
+            Bytes bad = code;
+            bad[at] = static_cast<std::uint8_t>(bad[at] ^ 0x15);
+            CHECK(!d::decode_words(bad, back) || back != data);
+            CHECK(!d::decode_words(std::span(code).first(std::min<std::size_t>(at, 12)), back));
+        }
+        Bytes shorter(data.size() - 1), longer(data.size() + 1);
+        CHECK(!d::decode_words(code, shorter) && !d::decode_words(code, longer));
+    }
+    for (const std::uint8_t flag : {w::kWholeNames, w::kAfterPrimer}) {
+        Bytes older = d::encode_words(prose);
+        older[1] = static_cast<std::uint8_t>(older[1] | flag);
+        Bytes back(prose.size());
+        CHECK(!d::decode_words(older, back));
+    }
+    // Which codings take it.
+    const auto version = [](const Bytes& packed, std::size_t size) {
+        std::vector<d::CodeRegion> regions;
+        std::size_t at = 9;
+        if (packed.size() <= at || (packed[8] & 1) == 0 || !d::read_code_regions(packed, at, size, regions) || regions.size() != 1 ||
+            regions[0].kind != d::CodeKind::kWords || at >= packed.size())
+            return 0;
+        return static_cast<int>(packed[at]);
+    };
+    flz::CompressOptions highest, slowest;
+    highest.context_model = true;
+    highest.level = flz::kMaxLevel;
+    slowest.xz_speed = true;
+    slowest.time_allowed = flz::kNoTimeLimit;
+    const Bytes by_level = flz::compress(prose, highest), by_time = flz::compress(prose, slowest);
+    CHECK(version(by_level, prose.size()) != 0 && version(by_level, prose.size()) != w::kMixedVersion && flz::decompress(by_level) == prose);
+    CHECK(version(by_time, prose.size()) == w::kMixedVersion && by_time.size() < by_level.size() && flz::decompress(by_time) == prose);
 }
 
 // A signed 64-bit Arm Mach-O program: the image of mach_o() with a signature
@@ -8123,6 +9078,36 @@ Bytes alpha_library(std::size_t functions, std::uint32_t seed, bool odd = false)
     return b;
 }
 
+// The fine steps of the wide models: chances of 22 bits that grow with their
+// logarithms, stay inside and mirror each other, and the table that corrects
+// them, which learns what comes at once and forgets at the pace it says.
+void test_fine_steps()
+{
+    namespace d = flz::detail::word_detail;
+    CHECK(d::squash22(0) == 1 << 21);
+    for (int x = -d::kWidest; x < d::kWidest; ++x) {
+        const int p = d::squash22(x);
+        CHECK(p > 0 && p < 1 << 22 && p <= d::squash22(x + 1));
+        CHECK(std::abs(p + d::squash22(-x) - (1 << 22)) <= 2);
+        CHECK(std::abs(x) > 2000 || std::abs((p >> 6) - d::squash16(x)) < 48);
+    }
+    CHECK(d::squash22(-d::kWidest) < d::squash22(-2047) / 2);
+    d::FineRefiner r;
+    r.set_up(3);
+    for (const int x : {-d::kFineMost, -900, 0, 1, 777, d::kFineMost})
+        CHECK(std::abs(r.refine(x, 1) - d::squash22(x)) < 1 << 14);  // before it learns, about what goes in
+    for (const int bit : {1, 0}) {
+        int p = 0;
+        for (int i = 0; i < 2000; ++i) {
+            p = r.refine(128, 2);  // at a step: only the nearest one learns
+            r.learn(bit);
+        }
+        CHECK(bit != 0 ? p > (1 << 22) * 99 / 100 : p < (1 << 22) / 100);
+        CHECK(p > 0 && p < 1 << 22);
+    }
+    CHECK(std::abs(r.refine(128, 0) - d::squash22(128)) < 1 << 14);  // the other contexts learnt nothing
+}
+
 // The coders of instructions alone: code like that of programs, words of
 // random bits (every instruction there is) and none at all, in one section and
 // in several, with the smallest tables and larger ones. Damaged code unpacks
@@ -8191,6 +9176,7 @@ void test_instruction_coding()
                     }
                 }
             };
+            both(std::integral_constant<FieldSettings, kWideSettings>{});
             both(std::integral_constant<FieldSettings, kInstructionSettings>{});
             both(std::integral_constant<FieldSettings, kFirstSettings>{});
         }
@@ -8223,20 +9209,20 @@ void test_x86_coding()
     std::vector<Bytes> inputs{likely, any, odd, Bytes(20000, 0), Bytes(1, 0x48), Bytes()};
     for (std::size_t cut = 1; cut < 20; ++cut)
         inputs.emplace_back(likely.begin() + 100, likely.begin() + 100 + static_cast<std::ptrdiff_t>(cut));
-    for (const Bytes& input : inputs)
+    const auto check = [&]<FieldSettings kSettings>(std::integral_constant<FieldSettings, kSettings>, const Bytes& input) {
         for (const bool wide : {false, true}) {
             const int bits = input.size() > 30000 ? 14 : 10;
             const auto run = [&]<bool kDecode>(std::bool_constant<kDecode>, Bytes& code, Bytes* out, std::span<const std::uint8_t> packed) {
-                const auto model = std::make_unique<FieldModel<kDecode, kX86Settings>>(bits, out, packed);
+                const auto model = std::make_unique<FieldModel<kDecode, kSettings>>(bits, out, packed);
                 const std::size_t part = code.size() / 3;
                 const auto sections = [&](auto coder) {
                     coder->section(std::span(code).first(part), 0x401000);
                     coder->section(std::span(code).subspan(part), 0x140001003);
                 };
                 if (wide)
-                    sections(std::make_unique<X86Coder<kDecode, true>>(*model, code.size()));
+                    sections(std::make_unique<X86Coder<kDecode, true, kSettings>>(*model, code.size()));
                 else
-                    sections(std::make_unique<X86Coder<kDecode, false>>(*model, code.size()));
+                    sections(std::make_unique<X86Coder<kDecode, false, kSettings>>(*model, code.size()));
                 if constexpr (!kDecode)
                     model->finish();
             };
@@ -8251,6 +9237,11 @@ void test_x86_coding()
                 run(std::true_type{}, back, nullptr, trial == 2 ? std::span<const std::uint8_t>(packed).first(packed.size() / 2) : std::span<const std::uint8_t>(packed));
             }
         }
+    };
+    for (const Bytes& input : inputs) {
+        check(std::integral_constant<FieldSettings, kX86Settings>{}, input);
+        check(std::integral_constant<FieldSettings, kWideX86Settings>{}, input);
+    }
 }
 
 // A Windows program, 32-bit or 64-bit: code that calls its functions and
@@ -8466,19 +9457,20 @@ void test_record_coding(const fs::path& dir)
     inputs.push_back(sparse);
     for (const Bytes& input : inputs)
         for (const RecordLayout& layout : {RecordLayout{}, RecordLayout{LayoutKind::kFixed, 2, 0}, RecordLayout{LayoutKind::kFixed, 24, 0}, RecordLayout{LayoutKind::kFixed, 256, 0},
-                                           RecordLayout{LayoutKind::kAfterByte, 0, 10}, RecordLayout{LayoutKind::kAfterPair, 0, 0xE002}, RecordLayout{LayoutKind::kAfterPair, 0, 0}}) {
-            const Bytes code = d::encode_records(input, layout, d::record_detail::kMinTableBits);
-            Bytes back(input.size(), 0x55);
-            CHECK(d::decode_records(code, back) && back == input);
-            CHECK(code.size() <= input.size() + input.size() / 50 + 900);  // what learning costs, where nothing can be told ahead
-            for (int trial = 0; trial < 3; ++trial) {
-                Bytes bad = code;
-                bad[rng() % std::min<std::size_t>(bad.size(), trial < 2 ? 12 : bad.size())] ^= static_cast<std::uint8_t>(1u << rng() % 8);
-                if (trial == 2)
-                    bad.resize(rng() % bad.size());
-                (void)d::decode_records(bad, back);
+                                           RecordLayout{LayoutKind::kAfterByte, 0, 10}, RecordLayout{LayoutKind::kAfterPair, 0, 0xE002}, RecordLayout{LayoutKind::kAfterPair, 0, 0}})
+            for (const bool wide : {false, true}) {
+                const Bytes code = d::encode_records(input, layout, d::record_detail::kMinTableBits, wide);
+                Bytes back(input.size(), 0x55);
+                CHECK(d::decode_records(code, back) && back == input);
+                CHECK(code.size() <= input.size() + input.size() / 50 + 900);  // what learning costs, where nothing can be told ahead
+                for (int trial = 0; trial < 3; ++trial) {
+                    Bytes bad = code;
+                    bad[rng() % std::min<std::size_t>(bad.size(), trial < 2 ? 12 : bad.size())] ^= static_cast<std::uint8_t>(1u << rng() % 8);
+                    if (trial == 2)
+                        bad.resize(rng() % bad.size());
+                    (void)d::decode_records(bad, back);
+                }
             }
-        }
     flz::CompressOptions smallest;
     smallest.context_model = true;
     smallest.level = flz::kMaxLevel;
@@ -8561,7 +9553,7 @@ void test_text_split(const fs::path& dir)
     smallest.level = flz::kMaxLevel;
     flz::CompressOptions paced;
     paced.byte_codes = paced.xz_speed = true;
-    paced.time_allowed = 100000;
+    paced.time_allowed = 400000;
     for (const flz::CompressOptions& options : {smallest, paced}) {
         const Bytes packed = flz::compress(input, options);
         CHECK(flz::decompress(packed) == input && flz::compress(input, options) == packed);
@@ -8793,7 +9785,9 @@ void test_corrupt_input(const fs::path& dir)
     // of data coded by the slower models takes about as long, a tenth of a
     // second: fewer of them.
     const std::size_t slower = archives.size();
-    for (const char* name : {"words7_m4x.flz", "programs_m4x.flz", "alpha_m4x.flz", "programs2_m4x.flz", "alpha2_m4x.flz", "windows_m4x.flz", "windows64_m4x.flz", "gif_m4x.flz", "records_m4x.flz", "mixed_m4x.flz"})
+    for (const char* name : {"words7_m4x.flz", "programs_m4x.flz", "alpha_m4x.flz", "programs2_m4x.flz", "alpha2_m4x.flz", "windows_m4x.flz", "windows64_m4x.flz", "gif_m4x.flz", "records_m4x.flz", "mixed_m4x.flz",
+                             "slow_molecules.flz", "slow_stars.flz", "slow_rows.flz", "slow_text.flz", "slow_scan.flz", "slow_arm.flz", "slow_x86.flz", "slow_x86_64.flz",
+                             "slow_alpha.flz", "slow_gif.flz", "slow_records.flz"})
         archives.push_back(read_file(dir / name));
     const auto damage = [&](std::size_t a) {
         const Bytes& good = archives[a];
@@ -9286,6 +10280,77 @@ void test_member_starts()
     }
 }
 
+// Addresses in a program that look like a shuffled list: taking them out
+// moves the program's sections, and it is no longer coded as a program. The
+// input is then kept as it is, at any pace.
+void test_rules_in_programs()
+{
+    Bytes program;
+    for (const auto& [name, data] : executables())
+        if (name == "x86-64 ELF with unwind tables")
+            program = data;
+    std::mt19937 rng(62);
+    std::vector<std::uint32_t> places;
+    for (std::uint32_t k = 0; k < 2100; ++k)
+        places.push_back(0xFFFE0000u + 37 * k);
+    shuffle(places, rng);
+    for (std::size_t k = 0; k < places.size(); ++k) {
+        put(program, 4096 + 12 * k, 0x838D, 2);  // LEA EAX, [EBX + place]
+        put(program, 4098 + 12 * k, places[k], 4);
+    }
+    CHECK(flz::detail::take_rules(program, std::array{std::uint32_t{0x838D}, std::uint32_t{0x8D83}}, {}).numbers == places.size());
+    for (const std::uint32_t time : {1600u, 12800u}) {
+        flz::CompressOptions options;
+        options.xz_speed = true;
+        options.time_allowed = time;
+        const Bytes packed = flz::compress(program, options);
+        CHECK(flz::decompress(packed) == program);
+        CHECK(flz::describe(packed).find("unwind tables (3)") != std::string::npos);
+    }
+}
+
+// Inputs small enough to keep, one for every coder that the smallest output
+// takes and that nothing faster does, each with what its archive must say.
+struct SlowSample {
+    std::string name, holds;
+    Bytes input;
+};
+std::vector<SlowSample> slow_samples()
+{
+    namespace d = flz::detail;
+    const auto text = [](const std::string& s) { return Bytes(s.begin(), s.end()); };
+    d::ImageLayout colour;
+    colour.width = 160;
+    colour.height = 150;
+    colour.channels = 3;
+    Bytes scan;
+    for (const std::uint16_t v : generated_scan(colour, 41))
+        scan.push_back(static_cast<std::uint8_t>(v));
+    return {{"molecules", "molecules (", text(generated_molecules(120, 42, false))},
+            {"stars", "numbers by rules (", generated_stars(1500, 43, false)},
+            {"rows", "numbers by rules (", generated_rows(3000, 44)},
+            {"text", "words, version 8", generated_prose(60000, 45, false)},
+            {"scan", "samples (1), with trained filters (1)", scan},
+            {"arm", "Arm code (1)", signed_program(20000, 46)},
+            {"x86", "x86 code as instructions (1)", windows_program(false, 20000, 47)},
+            {"x86_64", "x86-64 code as instructions (1)", windows_program(true, 20000, 48)},
+            {"alpha", "Alpha code (1)", alpha_library(300, 49)},
+            {"gif", "GIF pictures (3), by the model of pictures, as colours > ", generated_gif(3, 50, 255, false, false, false, true)},
+            {"records", "records of 24 bytes", table_of_records(1500, 24, 51)}};
+}
+
+// Archives of those inputs, kept as they were written: every later version reads them.
+void test_slow_archives(const fs::path& dir)
+{
+    for (const SlowSample& s : slow_samples()) {
+        const Bytes archive = read_file(dir / ("slow_" + s.name + ".flz"));
+        if (flz::decompress(archive) != s.input || flz::describe(archive).find(s.holds) == std::string::npos) {
+            std::fprintf(stderr, "slow archives: %s: %s\n", s.name.c_str(), flz::describe(archive).c_str());
+            ++g_failures;
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[])
@@ -9333,6 +10398,7 @@ int main(int argc, char* argv[])
         {"pdf text", test_pdf_text},
         {"gif coding", test_gif_coding},
         {"palette coding", [](const fs::path&) { test_palette_coding(); }},
+        {"fine steps", [](const fs::path&) { test_fine_steps(); }},
         {"instruction coding", [](const fs::path&) { test_instruction_coding(); }},
         {"x86 coding", [](const fs::path&) { test_x86_coding(); }},
         {"relocation coding", [](const fs::path&) { test_relocation_coding(); }},
@@ -9347,7 +10413,15 @@ int main(int argc, char* argv[])
         {"literal contexts", test_literal_contexts},
         {"word coding", test_word_coding},
         {"primed words", test_primed_words},
+        {"mixed words", [](const fs::path&) { test_mixed_words(); }},
         {"quick pictures", [](const fs::path&) { test_quick_pictures(); }},
+        {"trained pictures", [](const fs::path&) { test_trained_pictures(); }},
+        {"molecules", [](const fs::path&) { test_molecule_coding(); }},
+        {"soft double", [](const fs::path&) { test_soft_double(); }},
+        {"rules", [](const fs::path&) { test_rule_coding(); }},
+        {"rows with texts", [](const fs::path&) { test_rows_with_texts(); }},
+        {"rules in programs", [](const fs::path&) { test_rules_in_programs(); }},
+        {"slow archives", test_slow_archives},
         {"sample coding", test_sample_coding},
         {"xz speed", test_xz_speed},
         {"time allowed", test_time_allowed},

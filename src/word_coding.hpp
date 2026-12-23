@@ -126,6 +126,17 @@
 // about a seventh of a second more to unpack; from one or two million
 // bytes on, a text's own classes are worth more than the primer.
 //
+// The mixture (kMixedVersion): a second coder takes the same tokens byte by
+// byte, from contexts of bytes, words and classes, and both learn all of
+// them (text_mixing.hpp). For every token one of the two codes it, chosen by
+// how good each was lately with bits that the code itself lends and gets
+// back, so that a token costs what the sum of both chances says, less than
+// with either. A type that comes fewer than kMixedLeast times is of the rare
+// class then, as the second coder spells it well. Text is 2% (novels) to 10%
+// (source code) smaller, and takes four to six times as long to unpack: for
+// the smallest output, and where a limit on the time allows it. Where the
+// word coder alone is as good, its code is written instead.
+//
 // Sizes. The tables grow with the number of tokens up to limits (buckets of
 // 2^18 groups for most contexts of words, a history of 2^25 tokens) that
 // suit texts of up to 128 MiB. A larger text has the limits raised by a
@@ -137,8 +148,8 @@
 // 1.7, 2.5 and 4 times the memory, at about the same speed. The network's
 // tables of tokens grow to 2^14 rows per input, and with the scale to 2^17.
 //
-// The code: a version byte (kWordModelVersion, or kPrimedVersion after the
-// primer; kFirstVersion, kSecondVersion,
+// The code: a version byte (kWordModelVersion, kPrimedVersion after the
+// primer, or kMixedVersion; kFirstVersion, kSecondVersion,
 // kThirdVersion, kFourthVersion and kFifthVersion for codes written before
 // the scale and the second spelling, before the network, before the
 // structure, before scales below zero and before the recall, which are
@@ -155,6 +166,13 @@
 // one type only, 2: the rare class), or, in kPrimedVersion, which has the
 // trees of the primer, the separators, then the words, of the primer that
 // change their class (write_moves); then the range-coded decisions to the end.
+// kMixedVersion has two more flags (8: words are whole, not split at
+// underscores and capitals, which the second coder has to know; 16: after the
+// primer, with the moved words in place of the class trees), and in place of
+// the range-coded decisions, for each block of tokens, which ends with the
+// token that brings its text to mixing_detail::kBlockBytes or more, a varint
+// with the bytes of its stack and the stack, its state of 8 bytes first,
+// then its words of 4, the last pushed last.
 #pragma once
 
 #include <algorithm>
@@ -164,7 +182,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <limits>
+#include <memory>
 #include <new>
 #include <span>
 #include <string>
@@ -174,7 +194,9 @@
 #include <vector>
 
 #include "code_filter.hpp"
+#include "decision_coding.hpp"
 #include "model.hpp"
+#include "text_mixing.hpp"
 #include "word_primer.hpp"
 
 #if defined(__ARM_FEATURE_DOTPROD)
@@ -191,6 +213,7 @@ inline constexpr std::uint8_t kFourthVersion = 4;     // and the structure of th
 inline constexpr std::uint8_t kFifthVersion = 5;      // and scales below zero, for less memory
 inline constexpr std::uint8_t kWordModelVersion = 6;  // and the recall of the tokens before
 inline constexpr std::uint8_t kPrimedVersion = 7;     // the sixth version after the primer
+inline constexpr std::uint8_t kMixedVersion = 8;      // the sixth version beside the coder of the tokens' bytes
 inline constexpr int kMaxScale = 6;  // the largest scale a decoder takes; the encoder writes up to 4
 inline constexpr int kMinScale = -6;  // the smallest, from kFifthVersion on
 inline constexpr std::size_t kMaxToken = 32;  // bytes of a word or of a separator
@@ -200,10 +223,11 @@ inline constexpr std::size_t kSeparatorSingles = 60;  // separators that are cla
 inline constexpr int kExchangePasses = 4;
 inline constexpr std::size_t kMoved = 60000;  // types that are moved in every pass; the rest once, in the last
 inline constexpr std::size_t kMatchTokens = 4;  // tokens that must be the same before a match is believed
-inline constexpr std::uint32_t kCountLimit = 60;  // a slot seen this often adapts no slower
 inline constexpr std::size_t kSelectors = 96;  // sets of weights by kind of decision and state of the match
 inline constexpr std::size_t kHistoryBits = 25;  // the decoder keeps at most this many tokens to look back at
 inline constexpr std::uint8_t kSoftBreaks = 1, kCarriageReturns = 2, kRecallSeparators = 4;  // flag byte
+inline constexpr std::uint8_t kWholeNames = 8, kAfterPrimer = 16;                              // and of kMixedVersion
+inline constexpr std::uint32_t kMixedLeast = 4;  // in kMixedVersion, a type that comes fewer times is of the rare class
 inline constexpr std::uint8_t kSingleType = 1, kRareClass = 2;        // class flags
 inline constexpr std::size_t kNoVote = ~std::size_t{0};            // a decision the network does not vote on
 inline constexpr std::uint32_t kNoType = 0xFFFFFFFFu;
@@ -211,95 +235,6 @@ inline constexpr std::uint32_t kRareBase = 0xC0000000u;  // identities of rare t
 
 // Thrown inside the decoder for a code that no encoder writes.
 struct Damaged {};
-
-constexpr std::uint64_t mix(std::uint64_t x)
-{
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ULL;
-    x ^= x >> 33;
-    return x;
-}
-constexpr std::uint64_t hash(std::uint64_t a, std::uint64_t b) { return mix(a * 0x9E3779B97F4A7C15ULL + b + 0x632BE59BD9B4E019ULL); }
-constexpr std::uint64_t hash(std::uint64_t a, std::uint64_t b, std::uint64_t c) { return hash(hash(a, b), c); }
-constexpr std::uint64_t hash(std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d) { return hash(hash(a, b, c), d); }
-constexpr int width(std::uint32_t x) { return static_cast<int>(std::bit_width(x)); }
-
-// 1 / (1 + e^(-d / 256)) as a 16-bit probability, at index d + 2048, for d
-// from -2048 to 2048: e^(-1/256) is multiplied up in 32 fractional bits.
-inline constexpr std::array<std::uint16_t, 4097> kSquash16 = [] {
-    std::array<std::uint16_t, 4097> t{};
-    constexpr std::uint64_t step = 4278222805u;
-    std::uint64_t e = std::uint64_t{1} << 32;
-    for (std::size_t d = 0; d <= 2047; ++d) {
-        const std::uint64_t den = (std::uint64_t{1} << 32) + e;
-        const std::uint64_t v = std::min<std::uint64_t>(((std::uint64_t{65536} << 32) + den / 2) / den, 65535);
-        t[2048 + d] = static_cast<std::uint16_t>(v);
-        t[2048 - d] = static_cast<std::uint16_t>(std::max<std::uint64_t>(1, 65536 - v));
-        e = (e * step) >> 32;
-    }
-    t[0] = t[1];
-    t[4096] = t[4095];
-    return t;
-}();
-constexpr int squash16(int d) { return kSquash16[static_cast<std::size_t>(std::clamp(d, -2047, 2047) + 2048)]; }
-
-// The inverse for 12-bit probabilities: the smallest d that reaches p.
-inline constexpr std::array<std::int16_t, 4096> kStretch12 = [] {
-    std::array<std::int16_t, 4096> s{};
-    int next = 0;
-    for (int d = -2047; d <= 2047; ++d)
-        for (const int p = kSquash16[static_cast<std::size_t>(d + 2048)] >> 4; next <= p; ++next)
-            s[static_cast<std::size_t>(next)] = static_cast<std::int16_t>(d);
-    for (; next < 4096; ++next)
-        s[static_cast<std::size_t>(next)] = 2047;
-    return s;
-}();
-
-// A slot: the probability of a 1 in the high 16 bits, with its top bit
-// flipped, and the number of times the slot was seen in the low 8. A fresh
-// slot is zero: one half, never seen. The slot moves towards each bit by
-// 1 / (count + 1.5) of the way.
-inline constexpr std::array<std::int32_t, 256> kRate = [] {
-    std::array<std::int32_t, 256> r{};
-    for (std::size_t n = 0; n < r.size(); ++n)
-        r[n] = static_cast<std::int32_t>(65536 / (2 * n + 3));
-    return r;
-}();
-inline int slot_vote(std::uint32_t s) { return (s & 255) != 0 ? kStretch12[(s ^ 0x80000000u) >> 20] : 0; }
-inline void slot_update(std::uint32_t& s, int bit, std::uint32_t limit = kCountLimit)
-{
-    const std::uint32_t n = s & 255;
-    std::int32_t p = static_cast<std::int32_t>((s >> 16) ^ 0x8000);
-    p += (((bit ? 65535 : 0) - p) * kRate[n]) >> 15;
-    s = (static_cast<std::uint32_t>(p) ^ 0x8000) << 16 | std::min(n + 1, limit);
-}
-
-// 32-bit words that start as zero and cost no memory until they are
-// written, the first at a multiple of 64 bytes.
-class ZeroedWords {
-public:
-    ZeroedWords() = default;
-    ZeroedWords(const ZeroedWords&) = delete;
-    ZeroedWords& operator=(const ZeroedWords&) = delete;
-    ~ZeroedWords() { std::free(block_); }
-
-    void allocate(std::size_t words)
-    {
-        std::free(block_);
-        block_ = std::calloc(words * sizeof(std::uint32_t) + 64, 1);
-        if (block_ == nullptr)
-            throw std::bad_alloc();
-        const auto misalignment = reinterpret_cast<std::uintptr_t>(block_) % 64;
-        data_ = reinterpret_cast<std::uint32_t*>(static_cast<unsigned char*>(block_) + (64 - misalignment) % 64);
-    }
-    std::uint32_t* data() const { return data_; }
-
-private:
-    void* block_ = nullptr;
-    std::uint32_t* data_ = nullptr;
-};
 
 // Buckets of 16 words, one cache line each: a check, then 15 slots. A group
 // of decisions is looked up in two neighbouring buckets by a hash; when
@@ -366,37 +301,6 @@ private:
     std::size_t inputs_ = 0;
     std::vector<std::int32_t> weights_;
     std::int32_t* current_ = nullptr;
-};
-
-// A table that maps what the mixing says, in 33 steps with the values
-// between them, to what came true under a context.
-class Refiner {
-public:
-    void set_up(std::size_t contexts)
-    {
-        table_.resize(contexts * 33);
-        for (std::size_t i = 0; i < contexts; ++i)
-            for (int j = 0; j < 33; ++j)
-                table_[i * 33 + static_cast<std::size_t>(j)] = static_cast<std::uint16_t>(std::min(65535, squash16((j - 16) * 128)));
-    }
-    int refine(int d, std::size_t context)
-    {
-        const int at = d + 2048;
-        weight_ = at & 127;
-        index_ = context * 33 + static_cast<std::size_t>(at >> 7);
-        return (table_[index_] * (128 - weight_) + table_[index_ + 1] * weight_) >> 7;
-    }
-    void learn(int bit)
-    {
-        const int target = bit ? 65535 : 0;
-        table_[index_] = static_cast<std::uint16_t>(table_[index_] + ((target - table_[index_]) >> 6));
-        table_[index_ + 1] = static_cast<std::uint16_t>(table_[index_ + 1] + ((target - table_[index_ + 1]) >> 6));
-    }
-
-private:
-    std::vector<std::uint16_t> table_;
-    std::size_t index_ = 0;
-    int weight_ = 0;
 };
 
 // The mixing of one kind of decision: buckets per context, an optional small
@@ -516,6 +420,156 @@ private:
     WeightSets first_, second_, third_, last_;
     Refiner by_selector_, by_token_;
     int p1_ = 0, p2_ = 0, p3_ = 0, p_mixed_ = 0;
+};
+
+// The same for kMixedVersion: per context also what usually follows the last
+// bits that its slot saw and how sure the slot is, six sets of weights, and
+// finer steps throughout (field_model.hpp).
+class FinePredictor {
+public:
+    static constexpr std::size_t kMaxContexts = 30;
+
+    std::array<std::uint64_t, kMaxContexts> context{};
+
+    // As those of Predictor; every vote handed in is always mixed.
+    void set_up(std::span<const int> bits, bool with_table, std::size_t selectors, std::span<const std::size_t> longest, bool = false)
+    {
+        contexts_ = bits.size();
+        for (std::size_t i = 0; i < contexts_; ++i)
+            buckets_[i].allocate(bits[i]);
+        if (with_table)
+            table_.assign(4096, 0);
+        longest_.assign(longest.begin(), longest.end());
+        const std::array<std::size_t, kSets> sizes = set_sizes(selectors);
+        for (std::size_t k = 0; k < kSets; ++k)
+            weights_[k].set_up(kInputs, sizes[k], kFirstWeight);
+        last_.assign(selectors * kSets, 65536 / static_cast<std::int32_t>(kSets));
+        history_.assign((selectors * kSlots) << 8, 0);
+        by_selector_.set_up(selectors);
+        by_token_.set_up(65536);
+    }
+    // The bytes of all but the buckets.
+    static std::size_t bytes(std::size_t selectors)
+    {
+        std::size_t weights = 0;
+        for (const std::size_t n : set_sizes(selectors))
+            weights += n * (kInputs + 1) * sizeof(std::int16_t);
+        return weights + (selectors * kSlots << 8) * sizeof(std::uint32_t) + static_cast<std::size_t>(FineRefiner::bytes(65536 + selectors));
+    }
+    void begin() { group_ = kNoGroup; }
+    void open(std::uint64_t key)
+    {
+        if (key == group_)
+            return;
+        group_ = key;
+        opened_ = true;
+        for (std::size_t i = 0; i < contexts_; ++i) {
+            hashes_[i] = hash(context[i], key);
+            prefetch(buckets_[i].place(hashes_[i]));
+        }
+    }
+    int predict(std::uint64_t key, std::size_t slot, std::size_t index, std::size_t s1, std::size_t s2, int match, std::uint64_t token, int repeat, int network,
+                std::pair<int, int> recall = {})
+    {
+        open(key);
+        if (opened_) {
+            opened_ = false;
+            for (std::size_t i = 0; i < contexts_; ++i)
+                group_buckets_[i] = buckets_[i].claim(hashes_[i]);
+        }
+        std::size_t n = contexts_;
+        for (std::size_t i = 0; i < contexts_; ++i)
+            slots_[i] = group_buckets_[i] + slot;
+        if (!table_.empty())
+            slots_[n++] = &table_[index];
+        used_ = n;
+        x_.fill(0);
+        std::size_t seen = 0;
+        std::uint32_t* const histories = &history_[(s1 * kSlots) << 8];
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::uint32_t v = *slots_[i], count = v & 255;
+            outcomes_[i] = histories + (i << 8 | (v >> 8 & 255));
+            if (count != 0) {
+                ++seen;
+                x_[i] = kStretch12[(v ^ 0x80000000u) >> 20];
+                x_[2 * kSlots + i] = static_cast<std::int16_t>(((static_cast<std::int32_t>(v) >> 16) * field_detail::kSure[count]) >> 9);
+            }
+            x_[kSlots + i] = static_cast<std::int16_t>(slot_vote(*outcomes_[i]));
+        }
+        const std::array<int, 6> votes{match, 200, repeat, network, recall.first, recall.second};
+        for (std::size_t k = 0; k < votes.size(); ++k)
+            x_[3 * kSlots + k] = static_cast<std::int16_t>(votes[k]);
+        std::size_t known = 0;
+        for (const std::size_t i : longest_)
+            known += (*slots_[i] & 255) != 0;
+        const std::uint64_t node = key + slot * 0x9E3779B97F4A7C15ULL;
+        const std::array<std::size_t, kSets> sets{s1,
+                                                  s2,
+                                                  s1 * 4 + known,
+                                                  static_cast<std::size_t>(mix(node) >> (64 - kNodeBits)),
+                                                  s1 * (kSlots + 1) + seen,
+                                                  static_cast<std::size_t>(mix(token) >> (64 - kTokenBits))};
+        std::int32_t sum = 0;
+        now_ = &last_[s1 * kSets];
+        for (std::size_t k = 0; k < kSets; ++k) {
+            said_[k] = weights_[k].template mix<kInputs, true>(x_.data(), sets[k], k == 0 ? nullptr : &weights_[0]);
+            sum += (now_[k] >> 4) * said_[k];
+        }
+        const int d = std::clamp(sum >> 12, -kFineMost, kFineMost), p = squash22(d);
+        mixed_ = p >> 6;
+        const int q1 = by_selector_.refine(d, s1), q2 = by_token_.refine(d, static_cast<std::size_t>(mix(token + node) >> 48));
+        return std::clamp((p * 8 + q1 * 3 + q2 * 5) >> 10, kFineLeast, 65535 - kFineLeast);
+    }
+    void update(int bit)
+    {
+        const int target = bit << 12, error = target * 16 - mixed_;
+        turn_ = static_cast<std::uint16_t>(turn_ + 0x9E37);
+        for (std::size_t k = 0; k < kSets; ++k) {
+            weights_[k].template learn<kInputs, true>(x_.data(), target, turn_);
+            now_[k] = std::clamp(now_[k] + ((said_[k] * error + 65536) >> 17), -(1 << 19), (1 << 19) - 1);
+        }
+        by_selector_.learn(bit);
+        by_token_.learn(bit);
+        for (std::size_t i = 0; i < used_; ++i) {
+            // Between the probability and the count, the last bits that the slot saw, from a leading 1.
+            const std::uint32_t v = *slots_[i];
+            std::uint32_t bits = v >> 8 & 255;
+            bits = (bits | (bits == 0 ? 1u : 0u)) << 1 | static_cast<std::uint32_t>(bit);
+            bits = bits > 255 ? (bits & 127) | 128 : bits;
+            std::uint32_t s = v & ~std::uint32_t{0xff00};
+            slot_update(s, bit, 250);
+            *slots_[i] = s | bits << 8;
+            slot_update(*outcomes_[i], bit, 255);
+        }
+    }
+
+private:
+    static constexpr std::uint64_t kNoGroup = ~std::uint64_t{0};
+    // A slot per context and that of the small table; three inputs for each, and the votes.
+    static constexpr std::size_t kSlots = kMaxContexts + 2, kInputs = kSlots * 3 + 8, kSets = 6;
+    static constexpr int kFirstWeight = 700, kNodeBits = 12, kTokenBits = 11;
+    static std::array<std::size_t, kSets> set_sizes(std::size_t selectors)
+    {
+        return {selectors, selectors, selectors * 4, std::size_t{1} << kNodeBits, selectors * (kSlots + 1), std::size_t{1} << kTokenBits};
+    }
+
+    std::size_t contexts_ = 0, used_ = 0;
+    std::array<Buckets, kMaxContexts> buckets_;
+    std::vector<std::uint32_t> table_, history_;
+    std::vector<std::size_t> longest_;
+    std::uint64_t group_ = kNoGroup;
+    bool opened_ = false;
+    std::array<std::uint64_t, kMaxContexts> hashes_{};
+    std::array<std::uint32_t*, kMaxContexts> group_buckets_{};
+    std::array<std::uint32_t*, kSlots> slots_{}, outcomes_{};
+    alignas(64) std::array<std::int16_t, kInputs> x_{};
+    std::array<std::int32_t, kSets> said_{};
+    std::array<field_detail::PacedWeights<6, 200>, kSets> weights_;
+    std::vector<std::int32_t> last_;
+    std::int32_t* now_ = nullptr;
+    FineRefiner by_selector_, by_token_;
+    std::uint16_t turn_ = 0;
+    int mixed_ = 0;
 };
 
 // The small network: inputs from the tokens before pick rows of tables that
@@ -755,70 +809,6 @@ struct Structure {
         above = line;
         line.fill(0);
     }
-};
-
-// Binary arithmetic coder: the interval between two 32-bit numbers is cut at
-// the 16-bit probability of a 1; bytes the two ends share are written out.
-class BitEncoder {
-public:
-    explicit BitEncoder(std::vector<std::uint8_t>& out) : out_(out) {}
-    void encode(int bit, int p)
-    {
-        const std::uint32_t middle = low_ + static_cast<std::uint32_t>((std::uint64_t{high_ - low_} * static_cast<std::uint32_t>(p)) >> 16);
-        if (bit)
-            high_ = middle;
-        else
-            low_ = middle + 1;
-        while (((low_ ^ high_) & 0xff000000u) == 0) {
-            out_.push_back(static_cast<std::uint8_t>(high_ >> 24));
-            low_ <<= 8;
-            high_ = high_ << 8 | 255;
-        }
-    }
-    void finish()
-    {
-        for (int i = 0; i < 4; ++i) {
-            out_.push_back(static_cast<std::uint8_t>(low_ >> 24));
-            low_ <<= 8;
-        }
-    }
-
-private:
-    std::vector<std::uint8_t>& out_;
-    std::uint32_t low_ = 0, high_ = 0xffffffffu;
-};
-
-// Reads zeros past the end of its input: the decoder notices a code that is
-// cut short when the text it makes does not fit.
-class BitDecoder {
-public:
-    explicit BitDecoder(std::span<const std::uint8_t> in) : in_(in)
-    {
-        for (int i = 0; i < 4; ++i)
-            value_ = value_ << 8 | next();
-    }
-    int decode(int p)
-    {
-        const std::uint32_t middle = low_ + static_cast<std::uint32_t>((std::uint64_t{high_ - low_} * static_cast<std::uint32_t>(p)) >> 16);
-        const int bit = value_ <= middle;
-        if (bit)
-            high_ = middle;
-        else
-            low_ = middle + 1;
-        while (((low_ ^ high_) & 0xff000000u) == 0) {
-            low_ <<= 8;
-            high_ = high_ << 8 | 255;
-            value_ = value_ << 8 | next();
-        }
-        return bit;
-    }
-
-private:
-    std::uint32_t next() { return at_ < in_.size() ? in_[at_++] : std::uint32_t{0}; }
-
-    std::span<const std::uint8_t> in_;
-    std::size_t at_ = 0;
-    std::uint32_t low_ = 0, high_ = 0xffffffffu, value_ = 0;
 };
 
 // The classes of one kind of token: their codes along a binary tree whose
@@ -1267,16 +1257,16 @@ inline void make_tree(const std::vector<std::size_t>& order, const std::vector<s
     tree.finish();
 }
 
-// Classes by frequency alone: the `singles` commonest types that come twice
-// or more are classes of their own, the next ones share classes of doubling
-// size, the types that come once are the rare class; the tree has the
-// heaviest classes first.
-inline void classes_by_frequency(const Vocabulary& v, std::size_t singles, ClassTree& tree, std::vector<int>& of_type)
+// Classes by frequency alone: the `singles` commonest types that come
+// `least` times or more are classes of their own, the next ones share classes
+// of doubling size, the types that come fewer times are the rare class; the
+// tree has the heaviest classes first.
+inline void classes_by_frequency(const Vocabulary& v, std::size_t singles, std::uint32_t least, ClassTree& tree, std::vector<int>& of_type)
 {
     const std::size_t n = v.text.size();
     std::vector<std::size_t> frequent;
     for (std::size_t i = 0; i < n; ++i)
-        if (v.uses[i] >= 2)
+        if (v.uses[i] >= least)
             frequent.push_back(i);
     std::stable_sort(frequent.begin(), frequent.end(), [&](std::size_t a, std::size_t b) { return v.uses[a] > v.uses[b]; });
     of_type.assign(n, 0);
@@ -1303,20 +1293,21 @@ inline void classes_by_frequency(const Vocabulary& v, std::size_t singles, Class
 }
 
 // Classes by use, for the words `sequence` (their types, in text order).
-// Exchange clustering: class 0 holds the types that come once and stays as
-// it is; the `wanted` - 2 commonest other types start alone, the rest
+// Exchange clustering: class 0 holds the types that come fewer than `least`
+// times and stays as it is; the `wanted` - 2 commonest other types start alone, the rest
 // together; then, pass after pass and most frequent first, each type moves
 // to the class that makes the sum over pairs of neighbouring classes of
 // n log n, less that of the classes as first and as second of a pair, the
 // largest. The classes are then merged, always the pair that lowers that sum
 // least, and the order in which the merges join them is the order of the
 // leaves.
-inline void classes_by_use(const Vocabulary& v, const std::vector<std::uint32_t>& sequence, std::size_t wanted, ClassTree& tree, std::vector<int>& of_type)
+inline void classes_by_use(const Vocabulary& v, const std::vector<std::uint32_t>& sequence, std::size_t wanted, std::uint32_t least, ClassTree& tree,
+                           std::vector<int>& of_type)
 {
     const std::size_t n = v.text.size();
     std::vector<std::size_t> frequent;
     for (std::size_t i = 0; i < n; ++i)
-        if (v.uses[i] >= 2)
+        if (v.uses[i] >= least)
             frequent.push_back(i);
     std::stable_sort(frequent.begin(), frequent.end(), [&](std::size_t a, std::size_t b) { return v.uses[a] > v.uses[b]; });
     const std::size_t types = frequent.size();  // the type `types` stands for all that come once
@@ -1527,6 +1518,36 @@ inline bool takes_case(const std::string& s)
     return small;
 }
 
+// The case form of a word as it stands, which is left as its type: in small
+// letters where it starts with its only capital (1) or has two or more
+// capitals and no small letter (2).
+inline std::uint8_t take_form(std::string& word)
+{
+    std::size_t capitals = 0, smalls = 0;
+    for (const char c : word) {
+        capitals += is_capital(static_cast<std::uint8_t>(c));
+        smalls += is_small(static_cast<std::uint8_t>(c));
+    }
+    std::uint8_t form = 0;
+    if (capitals == 1 && is_capital(static_cast<std::uint8_t>(word[0])))
+        form = 1;
+    else if (capitals >= 2 && smalls == 0)
+        form = 2;
+    if (form != 0)
+        for (char& c : word)
+            if (is_capital(static_cast<std::uint8_t>(c)))
+                c = static_cast<char>(c + 32);
+    return form;
+}
+// A word from its type and its case form.
+inline void put_form(std::string& word, int form)
+{
+    const std::size_t upto = form == 1 ? std::min<std::size_t>(1, word.size()) : form == 2 ? word.size() : 0;
+    for (std::size_t k = 0; k < upto; ++k)
+        if (is_small(static_cast<std::uint8_t>(word[k])))
+            word[k] = static_cast<char>(word[k] - 32);
+}
+
 // A text cut into tokens: per token (separator, word, separator, word ...)
 // its type, and for words the case form (0 as the type, 1 Capitalised,
 // 2 CAPITALS), for separators the line break a space stands for (0 none,
@@ -1609,20 +1630,7 @@ inline Tokens tokenize(std::span<const std::uint8_t> d, bool split)
         }
         std::string word(d.begin() + static_cast<std::ptrdiff_t>(i), d.begin() + static_cast<std::ptrdiff_t>(j));
         i = j;
-        std::size_t capitals = 0, smalls = 0;
-        for (const char c : word) {
-            capitals += is_capital(static_cast<std::uint8_t>(c));
-            smalls += is_small(static_cast<std::uint8_t>(c));
-        }
-        std::uint8_t form = 0;
-        if (capitals == 1 && is_capital(static_cast<std::uint8_t>(word[0])))
-            form = 1;
-        else if (capitals >= 2 && smalls == 0)
-            form = 2;
-        if (form != 0)
-            for (char& c : word)
-                if (is_capital(static_cast<std::uint8_t>(c)))
-                    c = static_cast<char>(c + 32);
+        const std::uint8_t form = take_form(word);
         t.type.push_back(t.types[0].add(separator));
         t.form.push_back(soft);
         const std::uint32_t id = t.types[1].add(word);
@@ -1648,8 +1656,13 @@ struct Kept {
 };
 inline constexpr std::uint8_t kTakesCase = 1, kHasLineBreak = 2, kMayBeBreak = 4;  // flags of a type
 
-class Coder {
+// Codes the tokens of a text; `Decider` makes the decisions: FinePredictor in
+// kMixedVersion, Predictor before it.
+template <class Decider> class Coder {
 public:
+    static constexpr bool kFine = std::is_same_v<Decider, FinePredictor>;
+
+
     // `pairs`: separator-and-word pairs. The trees of `kept_` must be made.
     // `scale`: the tables may grow 2^scale times past their first limits.
     // `version`: of the code (kFirstVersion to kWordModelVersion).
@@ -1663,14 +1676,28 @@ public:
 
     std::array<Kept, 2> kept_;  // separators, words
 
+    // Has the coder of the tokens' bytes take part (kMixedVersion): for a text
+    // of `bytes` bytes with the primer's, its words split (tokenize) or whole.
+    void add_bytes_coder(std::size_t bytes, bool split)
+    {
+        std::array<bool, 256> is_word{};
+        for (std::size_t c = 0; c < is_word.size(); ++c)
+            is_word[c] = is_word_byte(static_cast<std::uint8_t>(c), !split);
+        mixing_ = std::make_unique<Mixing>(bytes, mixing_detail::TokenBytes::table_bits(bytes, scale_), is_word, split);
+    }
+    // What the last text packed would take by the word coder alone, about.
+    std::uint64_t bytes_alone() const { return mixing_ != nullptr ? static_cast<std::uint64_t>(mixing_->alone >> 19) : 0; }
+
     // Packs `t`, whose types have the classes `of_type`, to `out`. The first
     // `primed` tokens are the primer: learnt from, but not written.
     void encode(const Tokens& t, const std::array<std::vector<int>, 2>& of_type, std::vector<std::uint8_t>& out, std::size_t primed = 0)
     {
         BitEncoder encoder(out);
         encoder_ = &encoder;
+        out_ = &out;
         run(&t, &of_type, primed, {});
-        encoder.finish();
+        if (mixing_ == nullptr)
+            encoder.finish();
     }
     // Unpacks `in` to `output`, which it must fill exactly; throws Damaged
     // otherwise. With `primer`, whose types have the classes `of_type`, its
@@ -1678,8 +1705,10 @@ public:
     void decode(std::span<const std::uint8_t> in, std::span<std::uint8_t> output, const Tokens* primer = nullptr,
                 const std::array<std::vector<int>, 2>* of_type = nullptr)
     {
-        BitDecoder decoder(in);
+        BitDecoder decoder(mixing_ != nullptr ? std::span<const std::uint8_t>{} : in);
         decoder_ = &decoder;
+        if (mixing_ != nullptr)
+            mixing_->in = in;
         run(primer, of_type, primer != nullptr ? primer->type.size() : 0, output);
     }
 
@@ -1707,8 +1736,9 @@ public:
         z.separators = {sl, sh, sl, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh};
         // The fourth version has six contexts more of the text's structure.
         if (structure) {
-            z.words.insert(z.words.end(), 6, high);
-            z.separators.insert(z.separators.end(), 6, sh);
+            constexpr std::size_t more = kFine ? 14 : 6;  // and kMixedVersion eight more of the tokens before
+            z.words.insert(z.words.end(), more, high);
+            z.separators.insert(z.separators.end(), more, sh);
         }
         // The second spelling has five contexts more and four times the buckets.
         z.spelling.assign(second ? 15 : 10, second ? std::min(18 + s, small + 2) : small);
@@ -1737,7 +1767,10 @@ public:
         const auto model = [&](const std::vector<int>& bits) {
             for (const int b : bits)
                 bytes += std::size_t{64} << b;
-            bytes += std::size_t{65536} * 33 * sizeof(std::uint16_t) + (std::size_t{1} << 18);
+            if constexpr (kFine)
+                bytes += FinePredictor::bytes(2 * kSelectors);
+            else
+                bytes += std::size_t{65536} * 33 * sizeof(std::uint16_t) + (std::size_t{1} << 18);
         };
         model(z.words);
         model(z.separators);
@@ -1759,7 +1792,126 @@ public:
     }
 
 private:
-    bool encoding() const { return encoder_ != nullptr; }
+    // The word coder beside the coder of the tokens' bytes (text_mixing.hpp).
+    struct Mixing {
+        Mixing(std::size_t size, int bits, const std::array<bool, 256>& is_word, bool split) : bytes_coder(size, bits, is_word, split, bytes) {}
+
+        mixing_detail::Port words, bytes;  // of the decisions of the two coders
+        mixing_detail::Choice choice;
+        mixing_detail::TokenBytes bytes_coder;
+        std::size_t class_before = 0;
+        // Unpacking: what is left of the code, the stack of the block, the
+        // bytes of text in it so far, and by kind and text the types that came,
+        // as kept (kNoType: of the rare class).
+        std::span<const std::uint8_t> in;
+        mixing_detail::Stack stack;
+        std::size_t block_bytes = mixing_detail::kBlockBytes;
+        std::array<std::unordered_map<std::string, std::uint32_t>, 2> types;
+        // Packing: the types that came, the block that is being coded, and the
+        // cost of the word coder alone, in bits with 16 fractional bits.
+        std::array<std::vector<bool>, 2> came;
+        struct Block {
+            std::size_t from = 0, to = 0;  // tokens
+            std::vector<mixing_detail::Decision> words, bytes;
+            // Per token: where the decisions of each coder end, and those of a
+            // word on the line break before it; the costs; Choice's `matched`.
+            std::vector<std::size_t> words_end, break_end, bytes_end;
+            std::vector<std::int64_t> words_cost, bytes_cost;
+            std::vector<std::uint8_t> matched;
+        } block;
+        std::int64_t alone = 0;
+        std::future<void> bytes_coded;  // last, so that its thread ends first
+    };
+
+    // Packing: starts the block of tokens from `from` on, up to `upto`: the
+    // coder of the bytes takes it on a thread of its own.
+    void start_block(const Tokens& t, const std::array<std::vector<int>, 2>& classes, std::size_t from, std::size_t upto)
+    {
+        Mixing& m = *mixing_;
+        typename Mixing::Block& b = m.block;
+        b.from = b.to = from;
+        for (std::size_t size = 0; b.to < upto && size < mixing_detail::kBlockBytes; ++b.to)
+            size += t.types[b.to & 1].text[t.type[b.to]].size();
+        b.words.clear();
+        b.bytes.clear();
+        b.words_end.clear();
+        b.break_end.clear();
+        b.bytes_end.clear();
+        b.words_cost.clear();
+        b.bytes_cost.clear();
+        b.matched.clear();
+        m.words.given();
+        m.words.keep(&b.words);
+        m.bytes.given();
+        m.bytes.keep(&b.bytes);
+        m.bytes_coded = std::async(std::launch::async, [&m, &b, &t, &classes] {
+            std::string bytes;
+            for (std::size_t i = b.from; i < b.to; ++i) {
+                const std::size_t word = i & 1;
+                const std::uint32_t type = t.type[i];
+                b.matched.push_back(static_cast<std::uint8_t>(m.bytes_coder.matched()));
+                bytes = t.types[word].text[type];
+                if (word != 0)
+                    put_form(bytes, t.form[i]);
+                m.bytes_coder.code(word != 0, bytes, false);
+                const auto cls = static_cast<std::uint32_t>(classes[word][type]);
+                if (!m.came[word][type]) {
+                    m.came[word][type] = true;
+                    m.bytes_coder.code_class(word != 0, cls);
+                }
+                m.bytes_coder.follow(cls);
+                b.bytes_cost.push_back(m.bytes.cost());
+                b.bytes_end.push_back(b.bytes.size());
+            }
+        });
+    }
+    // Packing: ends the block, and with `write` writes its code: a varint of
+    // the bytes of its stack, and the stack.
+    void end_block(const Tokens& t, const std::array<std::vector<int>, 2>& classes, bool write)
+    {
+        Mixing& m = *mixing_;
+        typename Mixing::Block& b = m.block;
+        m.bytes_coded.get();
+        const std::size_t count = b.to - b.from;
+        std::vector<std::uint32_t> before(count), after(count);
+        for (std::size_t q = 0; q < count; ++q) {
+            const std::size_t i = b.from + q;
+            before[q] = m.choice.before(m.class_before, i & 1, b.matched[q]);
+            after[q] = m.choice.after(b.words_cost[q], b.bytes_cost[q]);
+            m.class_before = static_cast<std::size_t>(classes[i & 1][t.type[i]]);
+        }
+        if (!write)
+            return;
+        mixing_detail::Stack stack;
+        const auto push = [&](const std::vector<mixing_detail::Decision>& d, std::size_t from, std::size_t to) {
+            for (std::size_t k = to; k-- > from;)
+                stack.push(static_cast<int>(d[k] & 1), d[k] >> 1);
+        };
+        for (std::size_t q = count; q-- > 0;) {
+            const std::size_t words_from = q == 0 ? 0 : b.break_end[q - 1], bytes_from = q == 0 ? 0 : b.bytes_end[q - 1];
+            push(b.words, b.words_end[q], b.break_end[q]);
+            const int by_words = stack.pop(after[q]);
+            if (by_words != 0)
+                push(b.words, words_from, b.words_end[q]);
+            else
+                push(b.bytes, bytes_from, b.bytes_end[q]);
+            stack.push(by_words, before[q]);
+        }
+        write_varint(*out_, stack.bytes());
+        stack.write(*out_);
+    }
+    // Unpacking: the stack of the next block.
+    void read_block()
+    {
+        Mixing& m = *mixing_;
+        std::size_t at = 0;
+        std::uint64_t size = 0;
+        if (!read_varint(m.in, at, size) || size < 8 || size % 4 != 0 || size > m.in.size() - at)
+            throw Damaged{};
+        m.stack = mixing_detail::Stack(m.in.subspan(at, static_cast<std::size_t>(size)));
+        m.in = m.in.subspan(at + static_cast<std::size_t>(size));
+        m.block_bytes = 0;
+    }
 
     void set_up()
     {
@@ -1810,11 +1962,13 @@ private:
     }
 
     // One decision of `model`: coded when packing, read when unpacking.
-    int decide(Predictor& model, std::uint64_t key, std::size_t slot, std::size_t index, std::size_t s1, std::size_t s2, int match, std::uint64_t token, int repeat, int bit,
+    int decide(Decider& model, std::uint64_t key, std::size_t slot, std::size_t index, std::size_t s1, std::size_t s2, int match, std::uint64_t token, int repeat, int bit,
                int network = 0, std::pair<int, int> recall = {})
     {
         const int p = model.predict(key, slot, index, s1, s2, match, token, repeat, network, recall);
-        if (encoder_ != nullptr)
+        if (mixing_ != nullptr)
+            bit = mixing_->words.code(bit, p);
+        else if (encoder_ != nullptr)
             encoder_->encode(bit, p);
         else
             bit = decoder_->decode(p);
@@ -1830,12 +1984,12 @@ private:
     // the place with the last two letters) and a match: the byte that
     // followed the same last three letters in an earlier spelling of the
     // kind, followed on while it holds and trusted by how long it has.
-    void spell(Predictor& model, std::string& s, std::uint64_t own_class, std::uint64_t class_before, std::uint64_t token_before, std::uint8_t end)
+    void spell(Decider& model, std::string& s, std::uint64_t own_class, std::uint64_t class_before, std::uint64_t token_before, std::uint8_t end)
     {
         const std::size_t kind = end == 0 ? 1 : 0;
         std::uint64_t c1 = 0, c2 = 0, c3 = 0, c4 = 0, c5 = 0, c6 = 0, all = 0;
         std::size_t match_at = 0, match_length = 0;
-        if (!encoding())
+        if (!packing_)
             s.clear();
         for (std::size_t at = 0; at < kMaxToken; ++at) {
             auto& c = model.context;
@@ -1867,7 +2021,7 @@ private:
             }
             model.begin();
             bool agree = predicted >= 0;
-            const std::uint8_t byte = encoding() ? (at < s.size() ? static_cast<std::uint8_t>(s[at]) : end) : std::uint8_t{0};
+            const std::uint8_t byte = packing_ ? (at < s.size() ? static_cast<std::uint8_t>(s[at]) : end) : std::uint8_t{0};
             std::uint32_t value = 1, low = 1;
             std::uint64_t low_key = 0;
             const std::size_t by_place = std::min<std::size_t>(at, 7) * 8;
@@ -1912,7 +2066,7 @@ private:
             }
             if (got == end)
                 return;
-            if (!encoding())
+            if (!packing_)
                 s.push_back(static_cast<char>(got));
             c6 = c5;
             c5 = c4;
@@ -1944,14 +2098,20 @@ private:
         BitEncoder silent(nowhere);
         if (primed > 0)
             encoder_ = &silent;
-        bool packing = encoding();
+        const bool unpacking = encoder == nullptr;
+        packing_ = !unpacking || primed > 0;
         std::array<std::vector<std::uint32_t>, 2> known;  // packing: by type of `t`, the type as kept, once it came
-        if (packing)
+        if (packing_)
             for (std::size_t k = 0; k < 2; ++k)
                 known[k].assign(t->types[k].text.size(), kNoType);
+        if (mixing_ != nullptr && !unpacking)
+            for (std::size_t k = 0; k < 2; ++k)
+                mixing_->came[k].assign(t->types[k].text.size(), false);
+        std::string token_bytes;  // of a token for the coder of the bytes
         const std::size_t window = history_mask_ + 1;
         std::size_t match_at = 0, match_length = 0;
         std::size_t line_before = 0, line = 0;  // where the line before and this line start, in tokens
+        std::uint64_t first_word = 0;  // of the line, plus one
         std::int64_t column = 0, last_width = 72;
         std::array<std::int64_t, 16> widths;
         widths.fill(72);
@@ -1995,14 +2155,14 @@ private:
             prepare_network(0);
 
         for (std::size_t i = 0; i < tokens_; ++i) {
-            if (i == primed && primed > 0) {  // the text itself starts
+            const bool from_text = i < primed || !unpacking;  // the token is known from `t`
+            if (i == primed && primed > 0)                    // the text itself starts
                 encoder_ = encoder;
-                packing = encoding();
-            }
+            packing_ = from_text;
             const std::size_t word = i & 1;
             Kept& kind = kept_[word];
             const ClassTree& tree = kind.tree;
-            Predictor& model = tokens_model_[word];
+            Decider& model = tokens_model_[word];
             const auto identity = [&](std::size_t at) { return identity_[at & history_mask_]; };
 
             // The match: the token that followed the last place where the
@@ -2053,6 +2213,8 @@ private:
             // Contexts.
             const std::uint64_t a1 = before(i, 1), a2 = before(i, 2), a3 = before(i, 3), a4 = before(i, 4), a5 = before(i, 5), a6 = before(i, 6);
             const std::size_t place_in_line = i - line;
+            if (first_word == 0 && word == 0 && i > line)
+                first_word = a1 + 1;
             const std::uint64_t above = place_in_line < line - line_before && i - line_before < window ? std::uint64_t{identity(line_before + place_in_line)} + 1 : 0;
             const auto class_before = [&](std::size_t back) { return back <= i ? std::uint64_t{class_ring[(i - back) & 7]} : std::uint64_t{0x3fff}; };
             const auto form_before = [&](std::size_t back) { return back <= i ? std::uint64_t{form_ring[(i - back) & 7]} : std::uint64_t{0}; };
@@ -2089,6 +2251,16 @@ private:
                     c[20] = hash(54, col, layout_.above[col]);
                     c[21] = hash(55, col, a1);
                 }
+                if constexpr (kFine) {
+                    c[22] = hash(60, a1, a3);
+                    c[23] = hash(61, a1, a3, a5);
+                    c[24] = hash(62, a1, first_word);
+                    c[25] = hash(63, a2, a6);
+                    c[26] = hash(64, a1, k1, k2);
+                    c[27] = hash(65, a1, a4);
+                    c[28] = hash(66, a6, k1);
+                    c[29] = hash(67, hash(a1, a2, a4), hash(a3, a5), a6);
+                }
             } else {  // a1, a3, a5: the words before; a2, a4: the separators before
                 const std::uint64_t k1 = class_before(1), k2 = class_before(3), f1 = form_before(1);
                 const std::uint64_t q1 = i >= 1 ? word_tree.coarse[static_cast<std::size_t>(k1)] : 0, q2 = i >= 3 ? word_tree.coarse[static_cast<std::size_t>(k2)] : 0;
@@ -2117,21 +2289,74 @@ private:
                     c[18] = hash(54, col, layout_.above[col]);
                     c[19] = hash(55, col, a2);
                 }
+                if constexpr (kFine) {
+                    c[20] = hash(60, a1);
+                    c[21] = hash(61, a2, a4, a6);
+                    c[22] = hash(62, a2, first_word);
+                    c[23] = hash(63, a1, a2, a4);
+                    c[24] = hash(64, k1, a2, a4);
+                    c[25] = hash(65, a2, a3);
+                    c[26] = hash(66, k1, k2, a2);
+                    c[27] = hash(67, hash(a1, a2, a3), a4);
+                }
             }
             model.begin();
             std::uint64_t last_key = ~std::uint64_t{0};
             std::uint32_t* record = nullptr;
 
-            // What the packer knows of this token.
+            // What is known of this token before it is coded: all where it is
+            // packed, and where the coder of the bytes read it.
+            const std::string* given_text = nullptr;
             std::uint32_t given = 0, given_kept = kNoType, given_place = 0;
-            int given_class = -1;
-            if (packing) {
+            int given_class = -1, given_form = 0;
+            if (from_text) {
                 given = t->type[i];
+                given_text = &t->types[word].text[given];
                 given_class = (*classes)[word][given];
                 given_kept = known[word][given];
-                if (given_kept != kNoType)
-                    given_place = kind.place[given_kept];
+                given_form = t->form[i];
             }
+            std::uint32_t chance = 0;  // that the word coder codes the token
+            int by_words = 1;
+            if (mixing_ != nullptr) {
+                Mixing& m = *mixing_;
+                if (!unpacking) {
+                    if (i == m.block.to || i == 0) {
+                        if (i != 0)
+                            end_block(*t, *classes, i > primed);
+                        start_block(*t, *classes, i, i < primed ? primed : tokens_);
+                    }
+                } else {
+                    if (i >= primed && m.block_bytes >= mixing_detail::kBlockBytes)
+                        read_block();
+                    chance = m.choice.before(m.class_before, word, m.bytes_coder.matched());
+                    if (!from_text)
+                        by_words = m.stack.pop(chance);
+                    if (from_text) {
+                        m.words.given();
+                    } else if (by_words != 0) {
+                        m.words.read(m.stack);
+                    } else {
+                        m.bytes.read(m.stack);
+                        m.bytes_coder.code(word != 0, token_bytes, true);
+                        if (word != 0)
+                            given_form = take_form(token_bytes);
+                        if (const auto found = m.types[word].find(token_bytes); found == m.types[word].end()) {
+                            given_class = static_cast<int>(m.bytes_coder.code_class(word != 0, 0));
+                            if (static_cast<std::size_t>(given_class) >= tree.count)
+                                throw Damaged{};
+                        } else {
+                            given_kept = found->second;
+                            given_class = given_kept == kNoType ? tree.rare : kind.of_type[given_kept];
+                        }
+                        given_text = &token_bytes;
+                        m.words.given();
+                        packing_ = true;
+                    }
+                }
+            }
+            if (given_kept != kNoType)
+                given_place = kind.place[given_kept];
 
             // One decision of the token: with the vote of the match, with the
             // record of its group, which holds per node when each branch was
@@ -2207,7 +2432,7 @@ private:
                 if (expected < 0)
                     agree = false;
                 int bit = 0;
-                if (packing) {
+                if (packing_) {
                     const auto own = static_cast<std::size_t>(given_class);
                     bit = static_cast<int>((tree.code[own] >> (tree.length[own] - 1 - depth)) & 1);
                 }
@@ -2236,19 +2461,19 @@ private:
             std::uint32_t place = 0;
             if (!rare) {
                 const auto size = static_cast<std::uint32_t>(kind.members[own].size());
-                if (packing)
+                if (packing_)
                     is_new = given_kept == kNoType;
                 if (tree.single[own] || size == 0) {
-                    if (!packing)
+                    if (!packing_)
                         is_new = size == 0;
                 } else {
                     const auto widest = static_cast<std::uint32_t>(width(size));
-                    std::uint32_t wide = packing ? (is_new ? widest + 1 : static_cast<std::uint32_t>(width(given_place + 1))) : 0;
+                    std::uint32_t wide = packing_ ? (is_new ? widest + 1 : static_cast<std::uint32_t>(width(given_place + 1))) : 0;
                     const std::uint64_t first_group = hash(12, own);  // holds the places 0 to 14 whole
                     std::uint32_t passed = 1;
                     for (; passed <= widest; ++passed) {
                         const int expected = agree && expected_class != tree.rare ? static_cast<int>(static_cast<std::uint32_t>(expected_width) > passed) : -1;
-                        int bit = packing ? static_cast<int>(wide > passed) : 0;
+                        int bit = packing_ ? static_cast<int>(wide > passed) : 0;
                         const std::size_t vote = Network::kNodes + static_cast<std::size_t>(hash(41, own, passed) >> 48);
                         const auto wider = [&](std::uint32_t p) { return static_cast<int>(static_cast<std::uint32_t>(width(p + 1)) > passed); };
                         if (recall != nullptr)
@@ -2276,7 +2501,7 @@ private:
                                 in_group = 1;
                             }
                             const int expected = agree ? static_cast<int>(((expected_place + 1) >> j) & 1) : -1;
-                            int bit = packing ? static_cast<int>(((given_place + 1) >> j) & 1) : 0;
+                            int bit = packing_ ? static_cast<int>(((given_place + 1) >> j) & 1) : 0;
                             const auto under = static_cast<std::size_t>(j);
                             const std::size_t vote = Network::kNodes + static_cast<std::size_t>(hash(42, own, wide, value) >> 48);
                             const auto place_bit = [&](std::uint32_t p) { return static_cast<int>(((p + 1) >> j) & 1); };
@@ -2306,8 +2531,8 @@ private:
             std::uint32_t id = 0;
             std::uint8_t flags = 0;
             if (rare || is_new) {
-                if (packing)
-                    spelled = t->types[word].text[given];
+                if (packing_)
+                    spelled = *given_text;
                 spell(spelling_model_[word], spelled, own, word != 0 ? class_before(2) : class_before(1), word != 0 ? a2 : a1, word != 0 ? std::uint8_t{0} : std::uint8_t{'A'});
                 text = &spelled;
                 if (word != 0)
@@ -2328,10 +2553,10 @@ private:
                     kind.place.push_back(static_cast<std::uint32_t>(kind.members[own].size()));
                     kind.members[own].push_back(id);
                     kind.flags.push_back(flags);
-                    if (packing)
+                    if (from_text)
                         known[word][given] = id;
                 } else {
-                    id = packing ? given_kept : kind.members[own][place];
+                    id = packing_ ? given_kept : kind.members[own][place];
                     text = &kind.text[id];
                     flags = kind.flags[id];
                 }
@@ -2350,9 +2575,40 @@ private:
                 cc[5] = hash(5, own, a1);
                 cc[6] = hash(6, a1, a2);
                 case_model_.begin();
-                form = packing ? t->form[i] : 0;
+                form = given_form;
                 if (decide(case_model_, hash(30, 0), 1, 0, 0, 0, 0, 0, 0, form != 0) != 0)
                     form = 1 + decide(case_model_, hash(30, 0), 2, 0, 1, 1, 0, 0, 0, form == 2);
+            }
+
+            // Beside the coder of the bytes: it learns the token where the word
+            // coder read it, and what both paid gives back the choice.
+            if (mixing_ != nullptr) {
+                Mixing& m = *mixing_;
+                if (!unpacking) {
+                    m.block.words_cost.push_back(m.words.cost());
+                    m.block.words_end.push_back(m.block.words.size());
+                    m.alone += m.block.words_cost.back();
+                } else {
+                    const bool first_time = rare ? m.types[word].emplace(*text, kNoType).second : is_new && (m.types[word].emplace(*text, id), true);
+                    if (by_words != 0) {
+                        token_bytes = *text;
+                        if (word != 0)
+                            put_form(token_bytes, form);
+                        m.bytes.given();
+                        m.bytes_coder.code(word != 0, token_bytes, false);
+                        if (first_time)
+                            m.bytes_coder.code_class(word != 0, static_cast<std::uint32_t>(own_class));
+                    }
+                    m.bytes_coder.follow(static_cast<std::uint32_t>(own_class));
+                    m.class_before = own;
+                    const std::uint32_t back = m.choice.after(m.words.cost(), m.bytes.cost());
+                    if (!from_text) {
+                        m.stack.push(by_words, back);
+                        m.words.read(m.stack);
+                        packing_ = false;
+                        m.block_bytes += text->size();
+                    }
+                }
             }
 
             // History.
@@ -2392,15 +2648,18 @@ private:
                 if ((flags & kHasLineBreak) != 0) {
                     line_before = line;
                     line = i + 1;
+                    first_word = 0;
                     last_width = column + static_cast<std::int64_t>(text->find('\n'));
                     widths[width_at++ & 15] = last_width;
                     column = static_cast<std::int64_t>(text->size() - 1 - text->rfind('\n'));
                 } else if ((flags & kMayBeBreak) == 0) {
                     column += size;
                 }
-                if (!packing)
+                if (!from_text)
                     pending = *text;
                 pending_soft = (flags & kMayBeBreak) != 0;
+                if (mixing_ != nullptr && !unpacking)
+                    mixing_->block.break_end.push_back(mixing_->block.words.size());
                 continue;
             }
             int soft = 0;
@@ -2417,7 +2676,7 @@ private:
                 bc[4] = hash(4, near(end - widest), a1);
                 bc[5] = hash(5, near(end - widest), near(end - last_width));
                 break_model_.begin();
-                soft = packing ? t->form[i - 1] : 0;
+                soft = from_text ? t->form[i - 1] : 0;
                 if (decide(break_model_, hash(40, 0), 1, 0, 0, 0, 0, 0, 0, soft != 0) != 0)
                     soft = 1 + decide(break_model_, hash(40, 0), 2, 0, 1, 1, 0, 0, 0, soft == 2);
                 if (soft != 0) {
@@ -2430,7 +2689,13 @@ private:
             } else {
                 column += size;
             }
-            if (!packing) {
+            if (mixing_ != nullptr) {
+                const std::int64_t break_cost = mixing_->words.cost();
+                mixing_->alone += break_cost;
+                if (!unpacking)
+                    mixing_->block.break_end.push_back(mixing_->block.words.size());
+            }
+            if (!from_text) {
                 if (soft == 1)
                     pending.pop_back();
                 if (soft != 0)
@@ -2447,7 +2712,9 @@ private:
                         output[k] = static_cast<std::uint8_t>(output[k] - 32);
             }
         }
-        if (!packing && written != output.size())
+        if (mixing_ != nullptr && !unpacking && tokens_ > 0)
+            end_block(*t, *classes, true);
+        if (unpacking && written != output.size())
             throw Damaged{};
     }
 
@@ -2461,11 +2728,14 @@ private:
     std::string line_break_;
     BitEncoder* encoder_ = nullptr;
     BitDecoder* decoder_ = nullptr;
-    std::array<Predictor, 2> tokens_model_, spelling_model_;  // separators, words
+    std::vector<std::uint8_t>* out_ = nullptr;
+    bool packing_ = false;  // the decisions of the token at hand are given, not read
+    std::unique_ptr<Mixing> mixing_;
+    std::array<Decider, 2> tokens_model_, spelling_model_;  // separators, words
     std::array<Network, 2> networks_;                          // separators, words
     std::array<Recall, 2> recalls_;                            // separators, words
     Structure layout_;
-    Predictor case_model_, break_model_;
+    Decider case_model_, break_model_;
     // The second spelling's match, per kind: every byte spelled so far, where
     // the same three letters were last followed, and how far the match is to
     // be trusted by its length and the half of the byte.
@@ -2775,56 +3045,102 @@ inline void read_moves(std::span<const std::uint8_t> in, std::size_t& at, const 
 // and `tokens` tokens: the tables at `scale` for `version`, and for the
 // vocabulary and what is spelled a byte for each byte of the text (measured:
 // 0.1 to 0.8) and 4 MiB. After the primer, that text and its tokens count
-// too, and what is kept of it.
-inline std::size_t unpack_memory(std::size_t bytes, std::size_t tokens, int scale, std::uint8_t version)
+// too, and what is kept of it. Beside the coder of the tokens' bytes, its
+// tables and the types by their text (about twice the text) count too.
+inline std::size_t unpack_memory(std::size_t bytes, std::size_t tokens, int scale, std::uint8_t version, bool primed = false)
 {
     constexpr std::size_t kPrimerKept = std::size_t{4} << 20;
-    if (version >= kPrimedVersion)
-        return unpack_memory(bytes + word_primer::kBytes, tokens + word_primer::kTokens, scale, kWordModelVersion) + kPrimerKept;
-    return Coder::table_bytes(tokens, scale, version) + bytes + (std::size_t{4} << 20);
+    if (version == kPrimedVersion || primed)
+        return unpack_memory(bytes + word_primer::kBytes, tokens + word_primer::kTokens, scale, version == kPrimedVersion ? kWordModelVersion : version) + kPrimerKept;
+    std::size_t all = (version == kMixedVersion ? Coder<FinePredictor>::table_bytes(tokens, scale, version) : Coder<Predictor>::table_bytes(tokens, scale, version)) + bytes +
+                      (std::size_t{4} << 20);
+    if (version == kMixedVersion)
+        all += static_cast<std::size_t>(mixing_detail::TokenBytes::bytes(bytes, mixing_detail::TokenBytes::table_bits(bytes, scale))) + 2 * bytes +
+               mixing_detail::kBlockBytes;
+    return all;
 }
 
-// The word code of `input` with the words split at underscores and capitals
-// or not, at kPrimedVersion after the primer. With a `memory` limit (0:
-// none), the scale is lowered, down to kMinScale, until unpacking fits into
-// it; empty if it never does.
-inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> input, bool split, int scale, std::uint8_t version, std::size_t memory = 0,
-                                              bool recall_separators = false)
+// Calls `run` with a coder for `version`, made with the arguments that Coder takes.
+template <class Run>
+void with_coder(std::size_t pairs, bool soft_breaks, bool carriage_returns, int scale, std::uint8_t version, bool recall_separators, const Run& run)
 {
+    const auto make = [&]<class Decider>() {
+        Coder<Decider> coder(pairs, soft_breaks, carriage_returns, scale, version, recall_separators);
+        run(coder);
+    };
+    version == kMixedVersion ? make.template operator()<FinePredictor>() : make.template operator()<Predictor>();
+}
+
+// How a text is coded as words.
+struct WordOptions {
+    int scale = 0;
+    std::uint8_t version = kWordModelVersion;
+    std::size_t memory = 0;          // most an unpacker may take; 0: no limit
+    bool recall_separators = false;  // from kWordModelVersion on
+    bool primed = false;             // in kMixedVersion, after the primer
+};
+
+// The word code of `input` with the words split at underscores and capitals
+// or not, at kPrimedVersion after the primer. With a limit on the memory,
+// the scale is lowered, down to kMinScale, until unpacking fits into it;
+// empty if it never does.
+inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> input, bool split, WordOptions options)
+{
+    int& scale = options.scale;
+    std::uint8_t& version = options.version;
     const Tokens t = tokenize(input, split);
-    if (memory != 0) {
+    const bool mixed = version == kMixedVersion, primed = version == kPrimedVersion || (mixed && options.primed);
+    if (options.memory != 0) {
         const std::uint8_t measured = std::max(version, kWordModelVersion);
-        while (scale > kMinScale && unpack_memory(input.size(), t.type.size(), scale, measured) > memory)
+        const auto memory = [&] { return unpack_memory(input.size(), t.type.size(), scale, measured, primed); };
+        while (scale > kMinScale && memory() > options.memory)
             --scale;
-        if (unpack_memory(input.size(), t.type.size(), scale, measured) > memory)
+        if (memory() > options.memory)
             return {};
         if (scale < 0 && version < kFifthVersion)
             version = kFifthVersion;
     }
-    recall_separators = recall_separators && version >= kWordModelVersion;
+    const bool recall_separators = options.recall_separators && version >= kWordModelVersion;
     std::vector<std::uint8_t> out{version, static_cast<std::uint8_t>((t.soft_breaks ? kSoftBreaks : 0) | (t.carriage_returns ? kCarriageReturns : 0) |
-                                                                      (recall_separators ? kRecallSeparators : 0))};
+                                                                      (recall_separators ? kRecallSeparators : 0) | (mixed && !split ? kWholeNames : 0) |
+                                                                      (mixed && primed ? kAfterPrimer : 0))};
     if (version >= kSecondVersion)
         out.push_back(static_cast<std::uint8_t>(scale));
     write_varint(out, t.type.size() / 2);
     std::array<std::vector<int>, 2> of_type;
-    if (version >= kPrimedVersion) {
+    std::uint64_t alone = 0;
+    const std::size_t head = out.size();
+    if (primed) {
         std::array<std::vector<ClassMove>, 2> moves;
         const Tokens all = join_primer(t, of_type, moves);
-        Coder coder(all.type.size() / 2, t.soft_breaks, t.carriage_returns, scale, version, recall_separators);
-        for (std::size_t k = 0; k < 2; ++k) {
-            coder.kept_[k].tree = primer().tree[k];
-            write_moves(out, moves[k], coder.kept_[k].tree.count);
-        }
-        coder.encode(all, of_type, out, primer().tokens.type.size());
+        with_coder(all.type.size() / 2, t.soft_breaks, t.carriage_returns, scale, version, recall_separators, [&](auto& coder) {
+            for (std::size_t k = 0; k < 2; ++k) {
+                coder.kept_[k].tree = primer().tree[k];
+                write_moves(out, moves[k], coder.kept_[k].tree.count);
+            }
+            if (mixed)
+                coder.add_bytes_coder(input.size() + word_primer::kBytes, split);
+            coder.encode(all, of_type, out, primer().tokens.type.size());
+        });
         return out;
     }
-    Coder coder(t.type.size() / 2, t.soft_breaks, t.carriage_returns, scale, version, recall_separators);
-    classes_by_frequency(t.types[0], kSeparatorSingles, coder.kept_[0].tree, of_type[0]);
-    classes_by_use(t.types[1], t.words, scale <= 0 ? kClasses : kLargeClasses, coder.kept_[1].tree, of_type[1]);
-    write_class_tree(out, coder.kept_[0].tree);
-    write_class_tree(out, coder.kept_[1].tree);
-    coder.encode(t, of_type, out);
+    with_coder(t.type.size() / 2, t.soft_breaks, t.carriage_returns, scale, version, recall_separators, [&](auto& coder) {
+        const std::uint32_t least = mixed ? kMixedLeast : 2;
+        classes_by_frequency(t.types[0], kSeparatorSingles, least, coder.kept_[0].tree, of_type[0]);
+        classes_by_use(t.types[1], t.words, scale <= 0 ? kClasses : kLargeClasses, least, coder.kept_[1].tree, of_type[1]);
+        write_class_tree(out, coder.kept_[0].tree);
+        write_class_tree(out, coder.kept_[1].tree);
+        if (mixed)
+            coder.add_bytes_coder(input.size(), split);
+        alone = out.size() - head;
+        coder.encode(t, of_type, out);
+        alone += coder.bytes_alone();
+    });
+    // Where the word coder alone is as good, it unpacks faster.
+    if (mixed && out.size() - head >= alone) {
+        version = kWordModelVersion;
+        return encode_split(input, split, options);
+    }
     return out;
 }
 
@@ -2884,10 +3200,11 @@ inline std::uint32_t repeated_quads(std::span<const std::uint8_t> input)
 // write, 0 for kWordModelVersion; the earlier ones (kFirstVersion has no
 // scale, kFifthVersion is taken for a scale below zero) for tests of their
 // decoders; kPrimedVersion for the code after the primer, which has its
-// words split. `recall_separators`: separators recall theirs too, for the
-// smallest code however long it takes.
+// words split; kMixedVersion for the word coder beside the coder of the
+// tokens' bytes, with `primed` after the primer. `recall_separators`:
+// separators recall theirs too, for the smallest code however long it takes.
 inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> input, int scale = kScaleBySize, std::uint8_t version = 0, std::size_t memory = 0,
-                                              bool recall_separators = false)
+                                              bool recall_separators = false, bool primed = false)
 {
     using namespace word_detail;
     if (version == kFirstVersion)
@@ -2899,8 +3216,9 @@ inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> inpu
     else if (scale < 0 && version < kFifthVersion)
         version = kFifthVersion;
     // The primer's words are split, and the short texts it is for take after it.
-    if (version >= kPrimedVersion)
-        return encode_split(input, true, scale, kPrimedVersion, memory, recall_separators);
+    const WordOptions options{.scale = scale, .version = version, .memory = memory, .recall_separators = recall_separators, .primed = primed};
+    if (version == kPrimedVersion || primed)
+        return encode_split(input, true, options);
     const std::size_t n = input.size();
     std::size_t places = 0;
     for (std::size_t i = 1; i + 1 < n; ++i)
@@ -2912,10 +3230,11 @@ inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> inpu
         while (from > 0 && from < n - length && input[from - 1] != '\n')
             ++from;
         const std::span<const std::uint8_t> sample = input.subspan(from, length);
-        const std::size_t whole = encode_split(sample, false, 0, version, 0, recall_separators).size();
-        split = encode_split(sample, true, 0, version, 0, recall_separators).size() <= whole;
+        const WordOptions trial{.scale = 0, .version = std::min(version, kWordModelVersion), .memory = 0, .recall_separators = recall_separators};
+        const std::size_t whole = encode_split(sample, false, trial).size();
+        split = encode_split(sample, true, trial).size() <= whole;
     }
-    return encode_split(input, split, scale, version, memory, recall_separators);
+    return encode_split(input, split, options);
 }
 
 // Unpacks a word code into `output`, which it must fill exactly; false for
@@ -2923,8 +3242,10 @@ inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> inpu
 inline bool decode_words(std::span<const std::uint8_t> code, std::span<std::uint8_t> output)
 {
     using namespace word_detail;
-    const std::uint8_t flags = kSoftBreaks | kCarriageReturns | (code.size() >= 1 && code[0] >= kWordModelVersion ? kRecallSeparators : 0);
-    if (code.size() < 2 || code[0] < kFirstVersion || code[0] > kPrimedVersion || (code[1] & ~flags) != 0 || output.empty() || output.size() > kMaxWordInput)
+    const bool mixed = !code.empty() && code[0] == kMixedVersion;
+    const std::uint8_t flags = kSoftBreaks | kCarriageReturns | (!code.empty() && code[0] >= kWordModelVersion ? kRecallSeparators : 0) |
+                               (mixed ? kWholeNames | kAfterPrimer : 0);
+    if (code.size() < 2 || code[0] < kFirstVersion || code[0] > kMixedVersion || (code[1] & ~flags) != 0 || output.empty() || output.size() > kMaxWordInput)
         return false;
     std::size_t at = 2;
     int scale = 0;
@@ -2941,22 +3262,31 @@ inline bool decode_words(std::span<const std::uint8_t> code, std::span<std::uint
     if (!read_varint(code, at, pairs) || pairs == 0 || pairs > output.size() || output.size() > pairs * (2 * kMaxToken + 2))
         return false;
     try {
-        const bool primed = code[0] >= kPrimedVersion;
-        Coder coder(static_cast<std::size_t>(pairs) + (primed ? primer().tokens.type.size() / 2 : 0), (code[1] & kSoftBreaks) != 0,
-                    (code[1] & kCarriageReturns) != 0, scale, code[0], (code[1] & kRecallSeparators) != 0);
-        if (primed) {
-            const Primer& p = primer();
-            std::array<std::vector<int>, 2> of_type = p.of_type;
-            for (std::size_t k = 0; k < 2; ++k) {
-                coder.kept_[k].tree = p.tree[k];
-                read_moves(code, at, p.tree[k], of_type[k]);
+        const bool primed = code[0] == kPrimedVersion || (code[1] & kAfterPrimer) != 0, split = (code[1] & kWholeNames) == 0;
+        with_coder(static_cast<std::size_t>(pairs) + (primed ? primer().tokens.type.size() / 2 : 0), (code[1] & kSoftBreaks) != 0,
+                   (code[1] & kCarriageReturns) != 0, scale, code[0], (code[1] & kRecallSeparators) != 0, [&](auto& coder) {
+            if (primed) {
+                const Primer& p = primer();
+                std::array<std::vector<int>, 2> of_type = p.of_type;
+                for (std::size_t k = 0; k < 2; ++k) {
+                    coder.kept_[k].tree = p.tree[k];
+                    read_moves(code, at, p.tree[k], of_type[k]);
+                }
+                if (mixed)
+                    coder.add_bytes_coder(output.size() + word_primer::kBytes, split);
+                coder.decode(code.subspan(at), output, &p.tokens, &of_type);
+                return;
             }
-            coder.decode(code.subspan(at), output, &p.tokens, &of_type);
-            return true;
-        }
-        read_class_tree(code, at, coder.kept_[0].tree);
-        read_class_tree(code, at, coder.kept_[1].tree);
-        coder.decode(code.subspan(at), output);
+            read_class_tree(code, at, coder.kept_[0].tree);
+            read_class_tree(code, at, coder.kept_[1].tree);
+            if (mixed) {
+                for (const Kept& k : coder.kept_)
+                    if (k.tree.count > std::size_t{1} << mixing_detail::kClassBits)
+                        throw Damaged{};
+                coder.add_bytes_coder(output.size(), split);
+            }
+            coder.decode(code.subspan(at), output);
+        });
     } catch (const Damaged&) {
         return false;
     }

@@ -28,6 +28,11 @@ inline constexpr std::uint64_t kVideo = 160 * kMiB;
 // code (at most the size of its regions).
 constexpr std::uint64_t byte_codes_with(std::uint64_t held) { return kByteCodes + held; }
 
+// What the system may keep of the memory that unpacking one stream after the
+// other gives back (object_coding.hpp). The costs of the larger coders hold
+// room for it, so it counts where less than kLittle is left.
+inline constexpr std::uint64_t kGivenBack = std::uint64_t{8} << 20, kLittle = std::uint64_t{32} << 20;
+
 // Token cells (token_coding.hpp): slots of 64 bytes per context, the ring of
 // the latest tokens, and for the tokens' places a few bytes for each byte.
 constexpr std::uint64_t token_cells(int contexts, int slot_bits, int window_bits, std::uint64_t size)
@@ -41,6 +46,13 @@ constexpr std::uint64_t context_models(std::uint64_t size) { return 104 * kMiB +
 constexpr std::uint64_t numbers(std::uint64_t numerals) { return 64 * kMiB + numerals * 12; }
 // Arrays of samples by the coders that fit a time (sample_coding.hpp, quick_picture.hpp).
 constexpr std::uint64_t samples(std::uint64_t bytes) { return 8 * kMiB + bytes; }
+// A picture with trained filters (trained_picture.hpp), whose bands of
+// `samples` samples are decoded side by side, on 16 cores at most counted on:
+// each band's samples twice, and the tables of its channels.
+constexpr std::uint64_t trained(std::uint64_t bands, std::uint64_t samples, std::uint64_t channels)
+{
+    return std::min<std::uint64_t>(bands, 16) * (samples * 4 + channels * 24 * kMiB);
+}
 // The sensor data of a raw photograph, `bytes` bytes of samples: the samples,
 // decoded whole, and the state of the coder.
 constexpr std::uint64_t sensor(std::uint64_t bytes) { return 16 * kMiB + bytes + bytes / 16; }

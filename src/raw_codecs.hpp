@@ -688,7 +688,7 @@ inline bool encode_lossless_banded(const LosslessFrame& f, const std::uint16_t* 
     });
     if (std::find(coded.begin(), coded.end(), 0) != coded.end())
         return false;
-    BitRun all = joined(std::span<const BitRun>(runs), [](std::size_t n, auto&& fn) { sensor_detail::for_each_band(n, fn); });
+    BitRun all = joined(std::span<const BitRun>(runs), [](std::size_t count, auto&& fn) { sensor_detail::for_each_band(count, fn); });
     if (all.count != 0) {
         BitRun pad;
         pad.count = 8 - all.count;

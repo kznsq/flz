@@ -387,7 +387,8 @@ times as long as xz would take; `-s` is `-s1`. The time over goes first to the
 coders above, and then, for each stream that is left to byte codes, to the
 slowest coder for whole streams whose unpacking fits into what is left:
 
-* for text, the word code (from about 130 times xz's time on prose; from
+* for text, the word code beside its coder of bytes (from about 630 times xz's
+  time on prose), else alone (from about 130 times on prose; from
   about 100 times without its recall of the words before; after the primer,
   for texts of 512 bytes to 2 MiB, where 0.17 s more fit), else the
   context models (from about 20 times), else token cells (from about 6 times);
@@ -397,8 +398,9 @@ Their costs stand in [src/unpack_time.hpp](src/unpack_time.hpp), at the slow
 end of what was measured on the Silesia corpus: token cells 80 ns for each byte
 that byte codes would pack the stream to plus 45 ns for each byte of it, the
 context models 700 ns for each such byte; the word code 1,220 ns for each
-byte of the stream alone, and 930 ns without its recall (version 5 of the
-code, which is written where only that fits). The
+byte of the stream alone, 930 ns without its recall (version 5 of the
+code, which is written where only that fits), and 5,800 ns beside the coder of
+bytes (version 8). The
 size that byte codes would pack to is the estimate described above, made
 first from small parts, so that most inputs find quickly that nothing slower
 fits. The slower coders nearly always pack smaller, but not always: byte codes
@@ -413,62 +415,54 @@ whole program), against the fixed codings:
 
 | setting | size | unpack | fixed coding | size | unpack |
 |---|---|---|---|---|---|
-| `-s` (`-s1`) | 45.11 MB | 0.85 s | xz -9e | 48.11 MB | 1.90 s |
-| `-s4` | 44.70 MB | 0.99 s | `-y` | 44.59 MB | 1.19 s |
-| `-s16` | 43.27 MB | 4.9 s | `-z` | 43.46 MB | 5.9 s |
-| `-s32` | 40.55 MB | 21.1 s | `-x` | 40.38 MB | 20.3 s |
-| `-s128` | 37.96 MB | 59 s | | | |
-| `-s1000` | 36.79 MB | 134 s | `-x -m4` | 36.60 MB | 129 s |
+| `-s` (`-s1`) | 43.52 MB | 0.78 s | xz -9e | 48.11 MB | 1.90 s |
+| `-s4` | 41.53 MB | 1.53 s | `-y` | 43.00 MB | 1.14 s |
+| `-s16` | 37.54 MB | 11.8 s | `-z` | 41.87 MB | 6.0 s |
+| `-s32` | 35.26 MB | 26.5 s | `-x` | 39.02 MB | 18.1 s |
+| `-s128` | 28.57 MB | 114 s | `-x -m4` | 26.67 MB | 168 s |
+| `-s1000` | 25.59 MB | 508 s | | | |
+| `-smax` | 25.54 MB | 563 s | | | |
 
-These figures were taken without the coding of programs, records, pictures and
-text apart (kinds 27 to 30 and the model of pictures of kind 25, below). They
-change mozilla most, a tar file of 51.2 MB
-with 134 programs and libraries for Alpha processors:
+What the models of programs, records, molecules, rules and pictures (kinds 25
+and 27 to 32, below) do shows in the single files, with `-x -m4`:
 
-| setting | mozilla without | with |
-|---|---|---|
-| `-s` | 12,667,635 | 11,160,781 |
-| `-s4` | 12,667,635 | 10,966,488 |
-| `-s16` | 12,667,635 | 10,605,800 |
-| `-s32` | 11,552,461 | 10,382,432 |
-| `-s128` | 11,552,461 | 6,828,475 |
-| `-s1000` | 11,552,461 | 6,419,411 |
-| `-y` | 12,663,920 | 11,158,981 |
-| `-x` | 11,480,383 | 10,193,647 |
-| `-x -m4` | 11,468,380 | 6,419,345 |
-
-With `-x -m4` they change these files too:
-
-| file | what it is | without | with | unpack |
+| file | what it is | without them | with them | unpack |
 |---|---|---|---|---|
-| ooffice | a Windows library, 32-bit x86 | 1,866,807 | 1,334,863 | 9.8 s |
-| sao | a star catalogue | 4,262,674 | 3,732,948 | 14.7 s |
-| osdb | a database | 2,354,006 | 2,065,461 | 18.9 s |
-| samba | a tar file of source, with GIF pictures | 2,321,417 | 2,156,395 | 24.0 s |
-| reymont | a PDF file | 740,708 | 737,213 | 2.6 s |
+| mozilla | a tar file with 134 programs and libraries for Alpha processors | 11,468,380 | 6,394,347 | 41 s |
+| nci | a database of molecules | 935,831 | 355,421 | 1.6 s |
+| ooffice | a Windows library, 32-bit x86 | 1,866,807 | 1,327,947 | 9.2 s |
+| sao | a star catalogue | 4,262,674 | 1,866,854 | 8.0 s |
+| osdb | a database | 2,354,006 | 1,826,606 | 16.5 s |
+| samba | a tar file of source, with GIF pictures | 2,321,417 | 2,040,394 | 28.9 s |
+| mr | a magnetic resonance scan | 1,790,063 | 1,384,635 | 0.5 s |
+| x-ray | an X-ray picture | 3,573,440 | 3,455,127 | 1.2 s |
+| reymont | a PDF file | 740,708 | 737,213 | 2.4 s |
 
-So the corpus packs to 30,029,044 bytes with `-x -m4`, where the table has
-36,597,454. The price is the time to unpack: 46 s for mozilla instead of 10 s,
-and 208 s for the corpus instead of 129 s.
+So the corpus packs to 26,672,672 bytes with `-x -m4`, where it would take
+36,597,454 without them. The price is the time to unpack: 41 s for mozilla
+instead of 10 s, and 168 s for the corpus instead of 129 s.
 
-No file of the corpus, nor of 20 files of every kind, took longer to unpack
-than its setting allows, from `-s4` up. `-s` on its own keeps its bytes; on
-files that xz unpacks in a hundredth of a second or less, the start of the
-program decides, and it takes up to 1.2 times xz's time there.
+No file of the corpus took longer to unpack than its setting allows, from
+`-s4` up, nor any of 45 files of every kind with `-s16`. `-s` on its own keeps
+its bytes; on files that xz unpacks in a hundredth of a second or less, the
+start of the program decides, and it takes up to 1.2 times xz's time there.
 
 The time is shared per stream, not per part of one: a tar file of mixed
 files gets one coder for all of it. Pictures and sound keep the quick coders
-of `-s` even where the slower ones would fit: the magnetic resonance picture
-of the corpus comes out 6% larger with `-s1000` than with `-x`.
+of `-s` even where the slower ones would fit, but for the filters trained on a
+picture (kind 25): with them the magnetic resonance scan of the corpus packs
+to 1,385,051 bytes with `-s16`, where `-s` makes 1,900,406.
 
 ### The smallest output: `-smax`
 
 `-smax` (the library's `time_allowed = kNoTimeLimit`) sets no limit on the
 time: the paced coding at the largest time, and each stream coded as with
-`-x -m4` too, on a thread of its own, the smaller kept. The second keeps the
-slower coders of pictures and arrays, which the paced one leaves to the
-quick ones, so `-smax` is never larger than `-x -m4` nor than `-s100000`,
-and packing makes both at once. In an archive the choice
+`-x -m4` and every slow and wide model too, on a thread of its own, the smaller
+kept. The slow coders (the text's two coders side by side, records, trained
+filters, molecules, rules) work in the second coding alone, as both would make
+the same of them. The second also keeps the slower coders of pictures and
+arrays, which the paced one leaves to the quick ones, so `-smax` is never
+larger than `-x -m4`, and packing makes both at once. In an archive the choice
 is made per stream, one for each kind of file. With `-MN` only the paced
 coding is made: the memory of the other is not estimated.
 
@@ -476,22 +470,20 @@ Where that second coding takes the word code, the separators recall the
 separators before too (flag 4 of the word code), which `-x -m4` leaves out
 for its time.
 
-On the Silesia corpus `-smax` gives 30,012,851 bytes, against 30,029,044
-with `-x -m4` and 30,131,606 with `-s1000` (36,583,850, 36,597,454 and
-36,785,386 without the kinds named above, which the comparison that follows
-does not have): the text files take the word
-code with the separators recalling too, 6,649 bytes smaller than with
-`-x -m4` (nearly all on the source code of Samba) in about a quarter more
-time to unpack; the X-ray picture keeps the
-paced coding (0.19% smaller than with `-x -m4`, and unpacked in 0.03 s
-instead of 0.16 s), every other file the `-x -m4` one. On the 20 files of
-every kind, measured before the recall, it is 0.7% smaller than `-x -m4` (37,636,486 bytes against
-37,902,907): a ZIP archive 1.8% smaller and unpacked in 0.1 s instead of
-2.1 s, a 16-bit picture 2.8% smaller, the other files the same. Packing
-both at once on 12 cores took 229 s over the corpus against 186 s with
-`-x -m4`, but two and a half times the processor time and up to twice the
-memory (5.6 GB against 3.0 GB). Unpacking takes the time and memory of the
-coding kept.
+On the Silesia corpus `-smax` gives 25,539,293 bytes, against 26,672,672
+with `-x -m4` and 25,593,454 with `-s1000`. The most comes from the text's two
+coders side by side: the dictionary webster packs 7% smaller than with `-x -m4`,
+the source code of Samba 14%, the novels of Dickens 2%. The wide models of
+instructions and records take 5% off mozilla and 3% off ooffice. On 45 files of
+every kind `-smax` is 0.8% smaller than `-x -m4`: texts 9%, XML documents 8%,
+executables 4%, network models and pictures 0.7%, and raw photographs, JPEG and
+PNG images the same.
+
+The price is time and memory. Over the corpus packing takes 591 s on 12 cores,
+against 254 s with `-x -m4`, and 3.3 times the processor time; unpacking takes
+563 s against 168 s. The largest file, mozilla of 51 MB, needs 12.6 GB to pack
+and 5.7 GB to unpack (4.7 GB and 2.3 GB with `-x -m4`), a text of 41 MB 4.7 GB
+and 3.3 GB.
 
 ### A memory limit for unpacking
 
@@ -528,7 +520,12 @@ at the high end of what was measured:
   tables 10 MiB and 8 bytes per byte of the largest;
 * the record coder the same per slot bucket of 24 contexts, 1.5 to 384 MiB,
   and its lists of places; the model of pictures of 16 contexts, 1 to 256 MiB
-  and 14 MiB, of which it takes at most an eighth of the memory left.
+  and 14 MiB, of which it takes at most an eighth of the memory left;
+* the word code's coder of bytes the same per slot bucket of its contexts, its
+  lists of places, and a block of text; pictures with trained filters the misses
+  of the rows that their bands need and the tables of each band;
+* the tables of molecules the model's 24 MiB or so, their text and the rest; the
+  numbers by rules the unpacked size once more and 16 bytes per number.
 
 A coder that does not fit is left out, as one whose time does not fit; what
 opened data holds counts against what lies inside it. Where two streams
@@ -545,29 +542,24 @@ program less the packed and the unpacked data, the largest of any one file):
 
 | setting | size | unpack | working memory, at most |
 |---|---|---|---|
-| `-s16` | 43.27 MB | 5.0 s | 298 MiB |
-| `-s16 -M256` | 43.48 MB | 4.2 s | 125 MiB |
-| `-s16 -M64` | 46.20 MB | 1.7 s | 52 MiB |
-| `-s16 -M16` | 49.44 MB | 0.9 s | 6 MiB |
-| `-s1000` | 36.79 MB | 134 s | 814 MiB |
-| `-s1000 -M256` | 38.55 MB | 89 s | 223 MiB |
-| `-s1000 -M64` | 45.41 MB | 16.5 s | 58 MiB |
+| `-s16` | 37.54 MB | 11.8 s | 1,187 MiB |
+| `-s16 -M256` | 38.44 MB | 7.0 s | 138 MiB |
+| `-s16 -M64` | 42.02 MB | 1.70 s | 54 MiB |
+| `-s16 -M16` | 49.15 MB | 0.88 s | 14 MiB |
+| `-s1000` | 25.59 MB | 508 s | 5,350 MiB |
+| `-s1000 -M256` | 31.79 MB | 142 s | 236 MiB |
+| `-s1000 -M64` | 40.08 MB | 28.9 s | 64 MiB |
 | xz -9e | 48.11 MB | 1.9 s | its window, up to 64 MiB |
 
-These too are without the kinds named above. With them, mozilla packs with
-`-s16 -M64` to 12,662,616 bytes, against 14,157,975, unpacked with 61 MiB, and
-with `-s1000 -M256` to 10,907,263, against 12,725,789; with `-s1000` alone the
-model of its instructions, of 1 GiB, brings it to 1.6 GiB. The corpus packs
-with `-s1000 -M256` to 35.13 MB.
-
-No file of the corpus, nor of 20 files of every kind, took more working
-memory than its limit. On the 20 files a limit costs less: `-s16 -M64` comes
-out 1.2% larger than `-s16`, `-s1000 -M256` 0.2% larger than `-s1000`. On the
-corpus, the ZIP members inside mozilla need 96 MiB to be written again and
-stay compressed below that (1.5 MB more); webster, 41 MB of text, needs
-90 MiB for the word code at its smallest scale and takes token cells under
-64 MiB (3.3 MB more with `-s1000 -M64`); under 16 MiB the pictures lose
-their quick coders.
+No file of the corpus took more working memory than its limit, nor any of 45
+files of every kind with `-s16 -M64`. On those 45 files that limit costs
+4.3%, most of it on the raw photographs. On the corpus, the ZIP members inside
+mozilla need 96 MiB to be written again and stay compressed below that, and
+the model of its instructions does not fit into 256 MiB beside its sections;
+webster, 41 MB of text, needs 90 MiB for the word code at its smallest scale
+and takes token cells under 64 MiB; under 16 MiB the pictures lose their quick
+coders. What the system keeps of the memory that one stream gives back before
+the next one asks for it counts too where little is left (`kGivenBack`).
 
 The limit counts working memory only: unpacking still holds the packed and
 the unpacked data whole, where xz streams them and holds no more than its
@@ -1859,7 +1851,7 @@ does in an input whose H.264 video it takes (kind 19).
 whatever the coding, and the table holds one region of kind 23, the whole
 unpacked data. The word code follows to the end:
 [src/word_coding.hpp](src/word_coding.hpp) is the definition. In short: a
-version byte (6; 7 after the primer; 5 in codes written before the recall of
+version byte (6; 7 after the primer; 8 beside a coder of bytes; 5 in codes written before the recall of
 the tokens before, 4 before scales below zero, 3 before the structure of the
 text, 2 before the network, 1 before the scale and the second spelling, all
 still read); a flag byte (1: line breaks that stand for a space are flagged
@@ -1893,8 +1885,34 @@ of a small network on the path and the place, which learns as it codes, from
 version 6 with the two votes of the recall of the last 256 words (and with flag
 4 of the last 256 separators): keys of 32 values in 8 bits, weights 2^(key ·
 query − log2(age) / 2) to within 2^−12 of the largest, the weights of their
-inputs in the mixing starting at zero. Only the context models at level 4 write
-this kind. The word code holds no other stream; the stream inside a region of
+inputs in the mixing starting at zero.
+
+Version 8 is the model of version 6 in finer steps, beside a second coder of
+the same tokens, which spells each of them byte by byte from 32 contexts of
+bytes, words and classes ([src/text_mixing.hpp](src/text_mixing.hpp)). The word
+coder keeps 22 bits of every probability instead of 16, takes three votes of
+every context instead of two (also what usually follows the last bits that its
+slot saw), mixes them with six sets of weights, and has eight contexts more
+(`FinePredictor`). The coder of bytes also remembers the fields of the text:
+what stood in the same tag of a markup the last time, or in the same cell of a
+line, by how many separators stand before it (`Fields`). The flags of version 8
+say two things more (8:
+words are whole, not split at underscores and capitals; 16: it comes after the
+primer, and has the moved words in place of the class trees). In place of the
+arithmetic coder's decisions follow blocks, one per 256 KiB of text: a varint
+with the bytes of a stack and the stack, an asymmetric numeral system with a
+state of 64 bits and words of 32. For every token the decoder pops which of the
+two coders has it, then the token as that coder takes it; the other coder
+learns it too, and both say what it would have cost; the decoder pushes the
+choice back with the chance it has now, which returns the bits that the choice
+took. So a token costs what the sum of both coders' chances says, though only
+one of them codes it. The two are chosen by how well each did on the tokens
+before, by the class of the token before and by how long the bytes have
+repeated. Types that come fewer than four times are rare here. It is written
+by `-smax`, and by `-sN` where the time reaches (5.8 µs a byte); where the
+word coder alone is as small, version 6 or 7 is written.
+
+Only the context models at level 4 and those two settings write this kind. The word code holds no other stream; the stream inside a region of
 kind 18 to 22 or 24 may be of kind 23.
 
 **GIF images (kind 25).** Byte 0 is 17 (byte codes and code regions) whatever
@@ -1919,7 +1937,8 @@ of shorter strings, then per string a varint with its step (the number of
 strings before it, clear codes not counted) less that of the one before and a
 varint with its length. Where pictures have flag 8, a byte with *t*, the binary
 logarithm of the buckets per context of that model (10 to 18, and at most the
-bit length of the number of their pixels less 4), a varint with the size of
+bit length of the number of their pixels less 4), plus 64 where the pixels are
+coded as colours, a varint with the size of
 the code of their pixels, and the code follow. Then a whole packed stream, with
 its own byte 0, that unpacks to
 the transformed input without the pixels of pictures with flag 8; it never holds a region of kind 19, 20 or 25 itself,
@@ -1945,8 +1964,21 @@ when the 20 nearest pixels before it, to the left and in the three rows above,
 were the same, or, for a surrounding not seen yet, the 12 nearest, or the 4?
 Where not, the index itself is coded, with the pixels around as expected
 values. The contexts are 1 to 20 of the pixels around, the picture's number,
-and how often the first decisions were right. It takes 350 ns a pixel. The
-encoder uses it with context models at level 4 and where the time of `-sN`
+and how often the first decisions were right. It takes 350 ns a pixel.
+
+As colours, a pixel is not coded by its index, which means another colour in
+the next picture, but by a number of 16 bits made of its colour in the palette:
+the brightness (5 parts of red, 9 of green and 2 of blue of 16) in the high 8
+bits, then red less green and blue less green in 4 bits each, and the next free
+number for colours that would share one. A bit that no colour of the palette
+has is not coded. The palette is the picture's own, which ends where the
+picture's data starts, else that of its file; the decoder finds it in the
+unpacked rest. The first decision takes the pixel that followed the last time
+the most of the same pixels (20, 12 or 4) if the palette holds it, else the one
+to the left. The model is wider (32 contexts, among them that guess and sums of
+the brightness around, in the finer steps of kind 28) and takes 600 ns a pixel.
+
+The encoder uses the model with context models at level 4 and where the time of `-sN`
 allows, when its code is smaller than what the context models make of the same
 pixels: with `-x -m4`, seven animated diagrams pack 15% to 20% smaller than
 without it, five other GIF files up to 12%, and Samba's tar file (below) 7%.
@@ -1997,8 +2029,10 @@ of its code; per section, in order, a varint with its distance from the end of
 the one before (or the start), a varint with its number of bytes (one or more)
 and a varint with the address of the first one, both divided by 4 for Arm;
 then, unless there are none, a byte with *t*, the binary logarithm of the
-buckets per context of the model, and a varint with the size of the sections'
-code; a varint with the number of Alpha files; per file, in order, a varint
+buckets per context of the model, plus 64 for the wide model and for x86 plus
+32, and a varint with the size of the sections' code (without the 32, which is
+read but not written, the values expected of fields of 32 bits count only where
+they are 0); a varint with the number of Alpha files; per file, in order, a varint
 with its distance from the end of the one before (or the start) and a varint
 with its size; then, unless there are none, the same byte and varint; a varint
 with the number of files whose relocation table is left out, per file the same
@@ -2059,6 +2093,18 @@ pointer again after a call are foreseen from their place. The exact
 contexts, and the fields of every operation, are in the source; all of it is
 computed in whole numbers.
 
+*The wide models* (flag 64) work in finer steps: probabilities of 22 bits
+instead of 16 and votes up to a chance of 1 in 60,000 instead of 1 in 3,000;
+only the slot's count and the nearer of the two places in a refining table
+learn from a bit; a set of weights that is used for the first time starts as
+the general one stands then; and the two refining tables are chosen by the
+expected values as well. They have more contexts, among them what the expected
+values foresee: 32 for Arm and Alpha, 48 for x86. The model of Alpha also has
+the names of the functions from the symbol table, and the fields that a load of
+an address makes foreseeable. They code instructions 3% to 7% smaller in about
+one and a half to two times the time, and are taken by `-smax` and by `-sN`
+where the time allows, not by `-x -m4`.
+
 *The code of x86* goes the same way, with 24 contexts and a sixth set of
 weights, by the opcode or by the field and the operands before it. An
 instruction has 1 to 15 bytes. It is coded as its prefixes, one by one, and
@@ -2091,7 +2137,8 @@ checksums (SHA-256 or SHA-1, in each code directory of a signature) when
 every checksum in it is that of its page. It codes the instructions of an
 input with 16 KiB or more of code for one processor, with context models at
 level 4 and, with `-sN` and `-smax`, where the time allows 8 µs an instruction
-of Arm or Alpha, or 2.6 µs a byte of x86, and the context models for the rest,
+of Arm or Alpha, or 2.6 µs a byte of x86 (13 µs and 4.5 µs for the wide models,
+which are asked first), and the context models for the rest,
 and the memory at least the smallest tables; and
 it keeps them only when they are smaller than what the context models make of
 the same code. On 94 programs of macOS (every ninth of 849, of 40.0 MB) `-x
@@ -2107,8 +2154,8 @@ With `-x -m4`, ten x86 programs and libraries of 0.2 to 5.3 MB (for Linux: the
 C library, the C++ library and a cryptographic one; for Mac: an editor and a
 database shell; five for Windows) pack 14% to 28% smaller than with the
 transform of kinds 2 and 3 and the context models, their data coded as records
-(below) included; ooffice of the Silesia corpus, 6.2 MB, packs to 1,334,863 bytes,
-against 1,866,807. Unpacking takes about 2 µs a byte of code: 9.8 s for ooffice
+(below) included; ooffice of the Silesia corpus, 6.2 MB, packs to 1,327,947 bytes,
+against 1,866,807. Unpacking takes about 2 µs a byte of code: 9.2 s for ooffice
 instead of 0.7 s.
 
 **Sections by kind (kind 27).** Byte 0 is 17 (byte codes and code regions)
@@ -2152,7 +2199,7 @@ size in 4 bytes. The changed forms, used when they give the same bytes back:
 Bytes after the last whole record stay at the end. All codings but the
 classic one take the files apart, whatever it gains. Mozilla's tar file in
 the Silesia corpus holds 134 such files beside its ZIP archives. With `-x -m4`
-it packs to 6,419,345 bytes, against 11,468,380 without kinds 27 to 30: the
+it packs to 6,394,347 bytes, against 11,468,380 without kinds 27 to 30: the
 24,230,128 bytes of Alpha code take 3.09 MB of it. With `-y`, which has kind 27
 alone, it packs to 11,158,981 bytes, against 12,663,920.
 
@@ -2162,9 +2209,12 @@ table of records, a database, the data sections of a program.
 [src/record_coding.hpp](src/record_coding.hpp) is the definition. Every byte
 outside long runs of zeros is coded by itself, from its highest bit down, and
 nothing is copied. After the table: a byte with the layout (0 none, 1 records
-of one length, 2 records that start after a byte, 3 after two bytes), then
-the length less 1, the byte, or both bytes; a byte with *t* (10 to 18, and at
-most the bit length of the unpacked size less 5); a varint with the number of
+of one length, 2 records that start after a byte, 3 after two bytes, 4 after
+two bytes with texts in them), then the length less 1, the byte, or both bytes,
+and with layout 4 a byte with the room of a text, a byte with the number of
+texts (1 to 16) and one with the column of each one's length, rising; a byte
+with *t* (10 to 18, and at most the bit length of the unpacked size less 5),
+plus 64 for the wide model; a varint with the number of
 runs of zeros, per run a varint with its distance from the end of the one
 before (or the start) and a varint with its length; and the stream of the range
 coder. The runs lie in order inside the data, and are written as they are read.
@@ -2175,17 +2225,25 @@ bytes before, and with the byte above (the one in the same column of the
 record before) and its neighbours; the byte above that; the high bits of the
 bytes before; and, for records of differing lengths and for none, the word of
 letters and digits that is being written, with the word before, and the classes
-of the bytes since the start of the record. Up to four expected values: what
+of the bytes since the start of the record. In layout 4 the byte at the column of
+a text's length says how many bytes the text has; its bytes take the columns
+after it, at most as many as the room, and what follows the text goes on at the
+column after the room, however long the text was, so that the columns after it
+line up again. Up to four expected values: what
 followed the last places with the same 24, 10 and 5 bytes before, and the byte
 above. One set of weights is chosen by the column, so that the model learns for
 every column which contexts are worth hearing: random bytes, sorted numbers and
-names each have their own.
+names each have their own. The wide model has 40 contexts and the finer steps of
+the wide models of kind 28, and takes half as much time again.
 
 The encoder counts, over four parts of 32 KiB of the data, what adaptive
 counts per column and per byte above would spend on each byte, for every length
 from 2 to 256, for records after each of up to 120 pairs of bytes that are one
 in 8 to 250 of all, and for lines after a line feed; the best three are
-candidates, with none. Data
+candidates, with none, and the best length where it foresees the bytes too. For
+the pairs of bytes it also looks for columns whose byte is the length of a text
+that follows it in nearly every row; the pair that brings the most texts in
+line is a candidate too, and rows with texts are tried both ways. Data
 of up to 1 MiB (runs of zeros of 512 bytes and more not counted) is coded whole
 in every candidate; of larger data four parts of 128 KiB are, and the best
 candidate goes on only where it comes near what the context models make of the
@@ -2194,13 +2252,15 @@ kept; records of more than 1 MiB of data only where they are 1/50 smaller, as
 they unpack at about 2 µs a byte, several times slower than the context models
 on data that packs well. Text, and inputs an eighth or more of which are
 photographs or pictures with coders of their own, are not tried. It takes
-context models at level 4, or with `-sN` time for 2.3 µs a byte and for the
-context models of everything else, which save more for their time.
+context models at level 4, or with `-sN` time for 2.3 µs a byte (3.5 µs for the
+wide model) and for the context models of everything else, which save more for
+their time. Where the wide model may be used, both code the data, and the
+smaller is kept.
 
-On the Silesia corpus the star catalogue sao packs to 3,732,948 bytes as records
-of 28 bytes, against 4,262,674 with the context models, and the database osdb to
-2,065,461 as records that start after the bytes 60 02, against 2,354,006, each
-unpacked in 15 to 19 s instead of 3 to 6 s. Of five databases and tables of macOS of
+On the Silesia corpus, without the rules of kind 32, the star catalogue sao packs
+to 3,732,948 bytes as records of 28 bytes, against 4,262,674 with the context
+models, and the database osdb to 2,065,461 as records that start after the bytes
+60 02, against 2,354,006, each unpacked in 15 to 19 s instead of 3 to 6 s. Of five databases and tables of macOS of
 0.9 to 6 MB, four pack 17% to 48% smaller, and one stays with the context models.
 
 **Text apart (kind 30).** Byte 0 is 17 (byte codes and code regions) whatever
@@ -2229,6 +2289,91 @@ of the bytes of the other data that are not in runs of zeros. The rule comes
 from 13 archives of programs and libraries, packed both ways: of the six it
 splits, five are 0.6% to 1.8% smaller for it and one 0.4% larger; of the seven
 it leaves, none would be smaller, and one would be 12% larger.
+
+**Molecules (kind 31).** Byte 0 is 17 (byte codes and code regions) whatever
+the coding, and the table holds one region of kind 31, the whole unpacked data:
+a text with tables of molecules, as chemical databases give them (MDL molfiles,
+version V2000, alone or in SD files). Such a table is a drawing written as
+numbers: the places of the atoms and the bonds between them.
+[src/molecule_coding.hpp](src/molecule_coding.hpp) is the definition. The table:
+a varint with the size of the rest; a varint with the number of molecules; three
+varints with the kinds of atoms, bonds and counts lines that occur (what stands
+in such a line beside the numbers coded; at most 256, 16 and 256); a varint with
+the size of the code, and the code. Then the packed stream of the rest, the
+input with the byte 1 in place of every table taken out, with its own byte 0; it
+may hold a region of kind 21 or 23, but none of the other kinds that stand for
+the whole data.
+
+The code goes through the engine of kind 28: first the kinds, as text, then the
+molecules. The bonds come first, then every atom is placed from one that it is
+bound to: where the bonds of that atom part evenly and at the usual length; or
+at one of the even turns; or at a turn and a length. What is still off, mostly
+the last digit, follows. Lengths and angles are whole numbers, and sines and
+angles come from turning step by step (CORDIC). A table is taken where writing
+it again gives the same bytes: 1 to 255 atoms in a plane, four digits after the
+point; the others stay in the rest. The encoder takes the tables out where they
+are a quarter of the input or more, in the modes of kind 29. nci of the Silesia
+corpus, 33.6 MB of such files, packs with `-x -m4` to 355,421 bytes instead of
+935,831 and unpacks in 1.6 s instead of 29 s.
+
+**Numbers by rules (kind 32).** Byte 0 is 17 (byte codes and code regions)
+whatever the coding, and the table holds one region of kind 32, the whole
+unpacked data. [src/rule_coding.hpp](src/rule_coding.hpp) is the definition.
+Two rules make the numbers of binary tables short.
+
+*Units.* Numbers with a point are often whole multiples of a unit: cents, a
+thousandth of a second, a step of a scale. Written as floats of 32 or 64 bits
+they look random to their last bits. The encoder looks at a window of 32 KiB in
+every 128 KiB, for records of the lengths at which bytes repeat most and of 4, 8
+and 12 bytes, and at every place of a record for numbers of either size and byte
+order. Their unit is their greatest common divisor, found by Euclid's algorithm
+on the smallest differences between them, with a bound on what rounding has
+left in each step; it is fitted to all numbers and then placed where the most of
+the stretches that each number allows it meet. Where a power of ten times the
+unit is whole, the number is a decimal one, and dividing by that power gives its
+very bits. Angles in radians that were written in degrees or hours, minutes and
+seconds come out right to the last bit by the steps that programs take from one
+to the other. The numbers are then replaced by their whole multiples, in as few
+bytes as they need, the highest first, or by the differences of these where
+that is far shorter; what a number is off by, up to 3 of the smallest steps,
+stands in a byte beside it where that happens in more than one record of 1024,
+and the few numbers that fit nothing are listed whole.
+
+*Lists.* A column of the rows of a database may hold the numbers of a list in
+random order: keys, or anything that rises by even steps once sorted. The
+encoder sorts the column, fits a line to it, and takes the column out. Its code
+says which places of the line are left out and which numbers lie beside it, and
+then the order: a row holds one of the numbers that no row before it held, so
+the more rows there are, the less each costs: 15.2 bits for each of 98,998 keys
+instead of 16.6.
+
+The table: a varint with the number of tables with units; for each, varints with
+the bytes from the end of the one before (or the start) to it, its records, their
+length (4 to 256) and its columns; per column a byte with its place, a byte (bits
+0–3: 0 the multiple times the unit, 1 degrees, 2 hours, 3 decimal; bit 4: 64
+bits, not 32; bit 5: the most significant byte comes first; bit 6: differences;
+bit 7: a byte with the error follows), a byte with the digits after the point, a
+byte with the width of the multiples (1 to 7), 8 bytes with the unit as a float
+of 64 bits, the least significant first, and a varint with the smallest multiple,
+the sign in its lowest bit; then a varint with the count of listed numbers, and
+per number a varint with those of the table between it and the one before, and
+its bytes. Then a byte with the number of lists; unless it is 0, the two bytes
+that the rows start after, a varint with the rows, a varint with the places that
+look like a start but are none, for each of them a varint with the starts since
+the one before, and per list a byte with its place after the start (bit 7: the
+most significant byte comes first), 8 bytes with the first number and 8 with the
+step, in 2^−32, a varint with the size of its code, and the code. Then the
+packed stream of the rest, with its own byte 0, which may hold a region of kind
+21, 22, 23, 29 or 30 but none of the other kinds that stand for the whole data.
+
+All of it is computed in whole numbers, sums, products and quotients of floats
+too ([src/soft_double.hpp](src/soft_double.hpp)), so that every machine gives
+the same bits. The encoder applies a rule where a simple count of the bytes
+says that it saves a sixteenth, in the modes of kind 29. On the Silesia corpus
+the star catalogue sao packs with `-x -m4` to 1,866,854 bytes instead of
+3,732,948, and the database osdb, with its texts in line (kind 29), to 1,826,606
+instead of 2,065,461; a made-up track of 30,000 positions in degrees with six
+decimals packs to half.
 
 **PDF text (kind 24).** Byte 0 is 17 (byte codes and code regions) whatever
 the coding, and the table holds one region of kind 24, the whole unpacked
@@ -2322,8 +2467,9 @@ coder; bit 7: the samples are floats, set only for signed samples of four
 bytes that are no picture), a byte (bits 0–5: the number of low bits left out
 of every value, fewer than a value has bits, 0 for a picture of the picture
 coder, and two fewer at least for one of the quick coder; bit 7: the stretch
-has a code of its own, and a picture is the quick coder's; bit 6, only with
-bit 7 and no picture: the
+has a code of its own, and a picture is the quick coder's; bit 6, for a picture
+without bit 7: it is coded with filters trained on it; with bit 7 and no
+picture: the
 stretch follows the latest stretch before it that has a code of its own and
 follows none itself, which must be of the same width, byte order, sign,
 channels, row and left-out bits, floats or not), a varint with its row (0, or
@@ -2347,6 +2493,33 @@ A picture is coded by the image coder, as the pixels of a PNG image are
 samples of a pixel, of 8 or 16 bits; signed samples are counted from the
 lowest one, so that all run from 0; pictures of 8 bits are coded with the
 pixel networks.
+
+A picture with bit 6 is coded with trained filters;
+[src/trained_picture.hpp](src/trained_picture.hpp) is the definition. Its
+samples are the values counted from 0. The code: a byte with *K*, the number
+of filters of each channel (1 to 32) less one; a byte with *N*, the taps of a
+filter (1 to 128) less one; a byte with the bits left out of the misses that
+are kept; a byte with the binary logarithm of the samples of a band (16 to 26);
+a varint with the size of the code of the filters and that code, weights of
+2^−13; a varint with the size of the code of every band but the last; and the
+bands, whole rows each, which the decoder unpacks side by side. A tap is a
+known sample near the one that is coded, taken as its difference from the
+sample to the left; the taps of a channel are the *N* nearest among those at
+most nine rows and pixels away, those of other channels among them. Every
+filter foretells the sample; their forecasts are joined with weights that are
+the cube of the least sum of squared misses at the 20 nearest known places over
+each one's own. To that is added what the joined forecast has missed by on
+average in three kinds of surroundings, so that a lean to one side is made good.
+The miss is coded as its size in steps, its sign and its bits, each a decision
+mixed by five sets of weights from fourteen contexts and from how often the
+values that it allows have come before: a tone curve leaves values that never come.
+The encoder sorts the samples into *K* groups and trains a filter on each by
+weighted least squares, five times over, each time moving every sample to the
+filter that does best around it. The sums are exact and the equations are
+solved in whole numbers, so every machine writes the same code. With `-x -m4`,
+and where `-sN` leaves 1.05 µs a sample, a picture of 128 samples a row or more
+is coded with 12 filters of 60 taps beside the coding above, and the smaller
+kept; `-smax` tries 24 filters of 112 taps too.
 
 A picture with bit 7 is coded by the quick picture coder;
 [src/quick_picture.hpp](src/quick_picture.hpp) is the definition. Its samples
@@ -2631,9 +2804,18 @@ by [src/program_coding.hpp](src/program_coding.hpp),
 [src/gif_coding.hpp](src/gif_coding.hpp) and
 [src/palette_coding.hpp](src/palette_coding.hpp), the records of kind 29 by
 [src/record_coding.hpp](src/record_coding.hpp), the split of kind 30 by
-[src/text_split.hpp](src/text_split.hpp), and the words of kind 23 by
-[src/word_coding.hpp](src/word_coding.hpp). The pictures and mosaics of the
-quick coder are defined by [src/quick_picture.hpp](src/quick_picture.hpp).
+[src/text_split.hpp](src/text_split.hpp), the molecules of kind 31 by
+[src/molecule_coding.hpp](src/molecule_coding.hpp), the numbers of kind 32 by
+[src/rule_coding.hpp](src/rule_coding.hpp) and
+[src/soft_double.hpp](src/soft_double.hpp), and the words of kind 23 by
+[src/word_coding.hpp](src/word_coding.hpp),
+[src/word_primer.hpp](src/word_primer.hpp) and
+[src/text_mixing.hpp](src/text_mixing.hpp). What the models that decide bit by
+bit have in common stands in
+[src/decision_coding.hpp](src/decision_coding.hpp). The pictures and mosaics of
+the quick coder are defined by [src/quick_picture.hpp](src/quick_picture.hpp),
+pictures with trained filters by
+[src/trained_picture.hpp](src/trained_picture.hpp).
 
 ## Notes
 
