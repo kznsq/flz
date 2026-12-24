@@ -59,8 +59,9 @@ inline constexpr std::int64_t kTokenPacked = 80, kTokenUnpacked = 45;     // tok
 inline constexpr std::int64_t kModelPacked = 700;                         // context models (model.hpp)
 // The word code (word_coding.hpp), per byte of the stream alone: its time
 // follows the text, not what byte codes make of it. Prose is the slow end.
-inline constexpr std::int64_t kWordByte = 1220, kPlainWordByte = 930;  // with its recall of the words before, without
-inline constexpr std::int64_t kMixedWordByte = 5800;                    // beside the coder of the tokens' bytes (text_mixing.hpp)
+// The renamed repeat (word_coding.hpp) adds about 70 to the first and the third.
+inline constexpr std::int64_t kWordByte = 1290, kPlainWordByte = 930;  // with its recall of the words before, without
+inline constexpr std::int64_t kMixedWordByte = 5870;                    // beside the coder of the tokens' bytes (text_mixing.hpp)
 // The primer that a short text may be coded after (word_primer.hpp), once.
 inline constexpr std::int64_t kPrimer = 170'000'000;
 // The list of words that is asked after it (word_list.hpp), once.

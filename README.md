@@ -217,6 +217,15 @@ itself may have been seen twice.
   code 0.2% (prose) to 0.9% (source code) smaller, 0.56% over eleven text
   files, for about 28% more time; `-smax` lets the punctuation and spaces
   between the words recall theirs too, a little smaller again.
+- **Renamed repeats.** Text often repeats a piece with some names swapped:
+  the same loop over `j` in place of `i`, a table row, a log line or a record
+  with other values. An ordinary repeat stops at the first word that differs;
+  this one keeps going, remembers each swap (`i` becomes `j`), and guesses
+  the renamed word from then on. It finds such pieces by their shape, with the
+  words replaced by where they stood before (parameterized matching, from the
+  search for copied program code). Logs and C headers pack 2% smaller, XML,
+  source code and web pages about 1%, prose hardly at all; 0.51% over eleven
+  text files, for about 5% more time.
 - **A primer for short texts.** What the coder learns of a language, a short
   text has to pay for word by word. So for text of 512 bytes to 8 MiB, both
   sides first read the same built-in text of 105 KB (prose, technical writing,

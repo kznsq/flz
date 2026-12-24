@@ -74,6 +74,29 @@ on prose, 0.9% on source code) in about 28% more time to pack and to unpack;
 with `-smax` the separators recall theirs too, 0.08% smaller again in about a
 third more time.
 
+Codes of versions 6 to 8 may also have the renamed repeat (flag 64). The match
+follows an earlier copy only while every token is the same, and text often
+repeats a piece with some names swapped throughout: the same loop over `j` in
+place of `i`, a table row, a log line or a record with other values. The
+renamed repeat stays aligned with such a copy through a word that differs,
+keeps the pair (old word, new word), at most 16, one to one, and from then on
+guesses the token that stood there before, renamed. It finds a copy by the last
+eight tokens as they are or, failing that, by their skeleton, in which the
+separators are themselves and each word is the place where it first stands
+among the eight, the same for two copies under one renaming (parameterized
+matching, B. S. Baker, 1993). It drops the copy at a separator that differs, or
+once new pairs come faster than agreeing tokens pay for them (a new pair costs
+two, an agreeing token pays back one, more than four is too many). Its guess is
+one more vote on every decision of the path and the place, trusted by a table
+of how often it was right, by the length of the copy, whether it has pairs and
+whether the match agrees. On the eleven text files the word code gets 0.51%
+smaller for about 5% more time: logs and C headers 2%, chemical records, XML,
+source code and web pages 1% to 1.4%, man pages 0.8%, prose 0.03% to 0.4%.
+Through the whole program, on ten of these files and Silesia's samba, `-x -m4`
+packs 0.83% smaller (samba 1.4%), and `-smax`, where the coder beside the bytes
+already knows much of it, 0.26% (logs 1.0%, C headers 0.7%, source code 0.5%,
+XML and web pages 0.4%, prose under 0.1%).
+
 Text of 512 bytes to 8 MiB is coded as words after a primer too (version 7),
 and the smaller of the two is kept: both ends first code the same built-in text
 of 105 KB, to nowhere, and start on the real text with the words, their
@@ -424,10 +447,10 @@ slowest coder for whole streams whose unpacking fits into what is left:
 Their costs stand in [src/unpack_time.hpp](src/unpack_time.hpp), at the slow
 end of what was measured on the Silesia corpus: token cells 80 ns for each byte
 that byte codes would pack the stream to plus 45 ns for each byte of it, the
-context models 700 ns for each such byte; the word code 1,220 ns for each
-byte of the stream alone, 930 ns without its recall (version 5 of the
-code, which is written where only that fits), and 5,800 ns beside the coder of
-bytes (version 8). The
+context models 700 ns for each such byte; the word code 1,290 ns for each
+byte of the stream alone, 930 ns without its recall and its renamed repeat
+(version 5 of the code, which is written where only that fits), and 5,870 ns
+beside the coder of bytes (version 8). The
 size that byte codes would pack to is the estimate described above, made
 first from small parts, so that most inputs find quickly that nothing slower
 fits. The slower coders nearly always pack smaller, but not always: byte codes
@@ -1904,7 +1927,8 @@ text, 2 before the network, 1 before the scale and the second spelling, all
 still read); a flag byte (1: line breaks that stand for a space are flagged
 after the next word; 2: line breaks are CR LF; 4, from version 6 on: the
 separators recall the separators before as the words recall the words; 32, only
-after the primer: the list of words is asked); from
+after the primer: the list of words is asked; 64, from version 6 on: the renamed
+repeat votes); from
 version 2 on, a byte with the scale (0 to 6): the limits of the tables' sizes
 are raised by that many doublings; from version 5 on a signed byte (−6 to 6),
 which below zero lowers them by that many doublings, for unpacking in less
@@ -1937,7 +1961,12 @@ of a small network on the path and the place, which learns as it codes, from
 version 6 with the two votes of the recall of the last 256 words (and with flag
 4 of the last 256 separators): keys of 32 values in 8 bits, weights 2^(key ·
 query − log2(age) / 2) to within 2^−12 of the largest, the weights of their
-inputs in the mixing starting at zero.
+inputs in the mixing starting at zero; with flag 64 also with the vote of the
+renamed repeat (class `RenamedRepeat`: keys of 8 tokens in two tables of as
+many entries as the match's, the exact key tried first; its trust kept per kind
+of token, part of the code and 96 states, starting at one half; in versions 6
+and 7 its input in the mixing starts at zero, in version 8 it takes the spare
+input of the votes).
 
 Version 8 is the model of version 6 in finer steps, beside a second coder of
 the same tokens, which spells each of them byte by byte from 32 contexts of

@@ -173,7 +173,8 @@
 // trees of the primer, the separators, then the words, of the primer that
 // change their class (write_moves); then the range-coded decisions to the end.
 // After the primer the flag byte may have 32: the list of words is asked, from
-// the first word of the primer on.
+// the first word of the primer on. From kWordModelVersion on it may have 64:
+// the renamed repeat votes on every decision of a token.
 // kMixedVersion has two more flags (8: words are whole, not split at
 // underscores and capitals, which the second coder has to know; 16: after the
 // primer, with the moved words in place of the class trees), and in place of
@@ -236,6 +237,7 @@ inline constexpr std::size_t kHistoryBits = 25;  // the decoder keeps at most th
 inline constexpr std::uint8_t kSoftBreaks = 1, kCarriageReturns = 2, kRecallSeparators = 4;  // flag byte
 inline constexpr std::uint8_t kWholeNames = 8, kAfterPrimer = 16;                              // and of kMixedVersion
 inline constexpr std::uint8_t kWordList = 32;  // after the primer, in both versions that may have it: the list of words is asked
+inline constexpr std::uint8_t kRenamed = 64;   // from kWordModelVersion on: the renamed repeat votes too
 inline constexpr std::uint32_t kMixedLeast = 4;  // in kMixedVersion, a type that comes fewer times is of the rare class
 inline constexpr std::uint8_t kSingleType = 1, kRareClass = 2;        // class flags
 inline constexpr std::size_t kNoVote = ~std::size_t{0};            // a decision the network does not vote on
@@ -325,7 +327,8 @@ public:
     // `bits`: per context, the binary logarithm of its number of buckets.
     // `longest`: the contexts whose being known chooses the third set of weights.
     // `recall`: the two votes of the recall are mixed too.
-    void set_up(std::span<const int> bits, bool with_table, std::size_t selectors, std::span<const std::size_t> longest, bool recall = false)
+    // `renamed`: the vote of the renamed repeat is mixed too, last.
+    void set_up(std::span<const int> bits, bool with_table, std::size_t selectors, std::span<const std::size_t> longest, bool recall = false, bool renamed = false)
     {
         contexts_ = bits.size();
         for (std::size_t i = 0; i < contexts_; ++i)
@@ -333,8 +336,9 @@ public:
         if (with_table)
             table_.assign(4096, 0);
         longest_.assign(longest.begin(), longest.end());
-        inputs_ = contexts_ + (with_table ? 1 : 0) + 4 + (recall ? 2 : 0);
-        const std::size_t quiet = recall ? 2 : 0;
+        renamed_ = renamed;
+        inputs_ = contexts_ + (with_table ? 1 : 0) + 4 + (recall ? 2 : 0) + (renamed ? 1 : 0);
+        const std::size_t quiet = (recall ? 2 : 0) + (renamed ? 1 : 0);
         first_.set_up(inputs_, selectors, 16384, quiet);
         second_.set_up(inputs_, selectors, 16384, quiet);
         third_.set_up(inputs_, selectors * 4, 16384, quiet);
@@ -357,9 +361,9 @@ public:
     }
     // The probability, in 16 bits, that the decision at `slot` (1 to 15) of
     // the group `key` is 1. `index`: the place in the small table. `match`,
-    // `repeat`, `network` and `recall`: votes handed in. `token`: a context for refining.
+    // `repeat`, `network`, `recall` and `renamed`: votes handed in. `token`: a context for refining.
     int predict(std::uint64_t key, std::size_t slot, std::size_t index, std::size_t s1, std::size_t s2, int match, std::uint64_t token, int repeat, int network,
-                std::pair<int, int> recall = {})
+                std::pair<int, int> recall = {}, int renamed = 0)
     {
         open(key);
         if (opened_) {
@@ -384,6 +388,8 @@ public:
         x_[n + 3] = network;
         x_[n + 4] = recall.first;
         x_[n + 5] = recall.second;
+        if (renamed_)
+            x_[inputs_ - 1] = renamed;
         std::size_t known = 0;
         for (const std::size_t i : longest_)
             known += (*slots_[i] & 255) != 0;
@@ -424,7 +430,8 @@ private:
     std::array<std::uint64_t, kMaxContexts> hashes_{};
     std::array<std::uint32_t*, kMaxContexts> group_buckets_{};
     std::array<std::uint32_t*, kMaxContexts + 1> slots_{};
-    std::array<std::int32_t, kMaxContexts + 7> x_{};
+    std::array<std::int32_t, kMaxContexts + 8> x_{};
+    bool renamed_ = false;
     std::array<std::int32_t, 3> mixed_{};
     WeightSets first_, second_, third_, last_;
     Refiner by_selector_, by_token_;
@@ -441,7 +448,7 @@ public:
     std::array<std::uint64_t, kMaxContexts> context{};
 
     // As those of Predictor; every vote handed in is always mixed.
-    void set_up(std::span<const int> bits, bool with_table, std::size_t selectors, std::span<const std::size_t> longest, bool = false)
+    void set_up(std::span<const int> bits, bool with_table, std::size_t selectors, std::span<const std::size_t> longest, bool = false, bool = false)
     {
         contexts_ = bits.size();
         for (std::size_t i = 0; i < contexts_; ++i)
@@ -478,7 +485,7 @@ public:
         }
     }
     int predict(std::uint64_t key, std::size_t slot, std::size_t index, std::size_t s1, std::size_t s2, int match, std::uint64_t token, int repeat, int network,
-                std::pair<int, int> recall = {})
+                std::pair<int, int> recall = {}, int renamed = 0)
     {
         open(key);
         if (opened_) {
@@ -505,7 +512,7 @@ public:
             }
             x_[kSlots + i] = static_cast<std::int16_t>(slot_vote(*outcomes_[i]));
         }
-        const std::array<int, 6> votes{match, 200, repeat, network, recall.first, recall.second};
+        const std::array<int, 7> votes{match, 200, repeat, network, recall.first, recall.second, renamed};
         for (std::size_t k = 0; k < votes.size(); ++k)
             x_[3 * kSlots + k] = static_cast<std::int16_t>(votes[k]);
         std::size_t known = 0;
@@ -922,6 +929,147 @@ inline void recall_dots(const std::int8_t* keys, std::size_t count, const std::i
 // classes under a node are a range: the counts by class are kept in a tree
 // of sums as tokens come and go, and the tokens of weight above zero leave
 // a list as the path leaves their classes. Whole numbers throughout.
+// The renamed repeat (kRenamed). The match follows an earlier copy only
+// while every token is the same; text often repeats a piece with some names
+// swapped throughout (the same loop over j in place of i, a table row or a
+// record with other values). The renamed repeat stays aligned with such a
+// copy through a word that differs and keeps the pair (old word, new word);
+// from then on it guesses the token that stood there before, renamed. The
+// pairs are one to one: a word another pair has taken is not guessed for
+// itself. A copy is found by the last kKey tokens as they are or, failing
+// that, by their skeleton, in which separators are themselves and each word
+// is the place where it first stands among them, the same for two copies
+// under one renaming (parameterized matching, B. S. Baker, 1993). The copy
+// is dropped at a separator that differs, at more than kPairs pairs, or once
+// new pairs come faster than agreeing tokens pay for them.
+//
+// On eleven texts the word code gets 0.5% smaller for about 5% more time:
+// logs and C headers 2%, records, XML, source and HTML 1% to 1.4%, prose
+// close to nothing.
+class RenamedRepeat {
+public:
+    static constexpr int kKey = 8;  // tokens in either key
+    static constexpr std::size_t kPairs = 16;
+    static constexpr int kMisses = 4;  // a new pair costs 2, an agreeing token pays back 1
+    static constexpr std::size_t kStates = 32;  // of state(): how long the copy agrees, and whether it has pairs
+
+    void set_up(int bits)
+    {
+        bits_ = bits;
+        exact_.assign(std::size_t{1} << bits, 0);
+        skeleton_.assign(std::size_t{1} << bits, 0);
+    }
+    static std::size_t bytes(int bits) { return 2 * (std::size_t{1} << bits) * sizeof(std::uint32_t); }
+
+    // Before token `i` (tokens alternate separator, word: words stand at odd
+    // places): follows the copy with token i - 1, or looks for a new copy
+    // within the last `window` tokens. `identity(at)`: the token at `at`.
+    template <class Identity> void next(std::size_t i, std::size_t window, const Identity& identity)
+    {
+        if (at_ != 0 && i > 0)
+            follow(identity(at_), identity(i - 1), (i - 1) & 1);
+        if (i < static_cast<std::size_t>(kKey))
+            return;
+        std::uint64_t exact = 0x5bd1e995, skeleton = 0x5bd1e995;
+        for (int k = 0; k < kKey; ++k) {
+            const std::size_t at = i - 1 - static_cast<std::size_t>(k);
+            const std::uint64_t self = std::uint64_t{identity(at)} * 2 + 1;
+            exact = hash(exact, self);
+            if ((at & 1) == 0) {
+                skeleton = hash(skeleton, self);
+                continue;
+            }
+            int first = k;
+            for (int m = k + 1; m < kKey; ++m)
+                if (identity(i - 1 - static_cast<std::size_t>(m)) == identity(at))
+                    first = m;
+            skeleton = hash(skeleton, static_cast<std::uint64_t>(first) * 2);
+        }
+        std::uint32_t& by_exact = exact_[static_cast<std::size_t>(exact >> (64 - bits_))];
+        std::uint32_t& by_skeleton = skeleton_[static_cast<std::size_t>(skeleton >> (64 - bits_))];
+        const std::uint32_t found = by_exact != 0 && i - by_exact + 40 < window ? by_exact : by_skeleton;
+        if (at_ == 0 && found != 0 && i - found + 40 < window)
+            align(found, i, identity);
+        by_exact = static_cast<std::uint32_t>(i);
+        by_skeleton = static_cast<std::uint32_t>(i);
+    }
+    // The token the copy guesses next, 0 for none.
+    template <class Identity> std::uint32_t guess(const Identity& identity) const
+    {
+        if (at_ == 0)
+            return 0;
+        const std::uint32_t old = identity(at_);
+        if (const int k = find(old_, old); k >= 0)
+            return new_[static_cast<std::size_t>(k)];
+        return find(new_, old) >= 0 ? 0 : old;
+    }
+    std::size_t state() const { return std::min<std::size_t>(length_, 15) + (pairs_ > 0 ? 16 : 0); }
+
+private:
+    int find(const std::array<std::uint32_t, kPairs>& in, std::uint32_t v) const
+    {
+        for (std::size_t k = 0; k < pairs_; ++k)
+            if (in[k] == v)
+                return static_cast<int>(k);
+        return -1;
+    }
+    void drop()
+    {
+        at_ = 0;
+        length_ = 0;
+        misses_ = 0;
+        pairs_ = 0;
+    }
+    void follow(std::uint32_t old, std::uint32_t got, std::size_t is_word)
+    {
+        const int k = find(old_, old);
+        const std::uint32_t guessed = k >= 0 ? new_[static_cast<std::size_t>(k)] : find(new_, old) >= 0 ? 0 : old;
+        if (got == guessed) {
+            misses_ = std::max(0, misses_ - 1);
+        } else if (is_word != 0 && k < 0 && find(new_, got) < 0 && pairs_ < kPairs && misses_ + 2 <= kMisses) {
+            old_[pairs_] = old;
+            new_[pairs_] = got;
+            ++pairs_;
+            misses_ += 2;
+        } else {
+            drop();
+            return;
+        }
+        ++at_;
+        length_ = std::min<std::size_t>(length_ + 1, 1000);
+    }
+    // Aligns token `i` with `q`, which followed the same key, if the kKey
+    // tokens before both agree under one renaming.
+    template <class Identity> void align(std::size_t q, std::size_t i, const Identity& identity)
+    {
+        pairs_ = 0;
+        for (int k = 0; k < kKey; ++k) {
+            const std::size_t back = 1 + static_cast<std::size_t>(k);
+            const std::uint32_t a = identity(q - back), b = identity(i - back);
+            const int ka = find(old_, a), kb = find(new_, b);
+            if (a == b && ka < 0 && kb < 0)
+                continue;
+            if (ka < 0 && kb < 0 && ((i - back) & 1) != 0 && pairs_ < kPairs) {
+                old_[pairs_] = a;
+                new_[pairs_] = b;
+                ++pairs_;
+            } else if (ka < 0 || ka != kb) {
+                pairs_ = 0;
+                return;
+            }
+        }
+        at_ = q;
+        length_ = 0;
+        misses_ = 0;
+    }
+
+    std::vector<std::uint32_t> exact_, skeleton_;  // where the token after the same key stood last
+    int bits_ = 0;
+    std::size_t at_ = 0, length_ = 0, pairs_ = 0;
+    int misses_ = 0;
+    std::array<std::uint32_t, kPairs> old_{}, new_{};
+};
+
 class Recall {
 public:
     static constexpr std::size_t kWindow = 256;
@@ -1701,6 +1849,8 @@ public:
         if (mixing_ != nullptr)
             mixing_->bytes_coder.ask_word_list();
     }
+    // From here on, before the first token: the renamed repeat votes too (kRenamed).
+    void follow_renamed() { renamed_ = true; }
     // What the last text packed would take by the word coder alone, about.
     std::uint64_t bytes_alone() const { return mixing_ != nullptr ? static_cast<std::uint64_t>(mixing_->alone >> 19) : 0; }
 
@@ -1797,7 +1947,7 @@ public:
         if (network)
             bytes += 2 * Network::bytes(z.bits, scale, structure ? Network::kInputs : 16);
         if (version >= kWordModelVersion)
-            bytes += 2 * Recall::bytes(4096);
+            bytes += 2 * Recall::bytes(4096) + RenamedRepeat::bytes(z.match);
         if (second)
             bytes += 2 * (std::size_t{1} << z.spelled) * sizeof(std::uint32_t);
         bytes += (std::size_t{48} << z.last) * sizeof(std::uint32_t);
@@ -1941,8 +2091,8 @@ private:
         const std::vector<int>& break_bits = z.breaks;
         const std::array<std::size_t, 3> first_three{1, 2, 3};
         const std::array<std::size_t, 1> pair_only{1};
-        tokens_model_[1].set_up(wb, true, 2 * kSelectors, first_three, recall_[1]);
-        tokens_model_[0].set_up(sb, true, 2 * kSelectors, pair_only, recall_[0]);
+        tokens_model_[1].set_up(wb, true, 2 * kSelectors, first_three, recall_[1], renamed_);
+        tokens_model_[0].set_up(sb, true, 2 * kSelectors, pair_only, recall_[0], renamed_);
         spelling_model_[1].set_up(spelling, false, second_ ? 2 * kSelectors : kSelectors, first_three);
         spelling_model_[0].set_up(spelling, false, second_ ? 2 * kSelectors : kSelectors, first_three);
         if (network_)
@@ -1967,6 +2117,12 @@ private:
         identity_.assign(history_mask_ + 1, 0);
         match_bits_ = z.match;
         match_table_.assign(std::size_t{1} << match_bits_, 0);
+        if (renamed_) {
+            renamed_repeat_.set_up(match_bits_);
+            for (auto& kind : renamed_trust_)
+                for (auto& part : kind)
+                    part.fill(32768);
+        }
         followed_bits_ = z.followed;
         for (std::size_t k = 0; k < followed_.size(); ++k)
             followed_[k].assign(std::size_t{1} << (k == 2 ? followed_bits_ - 2 : followed_bits_), 0);
@@ -1979,9 +2135,9 @@ private:
 
     // One decision of `model`: coded when packing, read when unpacking.
     int decide(Decider& model, std::uint64_t key, std::size_t slot, std::size_t index, std::size_t s1, std::size_t s2, int match, std::uint64_t token, int repeat, int bit,
-               int network = 0, std::pair<int, int> recall = {})
+               int network = 0, std::pair<int, int> recall = {}, int renamed = 0)
     {
-        const int p = model.predict(key, slot, index, s1, s2, match, token, repeat, network, recall);
+        const int p = model.predict(key, slot, index, s1, s2, match, token, repeat, network, recall, renamed);
         chance_ = p;
         if (mixing_ != nullptr)
             bit = mixing_->words.code(bit, p);
@@ -2225,6 +2381,29 @@ private:
                 }
                 entry = static_cast<std::uint32_t>(i);
             }
+            // The renamed repeat: what it guesses, as the match below.
+            bool r_agree = false;
+            int r_class = -1;
+            std::uint32_t r_place = 0, r_code = 0, r_length = 0;
+            int r_width = 0;
+            if (renamed_) {
+                renamed_repeat_.next(i, window, identity);
+                if (const std::uint32_t id = renamed_repeat_.guess(identity); id != 0) {
+                    if (id >= kRareBase) {
+                        r_class = tree.rare;
+                    } else {
+                        const std::size_t type = (id - 2) >> 1;
+                        r_class = kind.of_type[type];
+                        r_place = kind.place[type];
+                        r_width = width(r_place + 1);
+                    }
+                    if (r_class >= 0) {
+                        r_agree = true;
+                        r_code = tree.code[static_cast<std::size_t>(r_class)];
+                        r_length = tree.length[static_cast<std::size_t>(r_class)];
+                    }
+                }
+            }
             bool agree = false;  // the token is, so far, the one the match expects
             int expected_class = -1;
             std::uint32_t expected_place = 0, expected_code = 0, expected_length = 0;
@@ -2401,7 +2580,7 @@ private:
             Network& network = networks_[word];
             Recall* const recall = recall_[word] ? &recalls_[word] : nullptr;
             std::pair<int, int> recalled{};  // the votes of the recall on the next decision
-            const auto step = [&](std::uint64_t key, std::size_t slot, std::size_t s1, std::size_t part, int expected, int bit, std::size_t vote) {
+            const auto step = [&](std::uint64_t key, std::size_t slot, std::size_t s1, std::size_t part, int expected, int bit, std::size_t vote, int r_expected) {
                 if (key != last_key) {  // the buckets start to come while the record is read
                     last_key = key;
                     model.open(key);
@@ -2436,7 +2615,21 @@ private:
                         repeat = -repeat;
                 }
                 const bool voted = network_ && vote != kNoVote;
-                bit = decide(model, key, slot, (ago0 * 32 + ago1) * 4 + part, s1, s2, match, token, repeat, bit, voted ? network.vote(vote) : 0, recalled);
+                int renamed = 0;
+                std::size_t r_state = 0;
+                if (r_expected >= 0) {
+                    r_state = renamed_repeat_.state() + (expected < 0 ? 0 : expected == r_expected ? 1 : 2) * RenamedRepeat::kStates;
+                    renamed = kStretch12[static_cast<std::size_t>(renamed_trust_[word][part][r_state] >> 4)];
+                    if (r_expected == 0)
+                        renamed = -renamed;
+                }
+                bit = decide(model, key, slot, (ago0 * 32 + ago1) * 4 + part, s1, s2, match, token, repeat, bit, voted ? network.vote(vote) : 0, recalled, renamed);
+                if (r_expected >= 0) {
+                    std::uint16_t& trust = renamed_trust_[word][part][r_state];
+                    trust = static_cast<std::uint16_t>(trust + (((r_expected == bit ? 65535 : 0) - trust) >> 6));
+                    if (r_expected != bit)
+                        r_agree = false;
+                }
                 if (voted)
                     network.learn(bit);
                 if (taken_last >= 0)
@@ -2467,6 +2660,9 @@ private:
                 const int expected = agree && depth < expected_length ? static_cast<int>((expected_code >> (expected_length - 1 - depth)) & 1) : -1;
                 if (expected < 0)
                     agree = false;
+                const int r_expected = r_agree && depth < r_length ? static_cast<int>((r_code >> (r_length - 1 - depth)) & 1) : -1;
+                if (r_expected < 0)
+                    r_agree = false;
                 int bit = 0;
                 if (packing_) {
                     const auto own = static_cast<std::size_t>(given_class);
@@ -2474,7 +2670,7 @@ private:
                 }
                 if (recall != nullptr)
                     recalled = recall->path_votes(tree, node);
-                bit = step(hash(11, group_node), in_group, std::min<std::size_t>(depth, 23), 0, expected, bit, node);
+                bit = step(hash(11, group_node), in_group, std::min<std::size_t>(depth, 23), 0, expected, bit, node, r_expected);
                 if (recall != nullptr)
                     recall->went(static_cast<std::size_t>(tree.nodes[node].child[static_cast<std::size_t>(bit)]));
                 in_group = in_group * 2 + static_cast<std::uint32_t>(bit);
@@ -2485,6 +2681,8 @@ private:
             const auto own = static_cast<std::size_t>(own_class);
             if (agree && own_class != expected_class)
                 agree = false;
+            if (r_agree && own_class != r_class)
+                r_agree = false;
             if (recall != nullptr)
                 recall->choose(own_class);
 
@@ -2509,15 +2707,16 @@ private:
                     std::uint32_t passed = 1;
                     for (; passed <= widest; ++passed) {
                         const int expected = agree && expected_class != tree.rare ? static_cast<int>(static_cast<std::uint32_t>(expected_width) > passed) : -1;
+                        const int r_expected = r_agree && r_class != tree.rare ? static_cast<int>(static_cast<std::uint32_t>(r_width) > passed) : -1;
                         int bit = packing_ ? static_cast<int>(wide > passed) : 0;
                         const std::size_t vote = Network::kNodes + static_cast<std::size_t>(hash(41, own, passed) >> 48);
                         const auto wider = [&](std::uint32_t p) { return static_cast<int>(static_cast<std::uint32_t>(width(p + 1)) > passed); };
                         if (recall != nullptr)
                             recalled = recall->place_votes(wider);
                         if (passed <= 4)
-                            bit = step(first_group, passed, 24 + passed, 1, expected, bit, vote);
+                            bit = step(first_group, passed, 24 + passed, 1, expected, bit, vote, r_expected);
                         else
-                            bit = step(hash(14, own, (passed - 5) / 15), (passed - 5) % 15 + 1, 24 + std::min<std::size_t>(passed, 23), 1, expected, bit, vote);
+                            bit = step(hash(14, own, (passed - 5) / 15), (passed - 5) % 15 + 1, 24 + std::min<std::size_t>(passed, 23), 1, expected, bit, vote, r_expected);
                         if (recall != nullptr)
                             recall->keep(wider, bit);
                         if (bit == 0)
@@ -2529,6 +2728,8 @@ private:
                     } else {
                         if (agree && static_cast<std::uint32_t>(expected_width) != wide)
                             agree = false;
+                        if (r_agree && static_cast<std::uint32_t>(r_width) != wide)
+                            r_agree = false;
                         std::uint32_t value = 1, group_value = 1;
                         in_group = 1;
                         for (int j = static_cast<int>(wide) - 2; j >= 0; --j) {
@@ -2537,6 +2738,7 @@ private:
                                 in_group = 1;
                             }
                             const int expected = agree ? static_cast<int>(((expected_place + 1) >> j) & 1) : -1;
+                            const int r_expected = r_agree ? static_cast<int>(((r_place + 1) >> j) & 1) : -1;
                             int bit = packing_ ? static_cast<int>(((given_place + 1) >> j) & 1) : 0;
                             const auto under = static_cast<std::size_t>(j);
                             const std::size_t vote = Network::kNodes + static_cast<std::size_t>(hash(42, own, wide, value) >> 48);
@@ -2544,9 +2746,9 @@ private:
                             if (recall != nullptr)
                                 recalled = recall->place_votes(place_bit);
                             if (wide <= 4)  // slots 5 | 6 to 8 | 9 to 15 of the first group
-                                bit = step(first_group, wide == 2 ? 5 : wide == 3 ? 5 + value : 8 + value, 48 + under, 2, expected, bit, vote);
+                                bit = step(first_group, wide == 2 ? 5 : wide == 3 ? 5 + value : 8 + value, 48 + under, 2, expected, bit, vote, r_expected);
                             else
-                                bit = step(hash(13, own, std::uint64_t{wide} << 32 | group_value), in_group, 48 + std::min<std::size_t>(under, 23), 2, expected, bit, vote);
+                                bit = step(hash(13, own, std::uint64_t{wide} << 32 | group_value), in_group, 48 + std::min<std::size_t>(under, 23), 2, expected, bit, vote, r_expected);
                             if (recall != nullptr)
                                 recall->keep(place_bit, bit);
                             in_group = in_group * 2 + static_cast<std::uint32_t>(bit);
@@ -2760,6 +2962,11 @@ private:
     bool network_;
     bool structure_;
     std::array<bool, 2> recall_;  // separators, words
+    bool renamed_ = false;
+    RenamedRepeat renamed_repeat_;
+    // How often the renamed repeat was right, by kind, part of the code, its
+    // state and whether the match is absent, agrees or disagrees.
+    std::array<std::array<std::array<std::uint16_t, RenamedRepeat::kStates * 3>, 3>, 2> renamed_trust_{};
     bool soft_breaks_;
     std::string line_break_;
     BitEncoder* encoder_ = nullptr;
@@ -3119,6 +3326,7 @@ struct WordOptions {
     bool recall_separators = false;  // from kWordModelVersion on
     bool primed = false;             // in kMixedVersion, after the primer
     bool word_list = true;           // after the primer, the list of words is asked
+    bool renamed = true;             // from kWordModelVersion on, the renamed repeat votes
 };
 
 // The word code of `input` with the words split at underscores and capitals
@@ -3142,9 +3350,11 @@ inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> inpu
             version = kFifthVersion;
     }
     const bool recall_separators = options.recall_separators && version >= kWordModelVersion;
+    const bool renamed = options.renamed && version >= kWordModelVersion;
     std::vector<std::uint8_t> out{version, static_cast<std::uint8_t>((t.soft_breaks ? kSoftBreaks : 0) | (t.carriage_returns ? kCarriageReturns : 0) |
                                                                       (recall_separators ? kRecallSeparators : 0) | (mixed && !split ? kWholeNames : 0) |
-                                                                      (mixed && primed ? kAfterPrimer : 0) | (primed && options.word_list ? kWordList : 0))};
+                                                                      (mixed && primed ? kAfterPrimer : 0) | (primed && options.word_list ? kWordList : 0) |
+                                                                      (renamed ? kRenamed : 0))};
     if (version >= kSecondVersion)
         out.push_back(static_cast<std::uint8_t>(scale));
     write_varint(out, t.type.size() / 2);
@@ -3163,6 +3373,8 @@ inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> inpu
                 coder.add_bytes_coder(input.size() + word_primer::kBytes, split);
             if (options.word_list)
                 coder.ask_word_list();
+            if (renamed)
+                coder.follow_renamed();
             coder.encode(all, of_type, out, primer().tokens.type.size());
         });
         return out;
@@ -3176,6 +3388,8 @@ inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> inpu
         if (mixed)
             coder.add_bytes_coder(input.size(), split);
         alone = out.size() - head;
+        if (renamed)
+            coder.follow_renamed();
         coder.encode(t, of_type, out);
         alone += coder.bytes_alone();
     });
@@ -3246,8 +3460,10 @@ inline std::uint32_t repeated_quads(std::span<const std::uint8_t> input)
 // words split; kMixedVersion for the word coder beside the coder of the
 // tokens' bytes, with `primed` after the primer. `recall_separators`:
 // separators recall theirs too, for the smallest code however long it takes.
+// `renamed`: from kWordModelVersion on, the renamed repeat votes (kRenamed);
+// off only to make codes written before it again.
 inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> input, int scale = kScaleBySize, std::uint8_t version = 0, std::size_t memory = 0,
-                                              bool recall_separators = false, bool primed = false, bool word_list = true)
+                                              bool recall_separators = false, bool primed = false, bool word_list = true, bool renamed = true)
 {
     using namespace word_detail;
     if (version == kFirstVersion)
@@ -3259,7 +3475,8 @@ inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> inpu
     else if (scale < 0 && version < kFifthVersion)
         version = kFifthVersion;
     // The primer's words are split, and the short texts it is for take after it.
-    const WordOptions options{.scale = scale, .version = version, .memory = memory, .recall_separators = recall_separators, .primed = primed, .word_list = word_list};
+    const WordOptions options{.scale = scale, .version = version, .memory = memory, .recall_separators = recall_separators, .primed = primed, .word_list = word_list,
+                              .renamed = renamed};
     if (version == kPrimedVersion || primed)
         return encode_split(input, true, options);
     const std::size_t n = input.size();
@@ -3286,7 +3503,7 @@ inline bool decode_words(std::span<const std::uint8_t> code, std::span<std::uint
 {
     using namespace word_detail;
     const bool mixed = !code.empty() && code[0] == kMixedVersion;
-    const std::uint8_t flags = kSoftBreaks | kCarriageReturns | (!code.empty() && code[0] >= kWordModelVersion ? kRecallSeparators : 0) |
+    const std::uint8_t flags = kSoftBreaks | kCarriageReturns | (!code.empty() && code[0] >= kWordModelVersion ? kRecallSeparators | kRenamed : 0) |
                                (mixed ? kWholeNames | kAfterPrimer : 0) |
                                (!code.empty() && (code[0] == kPrimedVersion || (mixed && code.size() > 1 && (code[1] & kAfterPrimer) != 0)) ? kWordList : 0);
     if (code.size() < 2 || code[0] < kFirstVersion || code[0] > kMixedVersion || (code[1] & ~flags) != 0 || output.empty() || output.size() > kMaxWordInput)
@@ -3320,6 +3537,8 @@ inline bool decode_words(std::span<const std::uint8_t> code, std::span<std::uint
                     coder.add_bytes_coder(output.size() + word_primer::kBytes, split);
                 if ((code[1] & kWordList) != 0)
                     coder.ask_word_list();
+                if ((code[1] & kRenamed) != 0)
+                    coder.follow_renamed();
                 coder.decode(code.subspan(at), output, &p.tokens, &of_type);
                 return;
             }
@@ -3331,6 +3550,8 @@ inline bool decode_words(std::span<const std::uint8_t> code, std::span<std::uint
                         throw Damaged{};
                 coder.add_bytes_coder(output.size(), split);
             }
+            if ((code[1] & kRenamed) != 0)
+                coder.follow_renamed();
             coder.decode(code.subspan(at), output);
         });
     } catch (const Damaged&) {

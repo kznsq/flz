@@ -1366,6 +1366,39 @@ Bytes generated_xml(std::size_t size, std::uint32_t seed)
 // literals, raw strings and comments, preprocessor lines with continuations,
 // blank lines with white space, lines ending in CR LF, and brackets left
 // unbalanced.
+// Program text made of a few pieces repeated with their names renamed
+// throughout: the same loop over j in place of i, and so on.
+Bytes generated_renamed(std::size_t size, std::uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    static const char* const kPieces[] = {
+        "    for (A = 0; A < B; ++A) {\n        C[A] = D[A] + E;\n        F += C[A];\n    }\n",
+        "    if (A != nullptr && A->B > C) {\n        D = A->B - C;\n        E(A, D);\n    }\n",
+        "    const int A = B(C, D);\n    if (A < 0)\n        return E(A);\n    F = A;\n",
+        "    while (A < B && C[A] != D) {\n        E = F(C[A], E);\n        ++A;\n    }\n"};
+    std::vector<std::string> names;
+    for (int k = 0; k < 48; ++k) {
+        std::string name;
+        const std::uint32_t length = 1 + rng() % 7;
+        for (std::uint32_t c = 0; c < length; ++c)
+            name += static_cast<char>('a' + rng() % 26);
+        names.push_back(name);
+    }
+    std::string x;
+    while (x.size() < size) {
+        const std::string piece = kPieces[rng() % 4];
+        std::array<std::string, 6> chosen;
+        for (std::string& name : chosen)
+            name = names[rng() % names.size()];
+        for (const char c : piece)
+            if (c >= 'A' && c <= 'F')
+                x += chosen[static_cast<std::size_t>(c - 'A')];
+            else
+                x += c;
+    }
+    return Bytes(x.begin(), x.end());
+}
+
 Bytes generated_source(std::size_t size, std::uint32_t seed)
 {
     std::mt19937 rng(seed);
@@ -8465,7 +8498,7 @@ void test_word_coding(const fs::path& dir)
         const Bytes data = generated_source(120000, 36);
         const Bytes words = d::encode_words(data), all = d::encode_words(data, d::kScaleBySize, 0, 0, true);
         const Bytes fifth = d::encode_words(data, d::kScaleBySize, w::kFifthVersion);
-        CHECK(words[1] == 0 && all[1] == w::kRecallSeparators && fifth[0] == w::kFifthVersion);
+        CHECK(words[1] == w::kRenamed && all[1] == (w::kRecallSeparators | w::kRenamed) && fifth[0] == w::kFifthVersion && fifth[1] == 0);
         Bytes back(data.size());
         CHECK(d::decode_words(all, back) && back == data);
         CHECK(all.size() < words.size() && words.size() < fifth.size());
@@ -8574,13 +8607,33 @@ void test_word_coding(const fs::path& dir)
                   regions[0].kind == d::CodeKind::kWords && at < p.size());
             return at < p.size() ? Bytes(p.begin() + static_cast<std::ptrdiff_t>(at), p.end()) : Bytes{};
         };
-        CHECK(code_of(six) == d::encode_words(small, d::kScaleBySize, d::word_detail::kWordModelVersion));
-        CHECK(code_of(six_all) == d::encode_words(small, d::kScaleBySize, d::word_detail::kWordModelVersion, 0, true));
+        CHECK(code_of(six) == d::encode_words(small, d::kScaleBySize, d::word_detail::kWordModelVersion, 0, false, false, true, false));
+        CHECK(code_of(six_all) == d::encode_words(small, d::kScaleBySize, d::word_detail::kWordModelVersion, 0, true, false, true, false));
         // Without a limit on the time, never larger than with the words alone recalling.
         flz::CompressOptions slowest = options;
         slowest.time_allowed = flz::kNoTimeLimit;
         const Bytes smallest = flz::compress(small, slowest);
         CHECK(flz::decompress(smallest) == small && smallest.size() <= six_all.size());
+    }
+    // The renamed repeat (kRenamed): on program text whose pieces come back
+    // with their names renamed the code is far smaller with it than without,
+    // and both unpack; the flag is refused before kWordModelVersion. An
+    // archive fixed when it was introduced is made again byte for byte.
+    {
+        namespace w = d::word_detail;
+        const Bytes data = generated_renamed(100000, 51);
+        const Bytes with = d::encode_words(data), without = d::encode_words(data, d::kScaleBySize, 0, 0, false, false, true, false);
+        CHECK(with[1] == w::kRenamed && without[1] == 0);
+        Bytes back(data.size());
+        CHECK(d::decode_words(with, back) && back == data);
+        CHECK(d::decode_words(without, back) && back == data);
+        CHECK(with.size() * 100 < without.size() * 90);
+        Bytes flagged = d::encode_words(data, d::kScaleBySize, w::kFifthVersion);
+        CHECK(flagged[1] == 0);
+        flagged[1] = w::kRenamed;
+        CHECK(!d::decode_words(flagged, back));
+        const Bytes fixed = read_file(dir / "renamed_m4x.flz");
+        CHECK(flz::decompress(fixed) == data && flz::compress(data, options) == fixed);
     }
 }
 
@@ -8739,12 +8792,15 @@ void test_primed_words(const fs::path& dir)
     const Bytes line(letter.begin(), letter.begin() + 511);
     CHECK(version(flz::compress(line, options), line.size()) == 0);
     CHECK(version(flz::compress(letter, models), letter.size()) == 0);
-    // Archives fixed when the primer was introduced, and when the list of
-    // words was; their codes are made again byte for byte on every machine.
+    // Archives fixed when the primer was introduced, when the list of words
+    // was and when the renamed repeat was; their codes are made again byte
+    // for byte on every machine.
     const Bytes fixed = read_file(dir / "words7_m4x.flz"), fixed_list = read_file(dir / "words7_list_m4x.flz");
     CHECK(flz::decompress(fixed) == letter && flz::decompress(fixed_list) == letter);
-    CHECK(packed == fixed_list);
-    const Bytes without_list = d::encode_words(letter, d::kScaleBySize, w::kPrimedVersion, 0, false, false, false);
+    CHECK(packed == read_file(dir / "words7_renamed_m4x.flz"));
+    const Bytes with_list = d::encode_words(letter, d::kScaleBySize, w::kPrimedVersion, 0, false, false, true, false);
+    CHECK(fixed_list.size() > with_list.size() && std::equal(with_list.begin(), with_list.end(), fixed_list.end() - static_cast<std::ptrdiff_t>(with_list.size())));
+    const Bytes without_list = d::encode_words(letter, d::kScaleBySize, w::kPrimedVersion, 0, false, false, false, false);
     CHECK(fixed.size() > without_list.size() && std::equal(without_list.begin(), without_list.end(), fixed.end() - static_cast<std::ptrdiff_t>(without_list.size())));
     CHECK(packed.size() * 100 < fixed.size() * 98);
     // A text too long to be coded with and without the primer at the same time.
@@ -8965,9 +9021,12 @@ void test_mixed_words(const fs::path& dir)
     const Bytes by_level = flz::compress(prose, highest), by_time = flz::compress(prose, slowest);
     CHECK(version(by_level, prose.size()) != 0 && version(by_level, prose.size()) != w::kMixedVersion && flz::decompress(by_level) == prose);
     CHECK(version(by_time, prose.size()) == w::kMixedVersion && by_time.size() < by_level.size() && flz::decompress(by_time) == prose);
-    // An archive fixed when the list of words was introduced, made again byte for byte on every machine.
+    // Archives fixed when the list of words was introduced, and when the
+    // renamed repeat was; the second is made again byte for byte on every machine.
     const Bytes fixed = read_file(dir / "words8_list_slow.flz"), letter = flz::decompress(read_file(dir / "words7_m4x.flz"));
-    CHECK(version(fixed, letter.size()) == w::kMixedVersion && flz::decompress(fixed) == letter && flz::compress(letter, slowest) == fixed);
+    CHECK(version(fixed, letter.size()) == w::kMixedVersion && flz::decompress(fixed) == letter);
+    const Bytes renamed = read_file(dir / "words8_renamed_slow.flz");
+    CHECK(version(renamed, letter.size()) == w::kMixedVersion && flz::decompress(renamed) == letter && flz::compress(letter, slowest) == renamed);
 }
 
 // The list of English words (word_list.hpp): it never changes; a tree is
@@ -9941,7 +10000,7 @@ void test_corrupt_input(const fs::path& dir)
     // of data coded by the slower models takes about as long, a tenth of a
     // second: fewer of them.
     const std::size_t slower = archives.size();
-    for (const char* name : {"words7_m4x.flz", "words7_list_m4x.flz", "words8_list_slow.flz", "programs_m4x.flz", "alpha_m4x.flz", "programs2_m4x.flz", "alpha2_m4x.flz", "windows_m4x.flz", "windows64_m4x.flz", "gif_m4x.flz", "records_m4x.flz", "mixed_m4x.flz",
+    for (const char* name : {"words7_m4x.flz", "words7_list_m4x.flz", "words8_list_slow.flz", "renamed_m4x.flz", "words7_renamed_m4x.flz", "words8_renamed_slow.flz", "programs_m4x.flz", "alpha_m4x.flz", "programs2_m4x.flz", "alpha2_m4x.flz", "windows_m4x.flz", "windows64_m4x.flz", "gif_m4x.flz", "records_m4x.flz", "mixed_m4x.flz",
                              "slow_molecules.flz", "slow_stars.flz", "slow_rows.flz", "slow_text.flz", "slow_scan.flz", "slow_arm.flz", "slow_x86.flz", "slow_x86_64.flz",
                              "slow_alpha.flz", "slow_gif.flz", "slow_records.flz"})
         archives.push_back(read_file(dir / name));
