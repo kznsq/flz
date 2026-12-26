@@ -19,6 +19,13 @@ inline constexpr std::uint64_t kMiB = std::uint64_t{1} << 20;
 
 // Byte codes: their tables and the program itself.
 inline constexpr std::uint64_t kByteCodes = 4 * kMiB;
+// The table of the word code (word_table.hpp), read once for all the texts
+// that use it, at the peak of reading it (about 35 MiB stay); and the voice
+// of a text that uses it: its class estimates, and per type of the text a
+// few bytes, a quarter of the text at most.
+inline constexpr std::uint64_t kWordTable = 100 * kMiB;
+inline constexpr std::uint64_t kTableVoice = 8 * kMiB;
+constexpr std::uint64_t table_voice(std::uint64_t text) { return kTableVoice + text / 4; }
 // The video model: its frames and tables.
 inline constexpr std::uint64_t kVideo = 160 * kMiB;
 
