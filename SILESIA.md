@@ -12,8 +12,9 @@ unpack them, and up to 14.1 GB of memory.
   <img alt="Size of the packed corpus by program: FLZ -smax 25.53 MB, silesia-hybrid v3 25.58, FLZ -x -m4 26.67, paq8px_v218 27.54, precomp + cmix v21 28.26, FLZ -s16 37.54, FLZ -s 43.52, 7-Zip PPMd 47.68, xz -9e 48.11, Brotli and Zstandard more" src="docs/silesia-light.svg">
 </picture>
 
-These are the author's own measurements; FLZ is not on the public list yet.
-Everything needed to repeat them is [below](#repeat-it).
+These are the author's own measurements. The public list, as of 24 December 2026,
+has FLZ 2.0: `-smax` is first with 25,539,293 bytes, `-x -m4` third with
+26,672,672. Everything needed to repeat the measurements is [below](#repeat-it).
 
 The [Silesia corpus](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia) is
 a set of twelve files, 211.9 MB in all, on which compressors have been compared
