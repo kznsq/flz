@@ -421,7 +421,13 @@ inline std::optional<Found> find_rule(std::span<const std::uint64_t> samples, in
         bounds.push_back({(*v - (size == 64 ? half.scaled(1) : half)) / whole, 1});
         bounds.push_back({(*v + (size == 64 ? half.scaled(1) : half)) / whole, -1});
     }
-    std::sort(bounds.begin(), bounds.end(), [](const auto& a, const auto& b) { return smaller(a.first, b.first); });
+    // Where one stretch ends and another begins at the same bound, the end goes first: sorting may leave no
+    // choice to the standard library, as the unit is stored.
+    std::sort(bounds.begin(), bounds.end(), [](const auto& a, const auto& b) {
+        if (smaller(a.first, b.first) || smaller(b.first, a.first))
+            return smaller(a.first, b.first);
+        return a.second < b.second;
+    });
     int depth = 0, most = 0;
     SoftDouble middle = *unit;
     for (std::size_t i = 0; i + 1 < bounds.size(); ++i) {

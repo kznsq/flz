@@ -357,22 +357,22 @@ mode but `-1`, with no further option.
   application packs about a third smaller this way, x86 libraries 15–30%
   smaller.
 - **Instructions of programs for 64-bit Arm and for 32-bit and 64-bit x86**,
-  with `-x -m4`, `-smax` and, where
-  the time allows, `-sN`. A model reads the code as the processor does: it
-  takes each instruction apart and follows the registers, that is, it keeps
-  for each of them how the value in it came to be. Where a program loads a
-  field of an object, the model knows where the pointer to the object came
-  from, and so which fields are likely; in x86 code it follows the values that
-  functions keep on the stack too. Code of 16 KB and more, in whatever
-  file, archive or disk image it lies. Eight Mac
-  programs of 0.7 to 10.8 MB pack 18% smaller than without it, and ten x86
-  programs and libraries for Linux, Windows and Mac of 0.2 to 5.3 MB pack 14% to
-  28% smaller.
-  Unpacking takes
-  about 5 µs for each Arm instruction (4 bytes), so 14 s for the largest of the
-  Mac programs, and about 2 µs for each byte of x86 code. `-smax`, and `-sN`
-  where the time allows, give the model more to look at: 3% to 7% smaller again,
-  in one and a half to two times the time.
+  with `-x -m4`, `-smax` and, where the time allows, `-sN`. A model reads the
+  code as the processor does: it takes each instruction apart and follows the
+  registers, that is, it keeps for each of them how the value in it came to be.
+  Where a program loads a field of an object, the model knows where the pointer
+  to the object came from, and so which fields are likely; it follows the values
+  that functions keep on the stack too. It starts with what other programs
+  taught it about which signs to trust, so that small programs gain as well.
+  This *register origin prediction* is described, with what each part of the
+  model saves, in [docs/machine-code.md](docs/machine-code.md). Code of 16 KB
+  and more, in whatever file, archive or disk image it lies. Eight Mac programs
+  of 0.7 to 10.8 MB pack 22% smaller than without it, and ten x86 programs and
+  libraries for Linux, Windows and Mac of 0.4 to 5.3 MB pack 16% to 23% smaller.
+  Unpacking takes about 6 µs for each Arm instruction (4 bytes), so 12.5 s for
+  the largest of the Mac programs, and about 2 µs for each byte of x86 code.
+  `-smax`, and `-sN` where the time allows, give the model more to look at: the
+  code gets 1.5% to 3.5% smaller again, in one and a half to two times the time.
 - **Relocation tables of Windows programs**. The table lists every place in the
   program that holds an address. FLZ finds the places again in the unpacked
   program, and stores only the few it cannot tell: a table of 222 KB takes 164
@@ -486,10 +486,10 @@ mode but `-1`, with no further option.
   when unpacking writes the LZW data again exactly as the file had it. With
   `-x -m4`, `-smax` and `-sN` where the time allows, a model of pictures codes
   each pixel from the 20 around it, by its colour rather than by its number in
-  the file's colour table: seven animated diagrams pack 15% to 20%
-  smaller for it, five other files up to 12%. The tar file of Samba's source in
+  the file's colour table: seven animated diagrams of 60 KB or
+  more pack 23% to 33% smaller for it, ten small ones 0 to 23%. The tar file of Samba's source in
   the Silesia corpus, which holds 102 GIF files, packs 11% smaller with `-s`
-  for having its pictures decompressed, and 7% smaller with `-x -m4` for the
+  for having its pictures decompressed, and 13% smaller with `-x -m4` for the
   model. Pictures from encoders that optimise their strings are taken too: the
   few places where they chose a shorter string are kept.
 - **H.264 videos**. Most video (screen recordings, phone and camera video,
@@ -620,9 +620,11 @@ memory.
 The decoder checks every read and copy, and damaged input raises an error
 instead of reading or writing out of bounds. Archives refuse paths that would
 leave the target directory and carry a 64-bit checksum for every piece. Only
-integer arithmetic decides the packed bytes, and work is divided the same way
-whatever the number of threads, so the same input with the same options
-always packs to the same bytes.
+integer arithmetic decides the packed bytes (a test looks for floating point in
+every source that could), and work is divided the same way whatever the number
+of threads. So the same input with the same options packs to the same bytes on
+every machine that has the memory for it. Where memory runs out in the middle,
+FLZ may choose a coding that needs less, which unpacks to the same data.
 
 There are no dependencies: a C++20 compiler and CMake build the library, the
 command-line tool and the tests.
@@ -966,7 +968,8 @@ holds at most 4 GiB − 1 bytes.
 
 [DESIGN.md](DESIGN.md) describes every mode, model and transform, the layout
 of archives and the exact layout of a `.flz` file, with the memory each mode
-needs.
+needs. [docs/machine-code.md](docs/machine-code.md) explains how the code of
+programs is predicted.
 
 ## License
 

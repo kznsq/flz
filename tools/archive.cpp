@@ -765,7 +765,8 @@ public:
                 pieces = std::move(other);
             spare_time_ = smaller ? parted_time : joined_time;
         }
-        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        const auto tenths = static_cast<long long>(
+            (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count() + 50) / 100);
         for (const Part& part : pieces) {
             const std::span<const std::uint8_t> data = part.data;
             Piece p;
@@ -783,9 +784,9 @@ public:
                 names_.pop_front();
             }
             char line[200];
-            std::snprintf(line, sizeof line, "%s, piece %zu: %llu -> %llu bytes%s, %.1f s", kKindNames[static_cast<int>(stream_.kind)],
+            std::snprintf(line, sizeof line, "%s, piece %zu: %llu -> %llu bytes%s, %lld.%lld s", kKindNames[static_cast<int>(stream_.kind)],
                           stream_.pieces.size(), static_cast<unsigned long long>(p.raw),
-                          static_cast<unsigned long long>(p.packed), p.stored ? " (stored)" : "", seconds);
+                          static_cast<unsigned long long>(p.packed), p.stored ? " (stored)" : "", tenths / 10, tenths % 10);
             options_.report(line);
             options_.report("  coding: " + (p.stored ? std::string("stored as it is") : flz::describe(part.packed)));
         }

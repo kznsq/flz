@@ -24,7 +24,8 @@
 //
 // Any bytes are code to this coder: what is no instruction is taken for one,
 // and an instruction cut off by the end of its section is coded as if zeros
-// followed. The model computes in whole numbers only.
+// followed. The models know from other programs which contexts to trust
+// (x86_lesson.hpp), and compute in whole numbers only.
 #pragma once
 
 #include <algorithm>
@@ -50,8 +51,11 @@ using instruction_detail::Unread;
 using word_detail::hash;
 
 // The model of the instructions: a wide one, and one that takes two thirds of its time.
-inline constexpr FieldSettings kWideX86Settings{.contexts = 48, .by_choice = true, .refiner_bits = 16, .fine = true, .first_weight = 800};
-inline constexpr FieldSettings kX86Settings{.contexts = 24, .by_choice = true, .refiner_bits = 16};
+inline constexpr FieldSettings kWideX86Settings{.contexts = 48, .by_choice = true, .refiner_bits = 16, .fine = true, .first_weight = 800, .taught = true};
+inline constexpr FieldSettings kX86Settings{.contexts = 24, .by_choice = true, .refiner_bits = 16, .fine = true, .first_weight = 1200, .taught = true};
+// Those of the first version, which starts from equal weights; only read.
+inline constexpr FieldSettings kFirstWideX86Settings{.contexts = 48, .by_choice = true, .refiner_bits = 16, .fine = true, .first_weight = 800};
+inline constexpr FieldSettings kFirstX86Settings{.contexts = 24, .by_choice = true, .refiner_bits = 16};
 
 // The code of the sections of one input that are for the same mode of the
 // processor: 64 bits (`kLong`) or 32.

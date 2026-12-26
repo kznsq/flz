@@ -819,7 +819,7 @@ inline std::vector<SensorRegion> find_sensor_regions(std::span<const std::uint8_
     cr3_regions(input, regions);
     const Tiff t(input);
     if (!t.valid()) {
-        std::sort(regions.begin(), regions.end(), [](const SensorRegion& a, const SensorRegion& b) { return a.offset < b.offset; });
+        std::stable_sort(regions.begin(), regions.end(), [](const SensorRegion& a, const SensorRegion& b) { return a.offset < b.offset; });
         return regions;
     }
     if (SensorRegion r; t.panasonic() && panasonic_region(input, t, r))
@@ -844,7 +844,7 @@ inline std::vector<SensorRegion> find_sensor_regions(std::span<const std::uint8_
         for (std::uint64_t i = 0; i < std::min<std::uint64_t>(d.sub_ifds.count, kMaxDirectories); ++i)
             pending.push_back(value(t, d.sub_ifds, i));
     }
-    std::sort(regions.begin(), regions.end(), [](const SensorRegion& a, const SensorRegion& b) { return a.offset < b.offset; });
+    std::stable_sort(regions.begin(), regions.end(), [](const SensorRegion& a, const SensorRegion& b) { return a.offset < b.offset; });
     std::vector<SensorRegion> kept;
     for (const SensorRegion& r : regions)
         if (kept.empty() || r.offset >= kept.back().offset + kept.back().size)

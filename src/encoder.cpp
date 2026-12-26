@@ -35,7 +35,6 @@
 #include <cassert>
 #include <chrono>
 #include <climits>
-#include <cmath>
 #include <cstring>
 #include <functional>
 #include <future>
@@ -71,6 +70,7 @@
 #include "token_coding.hpp"
 #include "unpack_memory.hpp"
 #include "match_finder.hpp"
+#include "progress.hpp"
 
 namespace flz {
 namespace {
@@ -115,11 +115,6 @@ constexpr std::int64_t kProbeMatchBits = 12;
 constexpr std::int64_t kProbeBytes = 4;
 constexpr std::int64_t kProbeLength = 64;
 
-// Bit costs that steer the encoder are integers in units of 2^-kCostBits
-// bits (kBit is one bit): no choice depends on floating point, so the output
-// is the same on every machine and with every compiler.
-constexpr int kCostBits = 16;
-constexpr std::int64_t kBit = std::int64_t{1} << kCostBits;
 static_assert(kCostScale == 16, "to_price shifts by 4 for sixteenths of a bit");
 
 // Frees the storage of `v` (clear() keeps it).
@@ -127,24 +122,6 @@ template <class T>
 void release(std::vector<T>& v)
 {
     std::vector<T>().swap(v);
-}
-
-// log2(x) in units of 2^-kCostBits bits, rounded down, for x >= 1: the
-// leading one gives the whole bits; squaring the mantissa, kept to 31 bits
-// below its point, gives the fraction one bit at a time.
-constexpr std::int64_t compute_log2(std::uint64_t x)
-{
-    const int top = static_cast<int>(std::bit_width(x)) - 1;
-    std::uint64_t y = top >= 31 ? x >> (top - 31) : x << (31 - top);  // 1 <= y / 2^31 < 2
-    std::int64_t result = std::int64_t{top} << kCostBits;
-    for (int bit = kCostBits - 1; bit >= 0; --bit) {
-        y = (y * y) >> 31;
-        if (y >= (std::uint64_t{1} << 32)) {
-            y >>= 1;
-            result |= std::int64_t{1} << bit;
-        }
-    }
-    return result;
 }
 
 // log2(x) in units of 2^-kCostBits bits for x >= 1, from a table below 2^16.
@@ -623,7 +600,7 @@ private:
 // Runs the enabled contexts' parses in parallel, reporting progress from this thread.
 std::array<Parse, kNumContexts> parse_all(std::span<const std::uint8_t> input, const Settings& s,
                                           std::int64_t start, std::int64_t end,
-                                          const std::function<void(double)>& progress)
+                                          const Progress& progress)
 {
     std::array<Parse, kNumContexts> parses;
     std::array<std::atomic<std::int64_t>, kNumContexts> done{};
@@ -645,7 +622,7 @@ std::array<Parse, kNumContexts> parse_all(std::span<const std::uint8_t> input, c
             std::int64_t sum = 0;
             for (auto& d : done)
                 sum += d.load(std::memory_order_relaxed);
-            progress(static_cast<double>(sum) / static_cast<double>(enabled * (end - start)));
+            progress(sum, enabled * (end - start));
         }
         parses[c] = jobs[c].get();
     }
@@ -977,16 +954,16 @@ std::vector<std::uint8_t> emit(const Settings& s, Symbols& chosen, const std::ve
 }
 
 // A match that names a new source takes its head (kHeadMatch) when the head
-// costs less than its offset plus this many bits: every head taken makes the
+// costs less than its offset plus this much: every head taken makes the
 // next one cheaper, as the models of its code and its rank learn.
-constexpr float kHeadPreference = 2.0f;
+constexpr std::int64_t kHeadPreference = 2 * kBit;
 // Heads are kept in a stream only if, at every kHeadTrial bytes and at its
 // end, they have saved at least 1 / kHeadMinShare of the bits written so far:
 // where they do not pay, as in network weights, the stream is coded again
 // without them, and the decoder is spared the lists of places and the
 // learning of heads.
 constexpr std::int64_t kHeadTrial = std::int64_t{1} << 20;
-constexpr double kHeadMinShare = 1024;
+constexpr std::int64_t kHeadMinShare = 1024;
 
 // Context model: codes the symbols of one parse through the models of
 // model.hpp into one range-coded stream, without the header byte; with
@@ -1032,10 +1009,10 @@ std::optional<std::vector<std::uint8_t>> emit_modelled_stream(std::span<const st
         return std::size_t{input[static_cast<std::size_t>(start) + j]} << 8 | input[static_cast<std::size_t>(start) + j + 1];
     };
     RecordingCoder head;
-    double head_saving = 0;  // bits the heads taken saved against their offsets
+    std::int64_t head_saving = 0;  // what the heads taken saved against their offsets, in units of 2^-kCostBits bits
     std::int64_t next_head_trial = start + kHeadTrial;
     // Whether the heads paid so far (the decision of kHeadTrial).
-    const auto heads_pay = [&] { return head_saving >= 8.0 * static_cast<double>(coder.size()) / kHeadMinShare; };
+    const auto heads_pay = [&] { return head_saving >= static_cast<std::int64_t>(coder.size()) * (8 * kBit / kHeadMinShare); };
 
     for (const std::uint8_t flag : parse.flags) {
         const auto position = static_cast<std::size_t>(pos - start);
@@ -1081,10 +1058,10 @@ std::optional<std::vector<std::uint8_t>> emit_modelled_stream(std::span<const st
                     for (; head_indexed < position; ++head_indexed)
                         places_before[head_indexed & head_mask] = pair_count[pair_at(head_indexed)]++;
                     rank = pair_count[pair_at(position)] - places_before[(position - distance) & head_mask] - 1;
-                    const float by_head = m.codes.cost(code_selector, f.offset_bits, kHeadMatch) +
+                    const std::int64_t by_head = m.codes.cost(code_selector, f.offset_bits, kHeadMatch) +
                                           m.lengths.cost(StreamModels::length_selector(kHeadMatch, position), f.length_bits, field) +
                                           head.cost() + m.ranks.cost(StreamModels::rank_selector(length), f.offset_bits, rank);
-                    float by_offset;
+                    std::int64_t by_offset;
                     if (use_band) {
                         by_offset = m.codes.cost(code_selector, f.offset_bits, kBaseOffset) +
                                     m.lengths.cost(StreamModels::length_selector(kBaseOffset, position), f.length_bits, field) +
@@ -1093,7 +1070,7 @@ std::optional<std::vector<std::uint8_t>> emit_modelled_stream(std::span<const st
                         const bool split = bit_width(code) >= ValueModel::kSplitExponent;
                         by_offset = m.codes.cost(code_selector, f.offset_bits, code, true) +
                                     m.lengths.cost(StreamModels::length_selector(code, position), f.length_bits, field) +
-                                    (split ? m.distance_low.cost(recent[0], distance & 3) : 0.0f);
+                                    (split ? m.distance_low.cost(recent[0], distance & 3) : 0);
                     }
                     named = by_head < by_offset + kHeadPreference;
                     if (named)
@@ -2596,9 +2573,7 @@ std::vector<std::uint8_t> long_only_segments(std::span<const std::uint8_t> input
     constexpr std::uint32_t kEmpty = 0xFFFFFFFFu;
     std::vector<std::uint32_t> latest(std::size_t{1} << table_bits, kEmpty);
     for (std::int64_t p = 0; p + kProbeBytes <= size;) {
-        std::uint32_t bytes;
-        std::memcpy(&bytes, in + p, sizeof bytes);
-        const std::size_t h = (bytes * 0x9E3779B1u) >> (32 - table_bits);
+        const std::size_t h = (load_le32(in + p) * 0x9E3779B1u) >> (32 - table_bits);
         const std::uint32_t q = latest[h];
         latest[h] = static_cast<std::uint32_t>(p);
         const std::int64_t d = p - static_cast<std::int64_t>(q);
@@ -3133,7 +3108,7 @@ public:
 
     int bit(int bit, int p)
     {
-        bits_ += kBitCost[static_cast<std::size_t>(bit ? p : kProbabilityOne - p)];
+        bits_ += bit_cost(bit, p);
         return bit;
     }
 
@@ -3141,14 +3116,6 @@ public:
     std::int64_t bits() const { return bits_; }
 
 private:
-    // -log2(p / kProbabilityOne) for every 12-bit probability p, in units of 2^-kCostBits bits.
-    static constexpr std::array<std::int32_t, kProbabilityOne> kBitCost = [] {
-        std::array<std::int32_t, kProbabilityOne> t{};
-        for (std::size_t p = 1; p < t.size(); ++p)
-            t[p] = static_cast<std::int32_t>(compute_log2(kProbabilityOne) - compute_log2(p));
-        return t;
-    }();
-
     std::int64_t bits_ = 0;
 };
 
@@ -3245,7 +3212,7 @@ ModelPricing model_pricing(const Parse& parse, const std::uint8_t* literal_cost)
 // of their own, reporting progress from this one.
 template <class Pricing>
 std::vector<Parse> optimal_passes(std::span<const std::uint8_t> input, int level, const std::vector<Pricing>& prices,
-                                  const std::uint8_t* long_only, const std::function<void(double)>& progress, double from, double to)
+                                  const std::uint8_t* long_only, const Progress& progress)
 {
     // One finder lists the matches for all the parses, which run side by side.
     const auto size = static_cast<std::int64_t>(input.size());
@@ -3258,14 +3225,12 @@ std::vector<Parse> optimal_passes(std::span<const std::uint8_t> input, int level
             OptimalParser<Pricing> parser(input.data(), size);
             return parser.run(stream, k, 0, prices[k], done[k]);
         }));
-    const auto progress_of = [&] {
+    while (progress && jobs.back().wait_for(std::chrono::milliseconds(100)) != std::future_status::ready) {
         std::int64_t sum = 0;
         for (const auto& d : done)
             sum += d.load(std::memory_order_relaxed);
-        return static_cast<double>(sum) / static_cast<double>(size * static_cast<std::int64_t>(prices.size()));
-    };
-    while (progress && jobs.back().wait_for(std::chrono::milliseconds(100)) != std::future_status::ready)
-        progress(from + (to - from) * progress_of());
+        progress(sum, size * static_cast<std::int64_t>(prices.size()));
+    }
     std::vector<Parse> parses;
     for (auto& j : jobs)
         parses.push_back(j.get());
@@ -3274,13 +3239,13 @@ std::vector<Parse> optimal_passes(std::span<const std::uint8_t> input, int level
 
 template <class Pricing>
 Parse optimal_pass(std::span<const std::uint8_t> input, int level, const Pricing& prices, const std::uint8_t* long_only,
-                   const std::function<void(double)>& progress, double from, double to)
+                   const Progress& progress)
 {
-    return std::move(optimal_passes(input, level, std::vector<Pricing>{prices}, long_only, progress, from, to).front());
+    return std::move(optimal_passes(input, level, std::vector<Pricing>{prices}, long_only, progress).front());
 }
 
 std::vector<std::uint8_t> encode_range(std::span<const std::uint8_t> input, const Settings& s, std::int64_t start,
-                                       std::int64_t end, const std::function<void(double)>& progress)
+                                       std::int64_t end, const Progress& progress)
 {
     const auto parses = parse_all(input, s, start, end, progress);
     if (s.context_model() && s.byte_codes)
@@ -3481,7 +3446,7 @@ Tokens tokenize(std::span<const std::uint8_t> input, std::uint32_t most)
 
 // The token cell stream of `input`, cut into `tokens`.
 std::vector<std::uint8_t> code_tokens(std::span<const std::uint8_t> input, const Tokens& tokens, int level, const TokenLimits& limits,
-                                      const std::function<void(double)>& progress)
+                                      const Progress& progress)
 {
     constexpr std::size_t kChunk = std::size_t{1} << 16;  // tokens priced ahead of the coding
     constexpr std::size_t kHashed = 3;                    // tokens that lead to the earlier places tried
@@ -3634,8 +3599,7 @@ std::vector<std::uint8_t> code_tokens(std::span<const std::uint8_t> input, const
             if (recorder.steps() >= kBlockSteps)
                 recorder.flush(out);
         }
-        if (progress)
-            progress(static_cast<double>(end) / static_cast<double>(count));
+        progress(static_cast<std::int64_t>(end), static_cast<std::int64_t>(count));
     }
     if (recorder.steps() > 0)
         recorder.flush(out);
@@ -3705,7 +3669,7 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
         // colour lookup table).
         Settings seed = s;
         seed.level = std::min(s.level, size >= kGreedyCandidateSize ? 1 : 3);
-        const auto progress = options.progress;
+        const Progress progress(options.progress);
         const bool text = looks_like_text(input);
         // Literal prices of the candidate parses: the order 1 estimate with
         // several offsets. For text, level 4 prices literals instead by what
@@ -3736,7 +3700,7 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
                                 : text_literal_prices<LiteralContexts::kText>(input, factors);
         });
         Parse greedy = std::move(
-            parse_all(input, seed, 0, size, progress ? [&](double f) { progress(f / 8); } : std::function<void(double)>{})[kNumContexts - 1]);
+            parse_all(input, seed, 0, size, progress.part(0, 1, 8))[kNumContexts - 1]);
         release(literal_cost);
         s.literal_cost = nullptr;
         ModelPricing pricing = model_pricing(greedy, nullptr);
@@ -3785,15 +3749,14 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
             pricings.push_back(pricing);
             pricings.back().literal_cost = literal_prices_of_set.data();
         }
-        std::vector<Parse> parses = optimal_passes(input, s.level, pricings, s.long_only, progress, 1.0 / 8, 7.0 / 8);
+        std::vector<Parse> parses = optimal_passes(input, s.level, pricings, s.long_only, progress.part(1, 7, 8));
         pricings.clear();
         literal_price_sets.clear();
         for (Parse& parse : parses) {
             candidate(parse);
             parse = Parse{};
         }
-        if (progress)
-            progress(1.0);
+        progress(1, 1);
         return out;
     }
     if (options.byte_codes) {
@@ -3811,12 +3774,12 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
         s.enabled = {false, false, true};
         if (options.byte_codes) {
             // The greedy parse prices the first optimal pass; each pass prices the next.
-            const auto progress = options.progress;
+            const Progress progress(options.progress);
             Settings seed = s;
             if (size >= kQuickSeedSize)
                 seed.level = std::min(s.level, kSeedLevel);
             Parse parse = std::move(
-                parse_all(input, seed, 0, size, progress ? [&](double f) { progress(f / 3); } : std::function<void(double)>{})[kNumContexts - 1]);
+                parse_all(input, seed, 0, size, progress.part(0, 1, 3))[kNumContexts - 1]);
             release(literal_cost);
             s.literal_cost = nullptr;
             std::vector<std::uint8_t> out;
@@ -3827,9 +3790,8 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
             for (int pass = 0; pass < passes; ++pass) {
                 const Prices prices = prices_from(input, 0, size, make_sequences(parse, 0));
                 parse = Parse{};
-                parse = optimal_pass(input, s.level, BytePricing(input, prices, s.level >= 4), s.long_only, progress,
-                                     (1.0 + 2.0 * pass / passes) / 3,
-                                     (1.0 + 2.0 * (pass + 1) / passes) / 3);
+                parse = optimal_pass(input, s.level, BytePricing(input, prices, s.level >= 4), s.long_only,
+                                     progress.part(passes + 2 * pass, passes + 2 * (pass + 1), 3 * passes));
                 // Large inputs code the last parse only; block lengths are
                 // chosen for the last parse only, which is almost always the
                 // smallest: choosing them costs time.
@@ -3839,13 +3801,11 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
                 if (out.empty() || coded.size() < out.size())
                     out = std::move(coded);
             }
-            if (progress)
-                progress(1.0);
+            progress(1, 1);
             return out;
         }
         auto out = encode_range(input, s, 0, size, options.progress);
-        if (options.progress)
-            options.progress(1.0);
+        Progress(options.progress)(1, 1);
         return out;
     }
 
@@ -3879,8 +3839,7 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
     s.enabled = {true, s.level >= 1, s.level >= 2};
     s.literal_ranges = true;
     auto out = encode_range(input, s, 0, size, options.progress);
-    if (options.progress)
-        options.progress(1.0);
+    Progress(options.progress)(1, 1);
     return out;
 }
 

@@ -7196,6 +7196,21 @@ void test_rule_coding()
         CHECK(odd && odd->form == r::Form::kProduct && odd->unit.bits(64) == std::bit_cast<std::uint64_t>(0.0312345678901) && odd->exact == 2000);
         const auto brief = found([](std::int64_t k) { return static_cast<float>(static_cast<double>(k) * 0.0312345678901); });
         CHECK(brief && brief->exact > 1990);
+        // The unit does not depend on the order of the samples, though many of them allow it up to the same bound.
+        for (std::uint32_t seed = 0; seed < 40; ++seed) {
+            std::mt19937 draw(seed);
+            const double unit = 0.001 + static_cast<double>(draw()) * 1e-10;
+            std::vector<std::uint64_t> bits;
+            for (int k = 0; k < 2000; ++k) {
+                const auto times = static_cast<double>(1 + draw() % 1000);
+                const std::uint32_t off = draw() % 5 == 0 ? 1 : 0;
+                bits.push_back(std::bit_cast<std::uint32_t>(static_cast<float>(times * unit)) + off);
+            }
+            const auto forward = r::find_rule(bits, 32);
+            std::reverse(bits.begin(), bits.end());
+            const auto backward = r::find_rule(bits, 32);
+            CHECK(forward && backward && forward->unit.bits(64) == backward->unit.bits(64) && forward->exact == backward->exact);
+        }
         CHECK(!found([&](std::int64_t k) { return static_cast<double>(k) * 0.01 + static_cast<double>(rng()) * 1e-13; }));
         CHECK(!found([&](std::int64_t k) { return static_cast<float>(static_cast<double>(k) + static_cast<double>(rng() % 100000) * 1e-5); }));
     }
@@ -9354,8 +9369,11 @@ void test_instruction_coding()
             const std::vector<std::uint32_t> words = words_of(input);
             const auto both = [&]<FieldSettings kSettings>(std::integral_constant<FieldSettings, kSettings>) {
                 for (const bool alpha : {false, true}) {
+                    if (alpha && kSettings.taught)
+                        continue;
                     const auto run = [&]<bool kDecode>(std::bool_constant<kDecode>, std::vector<std::uint32_t>& w, Bytes* out, std::span<const std::uint8_t> packed) {
                         const auto model = std::make_unique<FieldModel<kDecode, kSettings>>(bits, out, packed);
+                        flz::detail::program_detail::teach(*model);
                         const std::size_t half = w.size() / 2;
                         const auto sections = [&](auto& coder) {
                             for (const auto& [part, address] : {std::pair{std::span(w).first(half), std::uint64_t{0x100004000}}, std::pair{std::span(w).subspan(half), std::uint64_t{0x3ff80001000}}}) {
@@ -9394,7 +9412,92 @@ void test_instruction_coding()
             both(std::integral_constant<FieldSettings, kWideSettings>{});
             both(std::integral_constant<FieldSettings, kInstructionSettings>{});
             both(std::integral_constant<FieldSettings, kFirstSettings>{});
+            both(std::integral_constant<FieldSettings, kArmSettings>{});
+            both(std::integral_constant<FieldSettings, kWideArmSettings>{});
         }
+}
+
+// What the model of Arm's instructions follows: the displacement of a load
+// goes by which of eight fields the pointer was loaded from. Between the two
+// loads the pointer is copied, or stored on the stack and loaded again, and
+// numbers are put in other registers. The first version of the narrow model
+// takes the loads for something else, and sees next to nothing of it.
+void test_instruction_origins()
+{
+    using namespace flz::detail::instruction_detail;
+    std::mt19937 rng(97);
+    const auto packed_size = [&]<FieldSettings kSettings>(std::integral_constant<FieldSettings, kSettings>, std::vector<std::uint32_t> w) {
+        Bytes out;
+        const auto model = std::make_unique<FieldModel<false, kSettings>>(14, &out, std::span<const std::uint8_t>{});
+        flz::detail::program_detail::teach(*model);
+        std::make_unique<ArmCoder<false, kSettings>>(*model, w.size())->section(w, 0x100004000);
+        model->finish();
+        return out.size();
+    };
+    for (const int way : {0, 1, 2}) {  // the pointer stays in its register, is copied, goes over the stack
+        std::vector<std::uint32_t> follows, random;
+        for (int i = 0; i < 6000; ++i) {
+            const std::uint32_t field = rng() % 8, other = rng() % 8, slot = 8 + rng() % 4, number = rng() % 4096;
+            const auto both = [&](std::uint32_t w) {
+                follows.push_back(w);
+                random.push_back(w);
+            };
+            both(0xF9400260 | (field + 1) << 10);  // LDR X0, [X19, #8 * (field + 1)]
+            if (way == 1)
+                both(0xAA0003F4);  // MOV X20, X0
+            if (way == 2)
+                both(0xF90003E0 | slot << 10);  // STR X0, [SP, #8 * slot]
+            both(0x52800009 | number << 5);  // MOV W9, #number
+            if (way == 2)
+                both(0xF94003F4 | slot << 10);  // LDR X20, [SP, #8 * slot]
+            const std::uint32_t load = way == 0 ? 0xF9400001 : 0xF9400281;  // LDR X1, [X0 or X20, #...]
+            follows.push_back(load | (20 + field * 5) << 10);
+            random.push_back(load | (20 + other * 5) << 10);
+        }
+        const auto gain = [&](auto settings) { return static_cast<int>(packed_size(settings, random)) - static_cast<int>(packed_size(settings, follows)); };
+        // Three bits for each of the 6000 displacements are 2250 bytes.
+        CHECK(gain(std::integral_constant<FieldSettings, kArmSettings>{}) > 1500);
+        CHECK(gain(std::integral_constant<FieldSettings, kWideArmSettings>{}) > 1500);
+    }
+}
+
+// The weights that the models of Arm's instructions start from are what
+// every archive made since was written with: they hold to their sum, name each
+// set once, in order, and are in the range that teaching reads.
+template <std::size_t kRows, std::size_t kPlaces, std::size_t kRow, std::size_t kWideRow, std::size_t kLastRow>
+void check_lesson(const std::uint16_t (&sets)[kRows], const char (&weights)[kRows][kRow], const char (&last)[kPlaces][kLastRow], const char (&wide_weights)[kRows][kWideRow],
+                  const char (&wide_last)[kPlaces][kLastRow], std::uint64_t expected)
+{
+    std::uint64_t sum = 0;
+    const auto add = [&](const auto& rows) {
+        for (const auto& row : rows) {
+            CHECK(row[std::size(row) - 1] == 0);
+            for (std::size_t i = 0; i + 1 < std::size(row); ++i) {
+                CHECK(row[i] >= ' ' && row[i] <= '~');
+                sum = (sum + static_cast<std::uint64_t>(row[i])) * 0x9E3779B97F4A7C15ULL;
+            }
+        }
+    };
+    for (std::size_t i = 0; i < kRows; ++i) {
+        CHECK(i == 0 || sets[i - 1] < sets[i]);
+        CHECK((i < kPlaces) == (sets[i] < 1024));
+        sum = (sum + sets[i]) * 0x9E3779B97F4A7C15ULL;
+    }
+    add(weights);
+    add(last);
+    add(wide_weights);
+    add(wide_last);
+    if (sum != expected) {
+        std::fprintf(stderr, "starting weights: the sum is %016llx\n", static_cast<unsigned long long>(sum));
+        ++g_failures;
+    }
+}
+void test_instruction_lesson()
+{
+    namespace arm = flz::detail::instruction_lesson;
+    namespace x86 = flz::detail::x86_lesson;
+    check_lesson(arm::kSets, arm::kWeights, arm::kLast, arm::kWideWeights, arm::kWideLast, 0x0adc5e6e727069d7);
+    check_lesson(x86::kSets, x86::kWeights, x86::kLast, x86::kWideWeights, x86::kWideLast, 0xcb76a20a704f15eb);
 }
 
 // The coder of Intel's instructions alone, in both modes: code like that of
@@ -9429,6 +9532,7 @@ void test_x86_coding()
             const int bits = input.size() > 30000 ? 14 : 10;
             const auto run = [&]<bool kDecode>(std::bool_constant<kDecode>, Bytes& code, Bytes* out, std::span<const std::uint8_t> packed) {
                 const auto model = std::make_unique<FieldModel<kDecode, kSettings>>(bits, out, packed);
+                flz::detail::program_detail::teach(*model);
                 const std::size_t part = code.size() / 3;
                 const auto sections = [&](auto coder) {
                     coder->section(std::span(code).first(part), 0x401000);
@@ -9456,6 +9560,8 @@ void test_x86_coding()
     for (const Bytes& input : inputs) {
         check(std::integral_constant<FieldSettings, kX86Settings>{}, input);
         check(std::integral_constant<FieldSettings, kWideX86Settings>{}, input);
+        check(std::integral_constant<FieldSettings, kFirstX86Settings>{}, input);
+        check(std::integral_constant<FieldSettings, kFirstWideX86Settings>{}, input);
     }
 }
 
@@ -9924,10 +10030,18 @@ void test_program_coding(const fs::path& dir)
     // Windows programs.
     CHECK(flz::decompress(read_file(dir / "programs2_m4x.flz")) == signed_program(20000, 9));
     CHECK(flz::decompress(read_file(dir / "alpha2_m4x.flz")) == alpha_library(300, 10));
+    // The second version of the model of Arm's code.
+    CHECK(flz::decompress(read_file(dir / "programs3_m4x.flz")) == signed_program(20000, 9));
+    CHECK(flz::describe(read_file(dir / "programs3_m4x.flz")).find("Arm code (1), page checksums (2) > ") == 0);
     CHECK(flz::decompress(read_file(dir / "windows_m4x.flz")) == windows_program(false, 20000, 11));
     CHECK(flz::decompress(read_file(dir / "windows64_m4x.flz")) == windows_program(true, 20000, 12));
     CHECK(flz::describe(read_file(dir / "windows_m4x.flz")).find("x86 code as instructions (1), relocation tables (1) > ") == 0);
     CHECK(flz::describe(read_file(dir / "windows64_m4x.flz")).find("x86-64 code as instructions (1), relocation tables (1) > ") == 0);
+    // The second version of the models of x86 code.
+    CHECK(flz::decompress(read_file(dir / "windows2_m4x.flz")) == windows_program(false, 20000, 11));
+    CHECK(flz::decompress(read_file(dir / "windows2_64_m4x.flz")) == windows_program(true, 20000, 12));
+    CHECK(flz::describe(read_file(dir / "windows2_m4x.flz")).find("x86 code as instructions (1), relocation tables (1) > ") == 0);
+    CHECK(flz::describe(read_file(dir / "windows2_64_m4x.flz")).find("x86-64 code as instructions (1), relocation tables (1) > ") == 0);
     // Damaged archives of programs are refused or give some bytes.
     for (const Way* w : {&ways[0], &ways[2]}) {
         const Bytes small = [&] {
@@ -10000,8 +10114,8 @@ void test_corrupt_input(const fs::path& dir)
     // of data coded by the slower models takes about as long, a tenth of a
     // second: fewer of them.
     const std::size_t slower = archives.size();
-    for (const char* name : {"words7_m4x.flz", "words7_list_m4x.flz", "words8_list_slow.flz", "renamed_m4x.flz", "words7_renamed_m4x.flz", "words8_renamed_slow.flz", "programs_m4x.flz", "alpha_m4x.flz", "programs2_m4x.flz", "alpha2_m4x.flz", "windows_m4x.flz", "windows64_m4x.flz", "gif_m4x.flz", "records_m4x.flz", "mixed_m4x.flz",
-                             "slow_molecules.flz", "slow_stars.flz", "slow_rows.flz", "slow_text.flz", "slow_scan.flz", "slow_arm.flz", "slow_x86.flz", "slow_x86_64.flz",
+    for (const char* name : {"words7_m4x.flz", "words7_list_m4x.flz", "words8_list_slow.flz", "renamed_m4x.flz", "words7_renamed_m4x.flz", "words8_renamed_slow.flz", "programs_m4x.flz", "alpha_m4x.flz", "programs2_m4x.flz", "programs3_m4x.flz", "windows2_m4x.flz", "windows2_64_m4x.flz", "alpha2_m4x.flz", "windows_m4x.flz", "windows64_m4x.flz", "gif_m4x.flz", "records_m4x.flz", "mixed_m4x.flz",
+                             "slow_molecules.flz", "slow_stars.flz", "slow_rows.flz", "slow_text.flz", "slow_scan.flz", "slow_arm.flz", "slow_arm2.flz", "slow_x86.flz", "slow_x86_64.flz", "slow_x86_2.flz", "slow_x86_64_2.flz",
                              "slow_alpha.flz", "slow_gif.flz", "slow_records.flz"})
         archives.push_back(read_file(dir / name));
     const auto damage = [&](std::size_t a) {
@@ -10661,8 +10775,11 @@ std::vector<SlowSample> slow_samples()
             {"text", "words, version 8", generated_prose(60000, 45, false)},
             {"scan", "samples (1), with trained filters (1)", scan},
             {"arm", "Arm code (1)", signed_program(20000, 46)},
+            {"arm2", "Arm code (1)", signed_program(20000, 46)},  // by the second version of its model
             {"x86", "x86 code as instructions (1)", windows_program(false, 20000, 47)},
             {"x86_64", "x86-64 code as instructions (1)", windows_program(true, 20000, 48)},
+            {"x86_2", "x86 code as instructions (1)", windows_program(false, 20000, 47)},  // by the second version of its model
+            {"x86_64_2", "x86-64 code as instructions (1)", windows_program(true, 20000, 48)},
             {"alpha", "Alpha code (1)", alpha_library(300, 49)},
             {"gif", "GIF pictures (3), by the model of pictures, as colours > ", generated_gif(3, 50, 255, false, false, false, true)},
             {"records", "records of 24 bytes", table_of_records(1500, 24, 51)}};
@@ -10729,6 +10846,8 @@ int main(int argc, char* argv[])
         {"palette coding", [](const fs::path&) { test_palette_coding(); }},
         {"fine steps", [](const fs::path&) { test_fine_steps(); }},
         {"instruction coding", [](const fs::path&) { test_instruction_coding(); }},
+        {"instruction origins", [](const fs::path&) { test_instruction_origins(); }},
+        {"instruction lesson", [](const fs::path&) { test_instruction_lesson(); }},
         {"x86 coding", [](const fs::path&) { test_x86_coding(); }},
         {"relocation coding", [](const fs::path&) { test_relocation_coding(); }},
         {"record coding", test_record_coding},

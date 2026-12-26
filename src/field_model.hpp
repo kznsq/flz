@@ -11,6 +11,12 @@
 // of that and the expected values, a last one mixes them, and two tables
 // refine the result. The model computes in whole numbers only.
 //
+// What it learns is of two kinds. The slots of the contexts tell of one
+// input; the weights tell which contexts to trust for which field, and that
+// is much alike from one input to the next. So a coder may start from weights
+// that other inputs of its kind have left (`teach`), which saves a short
+// input most of what the learning costs.
+//
 // Coders with the setting `fine` keep more bits of every probability, go
 // nearer to certainty, and start weights that are used for the first time
 // from the general ones; the others keep to coarser steps, which their
@@ -52,8 +58,9 @@ struct FieldSettings {
     std::size_t others = 0;             // sets of weights by further choices (`others`), at most 6; fine only
     int first_weight = 2560;            // that every weight starts at, with 13 fractional bits
     bool advised = false;               // the port has votes of its own on some decisions (`advice`), in place of the last two expected values
+    bool taught = false;                // starts from what the coding of other inputs taught (`teach`); fine only
 
-    bool operator==(const FieldSettings&) const = default;
+    constexpr bool operator==(const FieldSettings&) const = default;
     constexpr std::size_t sets() const { return 4 + (node_fields != 0 ? 1 : 0) + (by_choice ? 1 : 0) + others; }
 };
 
@@ -100,6 +107,11 @@ inline constexpr std::array<std::int32_t, 256> kSure = [] {
         a[i] = first[std::min<std::size_t>(i, 15)];
     return a;
 }();
+
+// Taught numbers are written as characters from ' ' to '~', kNoWeight for
+// zero: weights in steps of 1/16, those of the last mixing in steps of 1/32.
+inline constexpr int kNoWeight = 79, kWeightStep = 1 << 9, kLastStep = 1 << 11;
+inline constexpr std::uint16_t kTaught = 300;
 
 // Sets of 16-bit weights, with 13 fractional bits, for the same inputs.
 template <int kLast, int kFirst> class PacedWeights {
@@ -165,6 +177,19 @@ public:
         }
     }
     int said() const { return said_; }
+    // Sets the weights of `set` to those that `weights` holds, one character
+    // each (FieldModel::teach), as if they had learned from kTaught decisions.
+    void teach(std::size_t inputs, std::size_t set, const char* weights)
+    {
+        for (std::size_t i = 0; i < inputs; ++i)
+            weights_[set * inputs + i] = static_cast<std::int16_t>((weights[i] - kNoWeight) * kWeightStep);
+        seen_[set] = kTaught;
+    }
+    void copy(std::size_t inputs, std::size_t set, std::size_t from)
+    {
+        std::copy_n(weights_.begin() + static_cast<std::ptrdiff_t>(from * inputs), inputs, weights_.begin() + static_cast<std::ptrdiff_t>(set * inputs));
+        seen_[set] = seen_[from];
+    }
 
 private:
     std::vector<std::int16_t> weights_;
@@ -332,6 +357,38 @@ public:
 
     void finish() { port_.finish(); }
 
+    // Starts from the weights that a model of the same settings had after
+    // other inputs. `sets` says which sets of weights the rows of `weights`
+    // are: the numbers run through those by place, by expected values, by kind
+    // and by the number of contexts that know something, of which only every
+    // fourth part of them all is there and serves its neighbours. The first
+    // rows are sets by place, and `last` holds the weights of the last mixing
+    // for the same places. Every other set starts from the one by place.
+    template <std::size_t kRows, std::size_t kRow, std::size_t kPlaces, std::size_t kLastRow>
+    void teach(const std::uint16_t (&sets)[kRows], const char (&weights)[kRows][kRow], const char (&last)[kPlaces][kLastRow])
+        requires(kFine && kSettings.taught)
+    {
+        static_assert(kRow == kInputs + 1 && kLastRow == kAgreeing * kSets + 1 && kPlaces <= kRows);
+        for (std::size_t r = 0; r < kRows; ++r) {
+            std::size_t set = sets[r];
+            if (set < kFields * kMaxFieldBits)
+                by_place_.teach(kInputs, set, weights[r]);
+            else if ((set -= kFields * kMaxFieldBits) < kFields << kExpected)
+                by_expected_.teach(kInputs, set, weights[r]);
+            else if ((set -= kFields << kExpected) < kFields * kKinds)
+                by_kind_.teach(kInputs, set, weights[r]);
+            else if ((set -= kFields * kKinds) < kFields * kKnownParts)
+                by_known_.teach(kInputs, set / kKnownParts * (kContexts + 1) + set % kKnownParts * kKnownStep, weights[r]);
+        }
+        for (std::size_t f = 0; f < kFields; ++f)
+            for (std::size_t k = 0; k <= kContexts; ++k)
+                if (const std::size_t from = (k + kKnownStep / 2) / kKnownStep * kKnownStep; from != k)
+                    by_known_.copy(kInputs, f * (kContexts + 1) + k, f * (kContexts + 1) + from);
+        for (std::size_t r = 0; r < kPlaces; ++r)
+            for (std::size_t i = 0; i < kAgreeing * kSets; ++i)
+                last_[sets[r] * kAgreeing * kSets + i] = (last[r][i] - kNoWeight) * kLastStep;
+    }
+
     // Codes the lowest `bits` bits of `value` as `field`, and returns them.
     // With `kMayEnd`, a leading 1 is all of the value: nothing follows it.
     template <bool kMayEnd = false> std::uint32_t code(std::size_t field, int bits, std::uint32_t value)
@@ -371,6 +428,7 @@ private:
     static constexpr std::size_t kInputs = 3 * kContexts + 8;  // three per context, one per expected value, a constant, one spare
     static constexpr std::size_t kSets = kSettings.sets(), kAgreeing = kSettings.by_agreeing ? 4 : 1;
     static constexpr int kRefinerBits = kSettings.refiner_bits;
+    static constexpr std::size_t kKnownParts = 5, kKnownStep = kContexts / (kKnownParts - 1);  // of the sets by known contexts that are taught
     static constexpr std::int32_t kLimit = 250;  // a slot seen this often adapts no slower
     static_assert(kExpected + 2 == 8 && kContexts % 8 == 0);
     static_assert(kSettings.node_fields == 0 || kFields % kSettings.node_fields == 0);

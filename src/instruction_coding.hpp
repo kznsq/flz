@@ -8,10 +8,13 @@
 // the contexts are made of follows the program rather than its bytes:
 //
 //   - For every register, how the value in it came to be: a hash of the
-//     instruction that wrote it and of how the values it read came to be, as
-//     far back as the last call or the start of the function (`deep`), and a
-//     hash of that instruction alone (`flat`). A displacement from a register
-//     is foreseen from where the pointer in it came from.
+//     instruction that wrote it alone (`flat`), and one of that and of how the
+//     values it read came to be (`deep`), which goes back one more step for
+//     Arm, and as far as the last call or the start of the function for Alpha
+//     and in the first version for Arm. A displacement from a register is
+//     foreseen from where the pointer in it came from. In Arm code a copy
+//     keeps the origin of its value, and so does what a function puts on the
+//     stack and loads again.
 //   - The heads of the instructions before (the operation without registers
 //     and numbers), and those instructions whole, but for what depends on the
 //     place they stand at.
@@ -39,7 +42,9 @@
 // foreseen exactly.
 //
 // The code of one input is one range-coded stream; all that the model learns
-// in one section serves the next. The model computes in whole numbers only.
+// in one section serves the next. The models of Arm's code do not start from
+// nothing: which contexts to trust they know from other programs
+// (instruction_lesson.hpp). The model computes in whole numbers only.
 #pragma once
 
 #include <algorithm>
@@ -73,6 +78,9 @@ using field_detail::FieldSettings;
 // not written (program_coding.hpp).
 inline constexpr FieldSettings kWideSettings{.contexts = 32, .by_choice = true, .fine = true, .first_weight = 800};
 inline constexpr FieldSettings kInstructionSettings{};
+// The same two for Arm's code, which start from what other programs taught.
+inline constexpr FieldSettings kWideArmSettings{.contexts = 32, .by_choice = true, .fine = true, .first_weight = 800, .taught = true};
+inline constexpr FieldSettings kArmSettings{.by_choice = true, .fine = true, .first_weight = 1700, .taught = true};
 inline constexpr FieldSettings kFirstSettings{.first_pace = 104, .node_fields = 0, .by_agreeing = false};
 
 // A list of the last few registers written and not read yet, the oldest first.
@@ -318,10 +326,12 @@ protected:
         const std::uint32_t mask = static_cast<std::uint32_t>((std::uint64_t{1} << bits) - 1);
         for (std::size_t q = 0; q < Repeats::kSearches; ++q)
             model_.expected[q] = {shift >= 0 ? guess_[q] >> shift & mask : 0, shift >= 0 ? trust_[q] : -1};
-        if constexpr (kContexts > kOwnContexts) {
+        if constexpr (kContexts > kOwnContexts)
             widen();
-            model_.choice = heads_[0] >> 11 & 63;
-        }
+        if constexpr (kSettings.taught)
+            model_.choice = heads_[0] >> 15 & 127;  // Arm's operation: bits 26 to 31, and 25
+        else if constexpr (kSettings.by_choice)
+            model_.choice = heads_[0] >> 11 & 63;  // Alpha's operation
         for (std::size_t k = 0; k < kContexts; ++k)
             model_.context[k] = H(base_[k], current_ + k);
         const std::uint32_t r = model_.code(f, bits, value);
@@ -401,8 +411,13 @@ protected:
     std::uint64_t current_ = 0;        // what is known of this instruction
 };
 
-// 64-bit Arm code.
+// 64-bit Arm code. The first version of its format, which is read and not
+// written, is the one of the settings that are not `taught`. It takes the
+// loads and stores that name one register for operations on registers, and
+// operations on registers for loads and stores of two: they are coded whole
+// all the same, but few contexts say what they are meant to.
 template <bool kDecode, FieldSettings kSettings> class ArmCoder : InstructionCoder<kDecode, kSettings> {
+    static constexpr bool kFirstVersion = !kSettings.taught;
     using Base = InstructionCoder<kDecode, kSettings>;
     using Base::H, Base::base_, Base::current_, Base::deep_, Base::flat_, Base::heads_, Base::plains_, Base::written_, Base::unread_, Base::ahead_, Base::based_,
         Base::based2_, Base::arguments_, Base::since_call_, Base::in_function_, Base::call_, Base::last_target_, Base::led_here_, Base::unread_hash_, Base::origin_,
@@ -414,7 +429,7 @@ public:
     // The section `words`, whose first instruction runs at `address`.
     void section(std::span<std::uint32_t> words, std::uint64_t address)
     {
-        this->fresh_registers();
+        fresh_function();
         unread_.clear();
         ahead_.clear();
         arguments_ = since_call_ = in_function_ = call_ = last_target_ = 0;
@@ -477,7 +492,7 @@ private:
         const std::uint32_t last = pair_number_[pair_row(to, from)];
         base_ = {from,
                  H(to, from),
-                 H(1, deep_[from]),
+                 H(1, kFirstVersion ? deep_[from] : chain_[from]),
                  H(2, flat_[from]),
                  H(H(3, from), based_[from]),
                  H(H(H(4, from), based_[from]), based2_[from]),
@@ -568,11 +583,23 @@ private:
         return r;
     }
 
+    // `deep` is made of deep_ of what the instruction read. In the first
+    // version that is the whole history of the value. In the second, deep_ is
+    // the last step alone, as flat_ is, so that `deep` holds the last two:
+    // those are kept in chain_.
     void write_register(std::uint32_t r, std::uint64_t deep, std::uint64_t flat)
     {
-        Base::write_register(r, deep, flat);
+        if constexpr (!kFirstVersion)
+            chain_[r] = deep;
+        Base::write_register(r, kFirstVersion ? deep : flat, flat);
         if (r < 8)
             arguments_ |= 1u << r;
+    }
+    void fresh_function()
+    {
+        this->fresh_registers();
+        chain_ = deep_;
+        ++function_;
     }
     static std::uint64_t page_origin(std::uint32_t page) { return H(99, page); }
     // Whether the value in `r` is one of the last two pages addressed.
@@ -633,22 +660,36 @@ private:
             immediate(x, shape, top, number);
         } else if (group == 5) {
             called = system_or_branch(x, top, here);
-        } else if (group == 2 || group == 3) {
-            memory(x, top);
+        } else if constexpr (kFirstVersion) {
+            if (group == 2 || group == 3)
+                memory(x, top);
+            else
+                registers(x, top);
         } else {
-            registers(x, top);
+            // Bit 25 tells the operations on registers from the loads and
+            // stores, among the words that are either.
+            const std::uint32_t on_registers = part(kBit, 1, x, 25);
+            head_ |= on_registers << 15;
+            current_ = head_;
+            if (on_registers == 0 && (top & 2) != 0) {
+                memory(x, top);
+            } else {
+                if (group == 2 || group == 6)
+                    model_.kind = (top & ~7u) | (top >> 2 & 1);  // apart from the loads and stores of the same `top`
+                registers(x, top);
+            }
         }
         ++since_call_;
         ++in_function_;
         if (called) {
             since_call_ = arguments_ = 0;
             for (std::size_t r = 0; r < 18; ++r)
-                deep_[r] = flat_[r] = H(r, r == 0 ? call_ : 0);
+                chain_[r] = deep_[r] = flat_[r] = H(r, r == 0 ? call_ : 0);
         }
         // After a return or a jump that no branch leads past, a function ends.
         if (((word_ & 0xfffffc1f) == 0xd65f0000 || (word_ & 0xfffff000) == 0xd65f0000 || top == 5) && ahead_.count() == 0) {
             in_function_ = 0;
-            this->fresh_registers();
+            fresh_function();
         }
         this->end(word_, head_, plain_);
         numbers_.push_back(number);
@@ -759,9 +800,12 @@ private:
     // Loads and stores.
     void memory(std::uint32_t x, std::uint32_t top)
     {
-        const std::uint32_t bank = (top & 1) != 0 ? kFloating : 0;
-        if ((top >> 3 & 3) == 3) {  // one register
-            const std::uint32_t k = part(kMore, 4, x, 22), operation = k & 3;
+        // Bits 28 and 29 tell the ways apart. The first version took bits 29
+        // and 30, and had bit 25 still to code.
+        const std::uint32_t bank = (top & 1) != 0 ? kFloating : 0, way = top >> (kFirstVersion ? 3 : 2) & 3;
+        constexpr int kMoreBits = kFirstVersion ? 4 : 3;
+        if (way == 3) {  // one register
+            const std::uint32_t k = part(kMore, kMoreBits, x, 22), operation = k & 3;
             head_ |= k;
             current_ = head_;
             const bool load = operation != 0 && !(bank != 0 && operation == 2);
@@ -775,7 +819,7 @@ private:
                 if (page)
                     lows_.put(static_cast<std::uint32_t>(flat_[from]), v << (top >> 4));
                 unread_.read(from);
-                access(load, to + bank, from, v);
+                access(load, to + bank, from, v, v << (top >> 4));
             } else {
                 const std::uint32_t b = part(kBit, 1, x, 21);
                 register_contexts(3);
@@ -797,11 +841,11 @@ private:
                     number_contexts(to + bank, from);
                     const std::uint32_t v = part(kImmediate9, 9, x, 12);
                     number_was(to + bank, from, v);
-                    access(load, to + bank, from, v);
+                    access(load, to + bank, from, v, static_cast<std::uint32_t>(static_cast<std::int32_t>(v << 23) >> 23));
                 }
             }
-        } else if ((top >> 3 & 3) == 1) {  // two registers
-            const std::uint32_t k = part(kMore, 4, x, 22);
+        } else if (way == (kFirstVersion ? 1 : 2)) {  // two registers
+            const std::uint32_t k = part(kMore, kMoreBits, x, 22);
             head_ |= k;
             current_ = head_;
             const std::uint32_t to = register_field(kTarget, x, 0), second = register_field(kPair, x, 10), from = register_field(kFirst, x, 5);
@@ -820,7 +864,7 @@ private:
             }
         } else {
             register_contexts(1);
-            const std::uint32_t a = part(kRest, 16, x, 10);
+            const std::uint32_t a = part(kRest, kFirstVersion ? 16 : 15, x, 10);
             head_ |= a >> 11;
             current_ = H(head_, a);
             const std::uint32_t to = register_field(kTarget, x, 0), from = register_field(kFirst, x, 5);
@@ -829,23 +873,36 @@ private:
         }
         plain_ = word_;
     }
-    // A load into `to` or a store of it, at the displacement `v` from `from`.
-    void access(bool load, std::uint32_t to, std::uint32_t from, std::uint32_t v)
+    // A load into `to` or a store of it, at the displacement `v` from `from`,
+    // which is `distance` bytes. What a function stores on the stack and loads
+    // again is still the value it was.
+    void access(bool load, std::uint32_t to, std::uint32_t from, std::uint32_t v, std::uint32_t distance)
     {
-        if (load)
-            write_register(to, H(H(head_, v), deep_[from]), H(H(head_, v), from == 31 ? 31 : 99));
-        else
+        Slot* slot = nullptr;
+        std::uint64_t place = 0;
+        if (!kFirstVersion && (from == kStack || from == kFrame)) {
+            place = H(H(function_, from), std::uint64_t{distance} << 1 | (to >= kFloating ? 1 : 0)) | 1;
+            slot = &slots_[place >> 32 & (slots_.size() - 1)];
+        }
+        if (!load) {
+            if (slot != nullptr)
+                *slot = {place, chain_[to], flat_[to]};
             unread_.read(to);
+        } else if (slot != nullptr && slot->place == place) {
+            write_register(to, slot->chain, slot->flat);
+        } else {
+            write_register(to, H(H(head_, v), deep_[from]), H(H(head_, v), from == kStack ? 31 : 99));
+        }
     }
 
     // Instructions on registers; vectors and floating point.
     void registers(std::uint32_t x, std::uint32_t top)
     {
-        const bool vector = (top & 7) == 7;
-        const std::uint32_t bank = vector ? kFloating : 0, k = part(kMore, 5, x, 21);
+        const bool vector = kFirstVersion ? (top & 7) == 7 : (top & 1) != 0;
+        const std::uint32_t bank = vector ? kFloating : 0, k = part(kMore, kFirstVersion ? 5 : 4, x, 21);
         head_ |= k;
         current_ = head_;
-        const bool operation_first = vector || (k >> 3) == 2 || (k >> 3) == 3;  // else a shift follows the registers
+        const bool operation_first = vector || (kFirstVersion ? (k >> 3) == 2 || (k >> 3) == 3 : (top & 4) != 0);  // else a shift follows the registers
         if (operation_first) {
             register_contexts(1);
             const std::uint32_t s = part(kSix, 6, x, 10);
@@ -862,9 +919,20 @@ private:
             part(kSix, 6, x, 10);
         }
         plain_ = word_;
-        write_register(to + bank, H(H(head_, deep_[first + bank]), deep_[second + bank]), H(H(head_, first), second));
+        if (!kFirstVersion && (word_ & 0x7fe0ffe0) == 0x2a0003e0)  // a copy is the value it was
+            write_register(to, chain_[second], flat_[second]);
+        else
+            write_register(to + bank, H(H(head_, deep_[first + bank]), deep_[second + bank]), H(H(head_, first), second));
     }
 
+    static constexpr std::uint32_t kFrame = 29, kStack = 31;  // the registers that point to a function's part of the stack
+    // What a function stored last at a place of the stack.
+    struct Slot {
+        std::uint64_t place = 0, chain = 0, flat = 0;
+    };
+    std::array<Slot, 256> slots_{};
+    std::array<std::uint64_t, 64> chain_{};                                // the last two steps of how the value in each register came to be
+    std::uint64_t function_ = 0;                                           // counts them
     std::vector<std::uint32_t> numbers_;                                   // of the instructions before
     std::array<std::uint32_t, 4096> pair_number_{};                        // the last number by operation and registers
     std::array<std::uint32_t, 4096> last_register_{}, last_register2_{};   // by operation and field
