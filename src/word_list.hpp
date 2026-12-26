@@ -1,6 +1,7 @@
 // A list of 71,950 English words that packer and unpacker hold
 // (word_list_data.hpp): what the coders of a short text ask when a word
-// comes that the text has not had yet.
+// comes that the text has not had yet. A second list, the first that word
+// codes were made with (word_list_first.hpp), is held to read those codes.
 //
 // A word costs a text most the first time, when it is spelled: 20 to 30 bits
 // in prose. The letters so far leave few words of the list, and a word that
@@ -29,6 +30,7 @@
 
 #include "decision_coding.hpp"
 #include "word_list_data.hpp"
+#include "word_list_first.hpp"
 
 namespace flz::detail {
 namespace word_list {
@@ -169,18 +171,18 @@ struct List {
     Tree tree;
     std::vector<std::uint32_t> sums;
 };
-inline List read_list()
+inline List read_list(std::span<const std::uint64_t> packed, std::size_t nodes)
 {
     std::vector<std::uint8_t> code;
-    code.reserve(kPacked.size() * 8);
-    for (const std::uint64_t w : kPacked)
+    code.reserve(packed.size() * 8);
+    for (const std::uint64_t w : packed)
         for (int k = 0; k < 8; ++k)
             code.push_back(static_cast<std::uint8_t>(w >> (8 * k)));
     List l;
     word_detail::BitDecoder decoder(code);
-    walk<true>(l.tree, kNodes, [&](int, int p) { return decoder.decode(p); });
-    l.sums.resize(kNodes);
-    for (std::size_t i = kNodes; i-- > 0;) {
+    walk<true>(l.tree, nodes, [&](int, int p) { return decoder.decode(p); });
+    l.sums.resize(nodes);
+    for (std::size_t i = nodes; i-- > 0;) {
         l.sums[i] += kWeights[l.tree.level[i]];
         for (std::size_t c = i + 1; c < i + l.tree.nodes[i]; c += l.tree.nodes[c])
             l.sums[i] += l.sums[c];
@@ -189,7 +191,12 @@ inline List read_list()
 }
 inline const List& list()
 {
-    static const List l = read_list();
+    static const List l = read_list(kPacked, kNodes);
+    return l;
+}
+inline const List& first_list()
+{
+    static const List l = read_list(first::kPacked, first::kNodes);
     return l;
 }
 
@@ -211,10 +218,10 @@ public:
         std::size_t level = 0;
     };
 
-    // Before the first word.
-    void set_up()
+    // Before the first word: `words` is what the coder asks.
+    void set_up(const List& words)
     {
-        list_ = &list();
+        list_ = &words;
         sums_ = list_->sums;
         learned_.assign(kPlaces * 12 * 32, 2);
     }

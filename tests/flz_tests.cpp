@@ -8648,7 +8648,9 @@ void test_word_coding(const fs::path& dir)
         flagged[1] = w::kRenamed;
         CHECK(!d::decode_words(flagged, back));
         const Bytes fixed = read_file(dir / "renamed_m4x.flz");
-        CHECK(flz::decompress(fixed) == data && flz::compress(data, options) == fixed);
+        const Bytes code = d::encode_words(data, d::kScaleBySize, w::kFirstPrimedVersion);
+        CHECK(flz::decompress(fixed) == data && fixed.size() > code.size() && std::equal(code.begin(), code.end(), fixed.end() - static_cast<std::ptrdiff_t>(code.size())));
+        CHECK(flz::compress(data, options).size() < fixed.size() + fixed.size() / 100);
     }
 }
 
@@ -8666,37 +8668,38 @@ void test_primed_words(const fs::path& dir)
         Bytes back(data.size());
         return !code.empty() && code[0] == w::kPrimedVersion && d::decode_words(code, back) && back == data;
     };
-    // Every byte of the primer and of its classes is part of the format:
+    // Every byte of the primers and of their classes is part of the format:
     // these are the sums (FNV-1a) of the ones that archives were made with.
-    {
+    const auto check_primer = [](const w::Primer& primer, std::span<const std::string_view> parts, const std::array<std::span<const std::uint8_t>, 4>& tables,
+                                 std::size_t length, std::size_t tokens, std::uint64_t text_sum, std::uint64_t whole_sum) {
         std::uint64_t sum = 14695981039346656037u;
         const auto add = [&](const auto& bytes) {
             for (const auto b : bytes)
                 sum = (sum ^ static_cast<std::uint8_t>(b)) * 1099511628211u;
         };
         std::size_t bytes = 0;
-        for (const std::string_view part : p::kText) {
+        for (const std::string_view part : parts) {
             add(part);
             bytes += part.size();
         }
-        CHECK(bytes == p::kBytes);
-        const std::uint64_t text_sum = sum;
-        add(p::kSeparatorTree);
-        add(p::kSeparatorClasses);
-        add(p::kWordTree);
-        add(p::kWordClasses);
-        if (text_sum != 12479097198479879131u || sum != 12218711196359070244u) {
-            std::fprintf(stderr, "the primer changed: %llu %llu\n", static_cast<unsigned long long>(text_sum), static_cast<unsigned long long>(sum));
+        CHECK(bytes == length && primer.bytes == length);
+        const std::uint64_t of_text = sum;
+        for (const std::span<const std::uint8_t> table : tables)
+            add(table);
+        if (of_text != text_sum || sum != whole_sum) {
+            std::fprintf(stderr, "a primer changed: %llu %llu\n", static_cast<unsigned long long>(of_text), static_cast<unsigned long long>(sum));
             ++g_failures;
         }
-        const w::Primer& primer = w::primer();
-        CHECK(primer.tokens.type.size() == p::kTokens);
+        CHECK(primer.tokens.type.size() == tokens);
         for (std::size_t k = 0; k < 2; ++k) {
             CHECK(primer.tokens.types[k].text.size() == primer.of_type[k].size() && primer.tree[k].rare >= 0);
             for (const int c : primer.of_type[k])
                 CHECK(c >= 0 && static_cast<std::size_t>(c) < primer.tree[k].count);
         }
-    }
+    };
+    check_primer(w::first_primer(), p::first::kText, {p::first::kSeparatorTree, p::first::kSeparatorClasses, p::first::kWordTree, p::first::kWordClasses},
+                 p::first::kBytes, p::first::kTokens, 12479097198479879131u, 12218711196359070244u);
+    check_primer(w::primer(), p::kText, {p::kSeparatorTree, p::kSeparatorClasses, p::kWordTree, p::kWordClasses}, p::kBytes, p::kTokens, 14647057215486111772u, 10742730819014117202u);
     std::string all;
     for (int b = 0; b < 256; ++b)
         all += static_cast<char>(b);
@@ -8717,6 +8720,12 @@ void test_primed_words(const fs::path& dir)
             const Bytes code = d::encode_words(data, d::kScaleBySize, w::kPrimedVersion, 0, false, false, list);
             CHECK(exact(data, code) && ((code[1] & w::kWordList) != 0) == list);
         }
+    // Codes after the first primer, which are no longer written, are read.
+    for (const Bytes& data : inputs) {
+        const Bytes code = d::encode_words(data, d::kScaleBySize, w::kFirstPrimedVersion);
+        Bytes back(data.size());
+        CHECK(!code.empty() && code[0] == w::kFirstPrimedVersion && d::decode_words(code, back) && back == data);
+    }
     const Bytes source = generated_source(60000, 41);
     for (const int scale : {w::kMinScale, -2, 1, w::kMaxScale})
         CHECK(exact(source, d::encode_words(source, scale, w::kPrimedVersion)));
@@ -8807,17 +8816,21 @@ void test_primed_words(const fs::path& dir)
     const Bytes line(letter.begin(), letter.begin() + 511);
     CHECK(version(flz::compress(line, options), line.size()) == 0);
     CHECK(version(flz::compress(letter, models), letter.size()) == 0);
-    // Archives fixed when the primer was introduced, when the list of words
-    // was and when the renamed repeat was; their codes are made again byte
-    // for byte on every machine.
-    const Bytes fixed = read_file(dir / "words7_m4x.flz"), fixed_list = read_file(dir / "words7_list_m4x.flz");
-    CHECK(flz::decompress(fixed) == letter && flz::decompress(fixed_list) == letter);
-    CHECK(packed == read_file(dir / "words7_renamed_m4x.flz"));
-    const Bytes with_list = d::encode_words(letter, d::kScaleBySize, w::kPrimedVersion, 0, false, false, true, false);
-    CHECK(fixed_list.size() > with_list.size() && std::equal(with_list.begin(), with_list.end(), fixed_list.end() - static_cast<std::ptrdiff_t>(with_list.size())));
-    const Bytes without_list = d::encode_words(letter, d::kScaleBySize, w::kPrimedVersion, 0, false, false, false, false);
-    CHECK(fixed.size() > without_list.size() && std::equal(without_list.begin(), without_list.end(), fixed.end() - static_cast<std::ptrdiff_t>(without_list.size())));
-    CHECK(packed.size() * 100 < fixed.size() * 98);
+    // Archives fixed when the first primer was introduced, when the first
+    // list of words was, when the renamed repeat was, and when the present
+    // primer and list were; their codes are made again byte for byte on every
+    // machine.
+    const Bytes fixed = read_file(dir / "words7_m4x.flz"), fixed_list = read_file(dir / "words7_list_m4x.flz"), fixed_renamed = read_file(dir / "words7_renamed_m4x.flz");
+    CHECK(flz::decompress(fixed) == letter && flz::decompress(fixed_list) == letter && flz::decompress(fixed_renamed) == letter);
+    CHECK(packed == read_file(dir / "words12_m4x.flz"));
+    const auto ends_with = [](const Bytes& archive, const Bytes& code) {
+        return archive.size() > code.size() && std::equal(code.begin(), code.end(), archive.end() - static_cast<std::ptrdiff_t>(code.size()));
+    };
+    CHECK(ends_with(fixed_renamed, d::encode_words(letter, d::kScaleBySize, w::kFirstPrimedVersion)));
+    CHECK(ends_with(fixed_list, d::encode_words(letter, d::kScaleBySize, w::kFirstPrimedVersion, 0, false, false, true, false)));
+    CHECK(ends_with(fixed, d::encode_words(letter, d::kScaleBySize, w::kFirstPrimedVersion, 0, false, false, false, false)));
+    const auto primed_size = [&](bool list, bool renamed) { return d::encode_words(letter, d::kScaleBySize, w::kPrimedVersion, 0, false, false, list, renamed).size(); };
+    CHECK(primed_size(true, true) * 100 < primed_size(false, false) * 98);
     // A text too long to be coded with and without the primer at the same time.
     {
         std::vector<std::string> words;
@@ -8950,10 +8963,19 @@ void test_mixed_words(const fs::path& dir)
         for (const bool primed : {false, true}) {
             const Bytes code = mixed(data, primed);
             CHECK(exact(data, code));
-            CHECK(code[0] == w::kMixedVersion || (!primed && code[0] == w::kWordModelVersion));
-            kept_mixed += code[0] == w::kMixedVersion;
-            CHECK(((code[1] & w::kWordList) != 0) == primed);
+            CHECK(code[0] == (primed ? w::kPrimedMixedVersion : w::kMixedVersion) || (!primed && code[0] == w::kWordModelVersion));
+            kept_mixed += code[0] != w::kWordModelVersion;
+            CHECK(((code[1] & w::kWordList) != 0) == primed && ((code[1] & w::kAfterPrimer) != 0) == primed);
         }
+    // Codes after the first primer, which are no longer written, are read;
+    // the version of the present one never comes without its flag.
+    for (std::size_t i = 0; i < inputs.size(); i += 3) {
+        const Bytes first = w::encode_split(inputs[i], true, {.scale = 0, .version = w::kMixedVersion, .first_primer = true});
+        CHECK(exact(inputs[i], first) && first[0] == w::kMixedVersion && (first[1] & w::kAfterPrimer) != 0 && (first[1] & w::kWordList) != 0);
+        Bytes code = mixed(inputs[i], true), back(inputs[i].size());
+        code[1] = static_cast<std::uint8_t>(code[1] & ~w::kAfterPrimer);
+        CHECK(!d::decode_words(code, back));
+    }
     for (std::size_t i = 0; i < inputs.size(); i += 4) {
         const Bytes code = mixed(inputs[i], true, 0, false, false);
         CHECK(exact(inputs[i], code) && (code[1] & w::kWordList) == 0);
@@ -8994,7 +9016,7 @@ void test_mixed_words(const fs::path& dir)
     const Bytes prose = generated_prose(20000, 71, false);
     for (const bool primed : {false, true}) {
         const Bytes data = primed ? Bytes(prose.begin(), prose.begin() + 5000) : generated_source(50000, 64), code = mixed(data, primed);
-        CHECK(code[0] == w::kMixedVersion);
+        CHECK(code[0] == (primed ? w::kPrimedMixedVersion : w::kMixedVersion));
         Bytes back(data.size());
         for (std::size_t at = 0; at < code.size(); at += primed ? (at < 24 ? 5 : 499) : at < 40 ? 1 : 97) {
             Bytes bad = code;
@@ -9034,16 +9056,124 @@ void test_mixed_words(const fs::path& dir)
     slowest.xz_speed = true;
     slowest.time_allowed = flz::kNoTimeLimit;
     const Bytes by_level = flz::compress(prose, highest), by_time = flz::compress(prose, slowest);
-    CHECK(version(by_level, prose.size()) != 0 && version(by_level, prose.size()) != w::kMixedVersion && flz::decompress(by_level) == prose);
+    const auto two_coders = [](int v) { return v == w::kMixedVersion || v == w::kPrimedMixedVersion; };
+    CHECK(version(by_level, prose.size()) != 0 && !two_coders(version(by_level, prose.size())) && flz::decompress(by_level) == prose);
     const int by_time_version = version(by_time, prose.size());
-    CHECK((by_time_version == w::kMixedVersion || by_time_version == w::kTableVersion) && by_time.size() < by_level.size() && flz::decompress(by_time) == prose);
-    // Archives fixed when the list of words was introduced, and when the
-    // renamed repeat was; both still unpack, and the slowest coding of the
-    // same letter now takes the table (test_table_words).
+    CHECK((two_coders(by_time_version) || by_time_version == w::kTableVersion) && by_time.size() < by_level.size() && flz::decompress(by_time) == prose);
+    // Archives fixed when the first list of words was introduced, and when the
+    // renamed repeat was; both still unpack. The slowest coding of the same
+    // letter takes the table (test_table_words).
     const Bytes fixed = read_file(dir / "words8_list_slow.flz"), letter = flz::decompress(read_file(dir / "words7_m4x.flz"));
     CHECK(version(fixed, letter.size()) == w::kMixedVersion && flz::decompress(fixed) == letter);
     const Bytes renamed = read_file(dir / "words8_renamed_slow.flz");
     CHECK(version(renamed, letter.size()) == w::kMixedVersion && flz::decompress(renamed) == letter);
+}
+
+// A text of rows that a program wrote from a table: areas in two units, a
+// density, shares that add up to a hundred, sums. A few rows break the rules.
+Bytes generated_districts(std::size_t size, std::uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    std::string out;
+    const auto fixed = [](std::uint64_t hundredths) {
+        const std::string cents = std::to_string(hundredths % 100);
+        return std::to_string(hundredths / 100) + "." + (cents.size() < 2 ? "0" : "") + cents;
+    };
+    const auto grouped = [](std::uint64_t v) {
+        std::string s = std::to_string(v);
+        for (std::size_t at = s.size(); at > 3; at -= 3)
+            s.insert(at - 3, ",");
+        return s;
+    };
+    for (std::uint32_t row = 0; out.size() < size; ++row) {
+        const std::uint64_t square_miles = 200 + rng() % 9000, people = 900 + rng() % 90000, men = people * (45 + rng() % 11) / 100;
+        const std::uint64_t kilometres = (square_miles * 2589988 + 500000) / 1000000, share = (men * 10000 + people / 2) / people;
+        out += "District " + std::to_string(row) + " covers " + fixed(kilometres) + " square kilometres (" + fixed(square_miles) + " square miles). It has " +
+               grouped(people) + " people, " + grouped(men) + " men and " + grouped(people - men) + " women, a share of " + fixed(share) + "% and " +
+               fixed(10000 - share) + "%.";
+        out += rng() % 16 == 0 ? " Counted again, " + fixed(rng() % 100000) + " square miles.\n" : "\n";
+    }
+    out.resize(size);
+    return Bytes(out.begin(), out.end());
+}
+
+// The rules between the numbers of a text (number_rules.hpp, kNumberRules):
+// only a text with numbers enough is coded with them; the code is exact,
+// flagged, smaller than without, beside the table too, within the memory
+// counted for it, the same as it was written on every machine, and never read
+// as more than a refusal or another text when damaged.
+void test_number_rules(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    namespace w = d::word_detail;
+    const auto text = [](const std::string& s) { return Bytes(s.begin(), s.end()); };
+    const Bytes rows = generated_districts(120000, 101), prose = generated_prose(120000, 102, false);
+    {
+        std::string many;
+        for (std::size_t k = 0; k < w::kLeastNumbers; ++k)
+            many += "1.5 ";
+        CHECK(w::has_numbers(rows) && !w::has_numbers(prose) && !w::has_numbers({}) && !w::has_numbers(text("1.5")));
+        CHECK(w::has_numbers(text(many)) && !w::has_numbers(text(many.substr(4))) && !w::has_numbers(text(many + std::string(w::kLeastNumbers * w::kNumberEvery, 'x'))));
+    }
+    const auto exact = [](const Bytes& data, const Bytes& code) {
+        Bytes back(data.size());
+        return !code.empty() && d::decode_words(code, back) && back == data;
+    };
+    const auto flagged = [](const Bytes& code, std::uint8_t version) { return code.size() > 2 && code[0] == version && (code[1] & w::kNumberRules) != 0; };
+    const Bytes with = w::encode_split(rows, true, {.scale = 0, .version = w::kMixedVersion});
+    const Bytes without = w::encode_split(rows, true, {.scale = 0, .version = w::kMixedVersion, .numbers = false});
+    CHECK(flagged(with, w::kMixedVersion) && exact(rows, with));
+    CHECK(without.size() > 2 && without[0] == w::kMixedVersion && !flagged(without, w::kMixedVersion) && exact(rows, without));
+    CHECK(with.size() * 10 < without.size() * 9);
+    // A text without numbers is coded as before, and only the code of two coders may have the flag.
+    CHECK(w::encode_split(prose, true, {.scale = 0, .version = w::kMixedVersion}) == w::encode_split(prose, true, {.scale = 0, .version = w::kMixedVersion, .numbers = false}));
+    for (const std::uint8_t version : {w::kWordModelVersion, w::kPrimedVersion}) {
+        Bytes one = d::encode_words(rows, 0, version), back(rows.size());
+        CHECK(one.size() > 2 && one[0] == version && (one[1] & w::kNumberRules) == 0);
+        one[1] |= w::kNumberRules;
+        CHECK(!d::decode_words(one, back));
+    }
+    // Beside the table, whose pass also writes the code without it; after the primer that is the code of the two coders.
+    const Bytes few = generated_districts(20000, 103);
+    for (const bool primed : {false, true}) {
+        Bytes twin;
+        const Bytes tabled = w::encode_split(few, true, {.scale = 0, .version = w::kTableVersion, .primed = primed, .without_table = &twin});
+        CHECK(flagged(tabled, w::kTableVersion) && exact(few, tabled) && flagged(twin, primed ? w::kPrimedMixedVersion : w::kMixedVersion));
+        CHECK(!primed || twin == w::encode_split(few, true, {.scale = 0, .version = w::kMixedVersion, .primed = true}));
+    }
+    // The memory counted, and a limit that a lower scale fits.
+    {
+        const std::size_t tokens = w::tokenize(rows, true).type.size(), needs = w::unpack_memory(rows.size(), tokens, 0, w::kMixedVersion, false, true, true);
+        CHECK(needs == w::unpack_memory(rows.size(), tokens, 0, w::kMixedVersion) + d::number_rules::Rules::bytes(d::number_rules::Rules::table_bits(rows.size())));
+        CHECK(w::encode_split(rows, true, {.scale = 0, .version = w::kMixedVersion, .memory = needs}) == with);
+        const Bytes lower = w::encode_split(rows, true, {.scale = 0, .version = w::kMixedVersion, .memory = needs - 1});
+        CHECK(flagged(lower, w::kMixedVersion) && static_cast<std::int8_t>(lower[2]) < 0 && exact(rows, lower));
+    }
+    // Damage: a changed bit is read without harm, and a code cut short is no code of the text.
+    {
+        const Bytes code = w::encode_split(few, true, {.scale = 0, .version = w::kMixedVersion});
+        std::mt19937 rng(104);
+        Bytes back(few.size());
+        std::size_t refused = 0;
+        for (int k = 0; k < 60; ++k) {
+            Bytes bad = code;
+            const std::size_t at = k < 20 ? static_cast<std::size_t>(k) : rng() % bad.size();
+            const auto bit = static_cast<std::uint8_t>(1u << (rng() % 8));
+            bad[at] ^= bit;
+            refused += !d::decode_words(bad, back) || back != few ? 1 : 0;
+            bad = code;
+            bad.resize(at);
+            CHECK(!d::decode_words(bad, back) || back != few);
+        }
+        CHECK(refused > 50);
+    }
+    // Through the library, where nothing limits unpacking; and an archive kept as it was written, made again byte for byte.
+    flz::CompressOptions slowest;
+    slowest.xz_speed = true;
+    slowest.time_allowed = flz::kNoTimeLimit;
+    const Bytes small = generated_districts(60000, 105), packed = flz::compress(small, slowest), kept = read_file(dir / "number_rules_slow.flz");
+    CHECK(flz::describe(packed).find("words, version ") != std::string::npos && flz::decompress(packed) == small);
+    CHECK(flz::decompress(kept) == small && packed == kept);
 }
 
 // The word code with the table (word_table.hpp, kTableVersion): the table
@@ -9119,7 +9249,7 @@ void test_table_words(const fs::path& dir)
             ++kept_table;
             CHECK((code[1] & w::kWordList) != 0 && ((code[1] & w::kAfterPrimer) != 0) == primed);
             // The code without the table: after the primer the mixed version's own.
-            CHECK(without.size() > 0 && without[0] == w::kMixedVersion);
+            CHECK(without.size() > 0 && without[0] == (primed ? w::kPrimedMixedVersion : w::kMixedVersion));
             if (primed)
                 CHECK(without == d::encode_words(data, 0, w::kMixedVersion, 0, false, true));
         }
@@ -9193,14 +9323,15 @@ void test_table_words(const fs::path& dir)
                 bad[hash_at + k] = static_cast<std::uint8_t>(bad[hash_at + k] ^ bit);
                 CHECK(!d::decode_words(bad, back));
             }
-        for (const std::uint8_t version : {std::uint8_t{8}, std::uint8_t{9}, std::uint8_t{11}, std::uint8_t{255}}) {
+        for (const std::uint8_t version : {std::uint8_t{8}, std::uint8_t{9}, std::uint8_t{11}, std::uint8_t{12}, std::uint8_t{13}, std::uint8_t{14}, std::uint8_t{255}}) {
             Bytes bad = code;
             bad[0] = version;
             CHECK(!d::decode_words(bad, back) || back != data);
         }
         Bytes flagged = code;
-        flagged[1] = static_cast<std::uint8_t>(flagged[1] | 128);
-        CHECK(!d::decode_words(flagged, back));
+        flagged[1] = static_cast<std::uint8_t>(flagged[1] ^ w::kNumberRules);
+        // This text has no numbers to follow, so it is read the same; the primer has some.
+        CHECK((d::decode_words(flagged, back) && back == data) == !primed);
         Bytes shorter(data.size() - 1), longer(data.size() + 1);
         CHECK(!d::decode_words(code, shorter) && !d::decode_words(code, longer));
     }
@@ -9276,7 +9407,8 @@ void test_table_words(const fs::path& dir)
         paced.spare_time = &spare;
         const Bytes before = flz::compress(letter, paced), before_code = word_code(before, letter.size());
         const std::int64_t left_before = spare;
-        CHECK(flz::decompress(before) == letter && before_code.size() > 0 && before_code[0] == w::kMixedVersion);
+        CHECK(flz::decompress(before) == letter && before_code.size() > 0 && before_code[0] == w::kPrimedMixedVersion);
+        CHECK(before == read_file(dir / "words13_slow.flz"));
         spare = 0;
         paced.last_input = true;
         const Bytes last = flz::compress(letter, paced), last_code = word_code(last, letter.size());
@@ -9293,29 +9425,28 @@ void test_table_words(const fs::path& dir)
     }
 }
 
-// The list of English words (word_list.hpp): it never changes; a tree is
+// The lists of English words (word_list.hpp): they never change; a tree is
 // read as it was written; a word is struck off once, and what is left of the
 // list says what may come next.
 void test_word_list()
 {
     namespace d = flz::detail;
     namespace l = d::word_list;
-    std::uint64_t sum = 14695981039346656037u;
-    const auto add = [&](std::uint64_t v, int bytes) {
-        for (int k = 0; k < bytes; ++k)
-            sum = (sum ^ (v >> (8 * k) & 255)) * 1099511628211u;
-    };
-    for (const std::uint64_t v : l::kPacked)
-        add(v, 8);
-    const std::uint64_t packed_sum = sum;
-    const l::List& list = l::list();
-    CHECK(list.tree.letter.size() == l::kNodes && list.tree.nodes[0] == l::kNodes);
-    std::vector<std::string> words;
-    std::uint32_t weight = 0;
-    {
+    const auto check_list = [](const l::List& list, std::span<const std::uint64_t> packed, std::size_t nodes, std::size_t count, std::uint64_t packed_sum, std::uint64_t whole_sum) {
+        std::uint64_t sum = 14695981039346656037u;
+        const auto add = [&](std::uint64_t v, int bytes) {
+            for (int k = 0; k < bytes; ++k)
+                sum = (sum ^ (v >> (8 * k) & 255)) * 1099511628211u;
+        };
+        for (const std::uint64_t v : packed)
+            add(v, 8);
+        const std::uint64_t of_packed = sum;
+        CHECK(list.tree.letter.size() == nodes && list.tree.nodes[0] == nodes);
+        std::vector<std::string> words;
+        std::uint32_t weight = 0;
         std::string path;
         std::vector<std::size_t> ends;
-        for (std::size_t i = 1; i < l::kNodes; ++i) {
+        for (std::size_t i = 1; i < nodes; ++i) {
             while (!ends.empty() && i >= ends.back()) {
                 ends.pop_back();
                 path.pop_back();
@@ -9328,16 +9459,20 @@ void test_word_list()
                 words.push_back(path);
             weight += l::kWeights[list.tree.level[i]];
         }
-    }
-    if (packed_sum != 1248517134162219650u || sum != 165430683007971488u) {
-        std::fprintf(stderr, "the list of words changed: %llu %llu\n", static_cast<unsigned long long>(packed_sum), static_cast<unsigned long long>(sum));
-        ++g_failures;
-    }
-    CHECK(words.size() == l::kWords && std::is_sorted(words.begin(), words.end()) && std::adjacent_find(words.begin(), words.end()) == words.end());
-    CHECK(list.sums[0] == weight);
-    for (const char* word : {"the", "of", "harbour", "lighthouse"})
-        CHECK(std::binary_search(words.begin(), words.end(), word));
-    CHECK(!std::binary_search(words.begin(), words.end(), "zyxgor"));
+        if (of_packed != packed_sum || sum != whole_sum) {
+            std::fprintf(stderr, "a list of words changed: %llu %llu\n", static_cast<unsigned long long>(of_packed), static_cast<unsigned long long>(sum));
+            ++g_failures;
+        }
+        CHECK(words.size() == count && std::is_sorted(words.begin(), words.end()) && std::adjacent_find(words.begin(), words.end()) == words.end());
+        CHECK(list.sums[0] == weight);
+        for (const char* word : {"the", "of", "harbour", "lighthouse"})
+            CHECK(std::binary_search(words.begin(), words.end(), word));
+        CHECK(!std::binary_search(words.begin(), words.end(), "zyxgor"));
+        return words;
+    };
+    check_list(l::first_list(), l::first::kPacked, l::first::kNodes, l::first::kWords, 1248517134162219650u, 165430683007971488u);
+    const std::vector<std::string> words = check_list(l::list(), l::kPacked, l::kNodes, l::kWords, 3425280955981563207u, 14906861721342335466u);
+    const l::List& list = l::list();
     // Written and read again.
     {
         Bytes code;
@@ -9357,7 +9492,7 @@ void test_word_list()
     // likely as the other; `right`: the votes on its last byte that agree.
     l::Unseen unseen;
     CHECK(!unseen.is_set_up() && !unseen.asked());
-    unseen.set_up();
+    unseen.set_up(list);
     int asked = 0, right = 0;
     const auto take = [&](const std::string& word, std::uint32_t end, std::uint32_t capital) {
         asked = right = 0;
@@ -10364,7 +10499,7 @@ void test_corrupt_input(const fs::path& dir)
     // second: fewer of them.
     const std::size_t slower = archives.size();
     for (const char* name : {"words7_m4x.flz", "words7_list_m4x.flz", "words8_list_slow.flz", "renamed_m4x.flz", "words7_renamed_m4x.flz", "words8_renamed_slow.flz",
-                             "words10_table_slow.flz", "words10_table_alone.flz", "programs_m4x.flz", "alpha_m4x.flz", "programs2_m4x.flz", "programs3_m4x.flz", "windows2_m4x.flz", "windows2_64_m4x.flz", "alpha2_m4x.flz", "windows_m4x.flz", "windows64_m4x.flz", "gif_m4x.flz", "records_m4x.flz", "mixed_m4x.flz",
+                             "words10_table_slow.flz", "words10_table_alone.flz", "words12_m4x.flz", "words13_slow.flz", "number_rules_slow.flz", "programs_m4x.flz", "alpha_m4x.flz", "programs2_m4x.flz", "programs3_m4x.flz", "windows2_m4x.flz", "windows2_64_m4x.flz", "alpha2_m4x.flz", "windows_m4x.flz", "windows64_m4x.flz", "gif_m4x.flz", "records_m4x.flz", "mixed_m4x.flz",
                              "slow_molecules.flz", "slow_stars.flz", "slow_rows.flz", "slow_text.flz", "slow_scan.flz", "slow_arm.flz", "slow_arm2.flz", "slow_x86.flz", "slow_x86_64.flz", "slow_x86_2.flz", "slow_x86_64_2.flz",
                              "slow_alpha.flz", "slow_gif.flz", "slow_records.flz"})
         archives.push_back(read_file(dir / name));
@@ -11113,6 +11248,7 @@ int main(int argc, char* argv[])
         {"primed words", test_primed_words},
         {"mixed words", test_mixed_words},
         {"table words", test_table_words},
+        {"number rules", test_number_rules},
         {"word list", [](const fs::path&) { test_word_list(); }},
         {"quick pictures", [](const fs::path&) { test_quick_pictures(); }},
         {"trained pictures", [](const fs::path&) { test_trained_pictures(); }},

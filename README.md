@@ -184,8 +184,8 @@ At level 4, `-x` also codes text as whole words, on a thread of its own, and
 keeps whichever output is smaller. A coder that reads text byte by byte
 learns each word slowly: what it knows of "walked" tells it nothing of
 "talked". This coder works with words, and before it codes anything it reads
-the whole text and sorts the words into 128 classes (512 for texts over
-128 MiB) by how they are used:
+the whole text and sorts the words into 128 to 512 classes, the more the more
+common words the text has, by how they are used:
 words that stand in the same places, such as "walked" and "talked", or
 "Monday" and "Friday", share a class. A prediction then goes through the
 class of a word, which has been seen thousands of times, where the word
@@ -228,18 +228,19 @@ itself may have been seen twice.
   text files, for about 5% more time.
 - **A primer for short texts.** What the coder learns of a language, a short
   text has to pay for word by word. So for text of 512 bytes to 8 MiB, both
-  sides first read the same built-in text of 105 KB (prose, technical writing,
+  sides first read the same built-in text of 100 KB (prose, technical writing,
   markup, data, program source, and a little of seven other languages) and
-  start with what they learned from it. Sixty text files of 2 to 200 KB from a
-  Mac's system folders pack 19% smaller on average (longer texts gain less,
-  and a Polish novel nothing), and take about 0.15 seconds longer to unpack,
-  once per archive.
+  start with what they learned from it. As words, 28 text files of 2 to 130 KB from
+  a Mac's system folders pack 29% smaller with it on average, pieces of books and
+  reports of 60 to 100 KB 10% (longer texts gain less, and a Polish novel nothing).
+  Unpacking takes about 0.15 seconds longer, once per archive.
 - **A list of English words for short texts.** A word costs most the first time,
   when it is spelled. After the primer, both coders can ask a built-in list of
-  72,000 English words (109 KB in the program) which letters may come next: a
-  word that has come is struck off, so the list always says what is still new.
-  English prose of 50 KB packs 7% smaller, of 250 KB 5%, of 1 MB 3%, a dictionary
-  8%, 6% and 4%, everyday system files (source, manuals, web pages) 2%, a Polish
+  72,000 English words (101 KB in the program), counted from texts in the public
+  domain, which letters may come next: a word that has come is struck off, so the
+  list always says what is still new.
+  English prose of 50 KB packs 9% to 10% smaller, of 250 KB 6% to 7%, of 1 MB 4%,
+  manuals 3%, everyday system files (source, manuals, web pages) 2%, a Polish
   novel no smaller, for less than a tenth of a second more to unpack.
 - **Two coders at once (`-smax`, and `-sN` where the time allows).** A second
   coder spells the same words byte by byte and learns with the first. Each word
@@ -248,6 +249,13 @@ itself may have been seen twice.
   6%, source code 11% than with `-x -m4`. It takes four to six times as long to
   unpack, about 5 seconds for each megabyte, and about 2 GB of memory for a text
   of 10 MB, so it is for archives that are read rarely.
+- **Numbers that follow from other numbers** (with the two coders). A program
+  that writes a text from a table repeats its arithmetic in every row: an area
+  in two units, shares that add up to a hundred, a total. FLZ finds such rules
+  by itself as it reads, for every place that comes again, and expects the
+  digits they give; nothing about them is stored. Rows made for a test pack a
+  third smaller, an XML file 1.6%, a log and a result table 0.6% to 0.7%, most
+  other text no smaller.
 - **A table of English (`-smax`, and `-sN` where the time allows for a file by
   itself or the last part of an archive).** Before a text has said much, what
   English is like still tells what comes next. A frozen table of how often words

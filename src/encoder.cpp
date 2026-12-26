@@ -4569,7 +4569,11 @@ std::optional<std::vector<std::uint8_t>> encode_slower(std::span<const std::uint
         const auto mixed_time = static_cast<std::int64_t>(n) * unpack_time::kMixedWordByte;
         const auto table_time = unpack_time::kWordTable + static_cast<std::int64_t>(n) * unpack_time::kTableWordByte;
         const bool table = pace.no_time_limit || (pace.spare_unused && pace.is_for(input));
-        const auto word_memory = [&](std::uint8_t version, bool primed) { return word_detail::unpack_memory(n, 2 * n, word_detail::kMinScale, version, primed); };
+        const bool numbers = text && mixed && word_detail::has_numbers(input);
+        const auto word_memory = [&](std::uint8_t version, bool primed) {
+            const bool two_coders = version == word_detail::kMixedVersion || version == word_detail::kTableVersion;
+            return word_detail::unpack_memory(n, 2 * n, word_detail::kMinScale, version, primed, true, two_coders && numbers);
+        };
         if (short_text && mixed) {
             const std::int64_t primed_time = mixed_time + unpack_time::kPrimer * 7 / 2 + unpack_time::kWordList;
             if (table)

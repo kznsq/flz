@@ -20,8 +20,8 @@
 // lower case, with a case form coded after it.
 //
 // Classes. Every type of word that comes twice or more gets a class: the
-// types are moved between kClasses classes (kLargeClasses in texts larger
-// than kUnscaledInput), most frequent first, each to
+// types are moved between the classes, as many as the text's well-known
+// words fill (classes_wanted), most frequent first, each to
 // the class that leaves the pairs of neighbouring classes most predictable
 // (exchange clustering), then the classes are merged pair by pair into a
 // binary tree, the pair whose merging loses least first, so that classes
@@ -111,7 +111,7 @@
 //
 // The primer (kPrimedVersion): what the code learns of a language, a short
 // text has to pay for word by word. So a short text can be coded after the
-// primer (word_primer.hpp), a text of 105 KB that both ends hold: prose of
+// primer (word_primer.hpp), a text of 100 KB that both ends hold: prose of
 // many kinds, technical writing, markup, data and program text, a little of
 // seven other languages. Both ends first code the primer, to nowhere; what
 // that leaves (the words with their classes and places, every table, weight
@@ -151,7 +151,7 @@
 // asked with or without the primer. FLZ's own two coders learn every token
 // as without the table, so the encoder makes the code without the table in
 // the same pass and keeps the smaller: novels of 2 MB get 6% to 7% smaller,
-// a dictionary 5%, Wikipedia 2% to 3%, manuals, web pages and source code
+// a dictionary 5%, an encyclopedia 2% to 3%, manuals, web pages and source code
 // below 1%, and text the table does not know keeps its code. Unpacking reads
 // the table first, in about 0.4 s, and then takes up to a tenth more time
 // and about 100 MB more memory.
@@ -162,17 +162,19 @@
 // scale, a number of doublings: 2 up to 256 MiB, 3 up to 512 MiB, 4 beyond.
 // A scale below zero stops them that many doublings earlier: at -6, the
 // tables of a long text take about a fiftieth of the memory. The scale is
-// written in the code: on the first 250 MB of a Wikipedia
-// dump, scales 2, 3 and 4 make the code 3.2%, 4.2% and 5.0% smaller, in
-// 1.7, 2.5 and 4 times the memory, at about the same speed. The network's
+// written in the code: on 250 MB of an encyclopedia, scales 2, 3 and 4 make
+// the code 3.2%, 4.2% and 5.0% smaller, in 1.7, 2.5 and 4 times the memory, at
+// about the same speed. The network's
 // tables of tokens grow to 2^14 rows per input, and with the scale to 2^17.
 //
 // The code: a version byte (kWordModelVersion, kPrimedVersion after the
-// primer, kMixedVersion, or kTableVersion; kFirstVersion, kSecondVersion,
-// kThirdVersion, kFourthVersion and kFifthVersion for codes written before
-// the scale and the second spelling, before the network, before the
-// structure, before scales below zero and before the recall, which are
-// still read); a flag byte (1: lines
+// primer, kMixedVersion, kPrimedMixedVersion for that after the primer, or
+// kTableVersion; kFirstVersion, kSecondVersion, kThirdVersion,
+// kFourthVersion and kFifthVersion for codes written before the scale and
+// the second spelling, before the network, before the structure, before
+// scales below zero and before the recall, which are still read, as are
+// codes after the first primer with the first list of words,
+// kFirstPrimedVersion and kMixedVersion with the flag 16); a flag byte (1: lines
 // broken at a fixed width are flagged, 2: their line break is CR LF, 4: the
 // separators recall theirs too, from kWordModelVersion on); from
 // kSecondVersion on, a byte with the scale (0 to kMaxScale; from
@@ -182,16 +184,18 @@
 // number of separator-and-word pairs; the class tree of the separators, then
 // that of the words, each a varint of the number of classes and, per class
 // in tree order, a byte with the length of its code and a byte of flags (1:
-// one type only, 2: the rare class), or, in kPrimedVersion, which has the
+// one type only, 2: the rare class), or, after a primer, which has the
 // trees of the primer, the separators, then the words, of the primer that
 // change their class (write_moves); then the range-coded decisions to the end.
 // After the primer the flag byte may have 32: the list of words is asked, from
 // the first word of the primer on. From kWordModelVersion on it may have 64:
 // the renamed repeat votes on every decision of a token.
-// kMixedVersion has two more flags (8: words are whole, not split at
-// underscores and capitals, which the second coder has to know; 16: after the
-// primer, with the moved words in place of the class trees), and in place of
-// the range-coded decisions, for each block of tokens, which ends with the
+// kMixedVersion and kPrimedMixedVersion have three more flags (8: words are
+// whole, not split at underscores and capitals, which the second coder has to
+// know; 16: after the primer, always set in kPrimedMixedVersion, with the
+// moved words in place of the class trees; 128: the coder of bytes follows
+// the rules between the numbers of the text, number_rules.hpp), and in place
+// of the range-coded decisions, for each block of tokens, which ends with the
 // token that brings its text to mixing_detail::kBlockBytes or more, a varint
 // with the bytes of its stack and the stack, its state of 8 bytes first,
 // then its words of 4, the last pushed last.
@@ -228,6 +232,7 @@
 #include "text_mixing.hpp"
 #include "unpack_memory.hpp"
 #include "word_primer.hpp"
+#include "word_primer_first.hpp"
 #include "word_table.hpp"
 
 #if defined(__ARM_FEATURE_DOTPROD)
@@ -243,14 +248,20 @@ inline constexpr std::uint8_t kThirdVersion = 3;      // and the network
 inline constexpr std::uint8_t kFourthVersion = 4;     // and the structure of the text: markup, nesting, columns
 inline constexpr std::uint8_t kFifthVersion = 5;      // and scales below zero, for less memory
 inline constexpr std::uint8_t kWordModelVersion = 6;  // and the recall of the tokens before
-inline constexpr std::uint8_t kPrimedVersion = 7;     // the sixth version after the primer
-inline constexpr std::uint8_t kMixedVersion = 8;      // the sixth version beside the coder of the tokens' bytes
-inline constexpr std::uint8_t kTableVersion = 10;     // the mixed version with the table (word_table.hpp) as a third coder
+inline constexpr std::uint8_t kFirstPrimedVersion = 7;   // the sixth version after the first primer, with the first list of words
+inline constexpr std::uint8_t kMixedVersion = 8;         // the sixth version beside the coder of the tokens' bytes
+inline constexpr std::uint8_t kTableVersion = 10;        // the mixed version with the table (word_table.hpp) as a third coder
+inline constexpr std::uint8_t kPrimedVersion = 12;       // the sixth version after the primer
+inline constexpr std::uint8_t kPrimedMixedVersion = 13;  // the mixed version after the primer
 inline constexpr int kMaxScale = 6;  // the largest scale a decoder takes; the encoder writes up to 4
 inline constexpr int kMinScale = -6;  // the smallest, from kFifthVersion on
 inline constexpr std::size_t kMaxToken = 32;  // bytes of a word or of a separator
-inline constexpr int kClasses = 128;          // classes of words the encoder makes
-inline constexpr int kLargeClasses = 512;     // for texts larger than kUnscaledInput: 0.7% smaller on 250 MB of Wikipedia
+inline constexpr std::size_t kClasses = 128;       // the fewest classes of words the encoder makes
+inline constexpr std::size_t kLargeClasses = 512;  // the fewest for texts larger than kUnscaledInput
+inline constexpr std::size_t kMostClasses = 512;   // the most; the coder of bytes tells a class in kClassBits
+static_assert(kMostClasses <= std::size_t{1} << mixing_detail::kClassBits);
+inline constexpr std::uint32_t kWellKnown = 64;    // a type of word that comes this often is well known
+inline constexpr std::size_t kKnownPerClass = 8;   // the well-known types that every class must get
 inline constexpr std::size_t kSeparatorSingles = 60;  // separators that are classes of their own
 inline constexpr int kExchangePasses = 4;
 inline constexpr std::size_t kMoved = 60000;  // types that are moved in every pass; the rest once, in the last
@@ -261,6 +272,7 @@ inline constexpr std::uint8_t kSoftBreaks = 1, kCarriageReturns = 2, kRecallSepa
 inline constexpr std::uint8_t kWholeNames = 8, kAfterPrimer = 16;                              // and of kMixedVersion
 inline constexpr std::uint8_t kWordList = 32;  // the list of words is asked: after the primer, and in kTableVersion also without it
 inline constexpr std::uint8_t kRenamed = 64;   // from kWordModelVersion on: the renamed repeat votes too
+inline constexpr std::uint8_t kNumberRules = 128;  // of kMixedVersion and kTableVersion: the coder of bytes follows the rules between numbers
 inline constexpr std::uint32_t kMixedLeast = 4;  // in kMixedVersion, a type that comes fewer times is of the rare class
 inline constexpr std::uint8_t kSingleType = 1, kRareClass = 2;        // class flags
 inline constexpr std::size_t kNoVote = ~std::size_t{0};            // a decision the network does not vote on
@@ -622,7 +634,7 @@ public:
     static constexpr std::size_t kClassRows = 2048;  // classes of words, then of separators
 
     // `bits`: the binary logarithm of the number of tokens, and `scale`, for
-    // the sizes of the tables (on the first 100 MB of a Wikipedia dump, eight
+    // the sizes of the tables (on 100 MB of an encyclopedia, eight
     // times the rows for tokens make the code 0.2% smaller). `seed`: for the
     // first values of the table rows. `inputs`: how many inputs are used.
     // The binary logarithms of the rows for tokens and of the output rows
@@ -1472,6 +1484,24 @@ inline void classes_by_frequency(const Vocabulary& v, std::size_t singles, std::
     make_tree(order, mass, members, 0, of_type, tree);
 }
 
+// The classes of words to make for a text: from `fewest` on, twice as many
+// while every class still gets kKnownPerClass types that come kWellKnown
+// times or more, up to kMostClasses. More classes tell the words apart
+// better, and every class is learned from fewer words: a dictionary of 41 MB
+// with 6,500 such types packs 0.8% smaller in 512 classes than in 128, and
+// 100 MB of an encyclopedia with 16,000 of them 0.6% smaller; a table of
+// chemical structures and a novel, with 1,000 each, pack 0.1% larger in 256.
+inline std::size_t classes_wanted(const Vocabulary& v, std::size_t fewest)
+{
+    std::size_t known = 0;
+    for (const std::uint32_t uses : v.uses)
+        known += uses >= kWellKnown ? 1 : 0;
+    std::size_t classes = fewest;
+    while (classes < kMostClasses && classes * 2 * kKnownPerClass <= known)
+        classes *= 2;
+    return classes;
+}
+
 // Classes by use, for the words `sequence` (their types, in text order).
 // Exchange clustering: class 0 holds the types that come fewer than `least`
 // times and stays as it is; the `wanted` - 2 commonest other types start alone, the rest
@@ -1620,7 +1650,12 @@ inline void classes_by_use(const Vocabulary& v, const std::vector<std::uint32_t>
             pass = kExchangePasses - 2;  // settled: the last pass is next
     }
 
-    // The tree: merging the pair that loses least, until one is left.
+    // The tree: merging the pair that loses least, until one is left. The
+    // gain of merging is kept for every pair of classes alive: merging x and
+    // y changes it, for a pair of two other classes, only in the terms of x
+    // and y, and the pairs with x are counted again. Whole numbers, so the
+    // gains are those counted from scratch, in a time that grows with the
+    // cube of the number of classes, not its fourth power.
     std::vector<std::size_t> alive;
     for (std::size_t c = 0; c < classes; ++c)
         if (as_first[c] + as_second[c] > 0 || c == 0)
@@ -1628,29 +1663,42 @@ inline void classes_by_use(const Vocabulary& v, const std::vector<std::uint32_t>
     std::vector<std::vector<std::size_t>> leaves(classes);
     for (const std::size_t c : alive)
         leaves[c] = {c};
+    // What class c, neither a nor b, adds to the gain of merging a and b.
+    const auto through = [&](std::size_t a, std::size_t b, std::size_t c) {
+        return f(at(a, c) + at(b, c)) + f(at(c, a) + at(c, b)) - f(at(a, c)) - f(at(b, c)) - f(at(c, a)) - f(at(c, b));
+    };
+    // The gain of merging a and b, from all the classes alive.
+    const auto whole = [&](std::size_t a, std::size_t b) {
+        std::int64_t joined = f(at(a, a) + at(b, b) + at(a, b) + at(b, a)) - f(as_first[a] + as_first[b]) - f(as_second[a] + as_second[b]);
+        std::int64_t apart = f(at(a, a)) + f(at(b, b)) + f(at(a, b)) + f(at(b, a)) - f(as_first[a]) - f(as_first[b]) - f(as_second[a]) - f(as_second[b]);
+        for (const std::size_t c : alive)
+            if (c != a && c != b)
+                joined += through(a, b, c);
+        return joined - apart;
+    };
+    std::vector<std::int64_t> gain(classes * classes, 0);  // for a < b at a * classes + b; alive stays in increasing order
+    for (std::size_t i = 0; i < alive.size(); ++i)
+        for (std::size_t j = i + 1; j < alive.size(); ++j)
+            gain[alive[i] * classes + alive[j]] = whole(alive[i], alive[j]);
     while (alive.size() > 1) {
         std::int64_t best = std::numeric_limits<std::int64_t>::min();
         std::size_t best_a = 0, best_b = 0;
         for (std::size_t i = 0; i < alive.size(); ++i)
             for (std::size_t j = i + 1; j < alive.size(); ++j) {
                 const std::size_t a = alive[i], b = alive[j];
-                std::int64_t apart = 0, joined = 0;
-                for (const std::size_t c : alive) {
-                    if (c == a || c == b)
-                        continue;
-                    apart += f(at(a, c)) + f(at(b, c)) + f(at(c, a)) + f(at(c, b));
-                    joined += f(at(a, c) + at(b, c)) + f(at(c, a) + at(c, b));
-                }
-                apart += f(at(a, a)) + f(at(b, b)) + f(at(a, b)) + f(at(b, a));
-                joined += f(at(a, a) + at(b, b) + at(a, b) + at(b, a));
-                apart -= f(as_first[a]) + f(as_first[b]) + f(as_second[a]) + f(as_second[b]);
-                joined -= f(as_first[a] + as_first[b]) + f(as_second[a] + as_second[b]);
-                if (joined - apart > best) {
-                    best = joined - apart;
+                if (gain[a * classes + b] > best) {
+                    best = gain[a * classes + b];
                     best_a = a;
                     best_b = b;
                 }
             }
+        const auto others = [&](auto&& visit) {
+            for (std::size_t i = 0; i < alive.size(); ++i)
+                for (std::size_t j = i + 1; j < alive.size(); ++j)
+                    if (const std::size_t a = alive[i], b = alive[j]; a != best_a && a != best_b && b != best_a && b != best_b)
+                        visit(a, b);
+        };
+        others([&](std::size_t a, std::size_t b) { gain[a * classes + b] -= through(a, b, best_a) + through(a, b, best_b); });
         for (const std::size_t c : alive) {
             if (c == best_a || c == best_b)
                 continue;
@@ -1662,6 +1710,10 @@ inline void classes_by_use(const Vocabulary& v, const std::vector<std::uint32_t>
         as_second[best_a] += as_second[best_b];
         leaves[best_a].insert(leaves[best_a].end(), leaves[best_b].begin(), leaves[best_b].end());
         alive.erase(std::find(alive.begin(), alive.end(), best_b));
+        others([&](std::size_t a, std::size_t b) { gain[a * classes + b] += through(a, b, best_a); });
+        for (const std::size_t c : alive)
+            if (c != best_a)
+                gain[std::min(c, best_a) * classes + std::max(c, best_a)] = whole(std::min(c, best_a), std::max(c, best_a));
     }
     std::vector<std::uint64_t> mass(classes, 0);
     std::vector<std::size_t> members(classes, 0);
@@ -1858,19 +1910,20 @@ public:
 
     // Has the coder of the tokens' bytes take part (kMixedVersion): for a text
     // of `bytes` bytes with the primer's, its words split (tokenize) or whole.
-    void add_bytes_coder(std::size_t bytes, bool split)
+    // With `numbers`, the coder of bytes follows the rules between the numbers.
+    void add_bytes_coder(std::size_t bytes, bool split, bool numbers = false)
     {
         std::array<bool, 256> is_word{};
         for (std::size_t c = 0; c < is_word.size(); ++c)
             is_word[c] = is_word_byte(static_cast<std::uint8_t>(c), !split);
-        mixing_ = std::make_unique<Mixing>(bytes, mixing_detail::TokenBytes::table_bits(bytes, scale_), is_word, split);
+        mixing_ = std::make_unique<Mixing>(bytes, mixing_detail::TokenBytes::table_bits(bytes, scale_), is_word, split, numbers);
     }
-    // From here on, before the first token: both coders ask the list of words (word_list.hpp) about words that come for the first time.
-    void ask_word_list()
+    // From here on, before the first token: both coders ask the list `words` (word_list.hpp) about words that come for the first time.
+    void ask_word_list(const word_list::List& words)
     {
-        unseen_.set_up();
+        unseen_.set_up(words);
         if (mixing_ != nullptr)
-            mixing_->bytes_coder.ask_word_list();
+            mixing_->bytes_coder.ask_word_list(words);
     }
     // From here on, before the first token: the renamed repeat votes too (kRenamed).
     void follow_renamed() { renamed_ = true; }
@@ -1993,7 +2046,10 @@ public:
 private:
     // The word coder beside the coder of the tokens' bytes (text_mixing.hpp).
     struct Mixing {
-        Mixing(std::size_t size, int bits, const std::array<bool, 256>& is_word, bool split) : bytes_coder(size, bits, is_word, split, bytes) {}
+        Mixing(std::size_t size, int bits, const std::array<bool, 256>& is_word, bool split, bool numbers)
+            : bytes_coder(size, bits, is_word, split, bytes, numbers)
+        {
+        }
 
         mixing_detail::Port words, bytes;  // of the decisions of the two coders
         mixing_detail::Choice choice;
@@ -2065,7 +2121,7 @@ private:
             for (std::size_t i = b.from; i < b.to; ++i) {
                 const std::size_t word = i & 1;
                 const std::uint32_t type = t.type[i];
-                b.matched.push_back(static_cast<std::uint8_t>(m.bytes_coder.matched()));
+                b.matched.push_back(static_cast<std::uint8_t>(m.bytes_coder.matched(word != 0)));
                 bytes = t.types[word].text[type];
                 if (word != 0)
                     put_form(bytes, t.form[i]);
@@ -2646,7 +2702,7 @@ private:
                 } else {
                     if (i >= primed && m.block_bytes >= mixing_detail::kBlockBytes)
                         read_block();
-                    chance = m.choice.before(m.class_before, word, m.bytes_coder.matched());
+                    chance = m.choice.before(m.class_before, word, m.bytes_coder.matched(word != 0));
                     if (m.voice != nullptr && word != 0) {
                         m.voice->begin_word();
                         const std::uint32_t prior = m.table_choice.prior(m.voice->context(), chance > 32768);
@@ -3180,32 +3236,41 @@ private:
 
 // ---- the primer ----
 
-// The primer's tokens, class trees and classes by type (word_primer.hpp).
+// The primer's tokens, class trees and classes by type (word_primer.hpp, or
+// word_primer_first.hpp for the first one).
 struct Primer {
+    std::size_t bytes = 0;
     Tokens tokens;
     std::array<ClassTree, 2> tree;             // separators, words
     std::array<std::vector<int>, 2> of_type;
 };
 
-inline Primer read_primer()
+using PrimerTables = std::array<std::span<const std::uint8_t>, 2>;  // separators, words
+inline Primer read_primer(std::span<const std::string_view> parts, const PrimerTables& trees, const PrimerTables& classes)
 {
     Primer p;
     std::vector<std::uint8_t> text;
-    text.reserve(word_primer::kBytes);
-    for (const std::string_view part : word_primer::kText)
+    for (const std::string_view part : parts)
         text.insert(text.end(), part.begin(), part.end());
+    p.bytes = text.size();
     p.tokens = tokenize(text, true);
-    std::size_t at = 0;
-    read_class_tree(word_primer::kSeparatorTree, at, p.tree[0]);
-    at = 0;
-    read_class_tree(word_primer::kWordTree, at, p.tree[1]);
-    p.of_type[0].assign(word_primer::kSeparatorClasses.begin(), word_primer::kSeparatorClasses.end());
-    p.of_type[1].assign(word_primer::kWordClasses.begin(), word_primer::kWordClasses.end());
+    for (std::size_t k = 0; k < 2; ++k) {
+        std::size_t at = 0;
+        read_class_tree(trees[k], at, p.tree[k]);
+        p.of_type[k].assign(classes[k].begin(), classes[k].end());
+    }
     return p;
 }
 inline const Primer& primer()
 {
-    static const Primer p = read_primer();
+    using namespace word_primer;
+    static const Primer p = read_primer(kText, {kSeparatorTree, kWordTree}, {kSeparatorClasses, kWordClasses});
+    return p;
+}
+inline const Primer& first_primer()
+{
+    using namespace word_primer;
+    static const Primer p = read_primer(first::kText, {first::kSeparatorTree, first::kWordTree}, {first::kSeparatorClasses, first::kWordClasses});
     return p;
 }
 
@@ -3220,15 +3285,14 @@ using ClassMove = std::pair<std::uint32_t, int>;
 inline constexpr std::int64_t kMovePrice = 24;
 inline constexpr std::int64_t kOneBit = times_logarithm(2) / 2;  // times_logarithm(2) is two bits
 
-// The primer's tokens with those of `t` after them, and the classes of all
+// The tokens of the primer `p` with those of `t` after them, and the classes of all
 // their types: the primer's have theirs, except for the `moves`; of the new
 // ones, those that come once are rare. The others, and those that come twice
 // or more in `t` and once in the primer, get a class: separators the largest
 // one of several, words the one that leaves the pairs of neighbouring
 // classes most predictable, as in classes_by_use.
-inline Tokens join_primer(const Tokens& t, std::array<std::vector<int>, 2>& of_type, std::array<std::vector<ClassMove>, 2>& moves)
+inline Tokens join_primer(const Primer& p, const Tokens& t, std::array<std::vector<int>, 2>& of_type, std::array<std::vector<ClassMove>, 2>& moves)
 {
-    const Primer& p = primer();
     Tokens all = p.tokens;
     std::array<std::vector<std::uint32_t>, 2> joined;  // by type of `t`, the type in `all`
     enum : std::uint8_t { kFixed, kNeedsClass, kMayMove };
@@ -3465,22 +3529,25 @@ inline void read_moves(std::span<const std::uint8_t> in, std::size_t& at, const 
 // vocabulary and what is spelled a byte for each byte of the text (measured:
 // 0.1 to 0.8) and 4 MiB. After the primer, that text and its tokens count
 // too, and what is kept of it. Beside the coder of the tokens' bytes, its
-// tables and the types by their text (about twice the text) count too. With
-// the table (kTableVersion), the table and the voice count too, and the list
-// of words also without the primer.
-inline std::size_t unpack_memory(std::size_t bytes, std::size_t tokens, int scale, std::uint8_t version, bool primed = false, bool word_list = true)
+// tables and the types by their text (about twice the text) count too, and
+// with `numbers` the rules between them. With the table (kTableVersion), the
+// table and the voice count too, and the list of words also without the primer.
+inline std::size_t unpack_memory(std::size_t bytes, std::size_t tokens, int scale, std::uint8_t version, bool primed = false, bool word_list = true, bool numbers = false)
 {
     constexpr std::size_t kPrimerKept = std::size_t{4} << 20;
     if (version == kTableVersion)
-        return unpack_memory(bytes, tokens, scale, kMixedVersion, primed, word_list) + (!primed && word_list ? word_list::kMemory : 0) +
+        return unpack_memory(bytes, tokens, scale, kMixedVersion, primed, word_list, numbers) + (!primed && word_list ? word_list::kMemory : 0) +
                static_cast<std::size_t>(::flz::detail::unpack_memory::kWordTable + ::flz::detail::unpack_memory::table_voice(bytes));
+    if (version == kFirstPrimedVersion)
+        version = kPrimedVersion;
     if (version == kPrimedVersion || primed)
-        return unpack_memory(bytes + word_primer::kBytes, tokens + word_primer::kTokens, scale, version == kPrimedVersion ? kWordModelVersion : version) + kPrimerKept +
-               (word_list ? word_list::kMemory : 0);
-    std::size_t all = (version == kMixedVersion ? Coder<FinePredictor>::table_bytes(tokens, scale, version) : Coder<Predictor>::table_bytes(tokens, scale, version)) + bytes +
+        return unpack_memory(bytes + word_primer::kBytes, tokens + word_primer::kTokens, scale, version == kPrimedVersion ? kWordModelVersion : version, false, true, numbers) +
+               kPrimerKept + (word_list ? word_list::kMemory : 0);
+    const bool mixed = version == kMixedVersion;
+    std::size_t all = (mixed ? Coder<FinePredictor>::table_bytes(tokens, scale, version) : Coder<Predictor>::table_bytes(tokens, scale, version)) + bytes +
                       (std::size_t{4} << 20);
-    if (version == kMixedVersion)
-        all += static_cast<std::size_t>(mixing_detail::TokenBytes::bytes(bytes, mixing_detail::TokenBytes::table_bits(bytes, scale))) + 2 * bytes +
+    if (mixed)
+        all += static_cast<std::size_t>(mixing_detail::TokenBytes::bytes(bytes, mixing_detail::TokenBytes::table_bits(bytes, scale), numbers)) + 2 * bytes +
                mixing_detail::kBlockBytes;
     return all;
 }
@@ -3502,9 +3569,11 @@ struct WordOptions {
     std::uint8_t version = kWordModelVersion;
     std::size_t memory = 0;          // most an unpacker may take; 0: no limit
     bool recall_separators = false;  // from kWordModelVersion on
-    bool primed = false;             // in kMixedVersion, after the primer
+    bool primed = false;             // in kMixedVersion and kTableVersion, after the primer; the first is written as kPrimedMixedVersion
+    bool first_primer = false;       // in kMixedVersion, after the first primer, with the first list: only to test that such codes are read
     bool word_list = true;           // after the primer, and in kTableVersion, the list of words is asked
     bool renamed = true;             // from kWordModelVersion on, the renamed repeat votes
+    bool numbers = true;             // in both, the rules between numbers are followed where the text has numbers enough (has_numbers)
     // In kTableVersion, where not null: the code that the same coder writes
     // without the table, in the same pass. After the primer it is the code
     // of kMixedVersion exactly; without the primer it asks the list of words,
@@ -3514,6 +3583,19 @@ struct WordOptions {
     // the code of kMixedVersion takes by itself.
     std::vector<std::uint8_t>* without_table = nullptr;
 };
+
+// Whether `input` has numbers enough to follow the rules between them:
+// kLeastNumbers of a digit, a point or a comma and a digit, or more, and one
+// for every kNumberEvery bytes at least.
+inline constexpr std::size_t kLeastNumbers = 64, kNumberEvery = 2048;
+inline bool has_numbers(std::span<const std::uint8_t> input)
+{
+    const auto digit = [](std::uint8_t c) { return c >= '0' && c <= '9'; };
+    std::size_t count = 0;
+    for (std::size_t i = 1; i + 1 < input.size(); ++i)
+        count += (input[i] == '.' || input[i] == ',') && digit(input[i - 1]) && digit(input[i + 1]) ? 1 : 0;
+    return count >= kLeastNumbers && count * kNumberEvery >= input.size();
+}
 
 // The word code of `input` with the words split at underscores and capitals
 // or not, at kPrimedVersion after the primer. With a limit on the memory,
@@ -3534,7 +3616,10 @@ inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> inpu
         version = kMixedVersion;
         table_read = word_table::read_ahead();
     }
-    const bool mixed = version == kMixedVersion, primed = version == kPrimedVersion || (mixed && options.primed);
+    const bool mixed = version == kMixedVersion, first = version == kFirstPrimedVersion || (mixed && !table && options.first_primer),
+               primed = version == kPrimedVersion || first || (mixed && options.primed);
+    const std::uint8_t without_the_table = mixed && primed && !first ? kPrimedMixedVersion : version;
+    const bool numbers = mixed && options.numbers && has_numbers(input);
     // Whether the code without the table that this pass writes beside it has
     // the scale the code of kMixedVersion takes by itself: under a limit on
     // the memory the table's own memory may lower the scale further, and the
@@ -3542,14 +3627,14 @@ inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> inpu
     bool twin_scale = true;
     if (options.memory != 0) {
         const std::uint8_t measured = table ? kTableVersion : std::max(version, kWordModelVersion);
-        const auto memory = [&](int at, std::uint8_t of) { return unpack_memory(input.size(), t.type.size(), at, of, primed, options.word_list); };
-        const int first = scale;
+        const auto memory = [&](int at, std::uint8_t of) { return unpack_memory(input.size(), t.type.size(), at, of, primed, options.word_list, numbers); };
+        const int wanted = scale;
         while (scale > kMinScale && memory(scale, measured) > options.memory)
             --scale;
         if (memory(scale, measured) > options.memory)
             return {};
         if (table) {
-            int own = first;
+            int own = wanted;
             while (own > kMinScale && memory(own, kMixedVersion) > options.memory)
                 --own;
             twin_scale = own == scale;
@@ -3560,10 +3645,11 @@ inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> inpu
     const bool recall_separators = options.recall_separators && version >= kWordModelVersion;
     const bool renamed = options.renamed && version >= kWordModelVersion;
     const bool listed = (primed || table) && options.word_list;
-    std::vector<std::uint8_t> out{table ? kTableVersion : version,
+    std::vector<std::uint8_t> out{table ? kTableVersion : without_the_table,
                                   static_cast<std::uint8_t>((t.soft_breaks ? kSoftBreaks : 0) | (t.carriage_returns ? kCarriageReturns : 0) |
                                                             (recall_separators ? kRecallSeparators : 0) | (mixed && !split ? kWholeNames : 0) |
-                                                            (mixed && primed ? kAfterPrimer : 0) | (listed ? kWordList : 0) | (renamed ? kRenamed : 0))};
+                                                            (mixed && primed ? kAfterPrimer : 0) | (listed ? kWordList : 0) | (renamed ? kRenamed : 0) |
+                                                            (numbers ? kNumberRules : 0))};
     if (version >= kSecondVersion)
         out.push_back(static_cast<std::uint8_t>(scale));
     write_varint(out, t.type.size() / 2);
@@ -3580,28 +3666,29 @@ inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> inpu
     const auto start_twin = [&] {
         if (twin != nullptr) {
             plain = out;
-            plain[0] = kMixedVersion;
+            plain[0] = without_the_table;
             plain.erase(plain.begin() + static_cast<std::ptrdiff_t>(hash_at), plain.begin() + static_cast<std::ptrdiff_t>(hash_at + 4));
         }
     };
     if (primed) {
+        const Primer& p = first ? first_primer() : primer();
         std::array<std::vector<ClassMove>, 2> moves;
-        const Tokens all = join_primer(t, of_type, moves);
+        const Tokens all = join_primer(p, t, of_type, moves);
         with_coder(all.type.size() / 2, t.soft_breaks, t.carriage_returns, scale, version, recall_separators, [&](auto& coder) {
             for (std::size_t k = 0; k < 2; ++k) {
-                coder.kept_[k].tree = primer().tree[k];
+                coder.kept_[k].tree = p.tree[k];
                 write_moves(out, moves[k], coder.kept_[k].tree.count);
             }
             start_twin();
             if (mixed)
-                coder.add_bytes_coder(input.size() + word_primer::kBytes, split);
+                coder.add_bytes_coder(input.size() + p.bytes, split, numbers);
             if (table)
                 coder.add_table(twin);
             if (options.word_list)
-                coder.ask_word_list();
+                coder.ask_word_list(first ? word_list::first_list() : word_list::list());
             if (renamed)
                 coder.follow_renamed();
-            coder.encode(all, of_type, out, primer().tokens.type.size());
+            coder.encode(all, of_type, out, p.tokens.type.size());
         });
         if (twin != nullptr)
             *options.without_table = std::move(plain);
@@ -3610,16 +3697,16 @@ inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> inpu
     with_coder(t.type.size() / 2, t.soft_breaks, t.carriage_returns, scale, version, recall_separators, [&](auto& coder) {
         const std::uint32_t least = mixed ? kMixedLeast : 2;
         classes_by_frequency(t.types[0], kSeparatorSingles, least, coder.kept_[0].tree, of_type[0]);
-        classes_by_use(t.types[1], t.words, scale <= 0 ? kClasses : kLargeClasses, least, coder.kept_[1].tree, of_type[1]);
+        classes_by_use(t.types[1], t.words, classes_wanted(t.types[1], scale <= 0 ? kClasses : kLargeClasses), least, coder.kept_[1].tree, of_type[1]);
         write_class_tree(out, coder.kept_[0].tree);
         write_class_tree(out, coder.kept_[1].tree);
         start_twin();
         if (mixed)
-            coder.add_bytes_coder(input.size(), split);
+            coder.add_bytes_coder(input.size(), split, numbers);
         if (table)
             coder.add_table(twin);
         if (listed)
-            coder.ask_word_list();
+            coder.ask_word_list(word_list::list());
         alone = out.size() - head;
         if (renamed)
             coder.follow_renamed();
@@ -3691,8 +3778,8 @@ inline std::uint32_t repeated_quads(std::span<const std::uint8_t> input)
 // such places packs smaller with its words whole. `version`: of the code to
 // write, 0 for kWordModelVersion; the earlier ones (kFirstVersion has no
 // scale, kFifthVersion is taken for a scale below zero) for tests of their
-// decoders; kPrimedVersion for the code after the primer, which has its
-// words split; kMixedVersion for the word coder beside the coder of the
+// decoders, as is kFirstPrimedVersion; kPrimedVersion for the code after the
+// primer, which has its words split; kMixedVersion for the word coder beside the coder of the
 // tokens' bytes, with `primed` after the primer; kTableVersion for that with
 // the table as a third coder, with `without_table` the code without it from
 // the same pass (WordOptions). `recall_separators`: separators recall theirs
@@ -3715,7 +3802,7 @@ inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> inpu
     // The primer's words are split, and the short texts it is for take after it.
     const WordOptions options{.scale = scale, .version = version, .memory = memory, .recall_separators = recall_separators, .primed = primed, .word_list = word_list,
                               .renamed = renamed, .without_table = without_table};
-    if (version == kPrimedVersion || primed)
+    if (version == kPrimedVersion || version == kFirstPrimedVersion || primed)
         return encode_split(input, true, options);
     const std::size_t n = input.size();
     std::size_t places = 0;
@@ -3741,21 +3828,23 @@ inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> inpu
 inline bool decode_words(std::span<const std::uint8_t> code, std::span<std::uint8_t> output)
 {
     using namespace word_detail;
-    const bool table = !code.empty() && code[0] == kTableVersion;
-    const bool mixed = !code.empty() && (code[0] == kMixedVersion || table);
-    const std::uint8_t flags = kSoftBreaks | kCarriageReturns | (!code.empty() && code[0] >= kWordModelVersion ? kRecallSeparators | kRenamed : 0) |
-                               (mixed ? kWholeNames | kAfterPrimer : 0) |
-                               (!code.empty() && (code[0] == kPrimedVersion || table || (mixed && code.size() > 1 && (code[1] & kAfterPrimer) != 0)) ? kWordList : 0);
-    if (code.size() < 2 || code[0] < kFirstVersion || (code[0] > kMixedVersion && !table) || (code[1] & ~flags) != 0 || output.empty() ||
-        output.size() > kMaxWordInput)
+    if (code.size() < 2 || output.empty() || output.size() > kMaxWordInput)
+        return false;
+    const std::uint8_t version = code[0];
+    const bool table = version == kTableVersion, mixed = version == kMixedVersion || version == kPrimedMixedVersion || table;
+    const bool alone_primed = version == kPrimedVersion || version == kFirstPrimedVersion, primed = alone_primed || (mixed && (code[1] & kAfterPrimer) != 0);
+    const std::uint8_t flags = kSoftBreaks | kCarriageReturns | (version >= kWordModelVersion ? kRecallSeparators | kRenamed : 0) |
+                               (mixed ? kWholeNames | kAfterPrimer | kNumberRules : 0) | (primed || table ? kWordList : 0);
+    if (version < kFirstVersion || (version > kWordModelVersion && !mixed && !alone_primed) || (code[1] & ~flags) != 0 ||
+        (version == kPrimedMixedVersion && !primed))
         return false;
     std::size_t at = 2;
     int scale = 0;
-    if (code[0] >= kSecondVersion) {
+    if (version >= kSecondVersion) {
         if (code.size() < 3)
             return false;
-        scale = code[0] >= kFifthVersion ? static_cast<int>(static_cast<std::int8_t>(code[2])) : code[2];
-        if (scale < (code[0] >= kFifthVersion ? kMinScale : 0) || scale > kMaxScale)
+        scale = version >= kFifthVersion ? static_cast<int>(static_cast<std::int8_t>(code[2])) : code[2];
+        if (scale < (version >= kFifthVersion ? kMinScale : 0) || scale > kMaxScale)
             return false;
         at = 3;
     }
@@ -3776,22 +3865,25 @@ inline bool decode_words(std::span<const std::uint8_t> code, std::span<std::uint
         table_read = word_table::read_ahead();
     }
     try {
-        const bool primed = code[0] == kPrimedVersion || (code[1] & kAfterPrimer) != 0, split = (code[1] & kWholeNames) == 0;
-        with_coder(static_cast<std::size_t>(pairs) + (primed ? primer().tokens.type.size() / 2 : 0), (code[1] & kSoftBreaks) != 0,
-                   (code[1] & kCarriageReturns) != 0, scale, table ? kMixedVersion : code[0], (code[1] & kRecallSeparators) != 0, [&](auto& coder) {
+        const bool split = (code[1] & kWholeNames) == 0, numbers = mixed && (code[1] & kNumberRules) != 0;
+        // Codes made before the present primer and list were have the first ones.
+        const bool first = version == kFirstPrimedVersion || version == kMixedVersion;
+        const Primer* const before = !primed ? nullptr : first ? &first_primer() : &primer();
+        with_coder(static_cast<std::size_t>(pairs) + (primed ? before->tokens.type.size() / 2 : 0), (code[1] & kSoftBreaks) != 0,
+                   (code[1] & kCarriageReturns) != 0, scale, mixed ? kMixedVersion : version, (code[1] & kRecallSeparators) != 0, [&](auto& coder) {
             if (primed) {
-                const Primer& p = primer();
+                const Primer& p = *before;
                 std::array<std::vector<int>, 2> of_type = p.of_type;
                 for (std::size_t k = 0; k < 2; ++k) {
                     coder.kept_[k].tree = p.tree[k];
                     read_moves(code, at, p.tree[k], of_type[k]);
                 }
                 if (mixed)
-                    coder.add_bytes_coder(output.size() + word_primer::kBytes, split);
+                    coder.add_bytes_coder(output.size() + p.bytes, split, numbers);
                 if (table)
                     coder.add_table();
                 if ((code[1] & kWordList) != 0)
-                    coder.ask_word_list();
+                    coder.ask_word_list(first ? word_list::first_list() : word_list::list());
                 if ((code[1] & kRenamed) != 0)
                     coder.follow_renamed();
                 coder.decode(code.subspan(at), output, &p.tokens, &of_type);
@@ -3803,12 +3895,12 @@ inline bool decode_words(std::span<const std::uint8_t> code, std::span<std::uint
                 for (const Kept& k : coder.kept_)
                     if (k.tree.count > std::size_t{1} << mixing_detail::kClassBits)
                         throw Damaged{};
-                coder.add_bytes_coder(output.size(), split);
+                coder.add_bytes_coder(output.size(), split, numbers);
             }
             if (table)
                 coder.add_table();
             if ((code[1] & kWordList) != 0)
-                coder.ask_word_list();
+                coder.ask_word_list(word_list::list());
             if ((code[1] & kRenamed) != 0)
                 coder.follow_renamed();
             coder.decode(code.subspan(at), output);

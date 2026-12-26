@@ -54,8 +54,9 @@ below), and the smaller output is kept, the word code only when it is a
 fiftieth smaller at least, as it unpacks about four times as slowly: up to 128
 MiB on a thread of their own, beside the context models; larger texts after
 them, so that the two never hold their memory at once. The encoder reads the
-whole text first and sorts its words into 128 classes (512 above 128 MiB) by
-how they are used (exchange clustering on neighbouring words), so that a word
+whole text first and sorts its words into 128 to 512 classes, the more the more
+words come 64 times or more (always 512 above 128 MiB), by how they are used
+(exchange clustering on neighbouring words), so that a word
 is predicted through its class; a word is coded as the path to its class along
 a tree of the classes, its place in the class, and its spelling the first time
 only. A small network that learns as it codes (version 3 of the word code)
@@ -97,50 +98,54 @@ packs 0.83% smaller (samba 1.4%), and `-smax`, where the coder beside the bytes
 already knows much of it, 0.26% (logs 1.0%, C headers 0.7%, source code 0.5%,
 XML and web pages 0.4%, prose under 0.1%).
 
-Text of 512 bytes to 8 MiB is coded as words after a primer too (version 7),
+Text of 512 bytes to 8 MiB is coded as words after a primer too (version 12),
 and the smaller of the two is kept: both ends first code the same built-in text
-of 105 KB, to nowhere, and start on the real text with the words, their
-classes, the tables, the network and the recall that this leaves. A short text
-then does not pay for learning what a language, a source file or a page of
-markup looks like, nor for its class tree. On 60 text files of 2 to 200 KB from
-a Mac's system folders (program source, scripts, manuals, web pages) that took
-no part in making the primer, `-x -m4` packs 19% smaller with it on average,
-201,500 bytes in all against 241,569 (`xz -9e` 288,764); on the twelve texts of
-6 to 100 KB that its passages were chosen by, 12% (8% to 20%; a Polish novel
-not at all); and on texts of 1 MB 0% to 4%. An archive has one such text, or
-two when it holds PDF documents, however many files it packs, so the primer's
-time (0.13 to 0.17 s) is spent once or twice. Primers of 53, 101, 200 and 397 KB
-saved 10.1%, 11.8%, 13.1% and 14.9%; its time grows as its size.
+of 100 KB, to nowhere, and start on the real text with the words, their classes,
+the tables, the network and the recall that this leaves. A short text then does
+not pay for learning what a language, a source file or a page of markup looks
+like, nor for its class tree. The word code of 28 text files of 2 to 130 KB from
+a Mac's system folders (program source, scripts, manuals, web pages), which took
+no part in making the primer, is 29% smaller with it on average, 99,919 bytes in
+all against 126,197; that of ten manuals of 7 to 275 KB 22%; that of 14 pieces
+of 60 to 100 KB of books, laws, reports, speeches and program source 10%; and
+that of a novel 11% at 50 KB, 3% at 250 KB and 0.7% at 1 MB. An archive has one
+such text, or two when it holds PDF documents, however many files it packs, so
+the primer's time (0.13 to 0.17 s) is spent once or twice. Its size is a choice
+between the two: in a trial primers of 53, 101, 200 and 397 KB saved 10.1%,
+11.8%, 13.1% and 14.9%, and the time grows as the size.
 
 After the primer the coders ask a list of 71,950 English words too
 ([src/word_list.hpp](src/word_list.hpp)). A word costs most when it comes for
 the first time and is spelled (20 to 30 bits in prose), and the primer has few
 of the words that a text will bring. The list is a tree of letters; a word that
-has come, in the primer or in the text, is struck off it, and what is left
-below the letters so far gives the chances of the next letter or of the end.
-Two votes from them join the mixing of the spelling, and with `-smax` that of
-the coder of bytes, which asks at every word, as it does not know which are
-new. Smaller by, with `-x -m4` / `-smax`, one piece of each text: a novel of
-50 KB 7.6 / 7.0%, 250 KB 5.4 / 5.1%, 1 MB 2.9 / 2.8%; a dictionary 8.0 / 7.7%,
-6.2 / 6.0%, 4.4 / 4.2%; manual pages and HTML 0.9 to 2.5%; C headers 0.9 to 1.9%;
-a Polish novel not at all (23 bytes larger at most). On 55 text files of 2 to 200
-KB from a Mac's system folders 1.9% on average with either. The list is counted
-from 500 MB of the English Wikipedia and takes 109 KB in the program, 45 to 60 ms
-to unpack, once, and 4 to 5 MB of memory. With it the primer still pays on
-texts of some megabytes: `-x -m4` / `-smax` pack a yearbook of 2.5 MB 2.6 / 2.5%
-smaller than without both, an XML dictionary of 5.3 MB 0.3 / 2.4%, HTML of 5.6 MB
-0.9% (`-x -m4`), and a Bible of 4 MB, a Polish text and logs no smaller (the smaller code
-is kept). In longer texts new words are a smaller part (0.2 to 0.3% on a novel
-of 10 MB), and coding both ways takes the memory of both: there neither is
-used. `-smax` codes texts of over 2 MiB first the one way, then the other, for
-the same reason, in up to twice the time. What does not pay: the order of word classes in general
+has come, in the primer or in the text, is struck off it, and what is left below
+the letters so far gives the chances of the next letter or of the end. Two votes
+from them join the mixing of the spelling, and with `-smax` that of the coder of
+bytes, which asks at every word, as it does not know which are new. The word
+code gets smaller by, with `-x -m4` / beside the coder of bytes: a piece of a
+novel of 50 KB 10.4 / 9.8%, 250 KB 7.4 / 6.8%, 1 MB 4.3 / 4.1%; of essays 9.0 /
+8.1%, 6.4 / 5.9%, 4.4 / 4.2%; the 14 pieces above 6.5 / 6.1% on average, the ten
+manuals 3.3 / 3.1%, the 28 system files 2.0 / 2.1%. The list is counted from 1.5
+GB of text in the public domain: books, reports, laws and court opinions of the
+United States, speeches, texts on health, technical texts and program source.
+Five kinds of text weigh the same in it, however long they are, and a word is
+taken only when texts of two sources or more have it, in four places or more, so
+that the names and terms of one long work stay out. It takes 101 KB in the
+program, 45 to 60 ms to unpack, once, and 4 to 5 MB of memory. Both together
+still pay on texts of some megabytes: the word code of a novel of 2.5 MB is 2.6
+/ 2.2% smaller than without them, that of HTML help of 5.6 MB 1.2 / 1.3%, and
+that of a Polish text of 1 MB 0.8 / 0.5% larger (the smaller code is kept). In
+longer texts new words are a smaller part (0.2 to 0.3% on a novel of 10 MB), and
+coding both ways takes the memory of both: there neither is used. `-smax` codes
+texts of over 2 MiB first the one way, then the other, for the same reason, in
+up to twice the time. What does not pay: the order of word classes in general
 English beside the list (0.06 to 0.17% more), and finer steps of how common a
 word is than the four there are (none at all cost 0.2 to 0.7%).
 
 With `-smax`, and `-sN` where the time reaches, the word code beside its coder
-of bytes (version 8, below) has a third coder too (version 10): a frozen table
-of how often words follow one word and two words in English, counted once from
-1,012 MB of books in the public domain (fiction, essays, science, reference
+of bytes (versions 8 and 13, below) has a third coder too (version 10): a frozen
+table of how often words follow one word and two words in English, counted once
+from 1,012 MB of books in the public domain (fiction, essays, science, reference
 works, periodicals, books for children, drama and verse), with the list of words
 asked also without the primer. Most of the bits of the word code go to words
 that the text has not yet had after the words before them; the table foretells
@@ -158,21 +163,21 @@ table in the same pass and keeps the smaller; without the primer that pass also
 asks the list, which version 8 does not, so the code of version 8 is made apart
 there unless the table's code is the smallest by 1/256 or more. Under a limit on
 the memory the table's own memory may lower the scale of that pass; its code
-without the table is then not version 8's, which is made apart at its own scale.
-Under a limit on the time the table takes time that the inputs after it would
-use: it is tried only for an input coded whole whose spare time goes to nothing
-after it (a file by itself, the last piece of an archive), and its time is
-charged only where its code is kept, so that otherwise the pace goes on as
-without it. Over seven pieces of 2 MB (a novel, Wikipedia, web pages, manual
-pages, source code, a dictionary, XML) the word code gets 3.0% smaller (0.4% to
-6.4%: the novel 6.4%, the dictionary 5.0%), seven other pieces (a novel,
-Wikipedia, C headers, a log, source code, a dictionary) 3.8%, a novel of 7.6 MB
-4.4%; text in other languages, logs and C headers, and short program text keep
-their code. Unpacking reads the table in about 0.4 s, once (on a thread of its
-own, while the coders make their own tables), then takes about 0.25 µs more for
-each byte of prose and about 100 MB more memory, 35 MB of which the table keeps:
-on 2 MB of a novel 8% to 9% longer than the same way without the table, and
-about as long as FLZ's code without it, which there is the code after the
+without the table is then not the one of version 8 or 13, which is made apart at
+its own scale. Under a limit on the time the table takes time that the inputs
+after it would use: it is tried only for an input coded whole whose spare time
+goes to nothing after it (a file by itself, the last piece of an archive), and
+its time is charged only where its code is kept, so that otherwise the pace goes
+on as without it. Over seven pieces of 2 MB (a novel, Wikipedia, web pages,
+manual pages, source code, a dictionary, XML) the word code gets 3.0% smaller
+(0.4% to 6.4%: the novel 6.4%, the dictionary 5.0%), seven other pieces (a
+novel, Wikipedia, C headers, a log, source code, a dictionary) 3.8%, a novel of
+7.6 MB 4.4%; text in other languages, logs and C headers, and short program text
+keep their code. Unpacking reads the table in about 0.4 s, once (on a thread of
+its own, while the coders make their own tables), then takes about 0.25 µs more
+for each byte of prose and about 100 MB more memory, 35 MB of which the table
+keeps: on 2 MB of a novel 8% to 9% longer than the same way without the table,
+and about as long as FLZ's code without it, which there is the code after the
 primer. Packing English takes about 2% more wall time and 12% more processor
 time; text that the table does not help, from 16 KiB on, is coded once more, for
 the code without the primer and without the table.
@@ -1964,14 +1969,15 @@ does in an input whose H.264 video it takes (kind 19).
 whatever the coding, and the table holds one region of kind 23, the whole
 unpacked data. The word code follows to the end:
 [src/word_coding.hpp](src/word_coding.hpp) is the definition. In short: a
-version byte (6; 7 after the primer; 8 beside a coder of bytes; 10 with the table as well; 5 in codes written before the recall of
-the tokens before, 4 before scales below zero, 3 before the structure of the
-text, 2 before the network, 1 before the scale and the second spelling, all
-still read); a flag byte (1: line breaks that stand for a space are flagged
-after the next word; 2: line breaks are CR LF; 4, from version 6 on: the
-separators recall the separators before as the words recall the words; 32, only
-after the primer: the list of words is asked; 64, from version 6 on: the renamed
-repeat votes); from
+version byte (6; 12 after the primer; 8 beside a coder of bytes; 13 beside it
+after the primer; 10 with the table as well; 7, and 8 with the flag 16, in codes
+after the first primer; 5 in codes written before the recall of the tokens
+before, 4 before scales below zero, 3 before the structure of the text, 2 before
+the network, 1 before the scale and the second spelling, all still read); a flag
+byte (1: line breaks that stand for a space are flagged after the next word; 2:
+line breaks are CR LF; 4, from version 6 on: the separators recall the
+separators before as the words recall the words; 32, only after the primer: the
+list of words is asked; 64, from version 6 on: the renamed repeat votes); from
 version 2 on, a byte with the scale (0 to 6): the limits of the tables' sizes
 are raised by that many doublings; from version 5 on a signed byte (−6 to 6),
 which below zero lowers them by that many doublings, for unpacking in less
@@ -1979,9 +1985,9 @@ memory (at −6 the tables of a long text take 49 MiB instead of 700 to 840); a
 varint with the number of separator-and-word pairs; the class tree of the
 separators, then that of the words, each a varint with the number of classes
 and, per class in the order of the tree's leaves, a byte with the length of its
-code and a byte of flags (1: the class holds one type; 2: the class of the
-types that come once); then the decisions of a binary arithmetic coder to the
-end. Version 7 is version 6 after the primer
+code and a byte of flags (1: the class holds one type; 2: the class of the types
+that come once); then the decisions of a binary arithmetic coder to the end.
+Version 12 is version 6 after the primer
 ([src/word_primer.hpp](src/word_primer.hpp): the text, its class trees and the
 class of each of its separators and words, all part of the format, which a test
 holds to their sums): the decoder codes the primer first, as an encoder whose
@@ -1989,52 +1995,73 @@ output goes nowhere, and then reads the text; the count of pairs is that of the
 text alone, and in place of the two class trees stand the primer's separators,
 then its words, that change their class for this text: a varint with their
 number, then, in bits, per move the types passed since the last one, plus one,
-in Elias's gamma code, and the class in as many bits as the largest class
-needs, filled up to a whole byte. The encoder moves a word that has a class
-only if that saves 24 bits or more, by the pairs of neighbouring classes. With
-flag 32, which codes of version 8 after the primer may have too, both coders ask
-the list of words ([src/word_list.hpp](src/word_list.hpp), its packed form
+in Elias's gamma code, and the class in as many bits as the largest class needs,
+filled up to a whole byte. The encoder moves a word that has a class only if
+that saves 24 bits or more, by the pairs of neighbouring classes. With flag 32,
+which codes of version 13 may have too, both coders ask the list of words
+([src/word_list.hpp](src/word_list.hpp), its packed form
 [src/word_list_data.hpp](src/word_list_data.hpp), part of the format, which a
-test holds to its sums) from the first word of the primer on. The
-text is separators and words in turn; a token is its class code, its place in
-the class (or a new type, which is then spelled; a rare type is always
-spelled), and for a word in lower case its case form; all decisions are mixed
-from adaptive predictions in integer arithmetic, from version 3 with the votes
-of a small network on the path and the place, which learns as it codes, from
-version 6 with the two votes of the recall of the last 256 words (and with flag
-4 of the last 256 separators): keys of 32 values in 8 bits, weights 2^(key ·
-query − log2(age) / 2) to within 2^−12 of the largest, the weights of their
-inputs in the mixing starting at zero; with flag 64 also with the vote of the
-renamed repeat (class `RenamedRepeat`: keys of 8 tokens in two tables of as
-many entries as the match's, the exact key tried first; its trust kept per kind
-of token, part of the code and 96 states, starting at one half; in versions 6
-and 7 its input in the mixing starts at zero, in version 8 it takes the spare
-input of the votes).
+test holds to its sums) from the first word of the primer on. The text is
+separators and words in turn; a token is its class code, its place in the class
+(or a new type, which is then spelled; a rare type is always spelled), and for a
+word in lower case its case form; all decisions are mixed from adaptive
+predictions in integer arithmetic, from version 3 with the votes of a small
+network on the path and the place, which learns as it codes, from version 6 with
+the two votes of the recall of the last 256 words (and with flag 4 of the last
+256 separators): keys of 32 values in 8 bits, weights 2^(key · query − log2(age)
+/ 2) to within 2^−12 of the largest, the weights of their inputs in the mixing
+starting at zero; with flag 64 also with the vote of the renamed repeat (class
+`RenamedRepeat`: keys of 8 tokens in two tables of as many entries as the
+match's, the exact key tried first; its trust kept per kind of token, part of
+the code and 96 states, starting at one half; in versions 6 and 12 its input in
+the mixing starts at zero, in versions 8 and 13 it takes the spare input of the
+votes).
 
-Version 8 is the model of version 6 in finer steps, beside a second coder of
-the same tokens, which spells each of them byte by byte from 32 contexts of
-bytes, words and classes ([src/text_mixing.hpp](src/text_mixing.hpp)). The word
-coder keeps 22 bits of every probability instead of 16, takes three votes of
-every context instead of two (also what usually follows the last bits that its
-slot saw), mixes them with six sets of weights, and has eight contexts more
+Codes after another primer with another list of words, the first that archives
+were made with, are read and no longer written: version 7 is version 12 and
+version 8 with the flag 16 is version 13, but with the text and the classes of
+[src/word_primer_first.hpp](src/word_primer_first.hpp) and the list of
+[src/word_list_first.hpp](src/word_list_first.hpp). The two primers share the
+parts that are the same in both.
+
+Version 8 is the model of version 6 in finer steps, beside a second coder of the
+same tokens, which spells each of them byte by byte from 32 contexts of bytes,
+words and classes ([src/text_mixing.hpp](src/text_mixing.hpp)). The word coder
+keeps 22 bits of every probability instead of 16, takes three votes of every
+context instead of two (also what usually follows the last bits that its slot
+saw), mixes them with six sets of weights, and has eight contexts more
 (`FinePredictor`). The coder of bytes also remembers the fields of the text:
 what stood in the same tag of a markup the last time, or in the same cell of a
 line, by how many separators stand before it (`Fields`). The flags of version 8
-say two things more (8:
-words are whole, not split at underscores and capitals; 16: it comes after the
-primer, and has the moved words in place of the class trees). In place of the
-arithmetic coder's decisions follow blocks, one per 256 KiB of text: a varint
-with the bytes of a stack and the stack, an asymmetric numeral system with a
-state of 64 bits and words of 32. For every token the decoder pops which of the
-two coders has it, then the token as that coder takes it; the other coder
-learns it too, and both say what it would have cost; the decoder pushes the
-choice back with the chance it has now, which returns the bits that the choice
-took. So a token costs what the sum of both coders' chances says, though only
-one of them codes it. The two are chosen by how well each did on the tokens
+say two things more (8: words are whole, not split at underscores and capitals;
+16: it comes after the primer, and has the moved words in place of the class
+trees; the version byte is then 13, which is refused without this flag). In
+place of the arithmetic coder's decisions follow blocks, one per 256 KiB of
+text: a varint with the bytes of a stack and the stack, an asymmetric numeral
+system with a state of 64 bits and words of 32. For every token the decoder pops
+which of the two coders has it, then the token as that coder takes it; the other
+coder learns it too, and both say what it would have cost; the decoder pushes
+the choice back with the chance it has now, which returns the bits that the
+choice took. So a token costs what the sum of both coders' chances says, though
+only one of them codes it. The two are chosen by how well each did on the tokens
 before, by the class of the token before and by how long the bytes have
-repeated. Types that come fewer than four times are rare here. It is written
-by `-smax`, and by `-sN` where the time reaches (5.8 µs a byte); where the
-word coder alone is as small, version 6 or 7 is written.
+repeated. Types that come fewer than four times are rare here. It is written by
+`-smax`, and by `-sN` where the time reaches (5.8 µs a byte); where the word
+coder alone is as small, version 6 or 7 is written.
+
+In versions 8 and 10, flag 128 says that the coder of bytes follows the rules
+between the numbers of the text
+([src/number_rules.hpp](src/number_rules.hpp)), as a program leaves them that
+writes a text from a table: an area in two units, a density that is one count
+over an area, shares that add up to a hundred. A number that stands where one
+stood before, after the same four or seven words, is expected to have the
+digits that the rules of that place give from the numbers before it: a fixed
+multiple, a quotient, a share, the rest to 100, a product over a third, a sum,
+a difference, what a run leaves of a total, or a whole with its minutes and
+seconds. The rules are found from the text itself as it is unpacked, nothing
+of them is written, and all of it is computed in whole numbers. The encoder
+asks for them where a text has 64 numbers with a point or a comma or more and
+one for every 2048 bytes at least.
 
 Version 10 is version 8 with a third coder of the words, the table
 ([src/word_table.hpp](src/word_table.hpp); its packed form
@@ -2061,10 +2088,10 @@ given and the decoder pushes the way and the choice back with the chances
 they have now. A word the voice cannot write (outside the table, or of a
 case it cannot say) still pays the choice; a separator does not. FLZ's two
 coders and their choice learn every token as in version 8, so the encoder
-writes in the same pass the version 8 code that those coders make at that
+writes in the same pass the code of version 8 or 13 that those coders make at that
 scale, and keeps the smaller (`-smax`, and `-sN` where the time for the table
 reaches); where a limit on the memory gave the table's pass a lower scale
-than version 8 takes by itself, version 8's code is made apart.
+than that version takes by itself, its code is made apart.
 
 Only the context models at level 4 and those two settings write this kind. The word code holds no other stream; the stream inside a region of
 kind 18 to 22 or 24 may be of kind 23.
@@ -2993,6 +3020,7 @@ by [src/program_coding.hpp](src/program_coding.hpp),
 [src/soft_double.hpp](src/soft_double.hpp), and the words of kind 23 by
 [src/word_coding.hpp](src/word_coding.hpp),
 [src/word_primer.hpp](src/word_primer.hpp),
+[src/word_primer_first.hpp](src/word_primer_first.hpp),
 [src/word_list.hpp](src/word_list.hpp) and
 [src/text_mixing.hpp](src/text_mixing.hpp). What the models that decide bit by
 bit have in common stands in
