@@ -9035,13 +9035,262 @@ void test_mixed_words(const fs::path& dir)
     slowest.time_allowed = flz::kNoTimeLimit;
     const Bytes by_level = flz::compress(prose, highest), by_time = flz::compress(prose, slowest);
     CHECK(version(by_level, prose.size()) != 0 && version(by_level, prose.size()) != w::kMixedVersion && flz::decompress(by_level) == prose);
-    CHECK(version(by_time, prose.size()) == w::kMixedVersion && by_time.size() < by_level.size() && flz::decompress(by_time) == prose);
+    const int by_time_version = version(by_time, prose.size());
+    CHECK((by_time_version == w::kMixedVersion || by_time_version == w::kTableVersion) && by_time.size() < by_level.size() && flz::decompress(by_time) == prose);
     // Archives fixed when the list of words was introduced, and when the
-    // renamed repeat was; the second is made again byte for byte on every machine.
+    // renamed repeat was; both still unpack, and the slowest coding of the
+    // same letter now takes the table (test_table_words).
     const Bytes fixed = read_file(dir / "words8_list_slow.flz"), letter = flz::decompress(read_file(dir / "words7_m4x.flz"));
     CHECK(version(fixed, letter.size()) == w::kMixedVersion && flz::decompress(fixed) == letter);
     const Bytes renamed = read_file(dir / "words8_renamed_slow.flz");
-    CHECK(version(renamed, letter.size()) == w::kMixedVersion && flz::decompress(renamed) == letter && flz::compress(letter, slowest) == renamed);
+    CHECK(version(renamed, letter.size()) == w::kMixedVersion && flz::decompress(renamed) == letter);
+}
+
+// The word code with the table (word_table.hpp, kTableVersion): the table
+// never changes and is read as it was counted; codes with it are exact on
+// texts of every shape, with and without the primer; the code without the
+// table that the same pass writes is, after the primer, the mixed version's
+// code byte for byte; a code is refused whole when its hash is not that of
+// the table, and damage is refused or makes other text, never a fault;
+// unpacking counts the table and the voice; and the slowest coding takes
+// the table only where it makes the output smaller.
+void test_table_words(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    namespace w = d::word_detail;
+    namespace t = d::word_table;
+    const auto text = [](const std::string& s) { return Bytes(s.begin(), s.end()); };
+    // Every byte of the table is part of the format: its size, its hash and
+    // its sum are those that archives were made with.
+    {
+        std::uint64_t sum = 14695981039346656037u;
+        Bytes bytes;
+        for (std::size_t i = 0; i < t::kBytes; ++i)
+            bytes.push_back(static_cast<std::uint8_t>(t::kPacked[i / 8] >> (8 * (i % 8))));
+        for (const std::uint8_t b : bytes)
+            sum = (sum ^ b) * 1099511628211u;
+        CHECK(t::kBytes == 2530397 && t::kHash == 0xfae23dc6u && t::fnv1a(bytes.data(), bytes.size()) == t::kHash);
+        if (sum != 13447082848182754886u) {
+            std::fprintf(stderr, "the table changed: %llu\n", static_cast<unsigned long long>(sum));
+            ++g_failures;
+        }
+        for (std::size_t i = t::kBytes; i < t::kPacked.size() * 8; ++i)
+            CHECK((t::kPacked[i / 8] >> (8 * (i % 8)) & 255) == 0);
+        const t::Table& table = t::table();
+        CHECK(table.items() == 200000 && table.hash() == t::kHash && &table == &t::table());
+        // Words and marks are found by their spellings; what follows "of the" is known.
+        const std::uint32_t of = table.find("of"), the = table.find("the"), house = table.find("house"), comma = table.find("\x01,");
+        CHECK(of != 0 && the != 0 && house != 0 && comma != 0 && table.find("zzqxjv") == 0 && table.find("") == 0);
+        CHECK(table.spelling(the) == "the" && table.spelling(comma) == "\x01," && table.cased(the) && !table.cased(comma));
+        t::View after;
+        std::uint32_t at = 0;
+        CHECK(table.plain().two(of, the, after) && table.plain().locate(after, house, at) && table.plain().id_at(after, at) == house);
+    }
+    const auto exact = [](const Bytes& data, const Bytes& code) {
+        Bytes back(data.size());
+        return !code.empty() && d::decode_words(code, back) && back == data;
+    };
+    const auto with_table = [](const Bytes& data, bool primed, Bytes* without = nullptr, int scale = 0, bool recall = false, std::size_t memory = 0) {
+        return d::encode_words(data, scale, w::kTableVersion, memory, recall, primed, true, true, without);
+    };
+    std::string all;
+    for (int b = 0; b < 256; ++b)
+        all += static_cast<char>(b);
+    std::vector<Bytes> inputs = {
+        text("a"), text(" "), text("\n"), text("The"), text(std::string(33, 'a')), text(all + all),
+        text("I A AB Ab aB ABc A1 1A McDonald iPhone HTMLParser getFooBar max_len_x __init__ _x_ X_ \xc3\x84rger I'm O'Neil U.S.A. a.B\n"),
+        text("the the the The THE of of of zyxgor zyxgor Zyxgor zyxgor\r\n\r\n"),
+        text("It was the best of times, it was the worst of times.\n\nIt was the age of wisdom; it was the age of foolishness."),
+        generated_text(30000, 81), generated_source(30000, 82), generated_xml(30000, 83), generated_prose(30000, 84, true), generated_prose(60000, 85, false),
+    };
+    for (const auto& [name, data] : generated_inputs(2000, 86))
+        inputs.push_back(data);
+    int kept_table = 0;
+    for (const Bytes& data : inputs)
+        for (const bool primed : {false, true}) {
+            Bytes without;
+            const Bytes code = with_table(data, primed, &without);
+            CHECK(exact(data, code));
+            CHECK(code[0] == w::kTableVersion || (!primed && code[0] == w::kWordModelVersion));
+            if (code[0] != w::kTableVersion) {
+                CHECK(without.empty());
+                continue;
+            }
+            ++kept_table;
+            CHECK((code[1] & w::kWordList) != 0 && ((code[1] & w::kAfterPrimer) != 0) == primed);
+            // The code without the table: after the primer the mixed version's own.
+            CHECK(without.size() > 0 && without[0] == w::kMixedVersion);
+            if (primed)
+                CHECK(without == d::encode_words(data, 0, w::kMixedVersion, 0, false, true));
+        }
+    CHECK(kept_table > static_cast<int>(inputs.size()));
+    // Codes at other scales, with the separators' recall, and in several blocks.
+    const Bytes prose = generated_prose(40000, 87, false);
+    for (const int scale : {w::kMinScale, 1})
+        CHECK(exact(prose, with_table(prose, false, nullptr, scale)) && exact(prose, with_table(prose, true, nullptr, scale)));
+    CHECK(exact(prose, with_table(prose, false, nullptr, 0, true)) && exact(prose, with_table(prose, true, nullptr, 0, true)));
+    {
+        Bytes longer;
+        for (std::uint32_t part = 0; longer.size() < 2 * d::mixing_detail::kBlockBytes + 1000; ++part) {
+            const Bytes more = generated_prose(40000, 90 + part, part % 2 == 0);
+            longer.insert(longer.end(), more.begin(), more.end());
+        }
+        Bytes without;
+        const Bytes code = with_table(longer, false, &without);
+        CHECK(code[0] == w::kTableVersion && exact(longer, code) && exact(longer, with_table(longer, true)));
+    }
+    // The table and the voice count when unpacking; under a limit the scale goes down.
+    {
+        const std::size_t tokens = w::tokenize(prose, true).type.size();
+        for (const bool primed : {false, true}) {
+            const std::size_t needs = w::unpack_memory(prose.size(), tokens, 0, w::kTableVersion, primed);
+            CHECK(needs >= w::unpack_memory(prose.size(), tokens, 0, w::kMixedVersion, primed) + d::unpack_memory::kWordTable + d::unpack_memory::table_voice(prose.size()));
+            const Bytes fitted = with_table(prose, primed, nullptr, 0, false, needs - 1);
+            CHECK(exact(prose, fitted) && fitted[0] == w::kTableVersion && static_cast<std::int8_t>(fitted[2]) < 0);
+            CHECK(with_table(prose, primed, nullptr, 0, false, std::size_t{100} << 20).empty());
+        }
+        // Where the table's memory lowers the scale below the one the mixed
+        // version takes by itself, the code without the table is not
+        // written; where the two scales agree, after the primer it is the
+        // mixed version's code under the same limit.
+        const Bytes note(prose.begin(), prose.begin() + 8000);
+        const std::size_t few = w::tokenize(note, true).type.size();
+        for (const bool primed : {false, true}) {
+            const std::size_t table0 = w::unpack_memory(note.size(), few, 0, w::kTableVersion, primed);
+            CHECK(table0 - 1 >= w::unpack_memory(note.size(), few, 0, w::kMixedVersion, primed));
+            Bytes without = text("x");
+            const Bytes lowered = with_table(note, primed, &without, 0, false, table0 - 1);
+            CHECK(without.empty() && (lowered.empty() || (exact(note, lowered) && lowered[0] == w::kTableVersion && static_cast<std::int8_t>(lowered[2]) < 0)));
+            CHECK(!primed || !lowered.empty());
+            const Bytes level = with_table(note, primed, &without, 0, false, table0);
+            CHECK(exact(note, level) && level[0] == w::kTableVersion && level[2] == 0 && !without.empty());
+            if (primed)
+                CHECK(without == d::encode_words(note, 0, w::kMixedVersion, table0, false, true));
+        }
+    }
+    // Damage: refused or other text, never a fault; a code cut short is
+    // refused; every byte of the hash and every version that is not this one
+    // are refused before anything is decoded; the mixed version never takes
+    // the list without the primer.
+    for (const bool primed : {false, true}) {
+        const Bytes data = primed ? Bytes(prose.begin(), prose.begin() + 6000) : prose, code = with_table(data, primed);
+        CHECK(code[0] == w::kTableVersion);
+        Bytes back(data.size());
+        for (std::size_t at = 0; at < code.size(); at += at < 24 ? 1 : 397) {
+            Bytes bad = code;
+            bad[at] = static_cast<std::uint8_t>(bad[at] ^ 0x15);
+            CHECK(!d::decode_words(bad, back) || back != data);
+            CHECK(!d::decode_words(std::span(code).first(std::min<std::size_t>(at, 14)), back));
+        }
+        std::size_t hash_at = 3;
+        while (code[hash_at] & 0x80)
+            ++hash_at;
+        ++hash_at;
+        CHECK(code[hash_at] == (t::kHash & 255) && code[hash_at + 3] == (t::kHash >> 24));
+        for (std::size_t k = 0; k < 4; ++k)
+            for (const std::uint8_t bit : {1, 128}) {
+                Bytes bad = code;
+                bad[hash_at + k] = static_cast<std::uint8_t>(bad[hash_at + k] ^ bit);
+                CHECK(!d::decode_words(bad, back));
+            }
+        for (const std::uint8_t version : {std::uint8_t{8}, std::uint8_t{9}, std::uint8_t{11}, std::uint8_t{255}}) {
+            Bytes bad = code;
+            bad[0] = version;
+            CHECK(!d::decode_words(bad, back) || back != data);
+        }
+        Bytes flagged = code;
+        flagged[1] = static_cast<std::uint8_t>(flagged[1] | 128);
+        CHECK(!d::decode_words(flagged, back));
+        Bytes shorter(data.size() - 1), longer(data.size() + 1);
+        CHECK(!d::decode_words(code, shorter) && !d::decode_words(code, longer));
+    }
+    {
+        const Bytes source = generated_source(50000, 64);
+        Bytes plain = d::encode_words(source, 0, w::kMixedVersion, 0, false, false), back(source.size());
+        CHECK(plain[0] == w::kMixedVersion && d::decode_words(plain, back));
+        plain[1] = static_cast<std::uint8_t>(plain[1] | w::kWordList);
+        CHECK(!d::decode_words(plain, back));
+    }
+    // The slowest coding takes the table for English and keeps the plain way's
+    // code byte for byte where the table does not make it smaller.
+    const auto word_code = [](const Bytes& packed, std::size_t size) {
+        std::vector<d::CodeRegion> regions;
+        std::size_t at = 9;
+        if (packed.size() <= at || (packed[8] & 1) == 0 || !d::read_code_regions(packed, at, size, regions) || regions.size() != 1 ||
+            regions[0].kind != d::CodeKind::kWords || at >= packed.size())
+            return Bytes{};
+        return Bytes(packed.begin() + static_cast<std::ptrdiff_t>(at), packed.end());
+    };
+    flz::CompressOptions slowest;
+    slowest.xz_speed = true;
+    slowest.time_allowed = flz::kNoTimeLimit;
+    {
+        const Bytes letter = text("Dear Sir,\n\nI write to you because the house by the river has been empty for many years, and the people of the town have "
+                                  "begun to ask what will become of it. It was once the finest house in the county, and my father, who knew the family well, "
+                                  "used to say that there was no better garden on this side of the hills. Now the windows are broken, the roof lets in the "
+                                  "rain, and the children of the village tell each other stories about the old man who lived there alone. I should be glad "
+                                  "to know whether you would sell it, and at what price, before the winter comes.\n\nYours faithfully,\nThomas Hale\n");
+        const Bytes packed = flz::compress(letter, slowest), code = word_code(packed, letter.size());
+        CHECK(code.size() > 0 && code[0] == w::kTableVersion && flz::decompress(packed) == letter);
+        CHECK(code.size() < d::encode_words(letter, 0, w::kMixedVersion, 0, true, true).size());
+        CHECK(flz::describe(packed).find("words, version 10, with the books table") != std::string::npos);
+    }
+    {
+        // Words the table does not know, coded at the highest level of the
+        // context models without a limit on the time, where the word code is
+        // made by itself: the plain way's code, the smaller of the two codes
+        // without the table, the one without the primer if they are as small.
+        flz::CompressOptions models;
+        models.context_model = true;
+        models.level = flz::kMaxLevel;
+        models.time_allowed = flz::kNoTimeLimit;
+        std::mt19937 rng(88);
+        std::string foreign;
+        const std::array<const char*, 12> words{"zdravo", "kak", "dela", "spasibo", "khorosho", "segodnya", "pogoda", "vecherom", "budet", "dozhd", "ochen", "zhal"};
+        while (foreign.size() < 30000) {
+            foreign += words[rng() % words.size()];
+            foreign += rng() % 9 == 0 ? ".\n" : " ";
+        }
+        const Bytes data = text(foreign), packed = flz::compress(data, models), code = word_code(packed, data.size());
+        CHECK(flz::decompress(packed) == data);
+        if (!code.empty() && code[0] != w::kTableVersion) {
+            const Bytes alone = d::encode_words(data, d::kScaleBySize, w::kMixedVersion, 0, true), primed = d::encode_words(data, d::kScaleBySize, w::kMixedVersion, 0, true, true);
+            CHECK(code == (primed.size() < alone.size() ? primed : alone));
+        }
+    }
+    // Archives fixed when the table was introduced, made again byte for byte
+    // on every machine: the letter of words7_m4x.flz after the primer, and
+    // the prose of the mixed version's test without it.
+    const Bytes letter = flz::decompress(read_file(dir / "words7_m4x.flz"));
+    const Bytes fixed = read_file(dir / "words10_table_slow.flz");
+    CHECK(word_code(fixed, letter.size()).at(0) == w::kTableVersion && flz::decompress(fixed) == letter && flz::compress(letter, slowest) == fixed);
+    {
+        // Under a limit on the time (here 100,000 times xz's) the table is
+        // tried only where the time the input leaves over goes to nothing
+        // after it; where an input after it takes that time, the code and
+        // the time left over are those without the table.
+        flz::CompressOptions paced;
+        paced.xz_speed = true;
+        paced.time_allowed = 10000000;
+        std::int64_t spare = 0;
+        paced.spare_time = &spare;
+        const Bytes before = flz::compress(letter, paced), before_code = word_code(before, letter.size());
+        const std::int64_t left_before = spare;
+        CHECK(flz::decompress(before) == letter && before_code.size() > 0 && before_code[0] == w::kMixedVersion);
+        spare = 0;
+        paced.last_input = true;
+        const Bytes last = flz::compress(letter, paced), last_code = word_code(last, letter.size());
+        CHECK(flz::decompress(last) == letter && last_code.size() > 0 && last_code[0] == w::kTableVersion && last.size() < before.size() && spare < left_before);
+        paced.spare_time = nullptr;
+        paced.last_input = false;
+        CHECK(flz::compress(letter, paced) == last);
+    }
+    const Bytes alone = read_file(dir / "words10_table_alone.flz"), story = generated_prose(20000, 71, false);
+    {
+        const Bytes code = word_code(alone, story.size());
+        CHECK(code.at(0) == w::kTableVersion && (code[1] & w::kAfterPrimer) == 0 && flz::decompress(alone) == story);
+        CHECK(code == with_table(story, false, nullptr, d::kScaleBySize, true));
+    }
 }
 
 // The list of English words (word_list.hpp): it never changes; a tree is
@@ -10114,7 +10363,8 @@ void test_corrupt_input(const fs::path& dir)
     // of data coded by the slower models takes about as long, a tenth of a
     // second: fewer of them.
     const std::size_t slower = archives.size();
-    for (const char* name : {"words7_m4x.flz", "words7_list_m4x.flz", "words8_list_slow.flz", "renamed_m4x.flz", "words7_renamed_m4x.flz", "words8_renamed_slow.flz", "programs_m4x.flz", "alpha_m4x.flz", "programs2_m4x.flz", "programs3_m4x.flz", "windows2_m4x.flz", "windows2_64_m4x.flz", "alpha2_m4x.flz", "windows_m4x.flz", "windows64_m4x.flz", "gif_m4x.flz", "records_m4x.flz", "mixed_m4x.flz",
+    for (const char* name : {"words7_m4x.flz", "words7_list_m4x.flz", "words8_list_slow.flz", "renamed_m4x.flz", "words7_renamed_m4x.flz", "words8_renamed_slow.flz",
+                             "words10_table_slow.flz", "words10_table_alone.flz", "programs_m4x.flz", "alpha_m4x.flz", "programs2_m4x.flz", "programs3_m4x.flz", "windows2_m4x.flz", "windows2_64_m4x.flz", "alpha2_m4x.flz", "windows_m4x.flz", "windows64_m4x.flz", "gif_m4x.flz", "records_m4x.flz", "mixed_m4x.flz",
                              "slow_molecules.flz", "slow_stars.flz", "slow_rows.flz", "slow_text.flz", "slow_scan.flz", "slow_arm.flz", "slow_arm2.flz", "slow_x86.flz", "slow_x86_64.flz", "slow_x86_2.flz", "slow_x86_64_2.flz",
                              "slow_alpha.flz", "slow_gif.flz", "slow_records.flz"})
         archives.push_back(read_file(dir / name));
@@ -10862,6 +11112,7 @@ int main(int argc, char* argv[])
         {"word coding", test_word_coding},
         {"primed words", test_primed_words},
         {"mixed words", test_mixed_words},
+        {"table words", test_table_words},
         {"word list", [](const fs::path&) { test_word_list(); }},
         {"quick pictures", [](const fs::path&) { test_quick_pictures(); }},
         {"trained pictures", [](const fs::path&) { test_trained_pictures(); }},

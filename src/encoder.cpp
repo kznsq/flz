@@ -4100,9 +4100,10 @@ public:
     // by slower coders as far as the time reaches; and when that is the
     // word code, it is tried (`words`), with its recall of the words before
     // or, quicker to unpack, without (`recall`), and on short texts after
-    // the primer too (`primer`); `mixed`: beside the coder of its tokens' bytes.
+    // the primer too (`primer`); `mixed`: beside the coder of its tokens'
+    // bytes, and `table`: with the table as a third coder too.
     std::uint32_t allowed = 100;
-    bool words = false, recall = true, primer = true, mixed = false;
+    bool words = false, recall = true, primer = true, mixed = false, table = false;
     bool slower = true;  // whether slower coders for whole streams may be chosen
     // CompressOptions::memory_allowed (0: no limit), and how much of it the
     // data that the stream being coded lies in takes while it is unpacked.
@@ -4110,6 +4111,15 @@ public:
     // Whether the input is coded without a pace too, as encode_stream does where
     // nothing is limited: what takes long to code is then left to that coding.
     bool beside_another = false;
+    // Whether the time is not limited, and whether the time this input
+    // leaves over goes to nothing after it (CompressOptions::last_input, or
+    // no spare_time). The ways with the table take more time than the same
+    // ways without it, which other parts and inputs would have used: under a
+    // limit on the time they are tried only for an input whose spare time
+    // goes unused, coded whole.
+    bool no_time_limit = false, spare_unused = false;
+    // Set by encode_input where the word code it keeps is one of the table.
+    bool table_kept = false;
     bool memory_fits(std::uint64_t bytes) const { return memory == 0 || (held <= memory && bytes <= memory - held); }
     // What is left of it for one coder; 0 when there is no limit, 1 when nothing is left.
     std::uint64_t memory_left() const { return memory == 0 ? 0 : held < memory ? memory - held : 1; }
@@ -4541,7 +4551,7 @@ std::optional<std::vector<std::uint8_t>> encode_slower(std::span<const std::uint
         std::int64_t time;
         bool models, tokens, words;
         std::uint64_t memory;
-        bool recall = false, primer = false, mixed = false;
+        bool recall = false, primer = false, mixed = false, table = false;
     };
     const auto ways_for = [&](std::uint64_t packed) {
         std::vector<Way> ways;
@@ -4549,16 +4559,28 @@ std::optional<std::vector<std::uint8_t>> encode_slower(std::span<const std::uint
         // any size; where that does not fit, without it; and then without the
         // recall of the words before: unpacked in about three quarters of the time.
         // Before all of them, beside the coder of the tokens' bytes: in four to
-        // five times the time of the word code alone.
+        // five times the time of the word code alone; and before each of
+        // those two, with the table too, which asks the list of words also
+        // without the primer, where the time it adds is time nothing else
+        // would use (Pace::spare_unused).
         constexpr std::int64_t primer_time = unpack_time::kPrimer + unpack_time::kWordList;
         const bool time_for_primer = n <= kMaxPrimedPart || pace.is_for(input) || primer_time <= pace.left() / kPrimedPartShare;
         const bool short_text = text && n >= kMinPrimedText && n <= kMaxPrimedText && time_for_primer, mixed = !pace.beside_another;
         const auto mixed_time = static_cast<std::int64_t>(n) * unpack_time::kMixedWordByte;
+        const auto table_time = unpack_time::kWordTable + static_cast<std::int64_t>(n) * unpack_time::kTableWordByte;
+        const bool table = pace.no_time_limit || (pace.spare_unused && pace.is_for(input));
         const auto word_memory = [&](std::uint8_t version, bool primed) { return word_detail::unpack_memory(n, 2 * n, word_detail::kMinScale, version, primed); };
-        if (short_text && mixed)
-            ways.push_back({mixed_time + unpack_time::kPrimer * 7 / 2 + unpack_time::kWordList, true, false, true, word_memory(word_detail::kMixedVersion, true), true, true, true});
-        if (text && mixed && n >= (std::uint64_t{1} << 14) && n <= kMaxWordInput)
+        if (short_text && mixed) {
+            const std::int64_t primed_time = mixed_time + unpack_time::kPrimer * 7 / 2 + unpack_time::kWordList;
+            if (table)
+                ways.push_back({primed_time + table_time, true, false, true, word_memory(word_detail::kTableVersion, true), true, true, true, true});
+            ways.push_back({primed_time, true, false, true, word_memory(word_detail::kMixedVersion, true), true, true, true});
+        }
+        if (text && mixed && n >= (std::uint64_t{1} << 14) && n <= kMaxWordInput) {
+            if (table)
+                ways.push_back({mixed_time + unpack_time::kWordList + table_time, true, false, true, word_memory(word_detail::kTableVersion, false), true, false, true, true});
             ways.push_back({mixed_time, true, false, true, word_memory(word_detail::kMixedVersion, false), true, false, true});
+        }
         if (short_text)
             ways.push_back({unpack_time::word_code(n, true) + primer_time, true, false, true, word_memory(word_detail::kPrimedVersion, true), true, true});
         if (n < kMinSlower)
@@ -4621,25 +4643,35 @@ std::optional<std::vector<std::uint8_t>> encode_slower(std::span<const std::uint
         own_pace.recall = w != nullptr && w->recall;
         own_pace.primer = w != nullptr && w->primer;
         own_pace.mixed = w != nullptr && w->mixed;
+        own_pace.table = w != nullptr && w->table;
         own_pace.slower = false;
         std::vector<std::uint8_t> out = encode_input(input, slower, both_ways, &own_pace, true);
         own_pace.words = false;
         own_pace.recall = true;
         own_pace.primer = true;
         own_pace.mixed = false;
+        own_pace.table = false;
         own_pace.slower = true;
         return out;
     };
     const Way& way = ways[chosen];
     const Way* other = next < ways.size() && !way.words ? &ways[next] : nullptr;
+    // A way with the table stands right before the same way without it, and
+    // is charged that way's time; what the table adds, only where its code
+    // is kept. So where it is not, the pace goes on as without the table.
+    const std::int64_t added = way.table ? way.time - ways[chosen + 1].time : 0;
     Pace main_pace = pace, other_pace = pace;
-    main_pace.take(way.time - own);
+    main_pace.take(way.time - added - own);
     if (other != nullptr)
         other_pace.take(other->time - own);
     std::future<std::vector<std::uint8_t>> rival;
     if (!way.words)
         rival = std::async(std::launch::async, [&] { return code(other, other_pace); });
     std::vector<std::uint8_t> out = code(&way, main_pace);
+    if (main_pace.table_kept) {
+        main_pace.take(added);
+        main_pace.table_kept = false;
+    }
     if (rival.valid()) {
         std::vector<std::uint8_t> smaller = rival.get();
         if (smaller.size() < out.size()) {
@@ -4686,8 +4718,10 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
         const bool slowest = pace == nullptr && options.time_allowed == kNoTimeLimit;
         // There, and under a pace with the time for it, the coder of the
         // tokens' bytes takes part: 2% (novels) to 10% (source text) smaller, in
-        // four to six times the time.
+        // four to six times the time; and the table too, where it makes the
+        // code smaller (word_code below).
         const bool mixed = slowest || (pace != nullptr && pace->mixed);
+        const bool table = mixed && (slowest || pace->table);
         // Under a pace whose time the recall does not fit: the word code without it.
         const std::uint8_t version = mixed ? word_detail::kMixedVersion : pace != nullptr && !pace->recall ? word_detail::kFifthVersion : std::uint8_t{0};
         // Under a memory limit, the word code takes tables that fit, and the
@@ -4704,9 +4738,15 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
             out.insert(out.end(), code.begin(), code.end());
             return out;
         };
+        // A pace notes whether the word code kept is one of the table, whose
+        // time encode_slower charges only then.
+        const auto note_kept = [&](const std::vector<std::uint8_t>& code) {
+            if (pace != nullptr && code[0] == word_detail::kTableVersion)
+                pace->table_kept = true;
+        };
         // The word code, the smaller of the two for a text that is coded both
         // ways; empty when no tables are small enough.
-        const auto word_code = [&] {
+        const auto plain_code = [&] {
             std::future<std::vector<std::uint8_t>> after_primer;
             if (primed)
                 after_primer = std::async(!mixed || input.size() <= kPrimedBeside ? std::launch::async : std::launch::deferred, [&] {
@@ -4720,6 +4760,57 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
                     return other;
             return code;
         };
+        // With the table: each way is coded with it, which writes the code
+        // without it in the same pass. After the primer that is the code the
+        // way has without the table, byte for byte; without the primer the
+        // pass asks the list of words, which a code without the table does
+        // not, so that code is made apart unless the table's code is clearly
+        // the smallest: smaller than the code after the primer without the
+        // table, and by 1/256 at least than the pass's own code without the
+        // table, which is near the code it stands for (the list of words
+        // makes English 1.4% to 4.4% smaller). Under a limit on the memory
+        // the pass writes no code without the table where the table's memory
+        // lowered its scale (WordOptions::without_table); that code is then
+        // made apart too. Where no code of the table is smaller, the code is
+        // the one the plain way chooses, byte for byte.
+        const auto table_code = [&] {
+            using Code = std::vector<std::uint8_t>;
+            const auto with_table = [&](bool after, Code& without) {
+                Code code = encode_words(input, kScaleBySize, word_detail::kTableVersion, memory, slowest, after, true, true, &without);
+                if (code.empty() || code[0] != word_detail::kTableVersion)
+                    code.clear();
+                return code;
+            };
+            Code np_table, np_without, p_table, p_without;
+            std::future<void> after_primer;
+            if (primed)
+                after_primer = std::async(input.size() <= kPrimedBeside ? std::launch::async : std::launch::deferred, [&] {
+                    p_table = with_table(true, p_without);
+                    if (p_without.empty())
+                        p_without = encode_words(input, kScaleBySize, word_detail::kMixedVersion, memory, slowest, true);
+                });
+            if (alone)
+                np_table = with_table(false, np_without);
+            if (primed)
+                after_primer.get();
+            const Code* best = nullptr;  // the smaller code of the table
+            for (const Code* c : {&np_table, &p_table})
+                if (!c->empty() && (best == nullptr || c->size() < best->size()))
+                    best = c;
+            const bool clearly = best != nullptr && !np_table.empty() && !np_without.empty() && (p_without.empty() || best->size() < p_without.size()) &&
+                                 best->size() * 256 <= np_without.size() * 255;
+            if (alone && clearly)
+                return *best;
+            Code code;
+            if (alone)
+                code = encode_words(input, kScaleBySize, version, memory, slowest);
+            if (!p_without.empty() && (code.empty() || p_without.size() < code.size()))
+                code = std::move(p_without);
+            if (best != nullptr && (code.empty() || best->size() < code.size()))
+                return *best;
+            return code;
+        };
+        const auto word_code = [&] { return table ? table_code() : plain_code(); };
         // Where most of a long text comes again, the word code packs it
         // smaller than the context models by far (5% to 55% on text of every
         // kind measured, where 85% or more of its positions repeat 4 bytes
@@ -4736,8 +4827,10 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
             } catch (const std::bad_alloc&) {
                 code.clear();
             }
-            if (!code.empty())
+            if (!code.empty()) {
+                note_kept(code);
                 return as_stream(code);
+            }
             return encode_input(input, rival, both_ways, pace, false);  // no tables small enough, or no memory for them
         }
         std::future<std::vector<std::uint8_t>> as_words;
@@ -4758,6 +4851,7 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
         std::vector<std::uint8_t> out = as_stream(code);
         if (out.size() >= other.size() - other.size() / 50)
             return other;
+        note_kept(code);
         return out;
     }
     if (options.token_cells) {
@@ -6080,6 +6174,8 @@ std::vector<std::uint8_t> encode_at_xz_speed(std::span<const std::uint8_t> input
     pace.allowed = std::clamp<std::uint32_t>(options.time_allowed, 100, 10'000'000);
     pace.memory = options.memory_allowed;
     pace.beside_another = without_limits(options);
+    pace.no_time_limit = options.time_allowed == kNoTimeLimit;
+    pace.spare_unused = options.spare_time == nullptr || options.last_input;
     std::vector<std::uint8_t> out;
     // Videos never fit into the time of their own file. Coding their slices
     // takes much longer than finding that they do not fit, so they are tried

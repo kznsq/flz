@@ -66,6 +66,10 @@ inline constexpr std::int64_t kMixedWordByte = 5870;                    // besid
 inline constexpr std::int64_t kPrimer = 170'000'000;
 // The list of words that is asked after it (word_list.hpp), once.
 inline constexpr std::int64_t kWordList = 50'000'000;
+// The table of the word code (word_table.hpp): reading it, once, and what
+// it adds to the mixed word code per byte of the text, prose the slow end.
+inline constexpr std::int64_t kWordTable = 420'000'000;
+inline constexpr std::int64_t kTableWordByte = 300;
 // Deflate data written again, per decompressed byte, by the level of the
 // replay (deflate_coding.hpp).
 inline constexpr std::int64_t kReplayed[10] = {4, 5, 6, 8, 18, 25, 35, 60, 120, 160};

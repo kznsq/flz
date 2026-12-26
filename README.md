@@ -248,6 +248,19 @@ itself may have been seen twice.
   6%, source code 11% than with `-x -m4`. It takes four to six times as long to
   unpack, about 5 seconds for each megabyte, and about 2 GB of memory for a text
   of 10 MB, so it is for archives that are read rarely.
+- **A table of English (`-smax`, and `-sN` where the time allows for a file by
+  itself or the last part of an archive).** Before a text has said much, what
+  English is like still tells what comes next. A frozen table of how often words
+  follow one word and two words, counted once from about a thousand million
+  bytes of books in the public domain (2.5 MB in the program), is a third coder
+  beside the two above, chosen word by word in the same way. The word code of
+  novels of 2 MB gets 6% to 7% smaller, of a dictionary 5%, Wikipedia 1.6% to
+  2.9%, manuals, web pages and source code 0.1% to 0.9%, short English files
+  0.3% to 12%; the packer writes the code without the table in the same pass and
+  keeps the smaller, so text in other languages, programs and logs keep their
+  size. The program is 2.7 MB larger (8.3 MB). Unpacking reads the table first,
+  in about 0.4 seconds, then takes up to a tenth more time and about 100 MB more
+  memory.
 - **Structure.** The coder follows the open tags of markup, the open brackets,
   strings and comments of source code, and the columns of tables (the word
   that stood in the same column of the line above), and predicts from them

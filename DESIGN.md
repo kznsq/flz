@@ -74,7 +74,7 @@ on prose, 0.9% on source code) in about 28% more time to pack and to unpack;
 with `-smax` the separators recall theirs too, 0.08% smaller again in about a
 third more time.
 
-Codes of versions 6 to 8 may also have the renamed repeat (flag 64). The match
+Codes from version 6 on may also have the renamed repeat (flag 64). The match
 follows an earlier copy only while every token is the same, and text often
 repeats a piece with some names swapped throughout: the same loop over `j` in
 place of `i`, a table row, a log line or a record with other values. The
@@ -136,6 +136,46 @@ used. `-smax` codes texts of over 2 MiB first the one way, then the other, for
 the same reason, in up to twice the time. What does not pay: the order of word classes in general
 English beside the list (0.06 to 0.17% more), and finer steps of how common a
 word is than the four there are (none at all cost 0.2 to 0.7%).
+
+With `-smax`, and `-sN` where the time reaches, the word code beside its coder
+of bytes (version 8, below) has a third coder too (version 10): a frozen table
+of how often words follow one word and two words in English, counted once from
+1,012 MB of books in the public domain (fiction, essays, science, reference
+works, periodicals, books for children, drama and verse), with the list of words
+asked also without the primer. Most of the bits of the word code go to words
+that the text has not yet had after the words before them; the table foretells
+them from what the language is like. It holds 200,000 items (words in small
+letters and the runs of marks between them), the words that follow 43,189 items
+and 333,728 pairs of items, 2.6 million followers in all, with their counts in a
+few levels: 2,530,397 bytes in the program, about a byte for each follower. For
+a word the table gives the chance of each word after the two items before, by
+three ways (from the list after both, from the list after the one before, by the
+word's own count) that are mixed by bits back, then its case and, the first
+time, its class; whether the table or FLZ's own two coders have a word is chosen
+by bits back as well, with a prior learned by context. FLZ's own coders learn
+every token as without the table, so the encoder writes the code without the
+table in the same pass and keeps the smaller; without the primer that pass also
+asks the list, which version 8 does not, so the code of version 8 is made apart
+there unless the table's code is the smallest by 1/256 or more. Under a limit on
+the memory the table's own memory may lower the scale of that pass; its code
+without the table is then not version 8's, which is made apart at its own scale.
+Under a limit on the time the table takes time that the inputs after it would
+use: it is tried only for an input coded whole whose spare time goes to nothing
+after it (a file by itself, the last piece of an archive), and its time is
+charged only where its code is kept, so that otherwise the pace goes on as
+without it. Over seven pieces of 2 MB (a novel, Wikipedia, web pages, manual
+pages, source code, a dictionary, XML) the word code gets 3.0% smaller (0.4% to
+6.4%: the novel 6.4%, the dictionary 5.0%), seven other pieces (a novel,
+Wikipedia, C headers, a log, source code, a dictionary) 3.8%, a novel of 7.6 MB
+4.4%; text in other languages, logs and C headers, and short program text keep
+their code. Unpacking reads the table in about 0.4 s, once (on a thread of its
+own, while the coders make their own tables), then takes about 0.25 µs more for
+each byte of prose and about 100 MB more memory, 35 MB of which the table keeps:
+on 2 MB of a novel 8% to 9% longer than the same way without the table, and
+about as long as FLZ's code without it, which there is the code after the
+primer. Packing English takes about 2% more wall time and 12% more processor
+time; text that the table does not help, from 16 KiB on, is coded once more, for
+the code without the primer and without the table.
 
 On eleven text files of 5 to 41 MB `-x -m4` packs 13–34% smaller than without
 it; the five text files of the Silesia corpus pack to 8,960,667 bytes, against
@@ -450,7 +490,9 @@ that byte codes would pack the stream to plus 45 ns for each byte of it, the
 context models 700 ns for each such byte; the word code 1,290 ns for each
 byte of the stream alone, 930 ns without its recall and its renamed repeat
 (version 5 of the code, which is written where only that fits), and 5,870 ns
-beside the coder of bytes (version 8). The
+beside the coder of bytes (version 8), with the table 300 ns more and 0.42 s
+to read the table once (version 10, tried first where that fits and the
+input's spare time goes to nothing after it). The
 size that byte codes would pack to is the estimate described above, made
 first from small parts, so that most inputs find quickly that nothing slower
 fits. The slower coders nearly always pack smaller, but not always: byte codes
@@ -555,7 +597,8 @@ at the high end of what was measured:
   number of tokens and the scale, plus a byte per byte and 4 MiB (measured
   within 1 to 10 MiB); after the primer, its bytes and tokens count too, and
   9 MiB more, 5 of them for the list of words: 84 MiB for the shortest text, 61
-  MiB at the smallest scale;
+  MiB at the smallest scale; with the table, 100 MiB for reading it (about 35
+  of them stay) and 8 MiB and a quarter byte per byte for the voice;
 * data opened while unpacking, held whole while the files are written
   again: ZIP and gzip members 96 MiB and 1.25 times their opened size, PDF
   streams 8 MiB and 1.75 times, GIF pictures 8 MiB and twice;
@@ -1921,7 +1964,7 @@ does in an input whose H.264 video it takes (kind 19).
 whatever the coding, and the table holds one region of kind 23, the whole
 unpacked data. The word code follows to the end:
 [src/word_coding.hpp](src/word_coding.hpp) is the definition. In short: a
-version byte (6; 7 after the primer; 8 beside a coder of bytes; 5 in codes written before the recall of
+version byte (6; 7 after the primer; 8 beside a coder of bytes; 10 with the table as well; 5 in codes written before the recall of
 the tokens before, 4 before scales below zero, 3 before the structure of the
 text, 2 before the network, 1 before the scale and the second spelling, all
 still read); a flag byte (1: line breaks that stand for a space are flagged
@@ -1992,6 +2035,36 @@ before, by the class of the token before and by how long the bytes have
 repeated. Types that come fewer than four times are rare here. It is written
 by `-smax`, and by `-sN` where the time reaches (5.8 µs a byte); where the
 word coder alone is as small, version 6 or 7 is written.
+
+Version 10 is version 8 with a third coder of the words, the table
+([src/word_table.hpp](src/word_table.hpp); its packed form
+[src/word_table_data.hpp](src/word_table_data.hpp), 2,530,397 bytes, part of
+the format, which a test holds to its sums): how often each of 200,000 items
+(words in small letters, and runs of marks between words) follows 43,189
+items and 333,728 pairs of items in English books, counted once, with each
+item's own count and its usual case. Its flag byte may have 32 without 16
+(the list of words is asked from the first word of the text), and after the
+varint with the number of pairs come the 4 bytes of the table's 32-bit
+FNV-1a hash, the lowest first; a decoder refuses a code whose hash is not its
+table's before it decodes anything, and the voice's arithmetic is part of the
+version. For every word the decoder first pops whether the voice has it,
+with a prior chance learned by context (how much the table knows of the two
+items before, how often the text has had the word before, the place for its
+case, and whether the choice between the two coders leans to the word
+coder): if so, it pops which of the three ways writes the word (from the
+list after the two items before, from the list after the one before, by the
+word's own count; a list is searched by halving over its summed weights),
+the word, its case form from the item's habit and the text's own counts,
+and for a type that comes for the first time its class, from five counted
+estimates mixed by learned weights; then both coders learn the word as
+given and the decoder pushes the way and the choice back with the chances
+they have now. A word the voice cannot write (outside the table, or of a
+case it cannot say) still pays the choice; a separator does not. FLZ's two
+coders and their choice learn every token as in version 8, so the encoder
+writes in the same pass the version 8 code that those coders make at that
+scale, and keeps the smaller (`-smax`, and `-sN` where the time for the table
+reaches); where a limit on the memory gave the table's pass a lower scale
+than version 8 takes by itself, version 8's code is made apart.
 
 Only the context models at level 4 and those two settings write this kind. The word code holds no other stream; the stream inside a region of
 kind 18 to 22 or 24 may be of kind 23.

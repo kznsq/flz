@@ -742,8 +742,9 @@ public:
     }
 
     // Writes what was collected: as one piece, or, where binary files pack
-    // smaller apart, as several.
-    void flush()
+    // smaller apart, as several. `last`: nothing is written after it, so no
+    // piece after it takes the time it leaves over.
+    void flush(bool last = false)
     {
         if (buffer_.empty())
             return;
@@ -751,14 +752,14 @@ public:
         const std::vector<std::size_t> parts = may_part() ? likely_parts(buffer_, files_) : std::vector<std::size_t>{0};
         std::vector<Part> pieces;
         if (parts.size() == 1) {
-            pieces = pack({0}, spare_time_);
+            pieces = pack({0}, spare_time_, last);
         } else {
             // Beside each other where that takes no more memory than a large piece does.
             constexpr std::size_t kBeside = std::size_t{64} << 20;
             std::int64_t joined_time = spare_time_, parted_time = spare_time_;
             std::future<std::vector<Part>> parted =
-                std::async(buffer_.size() <= kBeside ? std::launch::async : std::launch::deferred, [&] { return pack(parts, parted_time); });
-            pieces = pack({0}, joined_time);
+                std::async(buffer_.size() <= kBeside ? std::launch::async : std::launch::deferred, [&] { return pack(parts, parted_time, last); });
+            pieces = pack({0}, joined_time, last);
             std::vector<Part> other = parted.get();
             const bool smaller = size_of(other) < size_of(pieces);
             if (smaller)
@@ -823,8 +824,8 @@ private:
         return size;
     }
 
-    // The buffer cut at `starts`, each part packed by itself.
-    std::vector<Part> pack(const std::vector<std::size_t>& starts, std::int64_t& spare_time) const
+    // The buffer cut at `starts`, each part packed by itself; `last` as for flush.
+    std::vector<Part> pack(const std::vector<std::size_t>& starts, std::int64_t& spare_time, bool last) const
     {
         flz::CompressOptions o;
         o.level = stream_.level;
@@ -842,6 +843,7 @@ private:
         for (std::size_t k = 0; k < starts.size(); ++k) {
             const std::size_t end = k + 1 < starts.size() ? starts[k + 1] : buffer_.size();
             const std::span<const std::uint8_t> data = std::span<const std::uint8_t>(buffer_).subspan(starts[k], end - starts[k]);
+            o.last_input = last && k + 1 == starts.size();
             parts.push_back({data, flz::compress(data, o)});
         }
         return parts;
@@ -1010,6 +1012,11 @@ void pack_directory(const fs::path& dir, const fs::path& archive, const PackOpti
     if (options.xz_speed)
         std::stable_partition(order.begin(), order.end(), [](std::size_t k) { return static_cast<Kind>(k) != Kind::kMedia; });
     std::int64_t spare_time = 0;
+    // The last stream that holds files: its last piece is the archive's last.
+    std::size_t last_kind = kKinds;
+    for (const std::size_t k : order)
+        if (!groups[k].empty())
+            last_kind = k;
     for (const std::size_t k : order) {
         auto& list = groups[k];
         if (list.empty())
@@ -1053,7 +1060,7 @@ void pack_directory(const fs::path& dir, const fs::path& archive, const PackOpti
                 pieces.append(data);
             }
         }
-        pieces.flush();
+        pieces.flush(k == last_kind);
         c.streams.push_back(std::move(s));
     }
     const std::uint64_t catalog_at = out.written();
