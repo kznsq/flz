@@ -786,7 +786,7 @@ inline bool codec_restore(std::vector<std::uint16_t>& samples, const CodecParams
             if (!parse_lossless_frame(p.heads[i], f, p.last_code) || f.header_size != p.heads[i].size() ||
                 (p.slices[0] == 0 && !frame_fits(f, p.order, g.piece_width, rows)) || !slices_fit(p, f))
                 return;
-            std::vector<std::uint16_t> frame(static_cast<std::size_t>(f.samples()));
+            PageVector<std::uint16_t> frame(static_cast<std::size_t>(f.samples()));
             place_frame(p, f, gi, [&](std::uint64_t k, std::uint64_t at) { frame[k] = samples[at]; });
             if (!encode_lossless_banded(f, frame.data(), bytes, p.zero_padded))
                 return;

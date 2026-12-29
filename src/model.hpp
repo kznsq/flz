@@ -65,6 +65,7 @@
 #include <vector>
 
 #include "format.hpp"
+#include "page_memory.hpp"
 
 // Forced inlining for the per-bit steps of the literal model: called as
 // functions, they would pass the model's state through memory on every bit.
@@ -229,7 +230,7 @@ private:
         return r;
     }();
 
-    std::vector<std::uint32_t> slots_;
+    PageVector<std::uint32_t> slots_;
     std::uint32_t* data_;  // first slot, 64-byte aligned
     std::uint32_t limit_;
 };
@@ -391,7 +392,7 @@ private:
     static std::uint64_t check(std::uint64_t h) { return (h >> 8 & 0xFFFFFF) | 1; }
 
     int bits_;
-    std::vector<std::uint64_t> table_;
+    PageVector<std::uint64_t> table_;
     std::size_t done_ = 0;     // positions recorded so far
     std::size_t pointer_ = 0;  // position of the predicted byte
     std::size_t length_ = 0;   // for how many bytes the prediction has held, 0 without one
@@ -783,7 +784,7 @@ private:
     int hashed_bits_;  // log2 of the slots of each hashed table
     int refine_bits_;  // log2 of the contexts of the refinement map
     Counters order0_, order1_, order2_, order3_, order4_, text_, order5_, instruction_, match_, context_match_;
-    std::vector<std::uint16_t> refine_;
+    PageVector<std::uint16_t> refine_;
     ContextMatcher matcher_;
     std::array<std::int32_t, kSets * kInputs> weights_{};
 };

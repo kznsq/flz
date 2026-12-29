@@ -42,13 +42,13 @@ inline constexpr std::int64_t kVideoByte = 570;      // a byte of slice data (vi
 inline constexpr std::int64_t kPngByte = 3;          // a byte of a PNG file's rows, for its filters and checks
 inline constexpr std::int64_t kPdfText = 82;         // a byte of the text of a PDF document taken out, put back with byte codes (pdf_text_coding.hpp)
 inline constexpr std::int64_t kGifPixel = 6;         // a GIF picture's pixel, its LZW data written again (gif_coding.hpp)
-inline constexpr std::int64_t kPalettePixel = 350;    // and by the model of pictures (palette_coding.hpp), by its index
-inline constexpr std::int64_t kColourPixel = 600;     // or as a colour
+inline constexpr std::int64_t kPalettePixel = 330;    // and by the model of pictures (palette_coding.hpp), by its index
+inline constexpr std::int64_t kColourPixel = 460;     // or as a colour
 inline constexpr std::int64_t kRecordByte = 2300;     // a byte of binary data by the record coder (record_coding.hpp)
 inline constexpr std::int64_t kWideRecordByte = 3500; // the same by the wide model
-inline constexpr std::int64_t kInstruction = 8000;   // an instruction of machine code by the model of instructions (instruction_coding.hpp), its tables far larger than the caches
-inline constexpr std::int64_t kX86Byte = 2600;       // a byte of Intel machine code by its model (x86_coding.hpp)
-inline constexpr std::int64_t kWideInstruction = 13000, kWideX86Byte = 4500;  // the same by the wide models
+inline constexpr std::int64_t kInstruction = 7000;   // an instruction of machine code by the model of instructions (instruction_coding.hpp), its tables far larger than the caches
+inline constexpr std::int64_t kX86Byte = 2300;       // a byte of Intel machine code by its model (x86_coding.hpp)
+inline constexpr std::int64_t kWideInstruction = 11500, kWideX86Byte = 4000;  // the same by the wide models
 inline constexpr std::int64_t kSearchedByte = 1;      // a byte of a Windows program searched for the places in its relocation table (relocation_coding.hpp)
 inline constexpr std::int64_t kRelocation = 200;      // and a place in that table
 inline constexpr std::int64_t kSummedByte = 4;        // a byte of the pages of a signed program, for their checksums, on one core (program_coding.hpp)
@@ -62,6 +62,10 @@ inline constexpr std::int64_t kModelPacked = 700;                         // con
 // The renamed repeat (word_coding.hpp) adds about 70 to the first and the third.
 inline constexpr std::int64_t kWordByte = 1290, kPlainWordByte = 930;  // with its recall of the words before, without
 inline constexpr std::int64_t kMixedWordByte = 5870;                    // beside the coder of the tokens' bytes (text_mixing.hpp)
+// The address of a function in the data of a program (address_coding.hpp).
+inline constexpr std::int64_t kAddress = 4000;
+// A symbol of a program, whose name says what follows (name_tables.hpp).
+inline constexpr std::int64_t kSymbol = 100;
 // The primer that a short text may be coded after (word_primer.hpp), once.
 inline constexpr std::int64_t kPrimer = 170'000'000;
 // The list of words that is asked after it (word_list.hpp), once.

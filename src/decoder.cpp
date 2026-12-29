@@ -28,6 +28,7 @@
 #include "format.hpp"
 #include "model.hpp"
 #include "molecule_coding.hpp"
+#include "page_memory.hpp"
 #include "rule_coding.hpp"
 #include "table_coding.hpp"
 #include "token_coding.hpp"
@@ -127,11 +128,12 @@ void decode_modelled(std::span<const std::uint8_t> stream, std::span<std::uint8_
     // Head-named sources: the places of each two-byte string, in order, for
     // the places before `indexed` (made when the first kHeadMatch comes);
     // places more than kHeadWindow bytes back are dropped now and then.
-    std::vector<std::vector<std::uint32_t>> places;
+    PagePool pool;
+    std::vector<PoolVector<std::uint32_t>> places;
     std::size_t indexed = 0, pruned = 0;
     const auto index_places = [&](std::size_t end) {
         if (places.empty())
-            places.resize(std::size_t{1} << 16);
+            places.resize(std::size_t{1} << 16, PoolVector<std::uint32_t>(PoolAllocator<std::uint32_t>(pool)));
         for (; indexed < end; ++indexed)
             places[std::size_t{out[indexed]} << 8 | out[indexed + 1]].push_back(static_cast<std::uint32_t>(indexed));
         if (indexed - pruned >= kHeadWindow) {
@@ -1072,9 +1074,10 @@ void decode_objects(std::span<const std::uint8_t> packed, std::size_t at, std::s
 // (program_coding.hpp): the region table at `at` (its one region must cover
 // the whole output), the table with the code of the instructions, then the
 // packed stream of the input without them, which never holds the table of an
-// H.264 video, of ZIP members or of programs. The Arm and Intel code is
-// unpacked beside that stream, the Alpha code after it, as it needs the tables
-// around it.
+// H.264 video, of ZIP members or of programs. The code is unpacked after that
+// stream, as what lies around it says what to expect, with the addresses of
+// functions that were taken out of it. Code that does not ask (MachineCode::first)
+// is unpacked beside it.
 void decode_programs(std::span<const std::uint8_t> packed, std::size_t at, std::span<std::uint8_t> output)
 {
     std::vector<CodeRegion> regions;
@@ -1086,17 +1089,30 @@ void decode_programs(std::span<const std::uint8_t> packed, std::size_t at, std::
     const std::span<const std::uint8_t> inner = packed.subspan(at);
     if (holds_outer(inner))
         corrupt("bad program table");
-    std::array<std::future<std::vector<std::uint8_t>>, kMachines> beside;
-    for (std::size_t k = 0; k < kMachines; ++k)
-        if (!table.machines[k].sections.empty())
-            beside[k] = std::async(std::launch::async, [&, k] { return decode_machine_code(table, static_cast<Machine>(k)); });
+    const std::vector<CodeHints> none;
+    std::vector<CodeHints> hints;
+    std::array<std::future<std::vector<std::uint8_t>>, kMachines> unpacked;
+    const auto is_of = [&](std::size_t k, bool first) { return !table.machines[k].sections.empty() && table.machines[k].first == first; };
+    const auto start = [&](bool first, const std::vector<CodeHints>& known) {
+        for (std::size_t k = 0; k < kMachines; ++k)
+            if (is_of(k, first))
+                unpacked[k] = std::async(std::launch::async, [&table, &known, k] { return decode_machine_code(table, static_cast<Machine>(k), known); });
+    };
+    start(true, none);
     decode_stream(inner, output);
+    if (!restore_name_places(output, table.names))
+        corrupt("names do not fit the input");
+    if (table.asks())
+        hints = find_code_hints(output);
+    if (!table.addresses_packed.empty() && !restore_addresses(table.addresses_packed, table.addresses.marks, hints, output))
+        corrupt("addresses do not fit the input");
+    start(false, hints);
     std::array<std::vector<std::uint8_t>, kMachines> code;
     for (std::size_t k = 0; k < kMachines; ++k)
-        if (beside[k].valid())
-            code[k] = beside[k].get();
+        if (unpacked[k].valid())
+            code[k] = unpacked[k].get();
     if (!restore_programs(table, code, output))
-        corrupt("relocation tables do not fit the input");
+        corrupt("tables do not fit the input");
 }
 
 // Unpacks into `output` an input whose ZIP and gzip deflate members were
@@ -1785,6 +1801,10 @@ std::string describe_stream(std::span<const std::uint8_t> s, std::uint64_t size,
                                                   std::pair{"relocation tables", t.relocations.size()}, std::pair{"page checksums", t.sums.size()}})
                     if (count != 0)
                         what += (what.empty() ? "" : ", ") + with_count(name, count);
+                if (!t.addresses_packed.empty())
+                    what += ", function addresses";
+                if (!t.names.empty())
+                    what += ", " + with_count("tables of names", t.names.size());
                 return what + " > " + inner(size);
             }
             break;

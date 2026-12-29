@@ -46,6 +46,7 @@
 
 #include "code_filter.hpp"
 #include "model.hpp"
+#include "page_memory.hpp"
 
 namespace flz::detail {
 
@@ -746,7 +747,7 @@ bool decode(std::span<const std::uint8_t> code, const QuickLayout& layout, Write
     // Per table and value of the state's low bits: the token (6 bits), its
     // frequency less 1 (12) and the value's place among the token's (12). A
     // table never used reads as if every token were 0.
-    std::vector<std::uint32_t> lookup(head.tables.size() << kFrequencyBits);
+    PageVector<std::uint32_t> lookup(head.tables.size() << kFrequencyBits);
     for (std::size_t c = 0; c < head.tables.size(); ++c) {
         std::uint32_t* entry = &lookup[c << kFrequencyBits];
         std::uint32_t filled = 0;

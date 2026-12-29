@@ -4940,6 +4940,7 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
                 taken.push_back({r.offset, r.size});
             std::sort(taken.begin(), taken.end(), [](const JpegRegion& a, const JpegRegion& b) { return a.offset < b.offset; });
             std::vector<JpegRegion> jpegs = find_jpeg_regions(input, taken);
+            CompressOptions around = options;
             if (pace != nullptr) {
                 if (!regions.empty() && sensor.empty()) {
                     jpegs.clear();
@@ -4981,9 +4982,22 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
                             sensor.push_back(kept);
                         }
                 }
+                // The bytes around the regions unpack beside them: by the
+                // context models only where there is memory for both.
+                std::uint64_t left = input.size();
+                for (const SensorRegion& r : sensor)
+                    left -= r.size;
+                for (const JpegRegion& r : jpegs)
+                    left -= r.size;
+                for (const PngRegion& r : pngs)
+                    left -= r.size;
+                if (options.context_model && !pace->memory_fits(unpack_memory::context_models(left) + left + pictures)) {
+                    around.context_model = false;
+                    around.byte_codes = true;
+                }
             }
             if (!sensor.empty() || ((!jpegs.empty() || !pngs.empty()) && regions.empty())) {
-                std::vector<std::uint8_t> packed = encode_photo(input, sensor, jpegs, pngs, options, pace != nullptr);
+                std::vector<std::uint8_t> packed = encode_photo(input, sensor, jpegs, pngs, around, pace != nullptr);
                 if (!packed.empty())
                     return packed;
             }
@@ -5370,24 +5384,34 @@ std::vector<std::uint8_t> encode_binary(std::span<const std::uint8_t> input, con
 // of the text, as compiled scripts beside their sources do: of 13 archives of
 // programs and libraries, it repeated less than a 31st of its size in six, of
 // which five packed up to 1.8% smaller with the text apart and one 0.4%
-// larger; the other seven packed 0.4% to 12% larger.
+// larger; the other seven packed 0.4% to 12% larger. Where there is less of
+// either, which of the two is smaller depends on the file: some packed 10%
+// smaller with the text apart, others 9% larger. Such an input is packed both
+// ways, as long as it is small, and the smaller stream is kept.
 std::vector<std::uint8_t> encode_mixed(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
 {
     constexpr std::size_t kMinPart = std::size_t{1} << 16, kMostRepeats = 31;
-    if (!goes_slowest(options, pace) || (pace != nullptr && pace->memory != 0) || input.size() < 2 * kMinPart || !may_transform(input, options))
+    // The least of either and the most of both that is packed both ways.
+    constexpr std::size_t kMinTried = std::size_t{1} << 13, kMostTried = std::size_t{1} << 21;
+    if (!goes_slowest(options, pace) || (pace != nullptr && pace->memory != 0) || input.size() < 2 * kMinTried || !may_transform(input, options))
         return encode_binary(input, options, both_ways, pace);
     const std::vector<SampleRange> stretches = find_text_stretches(input, [](std::span<const std::uint8_t> block) { return text_bytes(block); });
     const std::vector<std::uint8_t> text = text_of(input, stretches);
-    if (text.size() < kMinPart || input.size() - text.size() < kMinPart)
+    if (text.size() < kMinTried || input.size() - text.size() < kMinTried)
         return encode_binary(input, options, both_ways, pace);
     const std::vector<std::uint8_t> other = without_text(input, stretches);
     std::size_t rest = other.size();
     for (const SampleRange& r : record_detail::zero_runs(other))
         rest -= r.end - r.begin;
-    if (rest < kMinPart || repeats_of_text(text, other) * kMostRepeats >= rest)
+    const bool doubtful = text.size() < kMinPart || rest < kMinPart;
+    if (rest < kMinTried || (doubtful && text.size() + rest > kMostTried) || repeats_of_text(text, other) * kMostRepeats >= rest)
         return encode_binary(input, options, both_ways, pace);
     CompressOptions quiet = options;
     quiet.progress = {};
+    Pace as_is_pace = pace != nullptr ? *pace : Pace{};
+    std::future<std::vector<std::uint8_t>> whole;
+    if (doubtful)
+        whole = std::async(std::launch::async, [&] { return encode_binary(input, quiet, both_ways, pace != nullptr ? &as_is_pace : nullptr); });
     CompressOptions text_options = quiet;
     text_options.member_starts.clear();
     std::vector<std::uint8_t> packed_text, packed;
@@ -5404,6 +5428,14 @@ std::vector<std::uint8_t> encode_mixed(std::span<const std::uint8_t> input, cons
     write_text_table(out, stretches, packed_text.size());
     out.insert(out.end(), packed_text.begin(), packed_text.end());
     out.insert(out.end(), packed.begin(), packed.end());
+    if (whole.valid()) {
+        std::vector<std::uint8_t> other_way = whole.get();
+        if (other_way.size() <= out.size()) {
+            if (pace != nullptr)
+                *pace = as_is_pace;
+            return other_way;
+        }
+    }
     return out;
 }
 
@@ -5859,10 +5891,11 @@ std::vector<std::uint8_t> encode_objects(std::span<const std::uint8_t> input, co
 // of the checksums that follow from its pages, of the relocation tables that
 // follow from the programs and, where unpacking may take long (the context
 // models at the highest level, or a pace with time over), of its Arm, Intel
-// and Alpha code, after the table with the code of the instructions. The code
-// for a machine is kept only where it is smaller than what the context models
-// make of the same bytes; the rest of the input, which nearly always goes
-// with it, is packed meanwhile.
+// and Alpha code, after the table with the code of the instructions, and with
+// marks in place of the addresses of functions in the data of these programs.
+// The code for a machine is kept only where it is smaller than what the
+// context models make of the same bytes; the rest of the input, which nearly
+// always goes with it, is packed meanwhile.
 std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
 {
     // Less code than this gains too little for a model of its own.
@@ -5936,7 +5969,7 @@ std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, c
         // Under a pace, the code is taken where the time left is enough for
         // it and for the context models of all the rest, by the wide model
         // where it is enough for that, and with the largest tables that fit.
-        const auto take = [&](Part& part, Machine machine, int& bits, bool& wide) {
+        const auto take = [&](Part& part, Machine machine, int& bits, bool& wide, const auto& memory) {
             const std::uint64_t size = part.bytes.size();
             if (size < kMinCode)
                 return false;
@@ -5950,12 +5983,12 @@ std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, c
                                                      : static_cast<std::int64_t>(size) * (w ? unpack_time::kWideX86Byte : unpack_time::kX86Byte);
                 if (pace == nullptr)
                     return true;
-                const auto memory_fits = [&] { return pace->memory_fits(held + program_detail::code_memory(machine, size, bits, w)); };
+                const auto memory_fits = [&] { return pace->memory_fits(unpack_memory::kByteCodes + held + memory(size)); };
                 while (bits > program_detail::kMinTableBits && !memory_fits())
                     --bits;
                 if (part.time + unpack_time::context_models(pace->packed()) <= pace->left() && memory_fits()) {
                     pace->take(part.time);
-                    held += program_detail::code_memory(machine, size, bits, w);
+                    held += memory(size);
                     return true;
                 }
             }
@@ -5965,25 +5998,75 @@ std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, c
         for (std::size_t k = 0; k < kMachines; ++k) {
             const auto machine = static_cast<Machine>(k);
             parts[k].bytes = gather(sections[k], 1);
-            t.machines[k].sections = std::move(sections[k]);
-            parts[k].taken = take(parts[k], machine, t.machines[k].bits, t.machines[k].wide);
+            MachineCode& m = t.machines[k];
+            m.sections = std::move(sections[k]);
+            const auto memory = [&](std::uint64_t size) { return code_memory(machine, m, size); };
+            parts[k].taken = take(parts[k], machine, m.bits, m.wide, memory);
+            // Where the memory is not enough, it may be for the light version.
+            if (m.light = !parts[k].taken && pace != nullptr; m.light)
+                parts[k].taken = take(parts[k], machine, m.bits, m.wide, memory);
         }
         for (const ProgramFile& f : programs)
             if (f.format == ProgramFormat::kEcoff)
                 t.alpha.push_back(f.range);
         // Instructions of 4 bytes, like Arm's.
         parts[kAlpha].bytes = gather(find_alpha_code(input, t.alpha), 4);
-        parts[kAlpha].taken = take(parts[kAlpha], Machine::kArm, t.alpha_bits, t.alpha_wide);
+        parts[kAlpha].taken = take(parts[kAlpha], Machine::kArm, t.alpha_bits, t.alpha_wide, [&](std::uint64_t size) { return alpha_memory(size, t.alpha_bits, t.alpha_wide); });
         for (std::size_t k = 0; k < parts.size(); ++k)
             if (!parts[k].taken)
                 drop(k);
     }
     if (t.empty())
         return encode_objects(input, options, both_ways, pace);
+    // What is unpacked before the code, and what it says of it.
+    static_assert(kAlpha == kMachines);
+    const auto leave_out = [&] {
+        std::vector<std::uint8_t> now = without_programs(input, t);
+        t.names.clear();
+        if (!t.asks())
+            return now;
+        t.names = take_name_tables(now, programs);
+        std::uint64_t symbols = 0, most = 0;
+        for (const NameTables& n : t.names) {
+            symbols += n.symbols;
+            most = std::max(most, n.symbols);
+        }
+        if (const std::int64_t time = static_cast<std::int64_t>(symbols) * unpack_time::kSymbol; pace != nullptr) {
+            if (time + unpack_time::context_models(pace->packed()) <= pace->left() && pace->memory_fits(unpack_memory::kByteCodes + name_memory(most))) {
+                pace->take(time);
+            } else {
+                t.names.clear();
+                now = without_programs(input, t);
+            }
+        }
+        return now;
+    };
+    std::vector<std::uint8_t> rest = leave_out();
+    std::vector<CodeHints> hints;
+    if (t.asks())
+        hints = find_code_hints(rest);
     const auto rest_of = [&] {
-        const std::vector<std::uint8_t> rest = without_programs(input, t);
-        const Holding holding(pace, held);
-        return encode_objects(rest, options, both_ways, pace);
+        // The code asks for the addresses of functions around it, which `rest` keeps.
+        std::vector<std::uint8_t> marked = rest;
+        t.addresses = {};
+        if (t.asks()) {
+            std::uint64_t functions = 0;
+            for (const CodeHints& p : hints)
+                functions += p.starts.size();
+            const std::size_t addresses = take_addresses(marked, hints, t.addresses);
+            const std::int64_t time = static_cast<std::int64_t>(addresses) * unpack_time::kAddress;
+            if (addresses != 0 && pace != nullptr) {
+                if (time + unpack_time::context_models(pace->packed()) <= pace->left() && pace->memory_fits(unpack_memory::kByteCodes + address_memory(addresses, functions))) {
+                    pace->take(time);
+                } else {
+                    t.addresses = {};
+                    marked = rest;
+                }
+            }
+        }
+        take_name_places(marked, t.names);
+        // What is coded here is unpacked after the rest: the two are never in memory at once.
+        return encode_objects(marked, options, both_ways, pace);
     };
     for (std::size_t k = 0; k < parts.size(); ++k) {
         Part& part = parts[k];
@@ -5992,7 +6075,7 @@ std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, c
         if (k == kAlpha)
             part.code = std::async(std::launch::async, [&] { return encode_alpha(input, t.alpha, t.alpha_bits, t.alpha_wide); });
         else
-            part.code = std::async(std::launch::async, [&, k] { return encode_machine_code(static_cast<Machine>(k), t.machines[k], part.bytes); });
+            part.code = std::async(std::launch::async, [&, k] { return encode_machine_code(static_cast<Machine>(k), t.machines[k], part.bytes, hints); });
         // The context models get Arm code transformed (code_filter.hpp), as in an input of its own.
         part.rival = std::async(std::launch::async, [&, k] {
             std::vector<std::uint8_t> bytes = part.bytes;
@@ -6022,6 +6105,19 @@ std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, c
             for (const Part& part : parts)
                 if (part.taken)
                     pace->take(part.time);
+        }
+        if (dropped) {
+            std::vector<std::uint8_t> now = leave_out();
+            // A header may lie in what it calls code: it is there only where
+            // that code is left in the input.
+            if (t.asks()) {
+                const std::vector<CodeHints> other = find_code_hints(now);
+                for (std::size_t k = 0; k < kMachines; ++k)
+                    if (parts[k].taken && !t.machines[k].light && !same_code_hints(hints, other))
+                        t.machines[k].code = encode_machine_code(static_cast<Machine>(k), t.machines[k], parts[k].bytes, other);
+            }
+            rest = std::move(now);
+            hints = t.asks() ? find_code_hints(rest) : std::vector<CodeHints>();
         }
         return dropped;
     };

@@ -15,6 +15,8 @@
 #include <span>
 #include <vector>
 
+#include "page_memory.hpp"
+
 namespace flz::detail {
 namespace word_detail {
 
@@ -85,27 +87,49 @@ inline void slot_update(std::uint32_t& s, int bit, std::uint32_t limit = kCountL
 }
 
 // 32-bit words that start as zero and cost no memory until they are
-// written, the first at a multiple of 64 bytes.
+// written, the first at a multiple of 64 bytes. Where the system maps memory,
+// they come from it and go straight back (page_memory.hpp).
 class ZeroedWords {
 public:
     ZeroedWords() = default;
     ZeroedWords(const ZeroedWords&) = delete;
     ZeroedWords& operator=(const ZeroedWords&) = delete;
-    ~ZeroedWords() { std::free(block_); }
+    ~ZeroedWords() { release(); }
 
     void allocate(std::size_t words)
     {
-        std::free(block_);
+        release();
+#if FLZ_MAPS_MEMORY
+        const std::size_t size = std::max<std::size_t>(words * sizeof(std::uint32_t), 1);
+        block_ = map_pages(size);
+        size_ = size;
+        data_ = static_cast<std::uint32_t*>(block_);
+#else
         block_ = std::calloc(words * sizeof(std::uint32_t) + 64, 1);
         if (block_ == nullptr)
             throw std::bad_alloc();
         const auto misalignment = reinterpret_cast<std::uintptr_t>(block_) % 64;
         data_ = reinterpret_cast<std::uint32_t*>(static_cast<unsigned char*>(block_) + (64 - misalignment) % 64);
+#endif
     }
     std::uint32_t* data() const { return data_; }
 
 private:
+    void release()
+    {
+        if (block_ == nullptr)
+            return;
+#if FLZ_MAPS_MEMORY
+        unmap_pages(block_, size_);
+#else
+        std::free(block_);
+#endif
+        block_ = nullptr;
+        data_ = nullptr;
+    }
+
     void* block_ = nullptr;
+    std::size_t size_ = 0;
     std::uint32_t* data_ = nullptr;
 };
 
@@ -113,6 +137,7 @@ private:
 // between them, to what came true under a context.
 class Refiner {
 public:
+    static constexpr std::uint64_t bytes(std::uint64_t contexts) { return contexts * 33 * sizeof(std::uint16_t); }
     void set_up(std::size_t contexts)
     {
         table_.resize(contexts * 33);
@@ -135,7 +160,7 @@ public:
     }
 
 private:
-    std::vector<std::uint16_t> table_;
+    PageVector<std::uint16_t> table_;
     std::size_t index_ = 0;
     int weight_ = 0;
 };
@@ -199,7 +224,7 @@ private:
             a[n] = static_cast<std::int64_t>(327680 / (5 * n + 8));
         return a;
     }();
-    std::vector<std::uint32_t> table_;
+    PageVector<std::uint32_t> table_;
     std::size_t index_ = 0;
     int weight_ = 0;
 };

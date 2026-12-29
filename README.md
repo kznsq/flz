@@ -21,10 +21,10 @@ pictures, sound, documents and raw photographs), `flz` with no option packs to
 58.4%. FLZ's output is 14% smaller than xz's; FLZ packs 1.2 times as fast as xz
 and unpacks about as fast. Where time does not matter, `flz -smax` packs them to
 44.3%, and the twelve files of the Silesia corpus, on which compressors are
-usually compared, to 25,533,040 bytes: less than any program on
-[the public list](https://mattmahoney.net/dc/silesia.html) of 23 December 2026,
-whose first has 25,578,391. [SILESIA.md](SILESIA.md) has the numbers of every
-file, and how to repeat them.
+usually compared, to 25,285,713 bytes: less than any other program on
+[the public list](https://mattmahoney.net/dc/silesia.html) of 24 December 2026,
+the best of which has 25,578,391. [SILESIA.md](SILESIA.md) has the numbers of
+every file, and how to repeat them.
 
 ## What it can do
 
@@ -39,9 +39,9 @@ each of them from the start.
 | `-y` | byte codes for everything: finds repeats and codes the rest with Huffman codes, which give frequent bytes short codes | unpacks text several times as fast as with no option, but text packs a tenth to a half larger; other files come out the same |
 | `-x` | finds repeats, then predicts every bit from what came before it and spends bits by how sure the prediction was | the smallest output, 1% smaller than with no option, but slow to unpack (3 to 16 MB/s on text, executables and network models) |
 | `-s` | byte codes, and in the time they leave over the quickest coders that know the data: uncompressed pictures, sound, raw photographs | unpacks no slower than xz on four cores or more, and packs uncompressed pictures, sound and raw photographs far smaller than xz does |
-| `-sN` | as `-s`, with N times as much time to unpack as xz would need: more of the coders that know the data, then for whole streams token cells, context models and the word code, as far as the time reaches | one setting from xz's unpacking time up to the smallest output: on the Silesia corpus 43.5 MB unpacked in 0.8 s with `-s`, 37.5 MB in 12 s with `-s16`, 28.6 MB in 114 s with `-s128`, 25.6 MB in eight and a half minutes with `-s1000` (xz: 48.1 MB in 1.9 s) |
-| `-smax` | no limit on the time: every slow coder there is, each stream coded as with `-x -m4` too, the smaller kept | the smallest output: on the Silesia corpus 25.53 MB, 4% smaller than `-x -m4` (26.67 MB). Texts gain most, 2% to 14%. Packs 2.5 times as long as `-x -m4` on 12 cores, unpacks 3.4 times as long, and a file of 51 MB took 14.1 GB of memory to pack and 5.7 GB to unpack |
-| `-MN` | with `-s`, `-sN` or `-smax`: unpacking takes at most N MiB of memory besides the data itself (a MiB, mebibyte, is 1,048,576 bytes; an MB, megabyte, 1,000,000); coders that would take more are left out, and the word code and token cells take smaller tables | with about xz's memory, smaller and as fast: on the Silesia corpus 42.0 MB unpacked in 1.7 s with `-s16 -M64`, with at most 54 MiB besides the data (xz: 48.1 MB in 1.9 s, with its 64 MiB window); 31.8 MB with `-s1000 -M256`. The packed and unpacked data are still held whole, which xz streams |
+| `-sN` | as `-s`, with N times as much time to unpack as xz would need: more of the coders that know the data, then for whole streams token cells, context models and the word code, as far as the time reaches | one setting from xz's unpacking time up to the smallest output: on the Silesia corpus 43.5 MB unpacked in 0.8 s with `-s`, 37.6 MB in 12 s with `-s16`, 28.5 MB in 116 s with `-s128`, 25.4 MB in ten minutes with `-s1000` (xz: 48.1 MB in 1.9 s) |
+| `-smax` | no limit on the time: every slow coder there is, each stream coded as with `-x -m4` too, the smaller kept | the smallest output: on the Silesia corpus 25.29 MB, 5% smaller than `-x -m4` (26.55 MB). Texts gain most, 3% to 13%. Packs 3.1 times as long as `-x -m4` on 12 cores, unpacks 3.8 times as long, and a file of 51 MB took 13.6 GB of memory to pack and 5.8 GB to unpack |
+| `-MN` | with `-s`, `-sN` or `-smax`: unpacking takes at most N MiB of memory besides the data itself (a MiB, mebibyte, is 1,048,576 bytes; an MB, megabyte, 1,000,000); coders that would take more are left out, and the word code and token cells take smaller tables | with about xz's memory, smaller and as fast: on the Silesia corpus 42.0 MB unpacked in 1.7 s with `-s16 -M64`, with at most 54 MiB besides the data (xz: 48.1 MB in 1.9 s, with its 64 MiB window); 31.7 MB with `-s1000 -M256`. The packed and unpacked data are still held whole, which xz streams |
 | `-r` | as `-s`, but the sensor data of every raw photograph by the quick coder, what the camera compressed undone first and done again when unpacking | raw photographs unpack at hundreds of megabytes a second, packed only a few percent larger than with the slow coders |
 | `-1` | the format of FLZ 1.0, the first version: repeats and bytes written in plain bit fields, with no statistics | the fastest to unpack (249 MB/s), but the largest output; for programs that read only FLZ 1.0 |
 
@@ -280,9 +280,10 @@ itself may have been seen twice.
   identifiers are cut at underscores and capitals, where that packs smaller.
 
 On eleven text files of 5 to 41 MB this makes `-x -m4` 13% to 34% smaller.
-The five text files of the Silesia corpus (a standard set) pack to 8.96 MB
-with it, where the context models make 11.55 MB, PPMd (in 7-Zip, at its
-strongest) 12.12 MB and zpaq (at its strongest, as published) 10.29 MB.
+The five text files of the Silesia corpus (a standard set) pack to 8.31 MB,
+where the context models make 11.55 MB, PPMd (in 7-Zip, at its strongest)
+12.12 MB and zpaq (at its strongest, as published) 10.29 MB. About 0.6 MB of
+the gain comes from the model of molecules (below), which serves one of the five.
 Unpacking runs at about 0.9 to 2.8 MB/s, about a quarter of the speed of the
 context models on prose and source code, and takes about 700 MB of memory for a
 text of 10 MB. A new word is spelled with the help of the words spelled before it,
@@ -382,18 +383,38 @@ mode but `-1`, with no further option.
   code as the processor does: it takes each instruction apart and follows the
   registers, that is, it keeps for each of them how the value in it came to be.
   Where a program loads a field of an object, the model knows where the pointer
-  to the object came from, and so which fields are likely; it follows the values
-  that functions keep on the stack too. It starts with what other programs
-  taught it about which signs to trust, so that small programs gain as well.
-  This *register origin prediction* is described, with what each part of the
-  model saves, in [docs/machine-code.md](docs/machine-code.md). Code of 16 KB
-  and more, in whatever file, archive or disk image it lies. Eight Mac programs
-  of 0.7 to 10.8 MB pack 22% smaller than without it, and ten x86 programs and
-  libraries for Linux, Windows and Mac of 0.4 to 5.3 MB pack 16% to 23% smaller.
-  Unpacking takes about 6 µs for each Arm instruction (4 bytes), so 12.5 s for
-  the largest of the Mac programs, and about 2 µs for each byte of x86 code.
-  `-smax`, and `-sN` where the time allows, give the model more to look at: the
-  code gets 1.5% to 3.5% smaller again, in one and a half to two times the time.
+  to the object came from, and so which fields are likely; it follows the
+  values that functions keep on the stack too. It finds a piece of code again
+  that was there before with other registers, tells where a branch leads only
+  when the code gets there, knows that the end of a function undoes its start,
+  and reads from the program's own tables where its functions and its strings
+  start, and where the code goes on when a C++ exception is thrown. It starts
+  with what other programs taught it about which signs to trust, so that small
+  programs gain as well. This *register origin prediction* is described, with
+  what each part of the model saves, in
+  [docs/machine-code.md](docs/machine-code.md). Code of 16 KB and more, in
+  whatever file, archive or disk image it lies. Ten Mac programs of 1.5 to 4.5
+  MB pack 30% smaller than without it for Arm and 31% for x86. Unpacking takes
+  about 5 µs for each Arm instruction (4 bytes), so 4 s for the largest of the
+  Mac programs, and about 1.7 µs for each byte of x86 code. `-smax`, and `-sN`
+  where the time allows, give the model more to look at: the code gets 1% to 3%
+  smaller again, in one and a half to two times the time.
+- **Addresses of functions in the data of these programs** (not of Windows
+  programs), in the same modes. Tables of virtual functions, of commands and of
+  the functions that a library gives to others hold such addresses. FLZ knows
+  where the functions start, so it stores which function it is, and mostly that
+  follows from the table before. The libraries it was tried on get 1% to 6%
+  smaller.
+- **Tables that find a function by its name**, in the same modes. A library
+  names what it gives to others, and the linker adds a table in which the
+  system looks a name up: hashes in Linux and Android libraries, a tree of the
+  names in those for the Mac. All of it follows from the names, so FLZ leaves it
+  out and makes it again. And where each name begins, which every symbol states,
+  is mostly right behind the name before. Where a library kept its names in the
+  tree alone, the tree stays, but which place leads where follows from its order.
+  Most libraries get 3% to 16% smaller, some Swift libraries a third. Programs
+  have fewer names: 142 of macOS get 1.8% smaller together, single ones up to
+  12%.
 - **Relocation tables of Windows programs**. The table lists every place in the
   program that holds an address. FLZ finds the places again in the unpacked
   program, and stores only the few it cannot tell: a table of 222 KB takes 164
@@ -409,8 +430,8 @@ mode but `-1`, with no further option.
   find a function by its name are left out and built again from the names, and
   with `-x -m4`, `-smax` and `-sN` the instructions are coded by the same
   model as Arm's; a load through the table of addresses is known by the name
-  it stands for. Mozilla's tar file packs to 6.08 MB with `-smax` and
-  6.39 MB with `-x -m4`, where `xz -9e` makes 13.38 MB, and to 11.16 MB with
+  it stands for. Mozilla's tar file packs to 6.07 MB with `-smax` and
+  6.38 MB with `-x -m4`, where `xz -9e` makes 13.38 MB, and to 11.16 MB with
   `-y`.
 - **Tables of records, databases and other binary data**, with `-x -m4`,
   `-smax` and, where the time allows, `-sN`. Rows of a table line up when
@@ -421,12 +442,14 @@ mode but `-1`, with no further option.
   On the Silesia corpus the star catalogue packs 12.4% smaller for it and the
   database 12.3%; of five databases and word tables of macOS, four pack 17% to
   48% smaller and one comes out the same.
-  Unpacking takes about 2 µs for each byte; with `-smax`, which looks at more,
-  3.5 µs.
+  Where a byte is as good as certain, as in rows that repeat, one decision
+  settles it instead of eight. Unpacking takes 0.9 to 2 µs for each byte, less
+  the more the rows repeat; with `-smax`, which looks at more, 1.4 to 2.6 µs.
 - **Text among other data**, in the same modes. In an archive of programs and
   their manuals, or a disk image, the text is packed apart, so that the words
   of all documents help each other. Only where the other data repeats little of
-  the text, as FLZ checks first.
+  the text, as FLZ checks first. Small files, such as a program with its
+  messages, are packed both ways and the smaller is kept.
 - **XML documents** coded with byte codes or context models (XML is text that
   marks its parts with tags such as `<name>` and `</name>`). A closing tag
   repeats the name of the tag it closes, so FLZ writes it as one byte.
@@ -500,7 +523,7 @@ mode but `-1`, with no further option.
   their own, which the text coders see whole, while the moves are coded by a
   model that knows the letters on both sides and the font. The Polish novel
   of the Silesia corpus, a PDF file set by TeX, packs 22% smaller with
-  `-x -m4` (742 KB, where paq8px makes 675 KB) and unpacks faster.
+  `-x -m4` (737 KB, where paq8px makes 675 KB) and unpacks faster.
 - **GIF images**. A GIF picture's pixels are compressed with LZW, which packs
   them far less well than FLZ's own coders do. FLZ decompresses the picture
   data where it stands, codes the pixels with the rest of the input, and
@@ -508,11 +531,13 @@ mode but `-1`, with no further option.
   `-x -m4`, `-smax` and `-sN` where the time allows, a model of pictures codes
   each pixel from the 20 around it, by its colour rather than by its number in
   the file's colour table: seven animated diagrams of 60 KB or
-  more pack 23% to 33% smaller for it, ten small ones 0 to 23%. The tar file of Samba's source in
-  the Silesia corpus, which holds 102 GIF files, packs 11% smaller with `-s`
-  for having its pictures decompressed, and 13% smaller with `-x -m4` for the
-  model. Pictures from encoders that optimise their strings are taken too: the
-  few places where they chose a shorter string are kept.
+  more pack 23% to 33% smaller for it, ten small ones 0 to 23%. In plain areas
+  and patterns that repeat, a small model settles a pixel before the large one
+  is asked, which takes up to half off the time of unpacking. The tar file of
+  Samba's source in the Silesia corpus, which holds 102 GIF files, packs 11%
+  smaller with `-s` for having its pictures decompressed, and 13% smaller with
+  `-x -m4` for the model. Pictures from encoders that optimise their strings
+  are taken too: the few places where they chose a shorter string are kept.
 - **H.264 videos**. Most video (screen recordings, phone and camera video,
   much of the web) is H.264, and its last step is an arithmetic coder, CABAC,
   whose output no general compressor can shrink. FLZ follows the video's
@@ -587,8 +612,8 @@ mode but `-1`, with no further option.
   reads the bonds first and draws each atom where the bonds let it expect it:
   most atoms lie at the usual length and an even angle, and cost next to
   nothing. The file nci of the Silesia corpus packs to 0.34 MB instead of
-  0.94 MB with `-smax` and unpacks in 8 seconds; with `-x -m4` it packs to
-  0.36 MB and unpacks in 1.6 seconds.
+  0.94 MB with `-smax` and unpacks in 9 seconds; with `-x -m4` it packs to
+  0.35 MB and unpacks in 1.6 seconds.
 - **Uncompressed sound, pictures and other arrays of numbers**. A WAV or AIFF
   sound, a BMP, TIFF or PPM picture, an array saved by a program: each is
   mostly one long run of binary numbers of a fixed width. Every general

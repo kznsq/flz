@@ -12,11 +12,18 @@
 // 32-bit and 64-bit (Mach-O, ELF, PE), and for Alpha (the ECOFF files of
 // Tru64 UNIX, object_coding.hpp) are written as zeros too, and their
 // instructions coded by a model of their own (instruction_coding.hpp,
-// x86_coding.hpp), one for an input's code of each machine. The Alpha model
-// needs the tables around the code: it runs after everything else is unpacked.
+// x86_coding.hpp), one for an input's code of each machine. The models ask
+// what lies around the code (code_hints.hpp, AlphaSection): they run after
+// everything else is unpacked.
 //
 // So are the relocation tables of Windows programs, which are found again
-// from the program (relocation_coding.hpp) once all of it is unpacked.
+// from the program (relocation_coding.hpp) once all of it is unpacked. And the
+// addresses of functions that lie in the data of the programs whose code is
+// coded so are coded as the numbers of the functions (address_coding.hpp).
+//
+// The tables by which a program finds a symbol by its name are left out too,
+// where they follow from the names, and where the names lie is written as the
+// difference from the place that is expected (name_tables.hpp).
 //
 // Programs are found by their headers, wherever they lie (program_files.hpp).
 //
@@ -35,23 +42,32 @@
 //     to it; a varint with its size, for Arm divided by 4; a varint with the
 //     address of its first byte, for Arm divided by 4; then, if there are
 //     any, a byte with the binary logarithm of the number of the model's
-//     buckets per context, plus 64 (kWide) for the wide model and plus 128
-//     (kSecond), and a varint with the size of their code. Where the 128 is
-//     missing, which is read and not written, the code is of a first version:
-//     for Arm see ArmCoder; for Intel processors the models start from equal
-//     weights, and unless 32 (kWholeWords) is added take no notice of what
-//     fields of 32 bits are expected to be, other than 0;
+//     buckets per context, plus 64 (kWide) for the wide model, 128 (kSecond)
+//     and 32 (kLight) for the light version of the models, which takes less
+//     memory: it starts from equal weights and follows less, see ArmCoder and
+//     X86Coder; and a varint with the size of their code. Where the 128 is
+//     missing, which is read and not written, the code is of the light
+//     version, too, and for Intel processors, unless 32 (kWholeWords) is
+//     added, that takes no notice of what fields of 32 bits are expected to
+//     be, other than 0;
 //   - a varint with the number of Alpha files; per file, in order: a varint
 //     with the bytes from the end of the file before (or the start) to it and
 //     a varint with its size; then, if there are any, the same byte and size;
 //   - a varint with the number of files with relocation tables; per file the
 //     same two varints; then, if there are any, a varint with the size of the
 //     code of their tables;
+//   - where a byte above has the 128: a varint with the size of the code of
+//     the addresses of functions; if it is not 0, what stands in their places,
+//     4 bytes for whole addresses and 4 for distances; then a varint with the
+//     number of programs of whose names something follows; per program, in
+//     order: a varint with the bytes from the start of the one before (or the
+//     input) to it, and a byte with what (NameTables::bits);
 //   - the code of the Arm sections, of the 32-bit and of the 64-bit Intel
-//     sections, of the Alpha files, of the relocation tables.
+//     sections, of the Alpha files, of the relocation tables, of the addresses.
 // Then the packed stream, with its own byte 0, of the input with all of that
-// as zeros; it never holds a region of kind kMachineCode, kPrograms, kVideo or
-// kZip itself.
+// as zeros, but for the marks in place of the addresses and the differences in
+// place of where names lie; it never holds a region of kind kMachineCode,
+// kPrograms, kVideo or kZip itself.
 //
 // The table of a region of kind kPrograms, which is read but not written, has
 // neither Intel sections nor relocation tables, and the settings of its models
@@ -70,9 +86,12 @@
 #include <utility>
 #include <vector>
 
+#include "address_coding.hpp"
 #include "code_filter.hpp"
+#include "code_hints.hpp"
 #include "instruction_coding.hpp"
 #include "instruction_lesson.hpp"
+#include "name_tables.hpp"
 #include "object_coding.hpp"
 #include "program_files.hpp"
 #include "relocation_coding.hpp"
@@ -272,8 +291,9 @@ struct MachineCode {
     std::vector<CodeSection> sections;
     int bits = 0;                          // the binary logarithm of the model's buckets per context
     bool wide = true;                      // the wide model
-    bool first = false;                    // the first version of the model
-    bool whole_words = true;               // FieldModel::whole_words, for the first version of the one for x86
+    bool light = false;                    // the light version of the model
+    bool first = false;                    // only read: coded without kSecond, and unpacked beside the rest
+    bool whole_words = true;               // FieldModel::whole_words, for the light version of the one for x86
     std::vector<std::uint8_t> code;        // when packing
     std::span<const std::uint8_t> packed;  // when unpacking
 
@@ -294,12 +314,20 @@ struct ProgramTable {
     bool alpha_wide = true;
     std::vector<std::uint8_t> alpha_code, relocation_code;             // when packing
     std::span<const std::uint8_t> alpha_packed, relocations_packed;  // when unpacking
+    AddressTable addresses;                                          // the code when packing
+    std::span<const std::uint8_t> addresses_packed;                  // when unpacking
+    std::vector<NameTables> names;                                   // when packing also of programs where nothing follows
     bool first = false;  // read from a region of kind kPrograms
 
     bool empty() const
     {
         return sums.empty() && alpha.empty() && relocations.empty() &&
                std::all_of(machines.begin(), machines.end(), [](const MachineCode& m) { return m.sections.empty(); });
+    }
+    // Whether the code of a machine asks what lies around it.
+    bool asks() const
+    {
+        return std::any_of(machines.begin(), machines.end(), [](const MachineCode& m) { return !m.sections.empty() && !m.first; });
     }
 };
 
@@ -342,9 +370,10 @@ inline std::array<std::vector<CodeSection>, kMachines> find_code_sections(std::s
 namespace program_detail {
 
 inline constexpr int kMinTableBits = instruction_detail::kMinTableBits;
-// Flags beside the size of the tables: FieldModel::whole_words, in the first
-// version of the model for x86; the wide model; and the second version.
-inline constexpr int kWholeWords = 32, kWide = 64, kSecond = 128;
+// Flags beside the size of the tables: with kSecond, the light version of the
+// model, without it FieldModel::whole_words in the one for x86; the wide
+// model; and that the code asks what lies around it (ProgramTable::asks).
+inline constexpr int kLight = 32, kWholeWords = 32, kWide = 64, kSecond = 128;
 // The binary logarithm of the number of buckets per context for the code of
 // `instructions` instructions of one size, and for `bytes` bytes of Intel's.
 constexpr int table_bits(std::uint64_t instructions)
@@ -353,17 +382,6 @@ constexpr int table_bits(std::uint64_t instructions)
 }
 constexpr int x86_table_bits(std::uint64_t bytes) { return std::clamp(static_cast<int>(std::bit_width(bytes)) - 5, kMinTableBits, 18); }
 constexpr int table_bits(Machine machine, std::uint64_t bytes) { return machine == Machine::kArm ? table_bits(bytes / 4) : x86_table_bits(bytes); }
-// About the bytes that unpacking them takes: the model, and per instruction
-// the word, its plain form, its number or name and the lists of places.
-constexpr std::uint64_t code_memory(Machine machine, std::uint64_t bytes, int bits, bool wide)
-{
-    using namespace instruction_detail;
-    using x86_detail::kWideX86Settings, x86_detail::kX86Settings;
-    constexpr std::uint64_t kLists = std::uint64_t{4} << 20;
-    if (machine == Machine::kArm)
-        return (wide ? FieldModel<true, kWideArmSettings>::bytes(bits) : FieldModel<true, kArmSettings>::bytes(bits)) + bytes * 13 + kLists;
-    return (wide ? FieldModel<true, kWideX86Settings>::bytes(bits) : FieldModel<true, kX86Settings>::bytes(bits)) + bytes * 14 + kLists;
-}
 
 inline std::uint32_t load_word(const std::uint8_t* p) { return code_detail::load_le(p); }
 inline void load_words(std::span<const std::uint8_t> bytes, std::span<std::uint32_t> words)
@@ -376,6 +394,33 @@ inline void store_words(std::span<const std::uint32_t> words, std::span<std::uin
     for (std::size_t i = 0; i < words.size(); ++i)
         code_detail::store_le(bytes.data() + 4 * i, words[i]);
 }
+
+// The hints of the program that each of the sections of an input lies in, asked for in order.
+class HintsInOrder {
+public:
+    explicit HintsInOrder(const std::vector<CodeHints>& hints) : hints_(hints) {}
+    // Moves on to the section `s`.
+    void reach(const CodeSection& s)
+    {
+        while (program_ < hints_.size() && hints_[program_].range.end <= s.offset)
+            ++program_;
+        const bool inside = program_ < hints_.size() && hints_[program_].range.begin <= s.offset;
+        if (const std::size_t open = inside ? program_ : kNone; open != opened_) {
+            opened_ = open;
+            literals = inside ? LiteralOrder(hints_[program_].literals) : LiteralOrder();
+            starts = inside ? std::span<const std::uint32_t>(hints_[program_].starts) : std::span<const std::uint32_t>();
+            sites = inside ? CallSites(hints_[program_].sites) : CallSites();
+        }
+    }
+    LiteralOrder literals;
+    std::span<const std::uint32_t> starts;
+    CallSites sites;
+
+private:
+    static constexpr std::size_t kNone = ~std::size_t{0};
+    const std::vector<CodeHints>& hints_;
+    std::size_t program_ = 0, opened_ = kNone;
+};
 
 // Has a model start from what other programs taught, where its settings say so.
 template <bool kDecode, field_detail::FieldSettings kSettings> void teach([[maybe_unused]] field_detail::FieldModel<kDecode, kSettings>& model)
@@ -390,7 +435,7 @@ template <bool kDecode, field_detail::FieldSettings kSettings> void teach([[mayb
         model.teach(x86_lesson::kSets, x86_lesson::kWideWeights, x86_lesson::kWideLast);
 }
 template <bool kDecode, field_detail::FieldSettings kSettings>
-void code_arm(field_detail::FieldModel<kDecode, kSettings>& model, const std::vector<CodeSection>& sections, std::span<std::uint8_t> bytes)
+void code_arm(field_detail::FieldModel<kDecode, kSettings>& model, const std::vector<CodeSection>& sections, std::span<std::uint8_t> bytes, const std::vector<CodeHints>& hints)
 {
     std::vector<std::uint32_t> words(bytes.size() / 4);
     if constexpr (!kDecode)
@@ -398,22 +443,26 @@ void code_arm(field_detail::FieldModel<kDecode, kSettings>& model, const std::ve
     teach(model);
     const auto coder = std::make_unique<instruction_detail::ArmCoder<kDecode, kSettings>>(model, words.size());
     std::size_t at = 0;
+    HintsInOrder now(hints);
     for (const CodeSection& s : sections) {
+        now.reach(s);
         const auto n = static_cast<std::size_t>(s.size / 4);
-        coder->section(std::span(words).subspan(at, n), s.address);
+        coder->section(std::span(words).subspan(at, n), s.address, now.literals, now.starts, now.sites);
         at += n;
     }
     if constexpr (kDecode)
         store_words(words, bytes);
 }
 template <bool kDecode, bool kLong, field_detail::FieldSettings kSettings>
-void code_x86(field_detail::FieldModel<kDecode, kSettings>& model, const std::vector<CodeSection>& sections, std::span<std::uint8_t> bytes)
+void code_x86(field_detail::FieldModel<kDecode, kSettings>& model, const std::vector<CodeSection>& sections, std::span<std::uint8_t> bytes, const std::vector<CodeHints>& hints)
 {
     teach(model);
     const auto coder = std::make_unique<x86_detail::X86Coder<kDecode, kLong, kSettings>>(model, bytes.size());
     std::size_t at = 0;
+    HintsInOrder now(hints);
     for (const CodeSection& s : sections) {
-        coder->section(bytes.subspan(at, static_cast<std::size_t>(s.size)), s.address);
+        now.reach(s);
+        coder->section(bytes.subspan(at, static_cast<std::size_t>(s.size)), s.address, now.literals, now.starts, now.sites);
         at += static_cast<std::size_t>(s.size);
     }
 }
@@ -430,38 +479,37 @@ void code_alpha(field_detail::FieldModel<kDecode, kSettings>& model, std::vector
     }
 }
 // Calls `run` with the settings of the model for Alpha's code, which is also
-// the first version of that for Arm's, or of the model of `m`, for `machine`.
+// the light version of that for Arm's, or of the model of `m`, for `machine`.
 template <class Run> void with_settings(bool wide, const Run& run)
 {
     wide ? run.template operator()<instruction_detail::kWideSettings>() : run.template operator()<instruction_detail::kInstructionSettings>();
 }
-// The first versions are only read.
-template <bool kDecode, class Run> void with_settings(Machine machine, const MachineCode& m, const Run& run)
+template <class Run> void with_settings(Machine machine, const MachineCode& m, const Run& run)
 {
-    if constexpr (kDecode)
-        if (m.first) {
-            if (machine == Machine::kArm)
-                with_settings(m.wide, run);
-            else
-                m.wide ? run.template operator()<x86_detail::kFirstWideX86Settings>() : run.template operator()<x86_detail::kFirstX86Settings>();
-            return;
-        }
-    if (machine != Machine::kArm)
+    if (m.light && machine == Machine::kArm)
+        with_settings(m.wide, run);
+    else if (m.light)
+        m.wide ? run.template operator()<x86_detail::kFirstWideX86Settings>() : run.template operator()<x86_detail::kFirstX86Settings>();
+    else if (machine != Machine::kArm)
         m.wide ? run.template operator()<x86_detail::kWideX86Settings>() : run.template operator()<x86_detail::kX86Settings>();
     else
         m.wide ? run.template operator()<instruction_detail::kWideArmSettings>() : run.template operator()<instruction_detail::kArmSettings>();
 }
-// Codes the sections for `machine` with the model `model`, whose settings are for it.
+template <field_detail::FieldSettings kSettings>
+inline constexpr bool kIsX86 = kSettings == x86_detail::kWideX86Settings || kSettings == x86_detail::kX86Settings || kSettings == x86_detail::kFirstWideX86Settings ||
+                               kSettings == x86_detail::kFirstX86Settings;
+// Codes the sections for `machine` with the model `model`, whose settings are
+// for it; `hints`: of the programs.
 template <bool kDecode, field_detail::FieldSettings kSettings>
-void code_sections(field_detail::FieldModel<kDecode, kSettings>& model, Machine machine, const std::vector<CodeSection>& sections, std::span<std::uint8_t> bytes)
+void code_sections(field_detail::FieldModel<kDecode, kSettings>& model, Machine machine, const std::vector<CodeSection>& sections, std::span<std::uint8_t> bytes,
+                   const std::vector<CodeHints>& hints)
 {
-    using namespace x86_detail;
-    if constexpr (kSettings != kWideX86Settings && kSettings != kX86Settings && kSettings != kFirstWideX86Settings && kSettings != kFirstX86Settings)
-        code_arm(model, sections, bytes);
+    if constexpr (!kIsX86<kSettings>)
+        code_arm(model, sections, bytes, hints);
     else if (machine == Machine::kX86)
-        code_x86<kDecode, false>(model, sections, bytes);
+        code_x86<kDecode, false>(model, sections, bytes, hints);
     else
-        code_x86<kDecode, true>(model, sections, bytes);
+        code_x86<kDecode, true>(model, sections, bytes, hints);
 }
 template <class Sections> std::vector<std::uint32_t> words_of(std::span<const std::uint8_t> input, const Sections& sections)
 {
@@ -489,15 +537,41 @@ template <class Sections> void put_words(const std::vector<std::uint32_t>& words
 
 }  // namespace program_detail
 
+// The bytes that unpacking `bytes` bytes of the code of `m` takes: the model,
+// the lists of the coder and the code itself, which Arm's is twice, once as
+// words; and about what the rest of the program says of it (CodeHints).
+inline std::uint64_t code_memory(Machine machine, const MachineCode& m, std::uint64_t bytes)
+{
+    std::uint64_t all = (std::uint64_t{1} << 19) + bytes / 4;
+    program_detail::with_settings(machine, m, [&]<field_detail::FieldSettings kSettings>() {
+        all += field_detail::FieldModel<true, kSettings>::bytes(m.bits);
+        if constexpr (!program_detail::kIsX86<kSettings>)
+            all += instruction_detail::ArmCoder<true, kSettings>::memory(bytes / 4) + 2 * bytes;
+        else
+            all += (machine == Machine::kX86 ? x86_detail::X86Coder<true, false, kSettings>::memory(bytes) : x86_detail::X86Coder<true, true, kSettings>::memory(bytes)) + bytes;
+    });
+    return all;
+}
+// The same for `bytes` bytes of Alpha code.
+inline std::uint64_t alpha_memory(std::uint64_t bytes, int bits, bool wide)
+{
+    std::uint64_t all = (std::uint64_t{1} << 19) + bytes;
+    program_detail::with_settings(wide, [&]<field_detail::FieldSettings kSettings>() {
+        all += field_detail::FieldModel<true, kSettings>::bytes(bits) + instruction_detail::AlphaCoder<true, kSettings>::memory(bytes / 4);
+    });
+    return all;
+}
+
 // The code of the sections of `m`, for `machine`, with 2^m.bits buckets per
-// context; `bytes` are the bytes of the sections one after the other.
-inline std::vector<std::uint8_t> encode_machine_code(Machine machine, const MachineCode& m, std::vector<std::uint8_t> bytes)
+// context; `bytes` are the bytes of the sections one after the other, and
+// `hints` those of the input without_programs.
+inline std::vector<std::uint8_t> encode_machine_code(Machine machine, const MachineCode& m, std::vector<std::uint8_t> bytes, const std::vector<CodeHints>& hints)
 {
     using namespace program_detail;
     std::vector<std::uint8_t> out;
-    with_settings<false>(machine, m, [&]<field_detail::FieldSettings kSettings>() {
+    with_settings(machine, m, [&]<field_detail::FieldSettings kSettings>() {
         const auto model = std::make_unique<field_detail::FieldModel<false, kSettings>>(m.bits, &out, std::span<const std::uint8_t>{});
-        code_sections(*model, machine, m.sections, std::span(bytes));
+        code_sections(*model, machine, m.sections, std::span(bytes), hints);
         model->finish();
     });
     return out;
@@ -539,7 +613,7 @@ inline void write_program_table(std::vector<std::uint8_t>& out, const ProgramTab
             end = s.offset + s.size;
         }
         if (!m.sections.empty()) {
-            out.push_back(static_cast<std::uint8_t>(m.bits | program_detail::kSecond | (m.wide ? program_detail::kWide : 0)));
+            out.push_back(static_cast<std::uint8_t>(m.bits | program_detail::kSecond | (m.light ? program_detail::kLight : 0) | (m.wide ? program_detail::kWide : 0)));
             write_varint(out, m.code.size());
         }
     }
@@ -560,10 +634,27 @@ inline void write_program_table(std::vector<std::uint8_t>& out, const ProgramTab
     write_files(t.relocations);
     if (!t.relocations.empty())
         write_varint(out, t.relocation_code.size());
+    if (t.asks()) {
+        write_varint(out, t.addresses.code.size());
+        if (!t.addresses.empty())
+            for (const std::uint32_t mark : t.addresses.marks)
+                for (int k = 0; k < 4; ++k)
+                    out.push_back(static_cast<std::uint8_t>(mark >> (8 * k)));
+        const auto follows = [](const NameTables& n) { return n.bits() != 0; };
+        write_varint(out, static_cast<std::uint64_t>(std::count_if(t.names.begin(), t.names.end(), follows)));
+        std::uint64_t before = 0;
+        for (const NameTables& n : t.names)
+            if (follows(n)) {
+                write_varint(out, n.begin - before);
+                out.push_back(n.bits());
+                before = n.begin;
+            }
+    }
     for (const MachineCode& m : t.machines)
         out.insert(out.end(), m.code.begin(), m.code.end());
     out.insert(out.end(), t.alpha_code.begin(), t.alpha_code.end());
     out.insert(out.end(), t.relocation_code.begin(), t.relocation_code.end());
+    out.insert(out.end(), t.addresses.code.begin(), t.addresses.code.end());
 }
 
 // Reads a table at `at` for an input of `size` bytes, of a region of kind
@@ -605,8 +696,9 @@ inline bool read_program_table(std::span<const std::uint8_t> in, std::size_t& at
             bits &= ~kWide;
         if (m != nullptr) {
             m->first = first || (bits & kSecond) == 0;
+            m->light = m->first || (bits & kLight) != 0;
             if (!m->first)
-                bits &= ~kSecond;
+                bits &= ~(kSecond | kLight);
             else if (m != &t.machines[static_cast<std::size_t>(Machine::kArm)]) {
                 m->whole_words = (bits & kWholeWords) != 0;
                 bits &= ~kWholeWords;
@@ -647,11 +739,31 @@ inline bool read_program_table(std::span<const std::uint8_t> in, std::size_t& at
         }
         return true;
     };
-    std::uint64_t alpha_bytes = 0, relocation_bytes = 0;
+    std::uint64_t alpha_bytes = 0, relocation_bytes = 0, address_bytes = 0;
     if (!read_files(t.alpha) || (!t.alpha.empty() && !code_size(table_bits(in_files / 4), t.alpha_bits, alpha_bytes, t.alpha_wide)))
         return false;
     if (!first && (!read_files(t.relocations) || (!t.relocations.empty() && !read_varint(in, at, relocation_bytes))))
         return false;
+    if (t.asks()) {
+        if (!read_varint(in, at, address_bytes) || (address_bytes != 0 && in.size() - at < 4 * t.addresses.marks.size()))
+            return false;
+        for (std::uint32_t& mark : t.addresses.marks)
+            if (address_bytes != 0) {
+                mark = load_word(in.data() + at);
+                at += 4;
+            }
+        if (!read_varint(in, at, count) || count > in.size() - at)
+            return false;
+        std::uint64_t begin = 0;
+        for (std::uint64_t k = 0; k < count; ++k) {
+            std::uint64_t gap = 0;
+            NameTables n;
+            if (!read_varint(in, at, gap) || gap >= size - begin || (k != 0 && gap == 0) || at >= in.size() || !n.read(in[at++]))
+                return false;
+            n.begin = begin += gap;
+            t.names.push_back(n);
+        }
+    }
     const auto take = [&](std::uint64_t bytes, std::span<const std::uint8_t>& code) {
         if (bytes > in.size() - at)
             return false;
@@ -662,7 +774,7 @@ inline bool read_program_table(std::span<const std::uint8_t> in, std::size_t& at
     for (std::size_t k = 0; k < kMachines; ++k)
         if (!take(machine_bytes[k], t.machines[k].packed))
             return false;
-    return take(alpha_bytes, t.alpha_packed) && take(relocation_bytes, t.relocations_packed) && !t.empty();
+    return take(alpha_bytes, t.alpha_packed) && take(relocation_bytes, t.relocations_packed) && take(address_bytes, t.addresses_packed) && !t.empty();
 }
 
 // `input` with zeros in place of what the table holds.
@@ -686,8 +798,9 @@ inline std::vector<std::uint8_t> without_programs(std::span<const std::uint8_t> 
     return out;
 }
 
-// The bytes of the sections of the table for `machine`, one after the other.
-inline std::vector<std::uint8_t> decode_machine_code(const ProgramTable& t, Machine machine)
+// The bytes of the sections of the table for `machine`, one after the other;
+// `hints` as when they were packed.
+inline std::vector<std::uint8_t> decode_machine_code(const ProgramTable& t, Machine machine, const std::vector<CodeHints>& hints)
 {
     using namespace program_detail;
     const MachineCode& m = t.machines[static_cast<std::size_t>(machine)];
@@ -695,20 +808,23 @@ inline std::vector<std::uint8_t> decode_machine_code(const ProgramTable& t, Mach
     const auto run = [&]<field_detail::FieldSettings kSettings>() {
         const auto model = std::make_unique<field_detail::FieldModel<true, kSettings>>(m.bits, nullptr, m.packed);
         model->whole_words = m.whole_words;
-        code_sections(*model, machine, m.sections, std::span(bytes));
+        code_sections(*model, machine, m.sections, std::span(bytes), hints);
     };
     if (t.first)
         run.template operator()<instruction_detail::kFirstSettings>();
     else
-        with_settings<true>(machine, m, run);
+        with_settings(machine, m, run);
     return bytes;
 }
 
 // Writes what the table holds into `output`, the input unpacked but for
-// that; `code` per machine as decode_machine_code makes it. False where a
-// relocation table does not fit.
+// that; `code` per machine as decode_machine_code makes it. False where the
+// tables of names or of relocations do not fit.
 inline bool restore_programs(const ProgramTable& t, const std::array<std::vector<std::uint8_t>, kMachines>& code, std::span<std::uint8_t> output)
 {
+    // Before the code, which was left out when they were made.
+    if (!restore_name_tables(output, t.names))
+        return false;
     for (std::size_t k = 0; k < kMachines; ++k) {
         std::size_t at = 0;
         for (const CodeSection& s : t.machines[k].sections) {

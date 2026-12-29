@@ -241,7 +241,7 @@ inline bool encode_nikon_rows(const std::int32_t* values, std::uint64_t width, s
             here.start[k] = values[(y0 - 2 + k / 2) * width + k % 2];
     std::uint64_t buffer = run.last;
     int count = run.count;
-    std::vector<std::uint8_t>& out = run.bytes;
+    PageVector<std::uint8_t>& out = run.bytes;
     out.reserve(out.size() + static_cast<std::size_t>((y1 - y0) * width * 2));
     const auto put = [&](std::uint32_t bits, int n) {
         buffer = buffer << n | bits;
@@ -279,11 +279,10 @@ inline bool encode_nikon(const std::int32_t* values, std::uint64_t width, std::u
                          std::vector<std::uint8_t>& out, bool pad = false)
 {
     BitRun run;
-    run.bytes.swap(out);
     const bool ok = encode_nikon_rows(values, width, 0, height, p, run);
     if (pad && run.count > 0)
         run.bytes.push_back(static_cast<std::uint8_t>(run.last << (8 - run.count)));
-    out.swap(run.bytes);
+    out.insert(out.end(), run.bytes.begin(), run.bytes.end());
     return ok;
 }
 

@@ -76,6 +76,7 @@
 #include <vector>
 
 #include "format.hpp"
+#include "page_memory.hpp"
 
 namespace flz::detail {
 
@@ -871,7 +872,7 @@ private:
     int slot_bits_, pair_bits_;
     std::size_t contexts_;
     std::uint32_t most_tokens_;
-    std::vector<Slot> slots_;
+    PageVector<Slot> slots_;
     std::vector<std::int32_t> reliable_;   // per slot state: the share of its followers that were the token, of 65535
     std::vector<std::int32_t> held_rate_;  // per situation: how often the cells had the token, of 65535
     std::array<std::array<std::uint32_t, kRecentTokens>, 2> recent_{};
@@ -883,10 +884,10 @@ private:
     std::array<Shares, 2> lately_{}, ranks_{}, length_high_{};
     std::array<Shares, 4> length_low_{};
     Shares run_{}, far_{};
-    std::vector<Shares> after_byte_;  // per kind and byte before: the high half, then the low half per high half
-    std::vector<Shares> after_pair_;  // the same per hash of the two bytes before
-    std::vector<Place> places_;
-    std::vector<std::uint32_t> ring_;  // the numbers of the latest tokens
+    PageVector<Shares> after_byte_;  // per kind and byte before: the high half, then the low half per high half
+    PageVector<Shares> after_pair_;  // the same per hash of the two bytes before
+    PageVector<Place> places_;
+    PageVector<std::uint32_t> ring_;  // the numbers of the latest tokens
     std::size_t count_ = 0;            // tokens so far
     std::array<std::uint32_t, kTokenHistory> before_{};
     std::array<Slot*, kTokenOrders> next_slot_{};  // the slots of the next token's contexts

@@ -345,7 +345,7 @@ public:
 
 private:
     std::size_t inputs_ = 0;
-    std::vector<std::int32_t> weights_;
+    PageVector<std::int32_t> weights_;
     std::int32_t* current_ = nullptr;
 };
 
@@ -458,7 +458,7 @@ private:
 
     std::size_t contexts_ = 0, inputs_ = 0, used_slots_ = 0;
     std::array<Buckets, kMaxContexts> buckets_;
-    std::vector<std::uint32_t> table_;
+    PageVector<std::uint32_t> table_;
     std::vector<std::size_t> longest_;
     std::uint64_t group_ = kNoGroup;
     bool opened_ = false;
@@ -606,7 +606,7 @@ private:
 
     std::size_t contexts_ = 0, used_ = 0;
     std::array<Buckets, kMaxContexts> buckets_;
-    std::vector<std::uint32_t> table_, history_;
+    PageVector<std::uint32_t> table_, history_;
     std::vector<std::size_t> longest_;
     std::uint64_t group_ = kNoGroup;
     bool opened_ = false;
@@ -761,7 +761,7 @@ private:
 
     int id_bits_ = 0, output_bits_ = 0;
     std::size_t per_input_ = 0, inputs_ = 16;
-    std::vector<std::int32_t> rows_, output_, output_bias_;
+    PageVector<std::int32_t> rows_, output_, output_bias_;
     std::array<std::int32_t, kHidden> bias_{}, error_{};
     std::array<std::int16_t, kHidden> hidden_{};
     std::array<std::size_t, kInputs> at_{};
@@ -1098,7 +1098,7 @@ private:
         misses_ = 0;
     }
 
-    std::vector<std::uint32_t> exact_, skeleton_;  // where the token after the same key stood last
+    PageVector<std::uint32_t> exact_, skeleton_;  // where the token after the same key stood last
     int bits_ = 0;
     std::size_t at_ = 0, length_ = 0, pairs_ = 0;
     int misses_ = 0;
@@ -3212,7 +3212,7 @@ private:
     // the same three letters were last followed, and how far the match is to
     // be trusted by its length and the half of the byte.
     std::array<std::vector<std::uint8_t>, 2> spelled_;
-    std::array<std::vector<std::uint32_t>, 2> spelled_at_;
+    std::array<PageVector<std::uint32_t>, 2> spelled_at_;
     std::array<std::array<std::uint16_t, 32>, 2> spelled_trust_{};
     int spelled_bits_ = 0;
     // Per group of decisions, 48 words: a check; per node of the group the
@@ -3223,13 +3223,13 @@ private:
     int chance_ = 0;                  // of a 1 in the last decision, of 65536
     word_list::Unseen unseen_;        // where the code asks the list of words
     std::uint32_t new_word_ = 32768;  // the chance, of 65536, that a word that is spelled is one of the list that has not come
-    std::vector<std::uint32_t> identity_;  // of the last tokens: type * 2 + kind + 2, or from kRareBase up
+    PageVector<std::uint32_t> identity_;  // of the last tokens: type * 2 + kind + 2, or from kRareBase up
     std::size_t history_mask_ = 0;
-    std::vector<std::uint32_t> match_table_;  // where the same four tokens stood last
+    PageVector<std::uint32_t> match_table_;  // where the same four tokens stood last
     int match_bits_ = 0;
     // What followed, the last time: a word, a separator and word, a separator
     // (words); a word, a separator and word (separators).
-    std::array<std::vector<std::uint32_t>, 5> followed_;
+    std::array<PageVector<std::uint32_t>, 5> followed_;
     int followed_bits_ = 0;
     std::array<std::array<std::array<std::uint16_t, 34>, 3>, 2> match_trust_{};  // by kind, part of the code and length of the match
 };

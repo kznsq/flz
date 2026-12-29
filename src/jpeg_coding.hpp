@@ -75,6 +75,7 @@
 
 #include "code_filter.hpp"
 #include "model.hpp"
+#include "page_memory.hpp"
 #include "sensor_coding.hpp"
 
 namespace flz::detail {
@@ -2231,7 +2232,7 @@ inline bool decode_jpeg(std::span<const std::uint8_t> code, std::span<std::uint8
     const std::size_t bands = starts.size();
     const std::size_t threads = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, bands);
     const std::size_t window = 2 * threads;
-    std::vector<std::vector<std::int16_t>> blocks(bands);
+    std::vector<PageVector<std::int16_t>> blocks(bands);  // a band's memory goes back once it is written
     std::vector<BandView> views(bands);
     std::vector<char> state(bands, 0);  // 0 not yet decoded, 1 decoded, 2 does not fit
     std::mutex mutex;
