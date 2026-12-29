@@ -71,6 +71,7 @@
 #include "unpack_memory.hpp"
 #include "match_finder.hpp"
 #include "progress.hpp"
+#include "tree_search.hpp"
 
 namespace flz {
 namespace {
@@ -2336,136 +2337,6 @@ Prices prices_from(std::span<const std::uint8_t> input, std::int64_t start, std:
     return prices;
 }
 
-// Binary-tree match finder, as in LZMA's bt modes: the positions whose
-// first three bytes hash alike form a binary search tree ordered by the
-// strings that start there, the newest at the root. Inserting a position walks
-// down from the root, so it meets the closest strings first, re-links the tree
-// around the new root, and reports every match longer than those before it.
-// The number of bytes from `len` on, up to `limit`, in which `a` and `b`
-// agree, plus `len`; compared 8 bytes at a time, never reading at or past
-// `limit`.
-inline std::int64_t extend_match(const std::uint8_t* a, const std::uint8_t* b, std::int64_t len, std::int64_t limit)
-{
-    while (len + 8 <= limit) {
-        std::uint64_t x, y;
-        std::memcpy(&x, a + len, 8);
-        std::memcpy(&y, b + len, 8);
-        if (x != y) {
-            const std::uint64_t d = x ^ y;
-            if constexpr (std::endian::native == std::endian::little)
-                return len + std::countr_zero(d) / 8;
-            else
-                return len + std::countl_zero(d) / 8;
-        }
-        len += 8;
-    }
-    while (len < limit && a[len] == b[len])
-        ++len;
-    return len;
-}
-
-class TreeFinder {
-public:
-    struct Match {
-        std::int64_t length;
-        std::uint32_t distance;
-        bool far = false;  // from find_far_matches: beyond the window, up to the pricing's max_far_distance()
-    };
-
-    // `window`, a power of 2, is how many positions back the finder searches.
-    TreeFinder(const std::uint8_t* data, std::int64_t end, int depth, std::int64_t window)
-        : in_(data), window_(std::min(end, window)), mask_(end > window ? window - 1 : ~std::int64_t{0}), depth_(depth),
-          hash_bits_(std::clamp(static_cast<int>(std::bit_width(static_cast<std::uint64_t>(end))), 16, 22)),
-          head_(std::size_t{1} << hash_bits_, kEmpty), child_(static_cast<std::size_t>(window_) * 2, kEmpty)
-    {
-    }
-
-    // Asks the processor to fetch what inserting position `p` reads first:
-    // with `node`, the newest position of its hash and that position's bytes
-    // and children (call it one position ahead, after a call without `node`
-    // two positions ahead); a hint, which changes nothing found.
-    void prefetch(std::int64_t p, bool node) const
-    {
-        const std::size_t h = hash(p);
-        if (!node) {
-            __builtin_prefetch(&head_[h]);
-            return;
-        }
-        const std::uint32_t candidate = head_[h];
-        if (candidate != kEmpty) {
-            __builtin_prefetch(&child_[slot(candidate)]);
-            __builtin_prefetch(in_ + candidate);
-        }
-    }
-
-    // Adds position `p` (which has three bytes) and, when `out` is given,
-    // lists its matches of up to `limit` bytes, shortest first, each the
-    // closest found for its length.
-    void insert(std::int64_t p, std::int64_t limit, std::vector<Match>* out)
-    {
-        if (out)
-            out->clear();
-        const std::uint8_t* cur = in_ + p;
-        const std::size_t h = hash(p);
-        std::uint32_t candidate = head_[h];
-        head_[h] = static_cast<std::uint32_t>(p);
-        std::uint32_t* smaller = &child_[slot(p)];      // where the next smaller string goes
-        std::uint32_t* larger = &child_[slot(p) + 1];   // where the next larger string goes
-        std::int64_t smaller_len = 0, larger_len = 0, best = kMinMatchLength - 1;
-        for (int depth = depth_;; --depth) {
-            if (candidate == kEmpty || p - candidate >= window_ || depth == 0) {
-                *smaller = *larger = kEmpty;
-                return;
-            }
-            std::uint32_t* pair = &child_[slot(candidate)];
-            const std::uint8_t* other = in_ + candidate;
-            const std::int64_t len = extend_match(other, cur, std::min(smaller_len, larger_len), limit);
-            if (out && len > best) {
-                best = len;
-                out->push_back({len, static_cast<std::uint32_t>(p - candidate)});
-            }
-            if (len >= limit) {
-                // Equal as far as the tree looks: the new position replaces the old one.
-                *smaller = pair[0];
-                *larger = pair[1];
-                return;
-            }
-            if (other[len] < cur[len]) {
-                *smaller = candidate;
-                smaller = &pair[1];
-                candidate = *smaller;
-                smaller_len = len;
-            } else {
-                *larger = candidate;
-                larger = &pair[0];
-                candidate = *larger;
-                larger_len = len;
-            }
-        }
-    }
-
-private:
-    static constexpr std::uint32_t kEmpty = 0xFFFFFFFFu;
-
-    // Positions below the input's end are their own slot when the input fits
-    // the window; otherwise slots are reused every window_ positions.
-    std::size_t slot(std::int64_t p) const { return static_cast<std::size_t>(p & mask_) * 2; }
-
-    std::size_t hash(std::int64_t p) const
-    {
-        const std::uint8_t* cur = in_ + p;
-        return (static_cast<std::uint32_t>(cur[0] | cur[1] << 8 | cur[2] << 16) * 0x9E3779B1u) >> (32 - hash_bits_);
-    }
-
-    const std::uint8_t* in_;
-    std::int64_t window_;
-    std::int64_t mask_;
-    int depth_;
-    int hash_bits_;
-    std::vector<std::uint32_t> head_;
-    std::vector<std::uint32_t> child_;  // smaller and larger child of each position in the window
-};
-
 // A stretch of the input that also stood `distance` bytes earlier.
 struct FarMatch {
     std::int64_t start;
@@ -2621,9 +2492,9 @@ constexpr std::int64_t kNiceLength = 273;
 constexpr std::int64_t kMaxMatchLength = std::int64_t{1} << 24;
 
 // Tree nodes a search may visit, by compression level.
-// The matches of every position from `start` on, listed by a TreeFinder on
-// a thread of its own for `readers` readers (optimal parses with different
-// prices) while they work on earlier positions: chunks of kStreamChunk
+// The matches of every position from `start` on, listed by a TreeSearch on
+// threads of its own for `readers` readers (optimal parses with different
+// prices) while they work on earlier positions: blocks of TreeSearch::kBlock
 // positions, at most kStreamAhead of them ahead of the slowest reader. Every
 // position is listed with the limit an optimal parse gives it (kNiceLength,
 // or the bytes left), so the tree grows exactly as it would in a single
@@ -2661,41 +2532,28 @@ public:
     // The matches of position `p` for reader `r`, shortest first; for each
     // reader `p` never decreases from one call to the next, and
     // p + kMinMatchLength <= end. Readers may call from different threads.
-    std::span<const TreeFinder::Match> at(std::size_t r, std::int64_t p)
+    std::span<const TreeSearch::Match> at(std::size_t r, std::int64_t p)
     {
         Reader& reader = readers_[r];
-        while (!reader.current || p >= reader.current->first + static_cast<std::int64_t>(reader.current->offsets.size()) - 1) {
+        while (reader.current == nullptr || p >= reader.current->stop) {
             std::unique_lock<std::mutex> lock(mutex_);
-            changed_.wait(lock, [&] { return reader.taken < produced_; });
-            reader.current = ready_[reader.taken - base_];
-            ++reader.taken;
-            std::size_t slowest = reader.taken;
-            for (const Reader& other : readers_)
-                slowest = std::min(slowest, other.taken);
-            while (base_ < slowest) {
-                ready_.pop_front();
-                ++base_;
+            if (reader.current != nullptr) {
+                reader.current = nullptr;
+                ++reader.done;
+                changed_.notify_all();
             }
-            lock.unlock();
-            changed_.notify_all();
+            changed_.wait(lock, [&] { return reader.done < produced_; });
+            reader.current = &blocks_[reader.done % blocks_.size()];
         }
-        const Chunk& c = *reader.current;
-        const auto i = static_cast<std::size_t>(p - c.first);
-        return std::span<const TreeFinder::Match>(c.list).subspan(c.offsets[i], c.offsets[i + 1] - c.offsets[i]);
+        return reader.current->at(p);
     }
 
 private:
-    static constexpr std::int64_t kStreamChunk = 8192;
-    static constexpr std::size_t kStreamAhead = 8;
+    static constexpr std::size_t kStreamAhead = 2;
 
-    struct Chunk {
-        std::int64_t first = 0;
-        std::vector<std::uint32_t> offsets{0};  // where each position's matches start, then the end
-        std::vector<TreeFinder::Match> list;
-    };
     struct Reader {
-        std::shared_ptr<const Chunk> current;
-        std::size_t taken = 0;  // chunks taken so far
+        const TreeSearch::Block* current = nullptr;
+        std::size_t done = 0;  // blocks read to their end
     };
 
     void produce(const std::uint8_t* data, std::int64_t start, int depth, std::int64_t window, std::int64_t far,
@@ -2707,39 +2565,37 @@ private:
                                                       ? find_far_matches(data, start, end_, window, far, long_only)
                                                       : std::vector<FarMatch>{};
         std::size_t next_far = 0;
-        TreeFinder finder(data, end_, depth, window);
-        std::vector<TreeFinder::Match> found;
+        TreeSearch search(data, end_, depth, window, kNiceLength);
+        std::vector<std::uint32_t> searched;
         const std::int64_t last = end_ - kMinMatchLength;  // the last position with matches
-        for (std::int64_t first = start; first <= last; first += kStreamChunk) {
-            auto chunk = std::make_shared<Chunk>();
-            chunk->first = first;
-            const std::int64_t stop = std::min(first + kStreamChunk, last + 1);
-            chunk->offsets.reserve(static_cast<std::size_t>(stop - first) + 1);
+        for (std::int64_t first = start; first <= last; first += TreeSearch::kBlock) {
+            {
+                // The block's place is free once every reader is done with what it held.
+                std::unique_lock<std::mutex> lock(mutex_);
+                changed_.wait(lock, [this] {
+                    return stop_ || std::all_of(readers_.begin(), readers_.end(), [this](const Reader& r) { return produced_ - r.done < blocks_.size(); });
+                });
+                if (stop_)
+                    return;
+            }
+            TreeSearch::Block& block = blocks_[produced_ % blocks_.size()];
+            const std::int64_t stop = std::min(first + TreeSearch::kBlock, last + 1);
+            block.reset(first, stop);
+            searched.clear();
             for (std::int64_t p = first; p < stop; ++p) {
                 while (next_far < far_matches.size() && far_matches[next_far].start + far_matches[next_far].length - kFarMinLength < p)
                     ++next_far;
                 const FarMatch* repeat = next_far < far_matches.size() && far_matches[next_far].start <= p ? &far_matches[next_far] : nullptr;
-                if (repeat == nullptr) {
-                    if (!long_only || !long_only[p >> kLongOnlyBits]) {
-                        if (p + 2 <= last)
-                            finder.prefetch(p + 2, false);
-                        if (p + 1 <= last)
-                            finder.prefetch(p + 1, true);
-                        finder.insert(p, std::min(end_ - p, kNiceLength), &found);
-                        chunk->list.insert(chunk->list.end(), found.begin(), found.end());
-                    }
-                } else {
-                    chunk->list.push_back({repeat->start + repeat->length - p, repeat->distance, true});
-                }
-                chunk->offsets.push_back(static_cast<std::uint32_t>(chunk->list.size()));
+                if (repeat != nullptr)
+                    block.put(p, {repeat->start + repeat->length - p, repeat->distance, true});
+                else if (!long_only || !long_only[p >> kLongOnlyBits])
+                    searched.push_back(static_cast<std::uint32_t>(p));
             }
-            std::unique_lock<std::mutex> lock(mutex_);
-            changed_.wait(lock, [this] { return stop_ || produced_ - base_ < kStreamAhead; });
-            if (stop_)
-                return;
-            ready_.push_back(std::move(chunk));
-            ++produced_;
-            lock.unlock();
+            search.search(block, searched);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++produced_;
+            }
             changed_.notify_all();
         }
     }
@@ -2748,8 +2604,8 @@ private:
     std::vector<Reader> readers_;
     std::mutex mutex_;
     std::condition_variable changed_;
-    std::deque<std::shared_ptr<const Chunk>> ready_;  // chunks base_ .. produced_ - 1
-    std::size_t base_ = 0, produced_ = 0;
+    std::array<TreeSearch::Block, kStreamAhead + 1> blocks_;  // block number n in place n modulo their number
+    std::size_t produced_ = 0;
     bool stop_ = false;
     std::thread worker_;  // last: started once the members above exist
 };
@@ -2886,9 +2742,9 @@ public:
                 }
                 // Matches from the finder.
                 if (p + kMinMatchLength <= end_) {
-                    const std::span<const TreeFinder::Match> matches = stream.at(reader, p);
+                    const std::span<const TreeSearch::Match> matches = stream.at(reader, p);
                     std::int64_t shorter = kMinMatchLength - 1;
-                    for (TreeFinder::Match c : matches) {
+                    for (TreeSearch::Match c : matches) {
                         if (c.distance > (c.far ? prices.max_far_distance() : prices.max_distance()))
                             continue;
                         if (c.length >= kNiceLength)

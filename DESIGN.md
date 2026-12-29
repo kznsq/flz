@@ -3315,9 +3315,12 @@ pictures with trained filters by
 * The three context parses of classic FLZ run in parallel, so peak memory
   holds three match finders at once. The optimal parses of `-x` and `-y` take
   their matches from a binary tree of up to 8 MiB of positions at levels up
-  to 2 and 16 MiB from level 3 on (about 8 bytes per position), searched on a
-  thread of its own ahead of the parse; the
-  candidate parses of `-x` share one such tree and run side by side. With
+  to 2 and 16 MiB from level 3 on (about 8 bytes per position), searched ahead
+  of the parse on up to six threads: positions whose first three bytes hash
+  differently never meet in the search, so each thread takes a share of the
+  hashes, and the matches are those that one thread would find
+  ([src/tree_search.hpp](src/tree_search.hpp)). The candidate parses of `-x`
+  share one such tree and run side by side. With
   `-y`, the blocks are coded and the literal prices worked out on up to four
   threads.
 * Repeats of 273 bytes or more that lie beyond that window (as in model files

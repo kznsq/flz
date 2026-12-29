@@ -72,6 +72,7 @@
 #include "table_coding.hpp"
 #include "text_split.hpp"
 #include "token_coding.hpp"
+#include "tree_search.hpp"
 #include "trained_picture.hpp"
 #include "unpack_memory.hpp"
 #include "video_coding.hpp"
@@ -13483,6 +13484,109 @@ void test_slow_archives(const fs::path& dir)
     }
 }
 
+// The tree search lists the same matches as a plain search that adds one
+// position after the other, whatever the number of threads, also on inputs
+// longer than its window.
+void test_tree_search()
+{
+    using flz::detail::TreeSearch;
+    std::mt19937 rng(20261229);
+    // Text of few letters, repeats at all distances, zeros and noise.
+    std::vector<std::uint8_t> data;
+    while (data.size() < 1500000) {
+        const std::size_t n = 1 + rng() % 3000;
+        switch (rng() % 4) {
+        case 0:
+            for (std::size_t i = 0; i < n; ++i)
+                data.push_back(static_cast<std::uint8_t>('a' + rng() % 3));
+            break;
+        case 1:
+            for (std::size_t i = 0, from = data.empty() ? 0 : rng() % data.size(); !data.empty() && i < n; ++i)
+                data.push_back(data[from + i]);
+            break;
+        case 2:
+            data.insert(data.end(), n / 4, 0);
+            break;
+        default:
+            for (std::size_t i = 0; i < n / 8; ++i)
+                data.push_back(static_cast<std::uint8_t>(rng()));
+        }
+    }
+    constexpr std::int64_t kWindow = TreeSearch::kBlock, kNice = 273;
+    constexpr int kDepth = 32;
+    for (const std::size_t size : {std::size_t{70000}, std::size_t{262147}, data.size()}) {
+        const auto end = static_cast<std::int64_t>(size);
+        const int bits = std::clamp(static_cast<int>(std::bit_width(size)), 16, 22);
+        constexpr std::int64_t kNone = -1;
+        std::vector<std::int64_t> head(std::size_t{1} << bits, kNone), smaller_of(size, kNone), larger_of(size, kNone);
+        TreeSearch one(data.data(), end, kDepth, kWindow, kNice, 1), five(data.data(), end, kDepth, kWindow, kNice, 5);
+        TreeSearch::Block a, b;
+        std::vector<std::uint32_t> searched;
+        bool same = true;
+        for (std::int64_t first = 0; first + 3 <= end; first += TreeSearch::kBlock) {
+            const std::int64_t stop = std::min(first + TreeSearch::kBlock, end - 2);
+            a.reset(first, stop);
+            b.reset(first, stop);
+            searched.clear();
+            for (std::int64_t p = first; p < stop; ++p)
+                if (p % 5000 < 4900)  // some positions stay out of the trees
+                    searched.push_back(static_cast<std::uint32_t>(p));
+                else
+                    a.put(p, {7, 9, true}), b.put(p, {7, 9, true});
+            one.search(a, searched);
+            five.search(b, searched);
+            for (std::int64_t p = first; p < stop; ++p) {
+                std::vector<std::pair<std::int64_t, std::int64_t>> plain;
+                if (p % 5000 >= 4900) {
+                    plain.push_back({7, 9});
+                } else {
+                    const std::uint8_t* s = data.data() + p;
+                    const std::size_t h = (static_cast<std::uint32_t>(s[0] | s[1] << 8 | s[2] << 16) * 0x9E3779B1u) >> (32 - bits);
+                    const std::int64_t limit = std::min(end - p, kNice);
+                    std::int64_t q = head[h], best = 2;
+                    std::int64_t *smaller = &smaller_of[static_cast<std::size_t>(p)], *larger = &larger_of[static_cast<std::size_t>(p)];
+                    head[h] = p;
+                    for (int depth = kDepth;; --depth) {
+                        if (q == kNone || p - q >= std::min(end, kWindow) || depth == 0) {
+                            *smaller = *larger = kNone;
+                            break;
+                        }
+                        std::int64_t len = 0;
+                        while (len < limit && data[static_cast<std::size_t>(q + len)] == s[len])
+                            ++len;
+                        if (len > best) {
+                            best = len;
+                            plain.push_back({len, p - q});
+                        }
+                        const auto at = static_cast<std::size_t>(q);
+                        if (len >= limit) {
+                            *smaller = smaller_of[at];
+                            *larger = larger_of[at];
+                            break;
+                        }
+                        if (data[static_cast<std::size_t>(q + len)] < s[len]) {
+                            *smaller = q;
+                            smaller = &larger_of[at];
+                            q = *smaller;
+                        } else {
+                            *larger = q;
+                            larger = &smaller_of[at];
+                            q = *larger;
+                        }
+                    }
+                }
+                for (const TreeSearch::Block* block : {&a, &b}) {
+                    const auto list = block->at(p);
+                    same = same && list.size() == plain.size() &&
+                           std::equal(list.begin(), list.end(), plain.begin(),
+                                      [](const TreeSearch::Match& m, const auto& w) { return m.length == w.first && m.distance == w.second; });
+                }
+            }
+        }
+        CHECK(same);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[])
@@ -13506,6 +13610,7 @@ int main(int argc, char* argv[])
         {"head sources", test_head_sources},
         {"byte codes", test_byte_codes},
         {"token cells", test_token_cells},
+        {"tree search", [](const fs::path&) { test_tree_search(); }},
         {"far matches", [](const fs::path&) { test_far_matches(); }},
         {"long repeats only", [](const fs::path&) { test_long_only(); }},
         {"empty command table", [](const fs::path&) { test_empty_command_table(); }},
