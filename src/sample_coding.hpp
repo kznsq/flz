@@ -1012,9 +1012,11 @@ struct TrainedWay {
 inline TrainedWay trained_way(const Stretch& s, const TrainedPictures& pictures)
 {
     TrainedWay way;
-    const ImageLayout layout = picture_layout(s);
     way.how.band_bits = (s.channels > 1 ? 21 : 20) + (pictures.widest ? 2 : 0);
-    if (!pictures.tried || !s.picture || s.bytes() > UINT32_MAX || !trained_detail::takes(layout))
+    if (!pictures.tried || !s.picture || s.bytes() > UINT32_MAX)
+        return way;
+    const ImageLayout layout = picture_layout(s);  // only pictures have rows
+    if (!trained_detail::takes(layout))
         return way;
     way.bands = trained_detail::bands_of(layout, way.how.band_bits);
     way.possible = pictures.memory == 0 || unpack_memory::samples(s.bytes()) + unpack_memory::trained(way.bands.count, std::uint64_t{way.bands.rows} * layout.width * layout.channels, layout.channels) <= pictures.memory;
