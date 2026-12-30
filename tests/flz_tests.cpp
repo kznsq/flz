@@ -53,6 +53,7 @@
 #include "pdf_coding.hpp"
 #include "pdf_text_coding.hpp"
 #include "database_coding.hpp"
+#include "generated_coding.hpp"
 #include "gif_coding.hpp"
 #include "field_model.hpp"
 #include "instruction_coding.hpp"
@@ -8353,6 +8354,207 @@ void test_rule_coding()
     }
 }
 
+// Rows of a test table: the bytes 60 02, a number, a text after its length,
+// a field of `values` values that `generator` wrote from a seed, letters that
+// no generator wrote and a number. The seeds are a shuffled list whose steps
+// are not whole, or random numbers of 31 bits.
+Bytes generated_strings(std::size_t count, std::uint32_t seed, const flz::detail::generated_detail::Generator& generator, std::size_t values, bool listed)
+{
+    namespace g = flz::detail::generated_detail;
+    std::mt19937 rng(seed);
+    std::vector<std::uint32_t> seeds, sorted;
+    for (std::uint32_t k = 0; seeds.size() < count; ++k) {
+        const std::uint32_t s = listed ? static_cast<std::uint32_t>(10001 + (std::uint64_t{k} * 100001) / 10) : static_cast<std::uint32_t>(rng() & 0x7fffffffu);
+        const auto at = std::lower_bound(sorted.begin(), sorted.end(), s);
+        if (s == 0 || s >= g::kModulus || (at != sorted.end() && *at == s))
+            continue;
+        sorted.insert(at, s);
+        seeds.push_back(s);
+    }
+    shuffle(seeds, rng);
+    Bytes out, field(values * g::kDigits);
+    for (std::size_t n = 0; n < count; ++n) {
+        out.insert(out.end(), {0x60, 2});
+        put_bytes(out, static_cast<std::uint32_t>(n * 3 + 7));
+        const std::string label = "item " + std::to_string(rng() % 1000);
+        out.push_back(static_cast<std::uint8_t>(label.size()));
+        out.insert(out.end(), label.begin(), label.end());
+        g::write_field(generator, values, seeds[n], field.data());
+        out.insert(out.end(), field.begin(), field.end());
+        const std::size_t letters = rng() % 4;
+        for (std::size_t k = 0; k < letters; ++k)
+            out.push_back(generator.symbols[rng() % 62]);
+        put_bytes(out, static_cast<std::uint16_t>(rng() % 5000));
+    }
+    return out;
+}
+
+// A table of 64 characters from blocks of the classes of characters.
+flz::detail::generated_detail::Generator string_generator(bool larger, bool highest_first, const std::string& symbols)
+{
+    flz::detail::generated_detail::Generator g;
+    g.larger = larger;
+    g.highest_first = highest_first;
+    for (std::size_t k = 0; k < g.symbols.size(); ++k)
+        g.symbols[k] = static_cast<std::uint8_t>(symbols.at(k));
+    return g;
+}
+
+// Strings that a generator of random numbers wrote: found under tables of
+// several shapes, with both multipliers and both orders of the digits, in
+// fields of two to four values, their seeds as a list and as they are, and put
+// back exactly, alone and through the library; nothing taken where no
+// generator wrote, where the seeds repeat or across the start of a joined
+// file; no damage read as more than a refusal.
+void test_generated_coding(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    namespace g = flz::detail::generated_detail;
+    const std::string digits = "0123456789", small = "abcdefghijklmnopqrstuvwxyz", capital = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    std::string pairs;
+    for (std::size_t k = 0; k < 26; ++k)
+        pairs += std::string{small[k], capital[k]};
+    const auto rebuilt = [](const Bytes& input, const d::GeneratedTransform& t) {
+        Bytes table;
+        d::write_generated_table(table, t);
+        std::size_t at = 0;
+        d::GeneratedTable read;
+        std::vector<std::uint32_t> seeds;
+        if (!d::read_generated_table(table, at, input.size(), read) || at != table.size() || !d::generated_seeds(read, seeds))
+            return false;
+        Bytes out = t.rest;
+        return d::put_generated(read, seeds, out) && out == input;
+    };
+    struct Case {
+        g::Generator generator;
+        std::size_t values;
+        bool listed;
+    };
+    const std::array<Case, 4> cases{{
+        {string_generator(false, false, pairs + digits + ":."), 2, true},
+        {string_generator(true, true, capital + small + digits + "+/"), 2, false},
+        {string_generator(false, true, "./" + digits + capital + small), 3, true},
+        {string_generator(true, false, digits + capital + small + "-_"), 4, true},
+    }};
+    std::uint32_t seed = 90;
+    for (const Case& c : cases) {
+        const Bytes rows = generated_strings(3000, seed++, c.generator, c.values, c.listed);
+        const d::GeneratedTransform t = d::take_generated(rows, {});
+        CHECK(t.fields.size() == 3000 && t.values == c.values && t.as_list == c.listed && t.generator.symbols == c.generator.symbols);
+        CHECK(t.generator.larger == c.generator.larger && t.generator.highest_first == c.generator.highest_first);
+        CHECK(t.rest.size() == rows.size() && rebuilt(rows, t));
+        // Not across the start of a joined file.
+        const std::vector<std::uint64_t> starts{t.fields[100] + 3};
+        const d::GeneratedTransform joined = d::take_generated(rows, starts);
+        CHECK(joined.fields.size() == 2999 && std::find(joined.fields.begin(), joined.fields.end(), t.fields[100]) == joined.fields.end() && rebuilt(rows, joined));
+    }
+    // Nothing where no generator wrote: the same rows with letters drawn at
+    // random, rows whose seeds are each there twice, a text.
+    {
+        Bytes rows = generated_strings(3000, 97, cases[0].generator, 2, true);
+        const d::GeneratedTransform t = d::take_generated(rows, {});
+        std::mt19937 rng(98);
+        for (const std::size_t at : t.fields)
+            for (std::size_t k = 0; k < 10; ++k)
+                rows[at + k] = cases[0].generator.symbols[rng() % 64];
+        CHECK(d::take_generated(rows, {}).fields.empty());
+        Bytes twice = generated_strings(1500, 99, cases[0].generator, 2, true);
+        twice.insert(twice.end(), twice.begin(), twice.end());
+        CHECK(d::take_generated(twice, {}).fields.empty());
+        CHECK(d::take_generated(read_file(dir / "sample.txt"), {}).fields.empty());
+    }
+    // Through the library: every coding takes the strings out, and packs the
+    // rows far smaller for it than rows whose letters no generator wrote.
+    const Bytes rows = generated_strings(3000, 100, cases[0].generator, 2, true);
+    Bytes random = rows;
+    {
+        std::mt19937 rng(101);
+        for (const std::size_t at : d::take_generated(rows, {}).fields)
+            for (std::size_t k = 0; k < 10; ++k)
+                random[at + k] = cases[0].generator.symbols[rng() % 64];
+    }
+    for (int coding = 1; coding < 5; ++coding) {
+        flz::CompressOptions options;
+        options.context_model = coding == 1 || coding == 4;
+        options.byte_codes = coding == 2;
+        options.token_cells = coding == 3;
+        if (coding == 4)
+            options.level = flz::kMaxLevel;
+        const Bytes packed = flz::compress(rows, options);
+        CHECK(flz::decompress(packed) == rows && flz::compress(rows, options) == packed);
+        CHECK(region_kinds(packed, rows.size()) == std::vector<d::CodeKind>{d::CodeKind::kGenerated});
+        CHECK(flz::describe(packed).find("generated strings (3000) > ") == 0);
+        const std::size_t without = flz::compress(random, options).size();
+        if (packed.size() * 10 >= without * 8) {
+            std::fprintf(stderr, "generated strings do not pay: %zu vs %zu\n", packed.size(), without);
+            ++g_failures;
+        }
+        if (coding == 2)
+            check_damage(packed, rows, 600, 102);
+    }
+    // Tables no encoder writes: too many fields, a character twice, a seed of 0.
+    {
+        const d::GeneratedTransform t = d::take_generated(rows, {});
+        Bytes table;
+        d::write_generated_table(table, t);
+        std::size_t at = 0;
+        d::GeneratedTable read;
+        CHECK(d::read_generated_table(table, at, rows.size(), read));
+        at = 0;
+        CHECK(!d::read_generated_table(table, at, t.fields.size() * 10 - 1, read));
+        Bytes twice = table;
+        twice[3] = twice[2];
+        at = 0;
+        CHECK(!d::read_generated_table(twice, at, rows.size(), read));
+        d::GeneratedTransform plain = t;
+        plain.as_list = false;
+        plain.seeds[5] = 0;
+        Bytes zero;
+        d::write_generated_table(zero, plain);
+        at = 0;
+        std::vector<std::uint32_t> seeds;
+        CHECK(d::read_generated_table(zero, at, rows.size(), read) && !d::generated_seeds(read, seeds));
+        // A rest with a field more, or one less, than there are seeds.
+        at = 0;
+        CHECK(d::read_generated_table(table, at, rows.size(), read) && d::generated_seeds(read, seeds));
+        Bytes more = t.rest;
+        more.insert(more.end(), 10, t.filler);
+        CHECK(!d::put_generated(read, seeds, more));
+        Bytes less = t.rest;
+        less[t.fields.back()] = static_cast<std::uint8_t>(t.filler + 1);
+        CHECK(!d::put_generated(read, seeds, less));
+    }
+    // A table of generated strings inside another is no packed file of ours.
+    {
+        flz::CompressOptions options;
+        options.byte_codes = true;
+        const d::GeneratedTransform t = d::take_generated(rows, {});
+        Bytes nested(8);
+        nested.push_back(d::kByteCodes | d::kCodeRegions);
+        d::write_code_regions(nested, {d::CodeRegion{0, rows.size(), d::CodeKind::kGenerated}});
+        d::write_generated_table(nested, t);
+        const Bytes inner = flz::compress(t.rest, options), again = flz::compress(rows, options);
+        Bytes good = nested;
+        good.insert(good.end(), inner.begin() + 8, inner.end());
+        nested.insert(nested.end(), again.begin() + 8, again.end());
+        for (Bytes* file : {&good, &nested}) {
+            d::store_le32(file->data(), static_cast<std::uint32_t>(rows.size()));
+            d::store_le32(file->data() + 4, static_cast<std::uint32_t>(file->size() - 8));
+        }
+        CHECK(flz::decompress(good) == rows);
+        bool refused = false;
+        try {
+            (void)flz::decompress(nested);
+        } catch (const flz::Error& e) {
+            refused = std::string(e.what()).find("bad table of generated strings") != std::string::npos;
+        }
+        CHECK(refused);
+    }
+    // An archive kept as it was written: every later version reads it.
+    CHECK(flz::describe(read_file(dir / "generated_m4x.flz")).find("generated strings (3000) > ") == 0);
+    CHECK(flz::decompress(read_file(dir / "generated_m4x.flz")) == rows);
+}
+
 // Rows with texts of any length in them: the places of their lengths are
 // found, the rows are smaller for it, and come back, damaged ones as other data.
 void test_rows_with_texts()
@@ -14752,6 +14954,7 @@ int main(int argc, char* argv[])
         {"pdf coding", test_pdf_coding},
         {"pdf text", test_pdf_text},
         {"database coding", test_database_coding},
+        {"generated strings", test_generated_coding},
         {"gif coding", test_gif_coding},
         {"palette coding", [](const fs::path&) { test_palette_coding(); }},
         {"bitmap coding", test_bitmap_coding},

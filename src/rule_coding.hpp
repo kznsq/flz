@@ -1010,6 +1010,39 @@ inline std::uint64_t plain_bits(std::span<const std::uint32_t> values)
     return std::min(c.by_column, c.by_above) >> 16;
 }
 
+// The code of a list (read_list): `held` gives, for every place on its line,
+// 0 where no number lies, else 1 + kMostOff + how far off the line the number
+// there is; `places` the place of every number, in their order. The places
+// that are held, and how far off, come first, then the order.
+inline std::vector<std::uint8_t> list_code(std::span<const std::uint8_t> held, std::span<const std::uint32_t> places)
+{
+    std::vector<std::uint8_t> numbers, order, code;
+    ListedNumbers<false> listed(&numbers, {});
+    std::vector<std::uint32_t> rank(held.size());
+    std::uint32_t next = 0;
+    std::uint64_t skipped = 0;
+    for (std::size_t n = 0; n < held.size(); ++n) {
+        if (held[n] == 0) {
+            ++skipped;
+            continue;
+        }
+        rank[n] = next++;
+        int off = held[n] - 1 - static_cast<int>(kMostOff);
+        listed.code(skipped, off);
+        skipped = 0;
+    }
+    listed.finish();
+    EvenEncoder even(order);
+    Left left(places.size());
+    for (std::size_t r = 0; r < places.size(); ++r)
+        even.encode(left.take(rank[places[r]]), static_cast<std::uint32_t>(places.size() - r));
+    even.finish();
+    write_varint(code, numbers.size());
+    code.insert(code.end(), numbers.begin(), numbers.end());
+    code.insert(code.end(), order.begin(), order.end());
+    return code;
+}
+
 // The lists in the rows of `input` that start after one of `markers`, taken
 // out; none without a gain. `rest` receives what is left,
 // and `taken` the places in `input` of what was taken out.
@@ -1105,32 +1138,8 @@ inline std::optional<Rows> take_lists(std::span<const std::uint8_t> input, std::
         rows.count = places[0].size();
         if (rows.count < kLeastRows || rows.others.size() * 16 > rows.count)
             continue;
-        for (std::size_t k = 0; k < rows.lists.size(); ++k) {
-            std::vector<std::uint8_t> numbers, order;
-            ListedNumbers<false> listed(&numbers, {});
-            std::vector<std::uint32_t> rank(static_cast<std::size_t>(most));
-            std::uint32_t next = 0;
-            std::uint64_t skipped = 0;
-            for (std::size_t n = 0; n < held[k].size(); ++n) {
-                if (held[k][n] == 0) {
-                    ++skipped;
-                    continue;
-                }
-                rank[n] = next++;
-                int off = held[k][n] - 1 - static_cast<int>(kMostOff);
-                listed.code(skipped, off);
-                skipped = 0;
-            }
-            listed.finish();
-            EvenEncoder even(order);
-            Left left(places[k].size());
-            for (std::size_t r = 0; r < places[k].size(); ++r)
-                even.encode(left.take(rank[places[k][r]]), static_cast<std::uint32_t>(places[k].size() - r));
-            even.finish();
-            write_varint(rows.lists[k].code, numbers.size());
-            rows.lists[k].code.insert(rows.lists[k].code.end(), numbers.begin(), numbers.end());
-            rows.lists[k].code.insert(rows.lists[k].code.end(), order.begin(), order.end());
-        }
+        for (std::size_t k = 0; k < rows.lists.size(); ++k)
+            rows.lists[k].code = list_code(held[k], places[k]);
         return rows;
     }
     return std::nullopt;

@@ -119,5 +119,8 @@ constexpr std::uint64_t gif(std::uint64_t opened) { return 8 * kMiB + opened * 2
 // that count for all of more than a megabyte.
 constexpr std::uint64_t opened_databases(std::uint64_t opened) { return 8 * kMiB + opened; }
 constexpr std::uint64_t databases(std::uint64_t opened, std::uint64_t held) { return opened_databases(opened) + held; }
+// The seeds of `fields` strings made by a generator, and what reading them
+// from a list takes (generated_coding.hpp); the rest is unpacked in place.
+constexpr std::uint64_t generated(std::uint64_t fields) { return 32 * fields; }
 
 }  // namespace flz::detail::unpack_memory

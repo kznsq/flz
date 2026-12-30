@@ -236,6 +236,11 @@ each table go column by column into streams of numbers and of texts, and an
 index, which repeats columns of its table sorted, is left out and sorted again
 when unpacking (kind 34, below).
 
+Strings of "random" characters that one of the classic generators of random
+numbers wrote, as test tables and the data of benchmarks hold them, are
+replaced by the seeds that made them, which are often a list in some order
+(kind 35, below); in every coding but the classic one.
+
 XML documents (those that start with an XML declaration) are transformed
 too: a closing tag that closes the innermost open element becomes one byte,
 and attribute values move to streams of their own, one per attribute name, so
@@ -1116,7 +1121,8 @@ place in records, 30 = the whole input with its text packed apart, 31 = the
 whole input with its tables of molecules taken out, 32 = the whole input with
 the numbers that follow rules taken out, 33 = the whole input with its
 black-and-white pictures taken out, 34 = the whole input with its SQLite
-databases opened into columns, below),
+databases opened into columns, 35 = the whole input with the strings that a
+generator of random numbers wrote replaced by their seeds, below),
 its distance from the end of the region before (from the start of the data for
 the first) and its size. 64-bit Arm regions start and end on multiples of 4.
 Positions below are offsets in the whole unpacked data.
@@ -1904,7 +1910,7 @@ mark, a byte value the input does not use; a varint with the number of
 numerals taken (one or more, as many as the skeleton has marks); a varint with
 the size of their code, and the code. Then a whole packed stream, with its own
 byte 0, that unpacks to the skeleton; it never holds a region of kind 18, 19,
-20, 21, 22 or 24 itself, while the stream inside a kind 18, 20 or 22 region,
+20, 21, 22 or 24 itself, while the stream inside a kind 18, 20, 22 or 35 region,
 and either stream inside a kind 24 region, may be of kind 21. The decoder unpacks the skeleton and walks it: the bytes between
 marks go to the output as they are, and for every mark the next numeral is
 read from the code and written as text.
@@ -2129,7 +2135,7 @@ reaches); where a limit on the memory gave the table's pass a lower scale
 than that version takes by itself, its code is made apart.
 
 Only the context models at level 4 and those two settings write this kind. The word code holds no other stream; the stream inside a region of
-kind 18 to 22, 24, 25, 28, 30 or 34 may be of kind 23.
+kind 18 to 22, 24, 25, 28, 30, 34 or 35 may be of kind 23.
 
 **GIF images (kind 25).** Byte 0 is 17 (byte codes and code regions) whatever
 the coding, and the table holds one region of kind 25, the whole unpacked
@@ -2975,6 +2981,86 @@ the star catalogue sao packs with `-x -m4` to 1,866,854 bytes instead of
 instead of 2,065,461; a made-up track of 30,000 positions in degrees with six
 decimals packs to half.
 
+**Generated strings (kind 35).** Byte 0 is 17 (byte codes and code regions)
+whatever the coding, and the table holds one region of kind 35, the whole
+unpacked data. [src/generated_coding.hpp](src/generated_coding.hpp) is the
+definition.
+
+Test tables and the data of benchmarks fill columns with "random" characters,
+and the programs that write them mostly take one of the classic generators of
+random numbers. The multiplicative generator modulo the prime 2^31 − 1 of Park
+and Miller, the "minimal standard", with the multiplier 16807 or 48271 (in C++
+`std::minstd_rand0` and `std::minstd_rand`), gives values of 31 bits. A string
+is written from a seed: each value of the generator in turn gives five
+characters, six bits each from its lowest 30 bits, the lowest first or the
+highest first, out of a table of 64 characters. Ten characters carry 60 bits,
+and all of them are made by the 31 bits of the seed. The transform finds such
+strings, writes their seeds in its table and leaves a filler in their place.
+
+The encoder does not know the table of characters. It builds tables from the
+classes of characters: the digits, the small and the capital letters, each in
+its order, and two other characters; the blocks in any order, the letters also
+by pairs (aA… or Aa…): 84 shapes, each tried with both multipliers and both
+orders of the digits. On up to 8,192 windows of ten letters or digits, from the
+whole input or, in an input of more than 1 MiB, from 16 parts of 64 KiB spread
+over it, it counts the different windows that are two values of the generator,
+one after the other: the characters give the lowest 30 bits of the first value,
+and its 31st bit is the one under which the next value follows. A window that no
+generator wrote passes once in about five hundred million. The tables that fit
+any of 1,024 of these windows are tried on all of them, and the one that the
+most fit is kept where 8 or more do; the two other characters are those that fit the most different windows that
+hold one of them. A string that repeats counts once, so that a column of a
+hundred names repeated a thousand times does not outvote a column of codes. In
+files without such strings the search takes 1 to 6 ms.
+
+Then every place where two values or more follow each other is found. Modulo
+2^31 − 1, moving a value by six bits turns its bits round, and that goes with
+every step of the generator: a window that starts a character before a field,
+over a digit say, is two values as well, with another seed, about once in 4,096
+fields. So the four starts after each place found are looked at too, and the
+places that overlap make a group, of which one at most is taken. A string of
+more than 16 values is taken in pieces of 16, each with its own seed. For each
+length of field, 2 to 16 values, the encoder keeps the places whose seed is there only
+once, as a string that repeats is better left to the coders that copy. It counts
+what their seeds cost as a list in some order, as kind 32 codes a column
+(*Lists*, above), taking of each group the first place whose seed lies on the
+line, and as they are, 32 bits each, taking the first of each group; against 6
+bits a character, the length and the coding that save the most win, with 64
+fields at least. Every field is written again from its seed and compared before
+it is taken.
+
+Unpacking reads the rest from its start and takes from every run of the filler
+as many fields as fit in it, one after the other; the bytes left over stay. The
+filler is the rarest byte value under which this finds the fields and nothing
+else; it may stand elsewhere in shorter runs. The encoder tries the 16 rarest. The rest has the size of the input,
+so the rows of a table keep their layout for the lists of kind 32 and the
+records of kind 29, to which the filler is a column that costs nearly nothing.
+
+The table: a byte with flags (1: the multiplier 48271, not 16807; 2: the highest
+digit first; 4: the seeds as a list); a byte with the values of a field (2 to
+16); the 64 characters by their digit, all different; the byte of the filler; a
+varint with the number of fields (one or more, fewer than 2^27, and at most the
+unpacked size over the length of a field). Then, for a list, 8 bytes with its first number and 8
+with its step, in 2^−32, the least significant first, a varint with the size of
+its code, and the code, as in kind 32; else 4 bytes for each seed, the least
+significant first, each from 1 to 2^31 − 2. Then the packed stream of the rest,
+with its own byte 0, which may hold a region of kind 21, 22, 23, 29, 30 or 32,
+but none of the other kinds that stand for the whole data; the stream inside a
+region of kind 18, 20, 25, 27, 28, 33 or 34 may be of kind 35. Unpacking decodes
+the seeds beside the rest, which it unpacks into the output, and writes the
+strings into their places.
+
+It is written in every coding but the classic one, for inputs of 16 KiB and
+more. Under a limit on the unpacking time a field counts 150 ns and a byte half
+a nanosecond. The database osdb of the Silesia corpus, a table of the AS3AP
+benchmark, holds in its column `code` 99,999 strings of ten characters made by
+the multiplier 16807 from the seeds 10,001, 20,001, 30,001 and on in steps of
+10,000.1, shuffled; the last row holds `BENCHMARKS` instead. With `-x -m4` it
+packs to 1,267,491 bytes instead of 1,810,345, and with the default settings to
+2,128,163 instead of 2,761,140: the seeds cost 15.2 bits each, where the strings
+took 58.6. Its names and addresses, written by the same generator, repeat, and
+are left as they are. No other file of the corpus changes.
+
 **Black-and-white pictures (kind 33).** Byte 0 is 17 (byte codes and code
 regions) whatever the coding, and the table holds one region of kind 33, the
 whole unpacked data. [src/bitmap_coding.hpp](src/bitmap_coding.hpp) is the
@@ -3202,7 +3288,7 @@ channels samples, the channels taking turns; the stretches lie in order and
 with the rest they make up the input exactly. Then, unless the rest is empty, a whole packed stream,
 with its own byte 0, that unpacks to the rest; it may be a stream of kind 21,
 but it never holds a region of kind 18, 19, 20 or 22 itself, while the stream
-inside a kind 18 or kind 20 region may be of kind 22. The decoder unpacks the
+inside a kind 18, 20 or 35 region may be of kind 22. The decoder unpacks the
 rest and walks the stretches: the bytes of the rest before a stretch go to the
 output as they are, then the samples of the stretch are read from the code and
 written.
@@ -3531,7 +3617,8 @@ by [src/program_coding.hpp](src/program_coding.hpp),
 [src/molecule_coding.hpp](src/molecule_coding.hpp), the pictures of kind 33 by
 [src/bitmap_coding.hpp](src/bitmap_coding.hpp), the numbers of kind 32 by
 [src/rule_coding.hpp](src/rule_coding.hpp) and
-[src/soft_double.hpp](src/soft_double.hpp), and the words of kind 23 by
+[src/soft_double.hpp](src/soft_double.hpp), the strings of kind 35 by
+[src/generated_coding.hpp](src/generated_coding.hpp), and the words of kind 23 by
 [src/word_coding.hpp](src/word_coding.hpp),
 [src/word_primer.hpp](src/word_primer.hpp),
 [src/word_primer_first.hpp](src/word_primer_first.hpp),

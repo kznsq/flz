@@ -49,6 +49,7 @@
 #include "pdf_coding.hpp"
 #include "pdf_text_coding.hpp"
 #include "database_coding.hpp"
+#include "generated_coding.hpp"
 #include "gif_coding.hpp"
 #include "number_coding.hpp"
 #include "object_coding.hpp"
@@ -5539,6 +5540,51 @@ std::vector<std::uint8_t> encode_rules(std::span<const std::uint8_t> input, cons
     return encode_samples(input, options, both_ways, pace);
 }
 
+// The packed stream of `input`, as encode_rules makes it, once the strings
+// that a generator of random numbers wrote are replaced by their seeds
+// (generated_coding.hpp); `both_ways` as for encode_input.
+std::vector<std::uint8_t> encode_generated(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
+{
+    constexpr std::size_t kLeast = std::size_t{1} << 14;
+    // With no limit at all, the coding beside the paced one does it.
+    const bool twice = pace != nullptr && pace->beside_another;
+    if (!twice && input.size() >= kLeast && may_transform(input, options) && (pace == nullptr || pace->left() > 0)) {
+        GeneratedTransform t = take_generated(input, options.member_starts);
+        if (!t.fields.empty()) {
+            const std::int64_t time = static_cast<std::int64_t>(t.fields.size()) * unpack_time::kGeneratedField + static_cast<std::int64_t>(input.size() / 2);
+            const std::uint64_t memory = unpack_memory::generated(t.fields.size());
+            Pace as_it_is = pace != nullptr ? *pace : Pace{};
+            if (pace == nullptr || (pace->memory_fits(memory) && pace->fits(time))) {
+                if (pace != nullptr)
+                    pace->take(time);
+                std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+                write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kGenerated}});
+                write_generated_table(out, t);
+                {
+                    const Holding holding(pace, memory);
+                    const std::vector<std::uint8_t> packed = encode_rules(t.rest, options, both_ways, pace);
+                    out.insert(out.end(), packed.begin(), packed.end());
+                }
+                // As in encode_databases.
+                if (input.size() > out.size() * kMaxExpansion) {
+                    if (pace != nullptr)
+                        *pace = as_it_is;
+                    return encode_rules(input, options, both_ways, pace);
+                }
+                if (pace != nullptr && pace->was_short()) {
+                    std::vector<std::uint8_t> other = encode_rules(input, options, both_ways, &as_it_is);
+                    if (other.size() <= out.size()) {
+                        *pace = as_it_is;
+                        return other;
+                    }
+                }
+                return out;
+            }
+        }
+    }
+    return encode_rules(input, options, both_ways, pace);
+}
+
 // The packed stream of `input`, as encode_stream makes it once the text of
 // PDF documents is dealt with; `both_ways` as for encode_input. Where
 // unpacking may take long, the tables of molecules of chemical files are
@@ -5567,7 +5613,7 @@ std::vector<std::uint8_t> encode_molecules(std::span<const std::uint8_t> input, 
         if (t.count != 0)
             pace->fell_short();
     }
-    return encode_rules(input, options, both_ways, pace);
+    return encode_generated(input, options, both_ways, pace);
 }
 
 // The packed stream of `input`, as encode_stream makes it once the text of

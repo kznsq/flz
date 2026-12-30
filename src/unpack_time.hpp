@@ -45,6 +45,7 @@ inline constexpr std::int64_t kPdfTextFollowed = 145;  // the same where the num
 inline constexpr std::int64_t kDatabaseByte = 2;      // a byte of a database put together again (database_coding.hpp)
 inline constexpr std::int64_t kDatabaseValue = 20;    // and a value or a row of its tables,
 inline constexpr std::int64_t kSortedValue = 120;     // or of an index sorted again
+inline constexpr std::int64_t kGeneratedField = 150;  // a string made by a generator: its seed from a list, its characters (generated_coding.hpp)
 inline constexpr std::int64_t kGifPixel = 6;         // a GIF picture's pixel, its LZW data written again (gif_coding.hpp)
 inline constexpr std::int64_t kPalettePixel = 330;    // and by the model of pictures (palette_coding.hpp), by its index
 inline constexpr std::int64_t kColourPixel = 460;     // or as a colour

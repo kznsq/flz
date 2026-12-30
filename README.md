@@ -52,7 +52,8 @@ each of them from the start.
 **Models for each kind of data**: executables and their instructions, tables
 of records, SQLite databases, XML,
 program source, raw photographs, JPEG and PNG images, PDF documents, H.264 videos, ZIP and gzip
-files, text that is largely numbers and uncompressed sound and pictures,
+files, text that is largely numbers, uncompressed sound and pictures, and
+strings that a generator of random numbers wrote,
 described
 [below](#models-for-each-kind-of-data).
 
@@ -643,6 +644,17 @@ mode but `-1`, with no further option.
   nothing. The file nci of the Silesia corpus packs to 0.34 MB instead of
   0.94 MB with `-smax` and unpacks in 9 seconds; with `-x -m4` it packs to
   0.35 MB and unpacks in 1.6 seconds.
+- **Strings that a generator of random numbers wrote** (all settings but the FLZ 1.0 format). Test
+  tables and the data of benchmarks fill columns with "random" letters, and
+  the programs that write them mostly take a classic generator. Where FLZ finds
+  strings that the "minimal standard" generator of Park and Miller (the
+  multiplier 16807 or 48271, as in C++'s `std::minstd_rand`) wrote from a seed,
+  six bits a letter, it stores the seed instead of the string, 4 bytes for ten
+  letters or more, and the seeds only by their order where they are a list,
+  such as row numbers. It finds the table of letters by itself. The database of
+  the Silesia corpus packs 30% smaller for it (1.27 MB instead of 1.81 MB with
+  `-x -m4`); files without such strings come out as before, with a search of a
+  few milliseconds.
 - **Uncompressed sound, pictures and other arrays of numbers**. A WAV or AIFF
   sound, a BMP, TIFF or PPM picture, an array saved by a program: each is
   mostly one long run of binary numbers of a fixed width. Every general

@@ -175,14 +175,14 @@
 // their rules and the code of the lists follow, then the packed stream of the
 // rest, which may hold a region of kind kSamples, kNumbers, kWords, kRecords
 // or kTextApart but none of any other of these kinds. It stands where a region
-// of kind kMolecules may.
+// of kind kMolecules may, and in the stream inside a region of kind kGenerated.
 // A region of kind kBitmaps (an input whose black-and-white pictures are taken
 // out and coded pixel by pixel, bitmap_coding.hpp) is again the only region,
 // covering the whole unpacked data, under byte 0 = kByteCodes | kCodeRegions;
 // the table of the pictures and their codes follow, then, unless nothing is
 // left of the input, the packed stream of the rest, which may hold a region of
-// kind kPdfText, kMolecules, kRules, kSamples, kNumbers, kWords, kRecords or
-// kTextApart but none of any other of these kinds. It stands in a stream inside
+// kind kPdfText, kMolecules, kGenerated, kRules, kSamples, kNumbers, kWords,
+// kRecords or kTextApart but none of any other of these kinds. It stands in a stream inside
 // a region of kind kZip, kMachineCode, kObjects, kDatabases, kGif or kPdf, or in
 // none.
 // A region of kind kDatabases (an input whose SQLite databases are opened into
@@ -192,6 +192,15 @@
 // transformed input, which may hold any region but one of kind kDatabases,
 // kObjects, kMachineCode, kPrograms, kVideo or kZip. It stands in a stream
 // inside a region of kind kZip, kObjects or kMachineCode, or in none.
+// A region of kind kGenerated (an input whose strings made by a generator of
+// random numbers are replaced by their seeds, generated_coding.hpp) is again
+// the only region, covering the whole unpacked data, under byte 0 =
+// kByteCodes | kCodeRegions; the table with the generator, its characters, the
+// filler and the seeds follows, then a whole packed stream of the rest, which
+// has the size of the unpacked data and may hold a region of kind kRules,
+// kSamples, kNumbers, kWords, kRecords or kTextApart but none of any other of
+// these kinds. It stands in a stream inside a region of kind kZip,
+// kMachineCode, kObjects, kDatabases, kGif, kPdf or kBitmaps, or in none.
 #pragma once
 
 #include <array>
