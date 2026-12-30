@@ -104,7 +104,10 @@ struct CompressOptions {
     // by its own model; a stream holding sensor data codes no machine code.
     // Empty: the input is one file.
     std::vector<std::uint64_t> member_starts;
-    // Called from the calling thread with the completed fraction in [0, 1].
+    // Called with the completed fraction in [0, 1], which never goes down, by
+    // one thread at a time: the calling one or one of the library's own. An
+    // estimate: how much of the time each part of the work takes differs from
+    // file to file.
     std::function<void(double)> progress;
 };
 

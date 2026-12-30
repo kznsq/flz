@@ -187,6 +187,7 @@ void code_records(FieldModel<kDecode, kSettings>& model, const RecordLayout& lay
             i = static_cast<std::size_t>(zeros[next_zeros++].end) - 1;
             continue;
         }
+        model.coded.add(1);
         const auto at = [&](std::size_t back) -> std::uint64_t { return i >= back ? data[i - back] : 0u; };
         const std::uint64_t c1 = at(1), c2 = at(2), c3 = at(3), c4 = at(4), c5 = at(5), c6 = at(6);
         const std::uint64_t two = c1 | c2 << 8, three = two | c3 << 16, four = three | c4 << 24, six = four | c5 << 32 | c6 << 40;
@@ -561,8 +562,8 @@ inline std::vector<SampleRange> zero_runs(std::span<const std::uint8_t> data)
 
 // The record code of `input`, which is not empty, in the layout `layout`, by
 // the wide model or the narrow one, with 2^bits buckets per context: what
-// follows the code region table.
-inline std::vector<std::uint8_t> encode_records(std::span<const std::uint8_t> input, const RecordLayout& layout, int bits, bool wide)
+// follows the code region table. `progress` is told how far the coder is.
+inline std::vector<std::uint8_t> encode_records(std::span<const std::uint8_t> input, const RecordLayout& layout, int bits, bool wide, const Progress& progress = {})
 {
     std::vector<std::uint8_t> out{static_cast<std::uint8_t>(layout.kind)};
     if (layout.kind == LayoutKind::kFixed)
@@ -588,6 +589,7 @@ inline std::vector<std::uint8_t> encode_records(std::span<const std::uint8_t> in
     std::vector<std::uint8_t> code;
     const auto run = [&]<field_detail::FieldSettings kSettings>() {
         const auto model = std::make_unique<field_detail::FieldModel<false, kSettings>>(bits, &code, std::span<const std::uint8_t>{});
+        model->coded = {.progress = progress, .all = input.size()};
         record_detail::code_records(*model, layout, zeros, input);
         model->finish();
     };

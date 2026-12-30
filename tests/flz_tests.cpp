@@ -7486,6 +7486,73 @@ void test_quick_pictures()
 // Bayer sensor data to the quick coder's mosaics; random data is kept as it
 // is; time left over by inputs before lets slower coders in. Its archives in
 // tests/data unpack and are made again byte for byte.
+// CompressOptions::progress: told by one thread at a time, never going back,
+// from 0 to 1 at most, and without any effect on what is packed. An archive's
+// Position ends with every byte and every file.
+void test_progress(const fs::path& dir)
+{
+    using O = flz::CompressOptions;
+    const std::vector<O> ways{{.token_cells = true}, {.byte_codes = true}, {.context_model = true}, {.level = flz::kMaxLevel, .context_model = true},
+                              {.xz_speed = true, .time_allowed = 100000}, {}};
+    for (const char* name : {"sample.txt", "sample.bin", "numbers_sample.txt", "pdf_sample.pdf", "progressive_gray.jpg", "samples_sample.bin"}) {
+        const Bytes input = read_file(dir / name);
+        CHECK(!input.empty());
+        for (O options : ways) {
+            const Bytes quiet = flz::compress(input, options);
+            std::atomic<int> inside{0};
+            int calls = 0;
+            double last = 0;
+            bool good = true;
+            options.progress = [&](double fraction) {
+                good = good && ++inside == 1 && fraction >= last && fraction <= 1;
+                last = fraction;
+                ++calls;
+                --inside;
+            };
+            CHECK(flz::compress(input, options) == quiet);
+            CHECK(good);
+            CHECK(calls > 0);
+        }
+    }
+
+    // Parts of one work: each counts by its size, and none goes back.
+    std::vector<double> told;
+    const flz::detail::ProgressShares shares([&](double fraction) { told.push_back(fraction); }, {1, 3});
+    shares[1](0.5);
+    shares[1](0.25);
+    shares.finish(0);
+    shares.finish(1);
+    CHECK((told == std::vector<double>{0.375, 0.375, 0.625, 1.0}));
+    CHECK(!flz::detail::ProgressShares({}, {1, 3})[0]);
+
+    const fs::path base = fs::temp_directory_path() / ("flz_progress_test_" + std::to_string(::getpid()));
+    fs::create_directories(base / "in" / "folder");
+    std::uint64_t bytes = 0;
+    for (const char* name : {"sample.txt", "sample.bin", "numbers_sample.txt"}) {
+        fs::copy_file(dir / name, base / "in" / "folder" / name);
+        bytes += fs::file_size(dir / name);
+    }
+    std::ofstream(base / "in" / "nothing").close();
+    fs::create_symlink("nothing", base / "in" / "link");
+    flz_archive::Position last;
+    bool good = true;
+    const auto position = [&](const flz_archive::Position& p) {
+        good = good && p.bytes >= last.bytes && p.files >= last.files && p.bytes <= p.all_bytes && p.files <= p.all_files && p.all_bytes == bytes && p.all_files == 4;
+        last = p;
+    };
+    const auto whole = [&](const flz_archive::Position& p) { return p.bytes == bytes && p.files == 4 && last.bytes == bytes && last.files == 4; };
+    flz_archive::PackOptions packing;
+    packing.piece_size = packing.slow_piece_size = 64 * 1024;
+    packing.position = position;
+    CHECK(whole(flz_archive::pack_directory(base / "in", base / "a.flza", packing)));
+    last = {};
+    flz_archive::UnpackOptions unpacking;
+    unpacking.position = position;
+    CHECK(whole(flz_archive::unpack_archive(base / "a.flza", base / "out", unpacking)));
+    CHECK(good);
+    fs::remove_all(base);
+}
+
 // How long unpacking may take with xz_speed (CompressOptions::time_allowed):
 // 100 packs as xz_speed alone does, and values outside the range as the
 // nearest end. With more time, text and binary data never pack larger and
@@ -13677,6 +13744,7 @@ int main(int argc, char* argv[])
         {"slow archives", test_slow_archives},
         {"sample coding", test_sample_coding},
         {"xz speed", test_xz_speed},
+        {"progress", test_progress},
         {"time allowed", test_time_allowed},
         {"memory allowed", test_memory_allowed},
         {"no time limit", test_no_time_limit},

@@ -706,6 +706,7 @@ public:
             const std::uint32_t w = instruction(kDecode ? 0 : words[i], static_cast<std::uint32_t>(i), static_cast<std::uint32_t>((address >> 2) + i));
             if constexpr (kDecode)
                 words[i] = w;  // a branch that is open gets its distance later
+            model_.coded.add(4);
         }
     }
 
@@ -1862,6 +1863,7 @@ public:
         function(false);
         std::size_t next = 0;
         for (std::size_t i = 0; i < s.words.size(); ++i) {
+            model_.coded.add(4);
             const auto here = static_cast<std::uint32_t>(i);
             while (next < s.starts.size() && s.starts[next] < here)
                 ++next;

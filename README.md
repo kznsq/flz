@@ -900,6 +900,8 @@ Usage: flz [options] <input> [output]
   photographs). 32-bit network weights whose 16-bit copy is in the
   directory are packed against that copy. Folders, links, permissions
   and times are kept.
+  In a terminal a bar shows how far the work is, and a line at the end the
+  number of files, their size before and after, and the time spent.
 
 Options:
   -m0 .. -m4  compression level: 0 fastest .. 4 best (default 3)
@@ -983,6 +985,20 @@ Archives keep folders, symbolic links, permissions and modification times (to
 the nanosecond); owners, hard links and extended attributes are not kept.
 Unpacking never writes into an existing directory, writes no file through a
 link and refuses paths that would leave the target directory.
+
+In a terminal, `flz` shows how far it is while it packs or unpacks, and what it
+did at the end:
+
+```
+Packing [########################----------------]  61%  71 of 88 files  3.1 s
+Packed 88 files: 17,490,571 -> 4,600,065 bytes (26.3%) in 5.1 s
+```
+
+How far the packing is can only be an estimate, as several coders often work
+side by side and each file takes its own time. Unpacking a single file shows
+the time and a moving block instead. Both lines go to the standard error
+stream, and only where that is a terminal, so scripts see nothing of them; `-v`
+prints the last line of an archive in either case.
 
 ## Library
 

@@ -973,7 +973,7 @@ constexpr std::int64_t kHeadMinShare = 1024;
 template <LiteralContexts kContexts>
 std::optional<std::vector<std::uint8_t>> emit_modelled_stream(std::span<const std::uint8_t> input, std::int64_t start,
                                                               std::int64_t end, const Parse& parse, const ContextFields f,
-                                                              bool head_sources)
+                                                              bool head_sources, const Progress& progress)
 {
     StreamModels m(static_cast<std::size_t>(end - start));
     LiteralModel<kContexts> literals(static_cast<std::size_t>(end - start));
@@ -1015,7 +1015,9 @@ std::optional<std::vector<std::uint8_t>> emit_modelled_stream(std::span<const st
     // Whether the heads paid so far (the decision of kHeadTrial).
     const auto heads_pay = [&] { return head_saving >= static_cast<std::int64_t>(coder.size()) * (8 * kBit / kHeadMinShare); };
 
+    std::size_t coded = 0;  // flags
     for (const std::uint8_t flag : parse.flags) {
+        progress.at(coded++, parse.flags.size());
         const auto position = static_cast<std::size_t>(pos - start);
         m.flags.set_context(pos > start ? input[static_cast<std::size_t>(pos - 1)] : 0);
         coder.flag(m.flags, flag);
@@ -1123,7 +1125,7 @@ std::optional<std::vector<std::uint8_t>> emit_modelled_stream(std::span<const st
 // fields (kWideDistances) are used only when an offset code needs them.
 // Matches name their sources by their heads (kHeadSources) where that pays.
 std::vector<std::uint8_t> emit_modelled(std::span<const std::uint8_t> input, std::int64_t start, std::int64_t end,
-                                        const Parse& parse, std::uint8_t literal_flags)
+                                        const Parse& parse, std::uint8_t literal_flags, const Progress& progress = {})
 {
     bool wide = false;
     for (std::size_t k = 0; k < parse.distances.size() && !wide; ++k)
@@ -1131,11 +1133,11 @@ std::vector<std::uint8_t> emit_modelled(std::span<const std::uint8_t> input, std
                offset_code(parse.distances[k], parse.lengths[k]) >> kModelledFields.offset_bits != 0;
     const ContextFields f = wide ? kWideModelledFields : kModelledFields;
     const auto emit = [&](bool heads) {
-        return literal_flags == kWordContexts   ? emit_modelled_stream<LiteralContexts::kWords>(input, start, end, parse, f, heads)
-               : literal_flags == kTextContexts ? emit_modelled_stream<LiteralContexts::kText>(input, start, end, parse, f, heads)
+        return literal_flags == kWordContexts   ? emit_modelled_stream<LiteralContexts::kWords>(input, start, end, parse, f, heads, progress)
+               : literal_flags == kTextContexts ? emit_modelled_stream<LiteralContexts::kText>(input, start, end, parse, f, heads, progress)
                : literal_flags == kRichTextContexts
-                   ? emit_modelled_stream<LiteralContexts::kRichText>(input, start, end, parse, f, heads)
-                   : emit_modelled_stream<LiteralContexts::kPlain>(input, start, end, parse, f, heads);
+                   ? emit_modelled_stream<LiteralContexts::kRichText>(input, start, end, parse, f, heads, progress)
+                   : emit_modelled_stream<LiteralContexts::kPlain>(input, start, end, parse, f, heads, progress);
     };
     std::optional<std::vector<std::uint8_t>> stream = emit(true);
     const bool heads = stream.has_value();
@@ -3484,6 +3486,27 @@ std::vector<std::uint8_t> encode_token_cells(std::span<const std::uint8_t> input
 
 namespace {
 
+// About how long packing `bytes` bytes as `options` ask takes, in nanoseconds
+// on one machine: how much of the progress that is told (ProgressShares) each of
+// several codings gets.
+std::int64_t work_of(const CompressOptions& options, std::size_t bytes)
+{
+    const bool most = options.level == kMaxLevel;
+    const int byte = options.context_model && !options.token_cells ? (most ? 1100 : 500) : most ? 600 : 300;
+    return static_cast<std::int64_t>(bytes) * byte;
+}
+// The same of the word code, and of it beside the coder of the tokens' bytes.
+constexpr std::int64_t kWordWork = 900, kMixedWordWork = 4500;
+// Of the narrow model of machine code and records; the wide one takes twice that.
+constexpr std::int64_t kFieldWork = 1500;
+
+// `options` with the progress told as part `k` of `shares`.
+CompressOptions telling(CompressOptions options, const ProgressShares& shares, std::size_t k)
+{
+    options.progress = shares[k];
+    return options;
+}
+
 // The packed stream of `input`, which encode_stream may have filtered.
 std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input, const CompressOptions& options)
 {
@@ -3556,7 +3579,7 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
                                 : text_literal_prices<LiteralContexts::kText>(input, factors);
         });
         Parse greedy = std::move(
-            parse_all(input, seed, 0, size, progress.part(0, 1, 8))[kNumContexts - 1]);
+            parse_all(input, seed, 0, size, progress.part(0, 5, 20))[kNumContexts - 1]);
         release(literal_cost);
         s.literal_cost = nullptr;
         ModelPricing pricing = model_pricing(greedy, nullptr);
@@ -3568,13 +3591,13 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
         // decode; lower levels the (fast) text contexts.
         if (text)
             literal_choices.push_back(s.level >= 4 ? kRichTextContexts : kTextContexts);
-        const auto candidate = [&](const Parse& parse) {
+        const auto candidate = [&](const Parse& parse, const Progress& told) {
             std::vector<std::future<std::vector<std::uint8_t>>> others;
             for (std::size_t k = 1; k < literal_choices.size(); ++k)
                 others.push_back(std::async(std::launch::async, [&, k] {
                     return emit_modelled(input, 0, size, parse, literal_choices[k]);
                 }));
-            std::vector<std::uint8_t> coded = emit_modelled(input, 0, size, parse, literal_choices[0]);
+            std::vector<std::uint8_t> coded = emit_modelled(input, 0, size, parse, literal_choices[0], told);
             std::uint8_t best = literal_choices[0];
             const std::size_t plain_size = coded.size();
             for (std::size_t k = 1; k < literal_choices.size(); ++k) {
@@ -3589,7 +3612,7 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
                 out = std::move(coded);
         };
         if (size < kGreedyCandidateSize)
-            candidate(greedy);
+            candidate(greedy, {});
         greedy = Parse{};
         std::vector<std::vector<std::uint8_t>> model_prices = model_prices_job.get();
         // The candidate parses, one per price set, are found side by side
@@ -3605,11 +3628,13 @@ std::vector<std::uint8_t> encode_unfiltered(std::span<const std::uint8_t> input,
             pricings.push_back(pricing);
             pricings.back().literal_cost = literal_prices_of_set.data();
         }
-        std::vector<Parse> parses = optimal_passes(input, s.level, pricings, s.long_only, progress.part(1, 7, 8));
+        std::vector<Parse> parses = optimal_passes(input, s.level, pricings, s.long_only, progress.part(5, 10, 20));
         pricings.clear();
         literal_price_sets.clear();
-        for (Parse& parse : parses) {
-            candidate(parse);
+        const auto all = static_cast<int>(parses.size());
+        for (int k = 0; k < all; ++k) {
+            Parse& parse = parses[static_cast<std::size_t>(k)];
+            candidate(parse, progress.part(all + k, all + k + 1, 2 * all));
             parse = Parse{};
         }
         progress(1, 1);
@@ -3716,14 +3741,16 @@ TokenLimits token_limits(std::size_t size, int level)
 // stream of up to `modelled_limit` bytes also tries context models, whose
 // decoding costs little there while Huffman tables weigh on so few bytes; the
 // smaller wins.
-std::vector<std::uint8_t> encode_side(const std::vector<std::uint8_t>& data, const CompressOptions& quiet, std::size_t modelled_limit)
+std::vector<std::uint8_t> encode_side(const std::vector<std::uint8_t>& data, const CompressOptions& options, std::size_t modelled_limit)
 {
-    std::vector<std::uint8_t> packed = encode_unfiltered(data, quiet);
-    if (quiet.byte_codes && data.size() <= modelled_limit) {
-        CompressOptions modelled = quiet;
-        modelled.byte_codes = false;
-        modelled.context_model = true;
-        std::vector<std::uint8_t> other = encode_unfiltered(data, modelled);
+    const bool both = options.byte_codes && data.size() <= modelled_limit;
+    CompressOptions modelled = options;
+    modelled.byte_codes = false;
+    modelled.context_model = true;
+    const ProgressShares shares(options.progress, {work_of(options, data.size()), both ? work_of(modelled, data.size()) : 0});
+    std::vector<std::uint8_t> packed = encode_unfiltered(data, telling(options, shares, 0));
+    if (both) {
+        std::vector<std::uint8_t> other = encode_unfiltered(data, telling(modelled, shares, 1));
         if (other.size() < packed.size())
             packed = std::move(other);
     }
@@ -3736,11 +3763,11 @@ std::vector<std::uint8_t> encode_side(const std::vector<std::uint8_t>& data, con
 // is, when it is also coded (kXmlTryPlain), is coded on a third thread.
 std::vector<std::uint8_t> encode_xml(std::span<const std::uint8_t> input, const CompressOptions& options)
 {
-    CompressOptions quiet = options;
-    quiet.progress = {};
+    const bool as_it_is = input.size() < kXmlTryPlain || options.level == kMaxLevel;
+    const ProgressShares ways(options.progress, {work_of(options, input.size()), as_it_is ? work_of(options, input.size()) : 0});
     std::future<std::vector<std::uint8_t>> plain;
-    if (input.size() < kXmlTryPlain || options.level == kMaxLevel)
-        plain = std::async(std::launch::async, [&] { return encode_unfiltered(input, quiet); });
+    if (as_it_is)
+        plain = std::async(std::launch::async, [&] { return encode_unfiltered(input, telling(options, ways, 1)); });
     XmlSplit split = split_xml(input);
     std::vector<std::vector<std::uint8_t>> streams;  // the containers with a stream of their own, then the shared one
     std::vector<std::uint8_t> shared;
@@ -3752,13 +3779,17 @@ std::vector<std::uint8_t> encode_xml(std::span<const std::uint8_t> input, const 
     }
     if (!shared.empty())
         streams.push_back(std::move(shared));
+    std::vector<std::int64_t> work{work_of(options, split.structure.size())};
+    for (const std::vector<std::uint8_t>& s : streams)
+        work.push_back(work_of(options, s.size()));
+    const ProgressShares shares(ways[0], std::move(work));
     auto side = std::async(std::launch::async, [&] {
         std::vector<std::vector<std::uint8_t>> packed;
         for (const std::vector<std::uint8_t>& s : streams)
-            packed.push_back(encode_side(s, quiet, kModelledFieldStream));
+            packed.push_back(encode_side(s, telling(options, shares, 1 + packed.size()), kModelledFieldStream));
         return packed;
     });
-    std::vector<std::uint8_t> packed = encode_unfiltered(split.structure, options);
+    std::vector<std::uint8_t> packed = encode_unfiltered(split.structure, telling(options, shares, 0));
     const std::vector<std::vector<std::uint8_t>> packed_side = side.get();
     std::vector<std::uint8_t> table;
     write_code_regions(table, {CodeRegion{0, input.size(), CodeKind::kXml}});
@@ -3810,12 +3841,12 @@ void add_source_table(std::vector<std::uint8_t>& packed, std::size_t input_size,
 std::vector<std::uint8_t> encode_source(std::span<const std::uint8_t> input, const std::vector<std::uint8_t>& transformed,
                                         const CompressOptions& options)
 {
-    CompressOptions quiet = options;
-    quiet.progress = {};
+    const bool as_it_is = input.size() < kSourceTryPlain || options.level == kMaxLevel;
+    const ProgressShares shares(options.progress, {work_of(options, transformed.size()), as_it_is ? work_of(options, input.size()) : 0});
     std::future<std::vector<std::uint8_t>> plain;
-    if (input.size() < kSourceTryPlain || options.level == kMaxLevel)
-        plain = std::async(std::launch::async, [&] { return encode_unfiltered(input, quiet); });
-    std::vector<std::uint8_t> packed = encode_unfiltered(transformed, options);
+    if (as_it_is)
+        plain = std::async(std::launch::async, [&] { return encode_unfiltered(input, telling(options, shares, 1)); });
+    std::vector<std::uint8_t> packed = encode_unfiltered(transformed, telling(options, shares, 0));
     add_source_table(packed, input.size(), transformed.size());
     if (plain.valid()) {
         std::vector<std::uint8_t> as_is = plain.get();
@@ -4269,9 +4300,22 @@ std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, cons
         return i < found.size() ? found[i].size : i < first_png ? jpegs[i - found.size()].size : pngs[i - first_png].size;
     };
     std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return size_of(a) > size_of(b); });
+    // Told of each region once it is coded, and of the rest of the input.
+    std::vector<std::int64_t> work{static_cast<std::int64_t>(input.size())};
+    for (std::size_t i = 0; i < codes.size(); ++i) {
+        work.push_back(static_cast<std::int64_t>(size_of(i)));
+        work[0] = std::max<std::int64_t>(work[0] - work.back(), 0);
+    }
+    const ProgressShares shares(options.progress, std::move(work));
     if (!order.empty())
         sensor_detail::for_each_band(order.size(), [&](std::size_t n) {
             const std::size_t i = order[n];
+            struct Told {
+                const ProgressShares& shares;
+                std::size_t part;
+                ~Told() { shares.finish(part); }
+            };
+            const Told told{shares, 1 + i};
             if (i >= first_png) {
                 const PngRegion& g = pngs[i - first_png];
                 std::vector<std::uint8_t> code;
@@ -4324,7 +4368,7 @@ std::vector<std::uint8_t> encode_photo(std::span<const std::uint8_t> input, cons
     std::vector<CodeRegion> table_regions;
     for (const Coded& c : coded)
         table_regions.push_back(c.region);
-    std::vector<std::uint8_t> packed = encode_unfiltered(split_regions(input, table_regions), options);
+    std::vector<std::uint8_t> packed = encode_unfiltered(split_regions(input, table_regions), telling(options, shares, 0));
     if (packed.empty())  // the regions are the whole input
         packed.push_back(options.context_model ? kModelled : kByteCodes);
     std::vector<std::uint8_t> table;
@@ -4490,8 +4534,8 @@ std::optional<std::vector<std::uint8_t>> encode_slower(std::span<const std::uint
     // codes, is coded beside the chosen one, and the smaller kept; the time
     // of the other is given back. The word code is compared with the
     // context models where it is made.
-    const auto code = [&](const Way* w, Pace& own_pace) {
-        CompressOptions slower = options;
+    const auto code = [&](const Way* w, Pace& own_pace, const ProgressShares& shares, std::size_t part) {
+        CompressOptions slower = telling(options, shares, part);
         if (w != nullptr) {
             slower.byte_codes = false;
             slower.context_model = w->models;
@@ -4524,10 +4568,11 @@ std::optional<std::vector<std::uint8_t>> encode_slower(std::span<const std::uint
     main_pace.take(way.time - added - own);
     if (other != nullptr)
         other_pace.take(other->time - own);
+    const ProgressShares shares(options.progress, {way.models ? 1100 : 300, way.words ? 0 : other != nullptr && other->models ? 1100 : 300});
     std::future<std::vector<std::uint8_t>> rival;
     if (!way.words)
-        rival = std::async(std::launch::async, [&] { return code(other, other_pace); });
-    std::vector<std::uint8_t> out = code(&way, main_pace);
+        rival = std::async(std::launch::async, [&] { return code(other, other_pace, shares, 1); });
+    std::vector<std::uint8_t> out = code(&way, main_pace, shares, 0);
     if (main_pace.table_kept) {
         main_pace.take(added);
         main_pace.table_kept = false;
@@ -4604,17 +4649,26 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
             if (pace != nullptr && code[0] == word_detail::kTableVersion)
                 pace->table_kept = true;
         };
+        const bool by_itself = input.size() >= kWordsAloneInput && repeated_quads(input) >= kWordsAloneRepeats;
+        const auto size = static_cast<std::int64_t>(input.size());
+        const std::int64_t word_work = size * (mixed ? kMixedWordWork : kWordWork);
+        const ProgressShares told(options.progress, {word_work, by_itself ? 0 : work_of(rival, input.size())});
+        const ProgressShares told_words(told[0], {alone ? 1 : 0, primed ? 1 : 0});
+        // The word code of a version, after the primer or not.
+        const auto words_of = [&](std::uint8_t of, bool after, std::vector<std::uint8_t>* without_table = nullptr) {
+            return encode_words(input, kScaleBySize, of, memory, slowest, after, true, true, without_table, told_words[after ? 1 : 0]);
+        };
         // The word code, the smaller of the two for a text that is coded both
         // ways; empty when no tables are small enough.
         const auto plain_code = [&] {
             std::future<std::vector<std::uint8_t>> after_primer;
             if (primed)
                 after_primer = std::async(!mixed || input.size() <= kPrimedBeside ? std::launch::async : std::launch::deferred, [&] {
-                    return encode_words(input, kScaleBySize, mixed ? word_detail::kMixedVersion : word_detail::kPrimedVersion, memory, slowest, true);
+                    return words_of(mixed ? word_detail::kMixedVersion : word_detail::kPrimedVersion, true);
                 });
             std::vector<std::uint8_t> code;
             if (alone)
-                code = encode_words(input, kScaleBySize, version, memory, slowest);
+                code = words_of(version, false);
             if (primed)
                 if (std::vector<std::uint8_t> other = after_primer.get(); !other.empty() && (code.empty() || other.size() < code.size()))
                     return other;
@@ -4636,7 +4690,7 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
         const auto table_code = [&] {
             using Code = std::vector<std::uint8_t>;
             const auto with_table = [&](bool after, Code& without) {
-                Code code = encode_words(input, kScaleBySize, word_detail::kTableVersion, memory, slowest, after, true, true, &without);
+                Code code = words_of(word_detail::kTableVersion, after, &without);
                 if (code.empty() || code[0] != word_detail::kTableVersion)
                     code.clear();
                 return code;
@@ -4647,7 +4701,7 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
                 after_primer = std::async(input.size() <= kPrimedBeside ? std::launch::async : std::launch::deferred, [&] {
                     p_table = with_table(true, p_without);
                     if (p_without.empty())
-                        p_without = encode_words(input, kScaleBySize, word_detail::kMixedVersion, memory, slowest, true);
+                        p_without = words_of(word_detail::kMixedVersion, true);
                 });
             if (alone)
                 np_table = with_table(false, np_without);
@@ -4663,14 +4717,18 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
                 return *best;
             Code code;
             if (alone)
-                code = encode_words(input, kScaleBySize, version, memory, slowest);
+                code = words_of(version, false);
             if (!p_without.empty() && (code.empty() || p_without.size() < code.size()))
                 code = std::move(p_without);
             if (best != nullptr && (code.empty() || best->size() < code.size()))
                 return *best;
             return code;
         };
-        const auto word_code = [&] { return table ? table_code() : plain_code(); };
+        const auto word_code = [&] {
+            std::vector<std::uint8_t> code = table ? table_code() : plain_code();
+            told.finish(0);
+            return code;
+        };
         // Where most of a long text comes again, the word code packs it
         // smaller than the context models by far (5% to 55% on text of every
         // kind measured, where 85% or more of its positions repeat 4 bytes
@@ -4680,7 +4738,7 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
         // close. They are its rival on short texts too, which take little
         // time either way: copies of a text the context models win repeat
         // most of their positions as well.
-        if (input.size() >= kWordsAloneInput && repeated_quads(input) >= kWordsAloneRepeats) {
+        if (by_itself) {
             std::vector<std::uint8_t> code;
             try {
                 code = word_code();
@@ -4696,7 +4754,7 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
         std::future<std::vector<std::uint8_t>> as_words;
         if (beside)
             as_words = std::async(std::launch::async, word_code);
-        std::vector<std::uint8_t> other = encode_input(input, rival, both_ways, pace, false);
+        std::vector<std::uint8_t> other = encode_input(input, telling(rival, told, 1), both_ways, pace, false);
         std::vector<std::uint8_t> code;
         try {
             code = beside ? as_words.get() : word_code();
@@ -4752,14 +4810,15 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
             const Tokens tokens = tokenize(text, (std::uint32_t{1} << limits.vocabulary_bits) - 1);
             if (tokens.new_bytes * 2 <= text.size()) {
                 std::future<std::vector<std::uint8_t>> rival;
-                CompressOptions quiet = other;
-                quiet.progress = {};
                 const bool mixed = tokens.new_bytes * 6 > text.size() || text_bytes(input) < input.size() / 20 * 19;
                 const bool pdf = input[0] == '%' && input[1] == 'P' && input[2] == 'D' && input[3] == 'F' && input[4] == '-';
                 Pace rival_pace = pace != nullptr ? *pace : Pace{};
-                if (options.level == kMaxLevel || both_ways || mixed || pdf || looks_like_xml(input))
-                    rival = std::async(std::launch::async, [&] { return encode_input(input, quiet, false, pace != nullptr ? &rival_pace : nullptr); });
-                std::vector<std::uint8_t> packed = code_tokens(text, tokens, options.level, limits, options.progress);
+                const bool beside = options.level == kMaxLevel || both_ways || mixed || pdf || looks_like_xml(input);
+                const ProgressShares shares(options.progress, {work_of(options, text.size()), beside ? work_of(other, input.size()) : 0});
+                if (beside)
+                    rival = std::async(std::launch::async,
+                                       [&] { return encode_input(input, telling(other, shares, 1), false, pace != nullptr ? &rival_pace : nullptr); });
+                std::vector<std::uint8_t> packed = code_tokens(text, tokens, options.level, limits, shares[0]);
                 if (!transformed.empty())
                     add_source_table(packed, input.size(), transformed.size());
                 if (rival.valid()) {
@@ -4884,25 +4943,28 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
             filter_code(filtered, regions, true);
             std::vector<std::uint8_t> table;
             write_code_regions(table, regions);
-            CompressOptions quiet = options;
-            quiet.progress = {};
-            const auto code_side = [&](const std::vector<std::uint8_t>& data, std::size_t modelled_limit = kModelledSideStream) {
-                return encode_side(data, quiet, modelled_limit);
+            // The streams of fields or branches, coded on one thread of their
+            // own while the bytes left are coded on this one.
+            const auto shares_of = [&](const auto& streams, std::size_t rest) {
+                std::vector<std::int64_t> work;
+                for (const std::vector<std::uint8_t>& s : streams)
+                    work.push_back(work_of(options, s.size()));
+                work.push_back(work_of(options, rest));
+                return ProgressShares(options.progress, std::move(work));
             };
             if (has_field_regions(regions)) {
-                // Field streams (format.hpp), coded on one thread of their
-                // own while the bytes left are coded on this one.
-                FieldStreams fields;
+                FieldStreams fields;  // format.hpp
                 const std::vector<std::uint8_t> rest = split_fields(filtered, regions, fields);
                 filtered = {};
+                const ProgressShares shares = shares_of(fields, rest.size());
                 auto side = std::async(std::launch::async, [&] {
                     std::array<std::vector<std::uint8_t>, kFieldStreams> packed;
                     for (std::size_t k = 0; k < kFieldStreams; ++k)
                         if (!fields[k].empty())
-                            packed[k] = code_side(fields[k], kModelledFieldStream);
+                            packed[k] = encode_side(fields[k], telling(options, shares, k), kModelledFieldStream);
                     return packed;
                 });
-                std::vector<std::uint8_t> packed = encode_unfiltered(rest, options);
+                std::vector<std::uint8_t> packed = encode_unfiltered(rest, telling(options, shares, kFieldStreams));
                 const auto packed_fields = side.get();
                 for (std::size_t k = 0; k < kFieldStreams; ++k) {
                     write_varint(table, fields[k].size());
@@ -4923,22 +4985,22 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
             }
             // Branch streams (format.hpp): calls hold target positions and
             // conditional jumps displacements; jumps are coded both ways and
-            // the smaller kept. They are coded on one thread of their own
-            // while the bytes left are coded on this one.
+            // the smaller kept.
             BranchStreams streams, relative_jumps;
             streams.relative = {false, false, true};
             relative_jumps.relative = {false, true, true};
             const std::vector<std::uint8_t> rest = split_branches(filtered, regions, streams);
             (void)split_branches(filtered, regions, relative_jumps);
             filtered = {};
+            const ProgressShares shares = shares_of(streams.data, rest.size());
             auto side = std::async(std::launch::async, [&] {
                 std::array<std::vector<std::uint8_t>, kBranchStreams> packed;
                 for (std::size_t k = 0; k < kBranchStreams; ++k)
                     if (!streams.data[k].empty())
-                        packed[k] = code_side(streams.data[k]);
+                        packed[k] = encode_side(streams.data[k], telling(options, shares, k), kModelledSideStream);
                 const std::size_t jumps = branch_stream(Branch::kJump);
                 if (!relative_jumps.data[jumps].empty()) {
-                    std::vector<std::uint8_t> other = code_side(relative_jumps.data[jumps]);
+                    std::vector<std::uint8_t> other = encode_side(relative_jumps.data[jumps], telling(options, shares, jumps), kModelledSideStream);
                     if (other.size() < packed[jumps].size()) {
                         packed[jumps] = std::move(other);
                         streams.relative[jumps] = true;
@@ -4946,7 +5008,7 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
                 }
                 return packed;
             });
-            std::vector<std::uint8_t> packed = encode_unfiltered(rest, options);
+            std::vector<std::uint8_t> packed = encode_unfiltered(rest, telling(options, shares, kBranchStreams));
             const auto packed_streams = side.get();
             for (std::size_t k = 0; k < kBranchStreams; ++k) {
                 const std::uint64_t count = streams.data[k].size() / 4;
@@ -4995,12 +5057,11 @@ std::vector<std::uint8_t> encode_numbers(std::span<const std::uint8_t> input, co
         const std::int64_t time = static_cast<std::int64_t>(numbers.numerals) * unpack_time::kNumeral;
         const std::uint64_t memory = unpack_memory::numbers(numbers.numerals) + numbers.skeleton.size();
         if (numbers.numerals != 0 && (pace == nullptr || (pace->memory_fits(memory) && pace->fits(time)))) {
-            CompressOptions quiet = options;
-            quiet.progress = {};
+            const ProgressShares shares(options.progress, {work_of(options, numbers.skeleton.size()), work_of(options, input.size())});
             Pace text_pace = pace != nullptr ? *pace : Pace{}, own_pace = text_pace;
             own_pace.take(time);
-            auto as_text = std::async(std::launch::async, [&] { return encode_input(input, quiet, both_ways, pace != nullptr ? &text_pace : nullptr); });
-            CompressOptions inner = options;
+            auto as_text = std::async(std::launch::async, [&] { return encode_input(input, telling(options, shares, 1), both_ways, pace != nullptr ? &text_pace : nullptr); });
+            CompressOptions inner = telling(options, shares, 0);
             inner.member_starts = std::move(numbers.member_starts);
             // What is left of a table of nothing but numbers is the same few
             // bytes over and over, each a token of its own: byte codes pack
@@ -5048,10 +5109,10 @@ bool leaves_enough(const Pace& pace, std::span<const std::uint8_t> input, std::i
     return time + (pace.is_for(input) ? 0 : unpack_time::context_models(pace.packed())) <= pace.left();
 }
 
-// The size that the context models pack `bytes` to.
-std::size_t modelled_size(std::span<const std::uint8_t> bytes)
+// The size that the context models pack `bytes` to, told as part `part` of `shares`.
+std::size_t modelled_size(std::span<const std::uint8_t> bytes, const ProgressShares& shares = {}, std::size_t part = 0)
 {
-    CompressOptions models;
+    CompressOptions models = telling({}, shares, part);
     models.context_model = true;
     models.level = kMaxLevel;
     return encode_unfiltered(bytes, models).size();
@@ -5138,6 +5199,9 @@ std::vector<std::uint8_t> encode_binary(std::span<const std::uint8_t> input, con
     if (live < kMinRecords || (!(may_go_wide(options, pace) && fits(true)) && !fits(false)) || holds_pictures(input, options))
         return otherwise(pace);
 
+    const ProgressShares shares(options.progress, {work_of(options, input.size()), static_cast<std::int64_t>(live) * (wide ? 2 * kFieldWork : kFieldWork)});
+    // Of the records, only the model that takes the longest tells how far it is.
+    const Progress told = Progress(shares[1]).part(1, 5, 5);
     const auto records = [&]() -> std::vector<std::uint8_t> {
         std::vector<std::span<const std::uint8_t>> parts;
         for (const SampleRange& p : spread_parts(input, zeros, live, kParts, kLayoutPart))
@@ -5185,7 +5249,7 @@ std::vector<std::uint8_t> encode_binary(std::span<const std::uint8_t> input, con
         std::future<std::vector<std::uint8_t>> by_wide;
         const auto start_wide = [&] {
             if (wide)
-                by_wide = std::async(std::launch::async, [&] { return encode_records(input, layouts[best], bits, true); });
+                by_wide = std::async(std::launch::async, [&] { return encode_records(input, layouts[best], bits, true, told); });
         };
         const auto smaller_of = [&](std::vector<std::uint8_t> narrow) {
             std::vector<std::uint8_t> other = by_wide.valid() ? by_wide.get() : std::vector<std::uint8_t>{};
@@ -5204,11 +5268,15 @@ std::vector<std::uint8_t> encode_binary(std::span<const std::uint8_t> input, con
         if (code * 100 >= std::uint64_t{models} * most || code * 100 >= std::uint64_t{done[0].bytes} * 99)
             return {};
         start_wide();
-        return smaller_of(encode_records(input, layouts[best], bits, false));
+        return smaller_of(encode_records(input, layouts[best], bits, false, wide ? Progress() : told));
     };
     Pace other_pace = pace != nullptr ? *pace : Pace{};
-    auto beside = std::async(std::launch::async, records);
-    std::vector<std::uint8_t> other = otherwise(pace != nullptr ? &other_pace : nullptr);
+    auto beside = std::async(std::launch::async, [&] {
+        std::vector<std::uint8_t> code = records();
+        shares.finish(1);
+        return code;
+    });
+    std::vector<std::uint8_t> other = encode_numbers(input, telling(options, shares, 0), both_ways, pace != nullptr ? &other_pace : nullptr);
     std::vector<std::uint8_t> code;
     try {
         code = beside.get();
@@ -5262,21 +5330,21 @@ std::vector<std::uint8_t> encode_mixed(std::span<const std::uint8_t> input, cons
     const bool doubtful = text.size() < kMinPart || rest < kMinPart;
     if (rest < kMinTried || (doubtful && text.size() + rest > kMostTried) || repeats_of_text(text, other) * kMostRepeats >= rest)
         return encode_binary(input, options, both_ways, pace);
-    CompressOptions quiet = options;
-    quiet.progress = {};
+    const ProgressShares shares(options.progress, {work_of(options, text.size()), work_of(options, other.size()), doubtful ? work_of(options, input.size()) : 0});
+    const CompressOptions rest_options = telling(options, shares, 1);
     Pace as_is_pace = pace != nullptr ? *pace : Pace{};
     std::future<std::vector<std::uint8_t>> whole;
     if (doubtful)
-        whole = std::async(std::launch::async, [&] { return encode_binary(input, quiet, both_ways, pace != nullptr ? &as_is_pace : nullptr); });
-    CompressOptions text_options = quiet;
+        whole = std::async(std::launch::async, [&] { return encode_binary(input, telling(options, shares, 2), both_ways, pace != nullptr ? &as_is_pace : nullptr); });
+    CompressOptions text_options = telling(options, shares, 0);
     text_options.member_starts.clear();
     std::vector<std::uint8_t> packed_text, packed;
     if (pace != nullptr) {
         packed_text = encode_numbers(text, text_options, true, pace);
-        packed = encode_binary(other, quiet, both_ways, pace);
+        packed = encode_binary(other, rest_options, both_ways, pace);
     } else {
         auto beside = std::async(std::launch::async, [&] { return encode_numbers(text, text_options, true); });
-        packed = encode_binary(other, quiet, both_ways);
+        packed = encode_binary(other, rest_options, both_ways);
         packed_text = beside.get();
     }
     std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
@@ -5365,16 +5433,16 @@ std::vector<std::uint8_t> encode_samples(std::span<const std::uint8_t> input, co
         if (!samples.stretches.empty()) {
             // Where taking the arrays out may not pay, the input is packed
             // as it is too, on a thread of its own, and the smaller is kept.
-            CompressOptions as_it_is = options;
-            as_it_is.progress = {};
+            const ProgressShares shares(options.progress, {work_of(options, samples.rest.size()), samples.doubtful ? work_of(options, input.size()) : 0});
             std::future<std::vector<std::uint8_t>> whole;
             if (samples.doubtful)
-                whole = std::async(std::launch::async, [&] { return encode_mixed(input, as_it_is, both_ways, pace != nullptr ? &as_is_pace : nullptr); });
+                whole = std::async(std::launch::async,
+                                   [&] { return encode_mixed(input, telling(options, shares, 1), both_ways, pace != nullptr ? &as_is_pace : nullptr); });
             std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
             write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kSamples}});
             write_sample_table(out, samples);
             if (!samples.rest.empty()) {
-                CompressOptions inner = options;
+                CompressOptions inner = telling(options, shares, 0);
                 inner.member_starts = std::move(samples.member_starts);
                 const std::vector<std::uint8_t> packed = encode_mixed(samples.rest, inner, both_ways, pace);
                 out.insert(out.end(), packed.begin(), packed.end());
@@ -5419,15 +5487,15 @@ std::vector<std::uint8_t> encode_rules(std::span<const std::uint8_t> input, cons
             // smaller is kept: on a thread of its own, or, as the slow models
             // of a large input take gigabytes, after the other.
             constexpr std::size_t kSideBySide = std::size_t{16} << 20;
-            CompressOptions quiet = options;
-            quiet.progress = {};
+            const ProgressShares shares(options.progress, {work_of(options, t.rest.size()), work_of(options, input.size())});
             Pace as_it_is_pace = pace != nullptr ? *pace : Pace{};
-            auto as_it_is = std::async(input.size() <= kSideBySide ? std::launch::async : std::launch::deferred,
-                                       [&] { return encode_samples(input, quiet, both_ways, pace != nullptr ? &as_it_is_pace : nullptr); });
+            auto as_it_is = std::async(input.size() <= kSideBySide ? std::launch::async : std::launch::deferred, [&] {
+                return encode_samples(input, telling(options, shares, 1), both_ways, pace != nullptr ? &as_it_is_pace : nullptr);
+            });
             std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
             write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kRules}});
             write_rule_table(out, t);
-            CompressOptions inner = options;
+            CompressOptions inner = telling(options, shares, 0);
             inner.member_starts = std::move(t.member_starts);
             if (pace != nullptr)
                 pace->take(time);
@@ -5496,18 +5564,17 @@ std::vector<std::uint8_t> encode_pdf_text(std::span<const std::uint8_t> input, c
         const std::int64_t time = static_cast<std::int64_t>(t.text.size()) * unpack_time::kPdfText;
         const std::uint64_t memory = unpack_memory::pdf_text(t.text.size(), t.rest.size());
         if (t.literals != 0 && (pace == nullptr || (time <= pace->left() && pace->memory_fits(memory)))) {
-            CompressOptions quiet = options;
-            quiet.progress = {};
+            const ProgressShares shares(options.progress, {work_of(options, t.rest.size()), work_of(options, t.text.size()), work_of(options, input.size())});
             // Under a pace, the input as it is gets a copy of it; the text and
             // then the rest share the time that is left after the text's own.
             Pace as_it_is_pace = pace != nullptr ? *pace : Pace{}, taken_pace = as_it_is_pace;
             taken_pace.take(time);
             Pace* const whole = pace != nullptr ? &as_it_is_pace : nullptr;
             Pace* const parts = pace != nullptr ? &taken_pace : nullptr;
-            auto as_it_is = std::async(std::launch::async, [&] { return encode_samples(input, quiet, both_ways, whole); });
-            CompressOptions inner = quiet;
+            auto as_it_is = std::async(std::launch::async, [&] { return encode_samples(input, telling(options, shares, 2), both_ways, whole); });
+            CompressOptions inner = telling(options, shares, 0);
             inner.member_starts = std::move(t.member_starts);
-            CompressOptions text_options = quiet;
+            CompressOptions text_options = telling(options, shares, 1);
             text_options.member_starts.clear();
             std::vector<std::uint8_t> packed_text, rest;
             if (pace != nullptr) {
@@ -5636,7 +5703,10 @@ std::vector<std::uint8_t> encode_gifs(std::span<const std::uint8_t> input, const
                 gifs.pictures.clear();
         }
         if (!gifs.pictures.empty()) {
-            CompressOptions inner = options;
+            // The pixels, where they are coded apart, and everything.
+            const std::int64_t work = work_of(options, gifs.transformed.size());
+            const ProgressShares shares(options.progress, {goes_slowest(options, pace) ? work : 0, work});
+            CompressOptions inner = telling(options, shares, 1);
             std::uint64_t held = unpack_memory::gif(gifs.transformed.size());
             std::vector<std::uint8_t> rest;
             // The pixels by the model of pictures, where unpacking may take
@@ -5659,7 +5729,7 @@ std::vector<std::uint8_t> encode_gifs(std::span<const std::uint8_t> input, const
                         --bits;
                     if (!memory_fits(bits) || (pace != nullptr && !leaves_enough(*pace, input, time)))
                         continue;
-                    auto rival = std::async(std::launch::async, [&] { return modelled_size(pixels); });
+                    auto rival = std::async(std::launch::async, [&] { return modelled_size(pixels, shares, 0); });
                     gifs.palette_code = encode_palette_pictures(pictures, bits, colours);
                     if (gifs.palette_code.size() < rival.get()) {
                         gifs.palette_bits = bits;
@@ -5710,14 +5780,17 @@ std::vector<std::uint8_t> encode_objects(std::span<const std::uint8_t> input, co
         return encode_gifs(input, options, both_ways, pace);
     CompressOptions inner = options;
     inner.member_starts.clear();
-    inner.progress = {};
+    std::vector<std::int64_t> work_of_streams;
+    for (const std::vector<std::uint8_t>& stream : *streams)
+        work_of_streams.push_back(work_of(options, stream.size()));
+    const ProgressShares shares(options.progress, std::move(work_of_streams));
     std::array<std::vector<std::uint8_t>, kObjectStreams> packed;
     std::atomic<std::size_t> next{0};
     const auto work = [&] {
         for (std::size_t n; (n = next++) < kObjectStreams;) {
             const std::size_t k = object_detail::kStreamOrder[n];
             if (!(*streams)[k].empty())
-                packed[k] = encode_gifs((*streams)[k], inner, both_ways, pace);
+                packed[k] = encode_gifs((*streams)[k], telling(inner, shares, k), both_ways, pace);
         }
     };
     {
@@ -5901,6 +5974,17 @@ std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, c
     std::vector<CodeHints> hints;
     if (t.asks())
         hints = find_code_hints(rest);
+    // The code of each machine by its own model and by the context models, and the rest.
+    CompressOptions models;
+    models.level = options.level;
+    models.context_model = true;
+    std::vector<std::int64_t> work;
+    for (const Part& part : parts)
+        work.push_back(part.taken ? static_cast<std::int64_t>(part.bytes.size()) * (options.level == kMaxLevel ? 2 * kFieldWork : kFieldWork) : 0);
+    for (const Part& part : parts)
+        work.push_back(part.taken ? work_of(models, part.bytes.size()) : 0);
+    work.push_back(work_of(options, rest.size()));
+    const ProgressShares shares(options.progress, std::move(work));
     const auto rest_of = [&] {
         // The code asks for the addresses of functions around it, which `rest` keeps.
         std::vector<std::uint8_t> marked = rest;
@@ -5922,22 +6006,30 @@ std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, c
         }
         take_name_places(marked, t.names);
         // What is coded here is unpacked after the rest: the two are never in memory at once.
-        return encode_objects(marked, options, both_ways, pace);
+        return encode_objects(marked, telling(options, shares, 2 * parts.size()), both_ways, pace);
     };
     for (std::size_t k = 0; k < parts.size(); ++k) {
         Part& part = parts[k];
         if (!part.taken)
             continue;
         if (k == kAlpha)
-            part.code = std::async(std::launch::async, [&] { return encode_alpha(input, t.alpha, t.alpha_bits, t.alpha_wide); });
+            part.code = std::async(std::launch::async, [&, k] {
+                std::vector<std::uint8_t> code = encode_alpha(input, t.alpha, t.alpha_bits, t.alpha_wide, shares[k]);
+                shares.finish(k);
+                return code;
+            });
         else
-            part.code = std::async(std::launch::async, [&, k] { return encode_machine_code(static_cast<Machine>(k), t.machines[k], part.bytes, hints); });
+            part.code = std::async(std::launch::async, [&, k] {
+                std::vector<std::uint8_t> code = encode_machine_code(static_cast<Machine>(k), t.machines[k], part.bytes, hints, shares[k]);
+                shares.finish(k);
+                return code;
+            });
         // The context models get Arm code transformed (code_filter.hpp), as in an input of its own.
         part.rival = std::async(std::launch::async, [&, k] {
             std::vector<std::uint8_t> bytes = part.bytes;
             if (k == static_cast<std::size_t>(Machine::kArm))
                 filter_code(bytes, {CodeRegion{0, bytes.size(), CodeKind::kArm64}}, true);
-            return modelled_size(bytes);
+            return modelled_size(bytes, shares, parts.size() + k);
         });
     }
     // Waits for the code, and leaves in the input what the context models make
@@ -6048,7 +6140,10 @@ std::vector<std::uint8_t> encode_members(std::span<const std::uint8_t> input, co
 // none.
 std::vector<std::uint8_t> encode_video(std::span<const std::uint8_t> input, const CompressOptions& options, Pace* pace = nullptr)
 {
-    VideoTransform video = transform_video(input, options.member_starts, video_detail::segment_bytes_for(input.size()));
+    // A byte of a video takes about as long as two of other data.
+    const std::int64_t work = work_of(options, input.size());
+    const ProgressShares shares(options.progress, {2 * work, work / 16});
+    VideoTransform video = transform_video(input, options.member_starts, video_detail::segment_bytes_for(input.size()), shares[0]);
     if (video.entries.empty())
         return {};
     if (pace != nullptr) {
@@ -6059,7 +6154,7 @@ std::vector<std::uint8_t> encode_video(std::span<const std::uint8_t> input, cons
             return {};
         pace->take(load.time());
     }
-    CompressOptions inner = options;
+    CompressOptions inner = telling(options, shares, 1);
     const VideoPlaces places(video);
     for (std::uint64_t& s : inner.member_starts)
         s = places.reduced(static_cast<std::size_t>(s));
@@ -6145,9 +6240,9 @@ std::vector<std::uint8_t> encode_at_xz_speed(std::span<const std::uint8_t> input
     return out;
 }
 
-}  // namespace
-
-std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, const CompressOptions& options)
+// encode_stream, which tells the progress as one share of one: so it is told
+// by one thread at a time, whichever of them tells it.
+std::vector<std::uint8_t> encode_told(std::span<const std::uint8_t> input, const CompressOptions& options)
 {
     // Without a limit on the time (or the memory): the input is coded with
     // context models at the highest level too, on a thread of its own, and
@@ -6160,9 +6255,9 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
         models.level = kMaxLevel;
         models.time_allowed = kNoTimeLimit;  // the slowest word code
         models.spare_time = nullptr;
-        models.progress = {};
-        auto rival = std::async(std::launch::async, [&] { return encode_stream(input, models); });
-        std::vector<std::uint8_t> paced = encode_at_xz_speed(input, options);
+        const ProgressShares shares(options.progress, {work_of(models, input.size()) * 3, work_of(models, input.size())});
+        auto rival = std::async(std::launch::async, [&] { return encode_told(input, telling(models, shares, 0)); });
+        std::vector<std::uint8_t> paced = encode_at_xz_speed(input, telling(options, shares, 1));
         std::vector<std::uint8_t> other = rival.get();
         return other.size() < paced.size() ? other : paced;
     }
@@ -6174,6 +6269,16 @@ std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, con
             return video;
     }
     return encode_members(input, options, nullptr, 0);
+}
+
+}  // namespace
+
+std::vector<std::uint8_t> encode_stream(std::span<const std::uint8_t> input, const CompressOptions& options)
+{
+    if (!options.progress)
+        return encode_told(input, options);
+    const ProgressShares shares(options.progress, {1});
+    return encode_told(input, telling(options, shares, 0));
 }
 
 bool is_executable(std::span<const std::uint8_t> input)

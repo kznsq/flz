@@ -564,26 +564,30 @@ inline std::uint64_t alpha_memory(std::uint64_t bytes, int bits, bool wide)
 
 // The code of the sections of `m`, for `machine`, with 2^m.bits buckets per
 // context; `bytes` are the bytes of the sections one after the other, and
-// `hints` those of the input without_programs.
-inline std::vector<std::uint8_t> encode_machine_code(Machine machine, const MachineCode& m, std::vector<std::uint8_t> bytes, const std::vector<CodeHints>& hints)
+// `hints` those of the input without_programs. `progress` is told how far the
+// coder is.
+inline std::vector<std::uint8_t> encode_machine_code(Machine machine, const MachineCode& m, std::vector<std::uint8_t> bytes, const std::vector<CodeHints>& hints,
+                                                     const Progress& progress = {})
 {
     using namespace program_detail;
     std::vector<std::uint8_t> out;
     with_settings(machine, m, [&]<field_detail::FieldSettings kSettings>() {
         const auto model = std::make_unique<field_detail::FieldModel<false, kSettings>>(m.bits, &out, std::span<const std::uint8_t>{});
+        model->coded = {.progress = progress, .all = bytes.size()};
         code_sections(*model, machine, m.sections, std::span(bytes), hints);
         model->finish();
     });
     return out;
 }
 // The same of the code of the Alpha files.
-inline std::vector<std::uint8_t> encode_alpha(std::span<const std::uint8_t> input, const std::vector<FileRange>& files, int bits, bool wide)
+inline std::vector<std::uint8_t> encode_alpha(std::span<const std::uint8_t> input, const std::vector<FileRange>& files, int bits, bool wide, const Progress& progress = {})
 {
     std::vector<std::uint8_t> out;
     std::vector<AlphaCode> sections = find_alpha_code(input, files);
     std::vector<std::uint32_t> words = program_detail::words_of(input, sections);
     program_detail::with_settings(wide, [&]<field_detail::FieldSettings kSettings>() {
         const auto model = std::make_unique<field_detail::FieldModel<false, kSettings>>(bits, &out, std::span<const std::uint8_t>{});
+        model->coded = {.progress = progress, .all = words.size() * 4};
         program_detail::code_alpha(*model, sections, std::span(words));
         model->finish();
     });

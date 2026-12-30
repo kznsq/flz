@@ -1,7 +1,8 @@
 # Checks of the command-line tool: the coding it picks without options, the
-# options that pick one, unpacking, and the arguments it refuses. CTest runs
-# this script with FLZ (the tool), DATA (tests/data), WORK (an empty directory
-# of its own), VERSION (the project's) and README (the file) defined.
+# options that pick one, unpacking, what it prints, and the arguments it
+# refuses. CTest runs this script with FLZ (the tool), DATA (tests/data), WORK
+# (an empty directory of its own), VERSION (the project's) and README (the
+# file) defined.
 
 file(REMOVE_RECURSE "${WORK}")
 file(MAKE_DIRECTORY "${WORK}")
@@ -130,6 +131,20 @@ file(COPY "${DATA}/sample.txt" "${DATA}/sample.bin" DESTINATION "${WORK}/dir")
 run(2 -1 "${WORK}/dir")
 run(0 "${WORK}/dir")
 run(0 -t "${WORK}/dir.flza")
+
+# The bar and the line at the end are for terminals: nothing is printed where
+# there is none, but with -v the line at the end of an archive.
+function(check_output pattern)
+  execute_process(COMMAND "${FLZ}" ${ARGN} RESULT_VARIABLE result OUTPUT_VARIABLE printed ERROR_VARIABLE errors)
+  if(NOT result EQUAL 0 OR NOT errors STREQUAL "" OR NOT printed MATCHES "${pattern}")
+    message(FATAL_ERROR "flz ${ARGN}: exit code ${result}, printed \"${printed}\" and \"${errors}\", expected ${pattern}")
+  endif()
+endfunction()
+check_output("^$" -f "${WORK}/sample.bin")
+check_output("^$" -f "${WORK}/dir")
+check_output("^$" "${WORK}/dir.flza" "${WORK}/dir_quiet")
+check_output("\nPacked 2 files: [0-9,]+ -> [0-9,]+ bytes \\([0-9.]+%\\) in [0-9.]+ s\n$" -v -f "${WORK}/dir")
+check_output("\nUnpacked 2 files: [0-9,]+ -> [0-9,]+ bytes in [0-9.]+ s\n$" -v "${WORK}/dir.flza" "${WORK}/dir_told")
 
 # The version is the project's, and the README shows the usage text as it is.
 execute_process(COMMAND "${FLZ}" --version RESULT_VARIABLE result OUTPUT_VARIABLE version)

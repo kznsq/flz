@@ -229,6 +229,7 @@
 #include "code_filter.hpp"
 #include "decision_coding.hpp"
 #include "model.hpp"
+#include "progress.hpp"
 #include "text_mixing.hpp"
 #include "unpack_memory.hpp"
 #include "word_primer.hpp"
@@ -1937,6 +1938,8 @@ public:
         table_ = true;
         plain_out_ = plain;
     }
+    // Packing tells `progress` how many of the tokens are done.
+    void tell(const Progress& progress) { progress_ = progress; }
     // What the last text packed would take by the word coder alone, about.
     std::uint64_t bytes_alone() const { return mixing_ != nullptr ? static_cast<std::uint64_t>(mixing_->alone >> 19) : 0; }
 
@@ -2503,6 +2506,7 @@ private:
             prepare_network(0);
 
         for (std::size_t i = 0; i < tokens_; ++i) {
+            progress_.at(i, tokens_);
             const bool from_text = i < primed || !unpacking;  // the token is known from `t`
             if (i == primed && primed > 0)                    // the text itself starts
                 encoder_ = encoder;
@@ -3197,6 +3201,7 @@ private:
     bool soft_breaks_;
     std::string line_break_;
     BitEncoder* encoder_ = nullptr;
+    Progress progress_;  // packing: told how many tokens are done
     BitDecoder* decoder_ = nullptr;
     std::vector<std::uint8_t>* out_ = nullptr;
     bool table_ = false;                              // the table takes part
@@ -3582,6 +3587,7 @@ struct WordOptions {
     // where a limit on the memory gave the table's code a lower scale than
     // the code of kMixedVersion takes by itself.
     std::vector<std::uint8_t>* without_table = nullptr;
+    Progress progress = {};  // told how far the coder is
 };
 
 // Whether `input` has numbers enough to follow the rules between them:
@@ -3688,6 +3694,7 @@ inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> inpu
                 coder.ask_word_list(first ? word_list::first_list() : word_list::list());
             if (renamed)
                 coder.follow_renamed();
+            coder.tell(options.progress);
             coder.encode(all, of_type, out, p.tokens.type.size());
         });
         if (twin != nullptr)
@@ -3710,6 +3717,7 @@ inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> inpu
         alone = out.size() - head;
         if (renamed)
             coder.follow_renamed();
+        coder.tell(options.progress);
         coder.encode(t, of_type, out);
         alone += coder.bytes_alone();
     });
@@ -3785,10 +3793,10 @@ inline std::uint32_t repeated_quads(std::span<const std::uint8_t> input)
 // the same pass (WordOptions). `recall_separators`: separators recall theirs
 // too, for the smallest code however long it takes. `renamed`: from
 // kWordModelVersion on, the renamed repeat votes (kRenamed); off only to
-// make codes written before it again.
+// make codes written before it again. `progress` is told how far the coder is.
 inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> input, int scale = kScaleBySize, std::uint8_t version = 0, std::size_t memory = 0,
                                               bool recall_separators = false, bool primed = false, bool word_list = true, bool renamed = true,
-                                              std::vector<std::uint8_t>* without_table = nullptr)
+                                              std::vector<std::uint8_t>* without_table = nullptr, const Progress& progress = {})
 {
     using namespace word_detail;
     if (version == kFirstVersion)
@@ -3801,7 +3809,7 @@ inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> inpu
         version = kFifthVersion;
     // The primer's words are split, and the short texts it is for take after it.
     const WordOptions options{.scale = scale, .version = version, .memory = memory, .recall_separators = recall_separators, .primed = primed, .word_list = word_list,
-                              .renamed = renamed, .without_table = without_table};
+                              .renamed = renamed, .without_table = without_table, .progress = progress};
     if (version == kPrimedVersion || version == kFirstPrimedVersion || primed)
         return encode_split(input, true, options);
     const std::size_t n = input.size();

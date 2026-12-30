@@ -133,8 +133,11 @@ public:
         open_.clear();
         away_ = gap_ = false;
         fresh_function();
-        while (at_ < code_.size())
+        while (at_ < code_.size()) {
+            const std::size_t from = at_;
             instruction();
+            model_.coded.add(at_ - from);
+        }
     }
 
 private:

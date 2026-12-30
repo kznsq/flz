@@ -42,6 +42,7 @@
 
 #include "decision_coding.hpp"
 #include "model.hpp"
+#include "progress.hpp"
 
 namespace flz::detail {
 namespace field_detail {
@@ -435,6 +436,11 @@ public:
     // when a 0 may follow, plus 2 when a 1 may. What only one bit may follow
     // costs nothing.
     const std::uint8_t* may_follow = nullptr;
+    // Packing: what the coder of the fields tells its progress by.
+    struct NotCounted {
+        void add(std::size_t) {}
+    };
+    [[no_unique_address]] std::conditional_t<kDecode, NotCounted, CodedBytes> coded;
 
     // Buckets: 2^bits per context.
     FieldModel(int bits, std::vector<std::uint8_t>* out, std::span<const std::uint8_t> in)
