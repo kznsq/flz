@@ -10,7 +10,7 @@ if(APPLE AND NOT CMAKE_OSX_ARCHITECTURES)
   endif()
 endif()
 
-project(flz VERSION 2.2 LANGUAGES CXX)
+project(flz VERSION 2.3 LANGUAGES CXX)
 
 # Models take more memory than 32 bits address, and the packed bytes are
 # checked on 64-bit machines only.
@@ -59,19 +59,29 @@ if(BUILD_TESTING)
     target_link_options(flz_tests PRIVATE -static)
   endif()
   target_include_directories(flz_tests PRIVATE src tools)
-  add_test(NAME flz_tests COMMAND flz_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/data)
-  # A busy or slow machine needs more than the 25 minutes CTest allows by default.
-  set_tests_properties(flz_tests PROPERTIES TIMEOUT 7200)
+  # Each group of tests that main names is a test of its own, so that several
+  # run side by side with ctest -j.
+  file(READ tests/flz_tests.cpp FLZ_TEST_SOURCE)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tests/flz_tests.cpp)
+  string(FIND "${FLZ_TEST_SOURCE}" "\nint main(" FLZ_TEST_MAIN)
+  string(SUBSTRING "${FLZ_TEST_SOURCE}" ${FLZ_TEST_MAIN} -1 FLZ_TEST_SOURCE)
+  string(REGEX MATCHALL "\n        {\"[^\"\n]+\", " FLZ_TEST_GROUPS "${FLZ_TEST_SOURCE}")
+  if(NOT FLZ_TEST_GROUPS)
+    message(FATAL_ERROR "tests/flz_tests.cpp names no groups of tests")
+  endif()
+  foreach(group IN LISTS FLZ_TEST_GROUPS)
+    string(REGEX REPLACE "^[^\"]*\"([^\"]+)\".*$" "\\1" group "${group}")
+    add_test(NAME ${group} COMMAND flz_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/data ${group})
+    # A busy or slow machine needs more than the 25 minutes CTest allows by default.
+    set_tests_properties(${group} PROPERTIES TIMEOUT 7200)
+  endforeach()
   add_test(NAME flz_command_line
            COMMAND ${CMAKE_COMMAND} -DFLZ=$<TARGET_FILE:flz_cli> -DDATA=${CMAKE_CURRENT_SOURCE_DIR}/tests/data
                    -DWORK=${CMAKE_CURRENT_BINARY_DIR}/command_line_test -DVERSION=${PROJECT_VERSION}
                    -DREADME=${CMAKE_CURRENT_SOURCE_DIR}/README.md -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/command_line.cmake)
-  # The codings that promise the same output on every machine compute in
-  # whole numbers only: those of samples, of numbers, of words, of programs
-  # and of records, the picture coders that the sample coding hands pictures to,
-  # and the estimates of unpacking times that some choices go by.
+  # The same input packs to the same bytes on every machine: no source that can
+  # decide them computes in floating point.
   add_test(NAME flz_integer_only
-           COMMAND ${CMAKE_COMMAND}
-                   -DFILES=${CMAKE_CURRENT_SOURCE_DIR}/src/sample_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/number_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/image_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/pixel_network.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/sensor_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/quick_picture.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/unpack_time.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/unpack_memory.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/word_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/decision_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/text_mixing.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/word_list.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/trained_picture.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/molecule_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/rule_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/soft_double.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/field_model.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/instruction_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/x86_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/relocation_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/record_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/palette_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/text_split.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/program_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/object_coding.hpp|${CMAKE_CURRENT_SOURCE_DIR}/src/program_files.hpp
+           COMMAND ${CMAKE_COMMAND} -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}
                    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/integer_only.cmake)
 endif()

@@ -28,10 +28,11 @@
 // kAfterPairTexts a byte with the room of a text, one with the number of texts
 // and one with the column of each one's length; a byte with the binary
 // logarithm of the number of the model's buckets per context, plus 64
-// (kWideRecords) for the wide model; a varint with the number of
-// runs of zeros, and for each, in order, a varint with the bytes from the end
-// of the one before (or the start) to it and a varint with its length; then,
-// to the end, the range-coded stream. The model computes in whole numbers only.
+// (kWide) for the wide model and plus 128 (kOneDecision) where a byte that is
+// as good as certain is one decision; a varint with the number of runs of
+// zeros, and for each, in order, a varint with the bytes from the end of the
+// one before (or the start) to it and a varint with its length; then, to the
+// end, the range-coded stream. The model computes in whole numbers only.
 #pragma once
 
 #include <algorithm>
@@ -84,11 +85,31 @@ inline constexpr int kMinTableBits = 10, kMaxTableBits = 18;
 inline constexpr std::size_t kMinZeros = 512;
 
 // The models: a narrow one, and a wide one that takes half as much time again
-// and mostly codes smaller, but not always where the columns say it all.
+// and mostly codes smaller, but not always where the columns say it all. These
+// ask for every bit; they only unpack.
 inline constexpr FieldSettings kNarrowSettings{.contexts = 24, .last_pace = 6, .node_fields = 1, .by_choice = true, .field_in_contexts = false, .refiner_bits = 16};
 inline constexpr FieldSettings kWideSettings{
     .contexts = 40, .last_pace = 6, .node_fields = 1, .by_choice = true, .field_in_contexts = false, .refiner_bits = 16, .fine = true, .first_weight = 800};
-inline constexpr std::uint32_t kWide = 64;  // a flag beside the size of the tables
+// Both with one decision for a byte that is as good as certain, which takes
+// a third less time. The narrow one keeps finer probabilities, too.
+inline constexpr FieldSettings kNarrowSettings2 = [] {
+    FieldSettings s = kNarrowSettings;
+    s.refiner_bits = 12;
+    s.fine = s.at_once = true;
+    s.first_weight = 1200;
+    s.uncertain = 650;
+    s.promising = 32768;
+    return s;
+}();
+inline constexpr FieldSettings kWideSettings2 = [] {
+    FieldSettings s = kWideSettings;
+    s.refiner_bits = 12;
+    s.at_once = true;
+    s.uncertain = 300;
+    s.promising = 32768;
+    return s;
+}();
+inline constexpr std::uint32_t kWide = 64, kOneDecision = 128;  // flags beside the size of the tables
 
 // The binary logarithm of the number of buckets per context for `size` bytes.
 constexpr int table_bits(std::uint64_t size) { return std::clamp(static_cast<int>(std::bit_width(size)) - 5, kMinTableBits, kMaxTableBits); }
@@ -97,7 +118,7 @@ constexpr int place_bits(std::uint64_t size) { return std::clamp(static_cast<int
 // About the bytes that unpacking `size` bytes takes beside them.
 constexpr std::uint64_t memory(std::uint64_t size, int bits, bool wide)
 {
-    return (wide ? FieldModel<true, kWideSettings>::bytes(bits) : FieldModel<true, kNarrowSettings>::bytes(bits)) + (std::uint64_t{12} << place_bits(size));
+    return (wide ? FieldModel<true, kWideSettings2>::bytes(bits) : FieldModel<true, kNarrowSettings2>::bytes(bits)) + (std::uint64_t{12} << place_bits(size));
 }
 
 // The column of the next byte of a row whose texts are given room (RecordLayout::texts).
@@ -166,6 +187,7 @@ void code_records(FieldModel<kDecode, kSettings>& model, const RecordLayout& lay
             i = static_cast<std::size_t>(zeros[next_zeros++].end) - 1;
             continue;
         }
+        model.coded.add(1);
         const auto at = [&](std::size_t back) -> std::uint64_t { return i >= back ? data[i - back] : 0u; };
         const std::uint64_t c1 = at(1), c2 = at(2), c3 = at(3), c4 = at(4), c5 = at(5), c6 = at(6);
         const std::uint64_t two = c1 | c2 << 8, three = two | c3 << 16, four = three | c4 << 24, six = four | c5 << 32 | c6 << 40;
@@ -540,8 +562,8 @@ inline std::vector<SampleRange> zero_runs(std::span<const std::uint8_t> data)
 
 // The record code of `input`, which is not empty, in the layout `layout`, by
 // the wide model or the narrow one, with 2^bits buckets per context: what
-// follows the code region table.
-inline std::vector<std::uint8_t> encode_records(std::span<const std::uint8_t> input, const RecordLayout& layout, int bits, bool wide)
+// follows the code region table. `progress` is told how far the coder is.
+inline std::vector<std::uint8_t> encode_records(std::span<const std::uint8_t> input, const RecordLayout& layout, int bits, bool wide, const Progress& progress = {})
 {
     std::vector<std::uint8_t> out{static_cast<std::uint8_t>(layout.kind)};
     if (layout.kind == LayoutKind::kFixed)
@@ -555,7 +577,7 @@ inline std::vector<std::uint8_t> encode_records(std::span<const std::uint8_t> in
         out.push_back(static_cast<std::uint8_t>(layout.count));
         out.insert(out.end(), layout.texts.begin(), layout.texts.begin() + layout.count);
     }
-    out.push_back(static_cast<std::uint8_t>(static_cast<std::uint32_t>(bits) | (wide ? record_detail::kWide : 0)));
+    out.push_back(static_cast<std::uint8_t>(static_cast<std::uint32_t>(bits) | (wide ? record_detail::kWide : 0) | record_detail::kOneDecision));
     const std::vector<SampleRange> zeros = record_detail::zero_runs(input);
     write_varint(out, zeros.size());
     std::uint64_t end = 0;
@@ -567,10 +589,11 @@ inline std::vector<std::uint8_t> encode_records(std::span<const std::uint8_t> in
     std::vector<std::uint8_t> code;
     const auto run = [&]<field_detail::FieldSettings kSettings>() {
         const auto model = std::make_unique<field_detail::FieldModel<false, kSettings>>(bits, &code, std::span<const std::uint8_t>{});
+        model->coded = {.progress = progress, .all = input.size()};
         record_detail::code_records(*model, layout, zeros, input);
         model->finish();
     };
-    wide ? run.template operator()<record_detail::kWideSettings>() : run.template operator()<record_detail::kNarrowSettings>();
+    wide ? run.template operator()<record_detail::kWideSettings2>() : run.template operator()<record_detail::kNarrowSettings2>();
     out.insert(out.end(), code.begin(), code.end());
     return out;
 }
@@ -630,8 +653,8 @@ inline bool decode_records(std::span<const std::uint8_t> in, std::span<std::uint
     std::uint64_t count = 0, end = 0;
     if (!byte(bits))
         return false;
-    const bool wide = (bits & kWide) != 0;
-    bits &= ~kWide;
+    const bool wide = (bits & kWide) != 0, one_decision = (bits & kOneDecision) != 0;
+    bits &= ~(kWide | kOneDecision);
     if (static_cast<int>(bits) < kMinTableBits || static_cast<int>(bits) > table_bits(output.size()) || !read_varint(in, at, count) || count > in.size() - at)
         return false;
     std::vector<SampleRange> zeros;
@@ -647,7 +670,10 @@ inline bool decode_records(std::span<const std::uint8_t> in, std::span<std::uint
         const auto model = std::make_unique<FieldModel<true, kSettings>>(static_cast<int>(bits), nullptr, in.subspan(at));
         code_records(*model, layout, zeros, output);
     };
-    wide ? run.template operator()<kWideSettings>() : run.template operator()<kNarrowSettings>();
+    if (one_decision)
+        wide ? run.template operator()<kWideSettings2>() : run.template operator()<kNarrowSettings2>();
+    else
+        wide ? run.template operator()<kWideSettings>() : run.template operator()<kNarrowSettings>();
     return true;
 }
 

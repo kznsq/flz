@@ -5,6 +5,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -44,6 +45,12 @@ fs::path path_of(std::string_view utf8) { return fs::path(std::string(utf8)); }
 std::vector<std::string> utf8_arguments(int argc, char* argv[]) { return std::vector<std::string>(argv, argv + argc); }
 
 bool is_terminal(std::FILE* stream) { return ::isatty(::fileno(stream)) != 0; }
+
+std::size_t columns_of(std::FILE* stream)
+{
+    struct winsize window {};
+    return ::ioctl(::fileno(stream), TIOCGWINSZ, &window) == 0 && window.ws_col != 0 ? window.ws_col : 80;
+}
 
 unsigned prepare_terminal_text() { return 0; }
 

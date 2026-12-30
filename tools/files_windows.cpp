@@ -208,6 +208,16 @@ std::vector<std::string> utf8_arguments(int, char*[])
 
 bool is_terminal(std::FILE* stream) { return _isatty(_fileno(stream)) != 0; }
 
+std::size_t columns_of(std::FILE* stream)
+{
+    // Of the window, which may show only a part of the lines it holds.
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stream)));
+    if (!GetConsoleScreenBufferInfo(handle, &info) || info.srWindow.Right < info.srWindow.Left)
+        return 80;
+    return static_cast<std::size_t>(info.srWindow.Right - info.srWindow.Left) + 1;
+}
+
 unsigned prepare_terminal_text()
 {
     const UINT previous = GetConsoleOutputCP();

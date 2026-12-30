@@ -65,6 +65,13 @@ inline constexpr std::uint64_t kSlowPieceSize = std::uint64_t{64} << 20;
 // tampering.
 std::uint64_t checksum(std::span<const std::uint8_t> data);
 
+// How far the packing or unpacking of an archive is: the bytes and the files
+// (directories and links not counted) that are done, of all of them.
+struct Position {
+    std::uint64_t bytes = 0, all_bytes = 0;
+    std::uint64_t files = 0, all_files = 0;
+};
+
 struct PackOptions {
     int level = 3;
     // Context models for code, text and small binary data: smaller, much
@@ -81,11 +88,13 @@ struct PackOptions {
     std::uint64_t piece_size = kPieceSize;           // byte-coded streams
     std::uint64_t slow_piece_size = kSlowPieceSize;  // text and small binary data with context models or token cells
     std::function<void(const std::string&)> report;  // progress lines, or none
+    // Told how far the packing is, by one thread at a time, or none.
+    std::function<void(const Position&)> position;
 };
 
 // Packs the directory `dir` into the archive `archive`, written through a
-// temporary file. Throws flz::Error on failure.
-void pack_directory(const std::filesystem::path& dir, const std::filesystem::path& archive, const PackOptions& options);
+// temporary file. Returns what was packed. Throws flz::Error on failure.
+Position pack_directory(const std::filesystem::path& dir, const std::filesystem::path& archive, const PackOptions& options);
 
 // Unpacked bytes decoded ahead by default (see UnpackOptions::decode_ahead).
 inline constexpr std::uint64_t kDecodeAhead = std::uint64_t{1} << 30;
@@ -97,11 +106,13 @@ struct UnpackOptions {
     // least memory and about twice the time.
     std::uint64_t decode_ahead = kDecodeAhead;
     std::function<void(const std::string&)> report;  // progress lines, or none
+    std::function<void(const Position&)> position;   // told how far the unpacking is, or none
 };
 
 // Unpacks `archive` into the directory `into`, which must not exist yet.
-// With `into` empty, decodes and checks everything without writing.
-void unpack_archive(const std::filesystem::path& archive, const std::filesystem::path& into,
+// With `into` empty, decodes and checks everything without writing. Returns
+// what was unpacked.
+Position unpack_archive(const std::filesystem::path& archive, const std::filesystem::path& into,
                     const UnpackOptions& options = {});
 
 }  // namespace flz_archive

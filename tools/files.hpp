@@ -36,6 +36,10 @@ std::vector<std::string> utf8_arguments(int argc, char* argv[]);
 // Whether `stream` (stdout or stderr) is a terminal.
 bool is_terminal(std::FILE* stream);
 
+// The characters that fit in a line of the terminal `stream` as it is now; 80
+// where that is not known.
+std::size_t columns_of(std::FILE* stream);
+
 // Makes a terminal show UTF-8 text as such while the program runs (Windows;
 // nothing elsewhere). Returns what restore_terminal_text needs.
 unsigned prepare_terminal_text();

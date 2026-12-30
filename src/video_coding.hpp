@@ -62,6 +62,7 @@
 #include "code_filter.hpp"
 #include "h264_syntax.hpp"
 #include "model.hpp"
+#include "progress.hpp"
 
 namespace flz::detail {
 
@@ -1022,9 +1023,10 @@ inline std::size_t code_segment(std::span<const std::uint8_t> input, const std::
 // the input without their slice data; no entries when there is no video
 // worth it. Videos are looked for in each of the files joined at
 // `member_starts`. A new segment starts at a frame start once the segment
-// holds `segment_bytes` of slice data.
+// holds `segment_bytes` of slice data. `progress` is told how many segments
+// are coded, by the threads that code them.
 inline VideoTransform transform_video(std::span<const std::uint8_t> data, const std::vector<std::uint64_t>& member_starts,
-                                      std::uint64_t segment_bytes = video_detail::kSegmentBytes)
+                                      std::uint64_t segment_bytes = video_detail::kSegmentBytes, const Progress& progress = {})
 {
     using namespace video_detail;
     VideoTransform out;
@@ -1100,6 +1102,7 @@ inline VideoTransform transform_video(std::span<const std::uint8_t> data, const 
     std::vector<VideoEntry> entries(found.size());
     out.segment_codes.assign(segments, {});
     std::atomic<int> failures{0};
+    std::atomic<std::int64_t> coded{0};
     try {
     for_each_segment(segments, kMaxSegmentThreads, [&](std::size_t s) {
         const std::size_t first = segment_first[s];
@@ -1122,6 +1125,7 @@ inline VideoTransform transform_video(std::span<const std::uint8_t> data, const 
                     entries[index[i]] = std::move(part[i]);
                 }
                 out.segment_codes[s] = std::move(code);
+                progress(++coded, static_cast<std::int64_t>(segments));
                 return;
             }
             if (++failures > 64)

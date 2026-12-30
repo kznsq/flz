@@ -545,6 +545,47 @@ struct FileStart {
     std::string extension;
 };
 
+// Counts what is done of the files of an archive, and tells it.
+class Counter {
+public:
+    Counter(const std::vector<Entry>& entries, const std::function<void(const Position&)>& tell) : tell_(tell)
+    {
+        for (const Entry& e : entries)
+            if (e.type == Type::kFile) {
+                now_.all_bytes += e.size;
+                ++now_.all_files;
+            }
+        told();
+    }
+    void add(std::uint64_t bytes, std::uint64_t files)
+    {
+        now_.bytes = std::min(now_.bytes + bytes, now_.all_bytes);
+        now_.files += files;
+        told();
+    }
+    // Of the bytes and files being packed, about these are done; add counts
+    // them once all are.
+    void within(std::uint64_t bytes, std::uint64_t files) const
+    {
+        Position p = now_;
+        p.bytes = std::min(p.bytes + bytes, p.all_bytes);
+        p.files += files;
+        if (tell_)
+            tell_(p);
+    }
+    bool asked() const { return static_cast<bool>(tell_); }
+    const Position& now() const { return now_; }
+
+private:
+    void told() const
+    {
+        if (tell_)
+            tell_(now_);
+    }
+    const std::function<void(const Position&)>& tell_;
+    Position now_;
+};
+
 constexpr std::size_t kPieceCost = 24;  // bytes a piece takes besides its data, about
 
 // log2 of `x` (1 or more) in 256ths, rounded down.
@@ -670,8 +711,8 @@ std::vector<std::size_t> likely_parts(std::span<const std::uint8_t> data, const 
 class PieceWriter {
 public:
     // `spare_time`: see CompressOptions, over all pieces of the archive.
-    PieceWriter(Stream& stream, Output& out, const PackOptions& options, std::int64_t& spare_time)
-        : stream_(stream), out_(out), options_(options), spare_time_(spare_time),
+    PieceWriter(Stream& stream, Output& out, const PackOptions& options, std::int64_t& spare_time, Counter& counter)
+        : stream_(stream), out_(out), options_(options), spare_time_(spare_time), counter_(counter),
           limit_(stream.kind != Kind::kCode && (stream.coding & (kContextModel | kTokenCells)) != 0 ? options.slow_piece_size
                                                                                                    : options.piece_size)
     {
@@ -707,6 +748,9 @@ public:
         }
     }
 
+    // The file started last is whole.
+    void end_file() { ends_.push_back(buffer_.size()); }
+
     // Ends the piece early, so that what follows (a group of twins, a raw
     // photograph, a JPEG image or other compressed file) starts a piece of its
     // own when it would not fit in this one: the models for raw photographs
@@ -718,30 +762,35 @@ public:
     }
 
     // Writes what was collected: as one piece, or, where binary files pack
-    // smaller apart, as several.
-    void flush()
+    // smaller apart, as several. `last`: nothing is written after it, so no
+    // piece after it takes the time it leaves over.
+    void flush(bool last = false)
     {
-        if (buffer_.empty())
+        if (buffer_.empty()) {
+            counter_.add(0, ends_.size());  // files without a byte
+            ends_.clear();
             return;
+        }
         const auto start = std::chrono::steady_clock::now();
         const std::vector<std::size_t> parts = may_part() ? likely_parts(buffer_, files_) : std::vector<std::size_t>{0};
         std::vector<Part> pieces;
         if (parts.size() == 1) {
-            pieces = pack({0}, spare_time_);
+            pieces = pack({0}, spare_time_, last, true);
         } else {
             // Beside each other where that takes no more memory than a large piece does.
             constexpr std::size_t kBeside = std::size_t{64} << 20;
             std::int64_t joined_time = spare_time_, parted_time = spare_time_;
             std::future<std::vector<Part>> parted =
-                std::async(buffer_.size() <= kBeside ? std::launch::async : std::launch::deferred, [&] { return pack(parts, parted_time); });
-            pieces = pack({0}, joined_time);
+                std::async(buffer_.size() <= kBeside ? std::launch::async : std::launch::deferred, [&] { return pack(parts, parted_time, last, false); });
+            pieces = pack({0}, joined_time, last, true);
             std::vector<Part> other = parted.get();
             const bool smaller = size_of(other) < size_of(pieces);
             if (smaller)
                 pieces = std::move(other);
             spare_time_ = smaller ? parted_time : joined_time;
         }
-        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        const auto tenths = static_cast<long long>(
+            (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count() + 50) / 100);
         for (const Part& part : pieces) {
             const std::span<const std::uint8_t> data = part.data;
             Piece p;
@@ -759,12 +808,14 @@ public:
                 names_.pop_front();
             }
             char line[200];
-            std::snprintf(line, sizeof line, "%s, piece %zu: %llu -> %llu bytes%s, %.1f s", kKindNames[static_cast<int>(stream_.kind)],
+            std::snprintf(line, sizeof line, "%s, piece %zu: %llu -> %llu bytes%s, %lld.%lld s", kKindNames[static_cast<int>(stream_.kind)],
                           stream_.pieces.size(), static_cast<unsigned long long>(p.raw),
-                          static_cast<unsigned long long>(p.packed), p.stored ? " (stored)" : "", seconds);
+                          static_cast<unsigned long long>(p.packed), p.stored ? " (stored)" : "", tenths / 10, tenths % 10);
             options_.report(line);
             options_.report("  coding: " + (p.stored ? std::string("stored as it is") : flz::describe(part.packed)));
         }
+        counter_.add(buffer_.size(), ends_.size());
+        ends_.clear();
         buffer_.clear();
         buffer_.shrink_to_fit();
         starts_.clear();
@@ -798,8 +849,9 @@ private:
         return size;
     }
 
-    // The buffer cut at `starts`, each part packed by itself.
-    std::vector<Part> pack(const std::vector<std::size_t>& starts, std::int64_t& spare_time) const
+    // The buffer cut at `starts`, each part packed by itself; `last` as for
+    // flush. With `told`, the counter is told how far it is.
+    std::vector<Part> pack(const std::vector<std::size_t>& starts, std::int64_t& spare_time, bool last, bool told) const
     {
         flz::CompressOptions o;
         o.level = stream_.level;
@@ -817,6 +869,12 @@ private:
         for (std::size_t k = 0; k < starts.size(); ++k) {
             const std::size_t end = k + 1 < starts.size() ? starts[k + 1] : buffer_.size();
             const std::span<const std::uint8_t> data = std::span<const std::uint8_t>(buffer_).subspan(starts[k], end - starts[k]);
+            o.last_input = last && k + 1 == starts.size();
+            if (told && counter_.asked())  // told only: nothing that is packed depends on it
+                o.progress = [&](auto done) {
+                    const auto bytes = static_cast<std::uint64_t>(done * 1000) * data.size() / 1000;
+                    counter_.within(bytes, static_cast<std::uint64_t>(std::upper_bound(ends_.begin(), ends_.end(), bytes) - ends_.begin()));
+                };
             parts.push_back({data, flz::compress(data, o)});
         }
         return parts;
@@ -826,7 +884,9 @@ private:
     Output& out_;
     const PackOptions& options_;
     std::int64_t& spare_time_;
+    Counter& counter_;
     std::uint64_t limit_;
+    std::vector<std::uint64_t> ends_;  // of the files that end in this piece
     Bytes buffer_;
     std::vector<std::uint64_t> starts_;
     std::vector<FileStart> files_;  // those that a piece may be cut before
@@ -923,7 +983,7 @@ std::uint64_t checksum(std::span<const std::uint8_t> data)
     return h;
 }
 
-void pack_directory(const fs::path& dir, const fs::path& archive, const PackOptions& options)
+Position pack_directory(const fs::path& dir, const fs::path& archive, const PackOptions& options)
 {
     for (std::uint64_t size : {options.piece_size, options.slow_piece_size})
         if (size == 0 || size > flz::kMaxInputSize || size % 4096 != 0)
@@ -939,6 +999,7 @@ void pack_directory(const fs::path& dir, const fs::path& archive, const PackOpti
     root.nanoseconds = top->nanoseconds;
     c.entries.push_back(root);
     walk(dir, "", c.entries, options.report);
+    Counter counter(c.entries, options.position);
 
     // Kinds, and the float runs of large files that are mostly 32-bit floats.
     std::vector<FileInfo> info(c.entries.size());
@@ -986,6 +1047,11 @@ void pack_directory(const fs::path& dir, const fs::path& archive, const PackOpti
     if (options.xz_speed)
         std::stable_partition(order.begin(), order.end(), [](std::size_t k) { return static_cast<Kind>(k) != Kind::kMedia; });
     std::int64_t spare_time = 0;
+    // The last stream that holds files: its last piece is the archive's last.
+    std::size_t last_kind = kKinds;
+    for (const std::size_t k : order)
+        if (!groups[k].empty())
+            last_kind = k;
     for (const std::size_t k : order) {
         auto& list = groups[k];
         if (list.empty())
@@ -1005,7 +1071,7 @@ void pack_directory(const fs::path& dir, const fs::path& archive, const PackOpti
             case Kind::kSmall: s.coding = options.smallest ? kContextModel : kByteCodes; break;
             case Kind::kMedia: case Kind::kLarge: case Kind::kRaw: s.coding = kByteCodes; break;
         }
-        PieceWriter pieces(s, out, options, spare_time);
+        PieceWriter pieces(s, out, options, spare_time, counter);
         for (const auto& group : list) {
             std::uint64_t bytes = 0;
             for (std::uint32_t e : group)
@@ -1016,8 +1082,10 @@ void pack_directory(const fs::path& dir, const fs::path& archive, const PackOpti
                 s.files.push_back(e);
                 const Entry& entry = c.entries[e];
                 pieces.start_file(entry.path, entry.size, e == group.front());
-                if (entry.size == 0)
+                if (entry.size == 0) {
+                    pieces.end_file();
                     continue;
+                }
                 Bytes data = read_file(dir / path_of(entry.path), entry.size);
                 if (info[e].twin >= 0) {
                     FloatFile f;
@@ -1027,9 +1095,10 @@ void pack_directory(const fs::path& dir, const fs::path& archive, const PackOpti
                     c.floats.push_back(std::move(f));
                 }
                 pieces.append(data);
+                pieces.end_file();
             }
         }
-        pieces.flush();
+        pieces.flush(k == last_kind);
         c.streams.push_back(std::move(s));
     }
     const std::uint64_t catalog_at = out.written();
@@ -1047,6 +1116,7 @@ void pack_directory(const fs::path& dir, const fs::path& archive, const PackOpti
     fs::rename(temp, archive, ec);
     if (ec)
         fail("cannot rename " + text(temp) + " to " + text(archive) + ": " + ec.message());
+    return counter.now();
 }
 
 // ---- Unpacking -----------------------------------------------------------
@@ -1142,7 +1212,7 @@ private:
 
 }  // namespace
 
-void unpack_archive(const fs::path& archive, const fs::path& into, const UnpackOptions& options)
+Position unpack_archive(const fs::path& archive, const fs::path& into, const UnpackOptions& options)
 {
     const auto& report = options.report;
     Input in(archive);
@@ -1165,6 +1235,7 @@ void unpack_archive(const fs::path& archive, const fs::path& into, const UnpackO
     for (const FloatFile& f : c.floats)
         floats[f.entry] = &f;
 
+    Counter counter(c.entries, options.position);
     const bool writing = !into.empty();
     if (writing) {
         // Every name is checked before anything is made: on Windows some
@@ -1259,6 +1330,7 @@ void unpack_archive(const fs::path& archive, const fs::path& into, const UnpackO
                 open_next();
                 sink->finish();
                 sink.reset();
+                counter.add(0, 1);
             }
         };
         for (std::size_t k = 0; k < s.pieces.size(); ++k) {
@@ -1283,10 +1355,12 @@ void unpack_archive(const fs::path& archive, const fs::path& into, const UnpackO
                 const std::uint64_t n = std::min(sink->missing(), p.raw - pos);
                 sink->add(data.subspan(static_cast<std::size_t>(pos), static_cast<std::size_t>(n)));
                 pos += n;
-                if (sink->missing() == 0) {
+                const bool whole = sink->missing() == 0;
+                if (whole) {
                     sink->finish();
                     sink.reset();
                 }
+                counter.add(n, whole ? 1 : 0);
                 if (pos == p.raw)
                     break;
             }
@@ -1304,7 +1378,7 @@ void unpack_archive(const fs::path& archive, const fs::path& into, const UnpackO
             fail(text(archive) + " is damaged: a stream ends inside its files");
     }
     if (!writing)
-        return;
+        return counter.now();
     for (std::size_t e = 1; e < c.entries.size(); ++e) {
         const Entry& entry = c.entries[e];
         if (entry.type != Type::kLink)
@@ -1327,6 +1401,7 @@ void unpack_archive(const fs::path& archive, const fs::path& into, const UnpackO
         flz_files::set_mode(p, c.entries[e].mode);
         flz_files::set_time(p, c.entries[e].seconds, c.entries[e].nanoseconds);
     }
+    return counter.now();
 }
 
 }  // namespace flz_archive

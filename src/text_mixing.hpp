@@ -28,11 +28,14 @@
 // the same bytes before (field_model.hpp). A type that comes for the first
 // time has a class the decoder cannot know: it is coded after the token.
 // After the primer it asks the list of words (word_list.hpp) before every
-// byte of a word.
+// byte of a word. In a text of many numbers it follows the rules between them
+// (number_rules.hpp): a number has the digits that the rules of its place give
+// as expected values, and four contexts of the place and of an estimate.
 #pragma once
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -42,6 +45,7 @@
 
 #include "decision_coding.hpp"
 #include "field_model.hpp"
+#include "number_rules.hpp"
 #include "word_list.hpp"
 
 namespace flz::detail {
@@ -372,9 +376,11 @@ class TokenBytes {
 public:
     // `is_word`: whether a byte may stand in a word, else in a separator.
     // `split`: a capital after a small letter starts a word.
-    // Tables of 2^bits buckets per context, for a text of `size` bytes.
-    TokenBytes(std::size_t size, int bits, const std::array<bool, 256>& is_word, bool split, Port& port)
-        : is_word_(is_word), split_(split), model_(bits, Handle{&port, &unseen_}), far_(20, place_bits(size)), middle_(9, place_bits(size)), near_(5, place_bits(size))
+    // Tables of 2^bits buckets per context, for a text of `size` bytes. With
+    // `numbers`, the rules between the numbers are followed.
+    TokenBytes(std::size_t size, int bits, const std::array<bool, 256>& is_word, bool split, Port& port, bool numbers = false)
+        : is_word_(is_word), split_(split), model_(bits, Handle{&port, &unseen_}), far_(20, place_bits(size)), middle_(9, place_bits(size)), near_(5, place_bits(size)),
+          rules_(numbers ? number_rules::Rules::table_bits(size) : 0)
     {
         text_.reserve(size);
     }
@@ -385,17 +391,22 @@ public:
         const int width = static_cast<int>(std::bit_width(size));
         return std::clamp(width - 1, 10, 18 + std::clamp((width - 22) / 2, 0, 2) + std::min(scale, 0));
     }
-    static std::uint64_t bytes(std::size_t size, int bits)
+    static std::uint64_t bytes(std::size_t size, int bits, bool numbers = false)
     {
-        return field_detail::FieldModel<false, kTokenSettings, Handle>::bytes(bits) + (std::uint64_t{12} << place_bits(size)) + size;
+        return field_detail::FieldModel<false, kTokenSettings, Handle>::bytes(bits) + (std::uint64_t{12} << place_bits(size)) + size +
+               number_rules::Rules::bytes(numbers ? number_rules::Rules::table_bits(size) : 0);
     }
 
-    // From here on, before the first token: asks the list of words (word_list.hpp) what comes next in a word.
-    void ask_word_list() { unseen_.set_up(); }
+    // From here on, before the first token: asks the list `words` (word_list.hpp) what comes next in a word.
+    void ask_word_list(const word_list::List& words) { unseen_.set_up(words); }
 
-    // How long the bytes before are known from an earlier place, below 32.
-    std::size_t matched() const
+    // How long the bytes before the token that comes, a word or a separator,
+    // are known from an earlier place, below 32; near the most where the
+    // rules of numbers are sure of the token.
+    std::size_t matched(bool word)
     {
+        if (const int sure = rules_.sure(word); sure > 0)
+            return sure > 1 ? 31 : 29;
         const std::uint32_t n = std::max({far_.length(), middle_.length(), near_.length()});
         return std::min<std::size_t>(31, static_cast<std::size_t>(std::bit_width(n)) * 3);
     }
@@ -487,6 +498,7 @@ private:
         void finish() {}
     };
     static constexpr int kEnd = 256;
+    static constexpr std::size_t kNumberContexts = 28;  // the first of the four contexts that a number takes
     static constexpr std::uint32_t kEndValue = 128, kHighValue = 127;  // of a decision: the token ends; a byte of 127 and more in a word
 
     // Whether the word that comes starts a sentence or a line.
@@ -570,6 +582,22 @@ private:
             }
             ++e;
         }
+        {
+            const std::array<number_rules::Rules::Says, 2> told = rules_.says(word && part == 0);
+            if (rules_.active(word && part == 0)) {
+                const std::array<std::uint64_t, 4> of_number = rules_.contexts();
+                for (std::size_t q = 0; q < of_number.size(); ++q)
+                    model_.context[kNumberContexts + q] = mixed(q + 100, of_number[q], state);
+            }
+            for (std::size_t q = 0; q < told.size(); ++q) {
+                if (told[q].trust < 0 || (told[q].byte == 0 && !word))
+                    continue;
+                const auto expected = static_cast<std::uint8_t>(told[q].byte);
+                model_.expected[3 + q] = {expected != 0 && is_word_[expected] == word ? expected : kEndValue, told[q].trust};
+                if (q == 0 && told[q].trust >= 16)
+                    first = model_.expected[3].value + 1;
+            }
+        }
         model_.kind = (longest == 0 ? 0u : std::min(15u, 1 + std::min(longest, 32u) / 3)) * 4 + std::min<std::size_t>(part, 3);
         model_.choice = static_cast<std::size_t>(c1);
         const std::size_t starts = part == 0 ? 1 : 0, of_word = word ? 1 : 0;
@@ -636,6 +664,7 @@ private:
                 open_ /= 16;
         }
         text_.push_back(c);
+        rules_.follow(c);
         fields_.follow(text_, c);
         const std::size_t here = text_.size();
         if (c == '\n') {
@@ -665,6 +694,7 @@ private:
     std::uint64_t first_of_line_ = 0, open_ = 0;  // the first word of the line; the open brackets
     std::uint32_t separator_ = 0, separator_before_ = 0, indent_ = 0, indent_before_ = 0;
     Fields fields_;
+    number_rules::Rules rules_;
     std::uint64_t separators_ = 0;                // the last two, hashed
     std::uint64_t kinds_ = 0;                     // kind_of the last bytes, the latest lowest
     std::uint64_t first_byte_ = 0;                // of the line, or the first that is no space

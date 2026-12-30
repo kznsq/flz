@@ -224,6 +224,7 @@ inline Cie read_cie(std::span<const std::uint8_t> d, std::uint64_t record, std::
 struct Frame {
     std::uint64_t record = 0;    // position of its length field
     std::uint64_t function = 0;  // position of its function, modulo 2^(8 × pointer size)
+    std::uint64_t length = 0;    // of its function
     std::uint64_t lsda = 0;      // position of its LSDA, when has_lsda
     bool has_lsda = false;
 };
@@ -276,6 +277,7 @@ inline std::uint64_t walk_eh_frame(std::span<const std::uint8_t> d, std::uint8_t
                 store(o, field, size, encode ? function - function_end : relative(cie->pointer) ? function - field : function);
             function_end = function + load(d, field + static_cast<std::uint64_t>(size), size);
             frame.function = function;
+            frame.length = function_end - function;
             const Leb augmentation = read_leb(d, field + 2 * static_cast<std::uint64_t>(size), record_end, 10);
             const int lsda_size = pointer_size(cie->lsda);
             const std::uint64_t lsda_field = field + 2 * static_cast<std::uint64_t>(size) + augmentation.length;

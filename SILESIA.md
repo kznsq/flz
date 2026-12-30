@@ -1,20 +1,25 @@
 # FLZ on the Silesia corpus
 
 **`flz -smax` packs the twelve files of the Silesia corpus to 25,533,040 bytes,
-12.0% of their size.** That is 45,351 bytes (0.18%) less than silesia-hybrid v3, the
-first program on [the public list](https://mattmahoney.net/dc/silesia.html) of
-open source compressors as of 23 December 2026, and 47% less than `xz -9e`.
+12.0% of their size**, 47% less than `xz -9e`. On
+[the public list](https://mattmahoney.net/dc/silesia.html) of open source
+compressors, as of 28 December 2026, FLZ is second. The first,
+[silpack](https://github.com/Eppie/silpack), is written for these twelve files, with
+code of its own for each, and packs them to 19,508,675 bytes; how far FLZ is made for
+them is told [below](#is-it-made-for-these-files). The next program, silesia-hybrid
+v3, has 25,578,391.
+
 The price is time and memory: about 11 minutes to pack all twelve, 10 minutes to
 unpack them, and up to 14.1 GB of memory.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/silesia-dark.svg">
-  <img alt="Size of the packed corpus by program: FLZ -smax 25.53 MB, silesia-hybrid v3 25.58, FLZ -x -m4 26.67, paq8px_v218 27.54, precomp + cmix v21 28.26, FLZ -s16 37.54, FLZ -s 43.52, 7-Zip PPMd 47.68, xz -9e 48.11, Brotli and Zstandard more" src="docs/silesia-light.svg">
+  <img alt="Size of the packed corpus by program: silpack v0.2.0 19.51 MB, FLZ -smax 25.53, silesia-hybrid v3 25.58, FLZ -x -m4 26.67, paq8px_v218 27.54, precomp + cmix v21 28.26, FLZ -s16 37.54, FLZ -s 43.52, 7-Zip PPMd 47.68, xz -9e 48.11, Brotli and Zstandard more" src="docs/silesia-light.svg">
 </picture>
 
-These are the author's own measurements. The public list, as of 24 December 2026,
-has FLZ 2.0: `-smax` is first with 25,539,293 bytes, `-x -m4` third with
-26,672,672. Everything needed to repeat the measurements is [below](#repeat-it).
+The numbers of FLZ are the author's own measurements. The public list, as of 28
+December 2026, has FLZ 2.0: `-smax` is second with 25,539,293 bytes, `-x -m4` fourth
+with 26,672,672. Everything needed to repeat the measurements is [below](#repeat-it).
 
 The [Silesia corpus](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia) is
 a set of twelve files, 211.9 MB in all, on which compressors have been compared
@@ -46,29 +51,30 @@ The memory of the last row is the largest of any one file.
 
 ## Beside the public list
 
-The first three programs of the list, as read on 23 December 2026. It gives the
+The four best other programs of the list, as of 28 December 2026. It gives the
 single files in thousands of bytes (K), cut, and the sums in bytes. The smallest
-result of each row is in bold.
+result of each row is in bold. The 0 K of osdb are 76 bytes: a generator wrote that
+file, and silpack runs it again.
 
-| file | FLZ `-smax` | silesia-hybrid v3 | paq8px_v218 -12L | precomp + cmix v21 |
-|---|--:|--:|--:|--:|
-| dickens | **1,852,233** | 1,884 K | **1,852 K** | 1,892 K |
-| mozilla | 6,084,094 | 6,236 K | **6,001 K** | 6,634 K |
-| mr | **1,357,074** | 1,466 K | 1,748 K | 1,828 K |
-| nci | **337,300** | 519 K | 701 K | 781 K |
-| ooffice | 1,287,212 | 1,253 K | **1,205 K** | 1,221 K |
-| osdb | 1,815,763 | **1,745 K** | 1,955 K | 1,963 K |
-| reymont | 719,139 | 715 K | **675 K** | 704 K |
-| samba | 1,762,531 | 1,585 K | **1,563 K** | 1,588 K |
-| sao | **1,866,129** | 1,871 K | 3,719 K | 3,726 K |
-| webster | 4,745,181 | 4,545 K | 4,370 K | **4,271 K** |
-| x-ray | 3,449,983 | **3,448 K** | 3,502 K | 3,503 K |
-| xml | 256,401 | **216 K** | 244 K | 233 K |
-| **All twelve** | **25,533,040** | 25,578,391 | 27,541,219 | 28,261,094 |
+| file | FLZ `-smax` | silpack v0.2.0 | silesia-hybrid v3 | paq8px_v218 -12L | precomp + cmix v21 |
+|---|--:|--:|--:|--:|--:|
+| dickens | 1,852,233 | **1,777 K** | 1,884 K | 1,852 K | 1,892 K |
+| mozilla | 6,084,094 | **3,919 K** | 6,236 K | 6,001 K | 6,634 K |
+| mr | 1,357,074 | **1,175 K** | 1,466 K | 1,748 K | 1,828 K |
+| nci | 337,300 | **143 K** | 519 K | 701 K | 781 K |
+| ooffice | 1,287,212 | **1,009 K** | 1,253 K | 1,205 K | 1,221 K |
+| osdb | 1,815,763 | **0 K** | 1,745 K | 1,955 K | 1,963 K |
+| reymont | 719,139 | **515 K** | 715 K | 675 K | 704 K |
+| samba | 1,762,531 | **1,445 K** | 1,585 K | 1,563 K | 1,588 K |
+| sao | 1,866,129 | **1,806 K** | 1,871 K | 3,719 K | 3,726 K |
+| webster | 4,745,181 | **4,110 K** | 4,545 K | 4,370 K | 4,271 K |
+| x-ray | 3,449,983 | **3,394 K** | 3,448 K | 3,502 K | 3,503 K |
+| xml | 256,401 | **210 K** | 216 K | 244 K | 233 K |
+| **All twelve** | 25,533,040 | **19,508,675** | 25,578,391 | 27,541,219 | 28,261,094 |
 
-FLZ is first in total, not on every file. Against all 327 rows of the list it is
-smallest on three: the molecules (nci), the star catalogue (sao) and the scan
-(mr). On the other nine the best result of the list is smaller, most of all on
+silpack is smallest on every file. Against the 327 rows of all the other programs
+FLZ is smallest on three: the molecules (nci), the star catalogue (sao) and the
+scan (mr). On the other nine the best of them is smaller, most of all on
 webster (4,271 K), samba (1,563 K), ooffice (1,169 K) and dickens (1,796 K); some
 of these are from programs further down the list.
 

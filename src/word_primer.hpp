@@ -1,5 +1,6 @@
 // Generated from the primer's text; do not edit by hand: every word code of
-// kPrimedVersion depends on every byte of this file's tables.
+// kPrimedVersion and kPrimedMixedVersion, and of kTableVersion after the
+// primer, depends on every byte of this file's tables.
 //
 // The primer of the word code (word_coding.hpp): a text that packer and
 // unpacker read before a short text, and the classes of its words and
@@ -17,7 +18,7 @@
 
 namespace flz::detail::word_primer {
 
-inline constexpr std::size_t kBytes = 105503, kTokens = 36048;
+inline constexpr std::size_t kBytes = 100245, kTokens = 34510;
 
 // The text, in parts that every compiler takes.
 inline constexpr std::string_view kText[] = {
@@ -106,143 +107,122 @@ inline constexpr std::string_view kText[] = {
     "\320\275\320\276 \321\201\320\264\320\265\320\273\320\260\321\202\321\214 \321\201 \320\277\320\276\320\274\320\276\321\211\321\214\321\216 \320\272\320"
     "\275\320\276\320\277\320\272\320\270. \320\225\321\201\321\202\321\214 \320\270 \320\264\321\200\321\203\320\263\320\270\320\265 \320\262\320\276\320\267"
     "\320\274\320\276\320\266\320\275\320\276\321\201\321\202\320\270, \320\272\320\276\321\202\320\276\321\200\321\213\320\265 \320\267\320\264\320\265\321"
-    "\201\321\214 \320\275\320\265 \320\276\320\277\320\270\321\201\320\260\320\275\321\213.\n"
-    "The town of Ashford lies on the north bank of the river, about twelve miles east of the county seat, in the southern part of the state. It was founded"
-    " in 1784 by settlers who came from the coast, and it was incorporated as a city in 1851. At the time of the last census the population was 18,452. The"
-    " name is taken from the old crossing below the present bridge, which was used by travelers long before the first houses were built.\n"
+    "\201\321\214 \320\275\320\265 \320\276\320\277\320\270\321\201\320\260\320\275\321\213.\n",
+
+    "The human body is made up of billions of cells, and each kind of cell has its own task. Muscle cells become shorter and so make movement possible; ner"
+    "ve cells carry signals between the brain and the rest of the body; blood cells carry oxygen to the tissues and help to fight infections. Bones support"
+    " the body and protect the organs, while the skin keeps out dirt and prevents the loss of too much water. If one part does not work normally, other par"
+    "ts are often affected as well.\n"
     "\n"
-    "The city has a total area of 24.6 square miles, of which 23.9 square miles is land and 0.7 square miles, or about three percent, is water. The climate"
-    " is mild, with warm summers and cold winters; the average temperature in January is 34 degrees, and in July it is 76 degrees. Heavy rain is common in "
-    "spring, and the lower streets near the river have been flooded several times, most recently in 1997.\n"
+    "Common signs of the illness include fever, headache, a sore throat, muscle pain and extreme fatigue. The symptoms usually begin two to five days after"
+    " infection and become less severe within a week, although some people feel weak for much longer. The risk is highest in older adults, in infants, and "
+    "in patients who already have a chronic disease of the heart, the lungs or the kidneys. Call your doctor immediately if you have difficulty breathing, "
+    "chest pain, or a high temperature that does not go down.\n"
     "\n"
-    "During the nineteenth century the town grew quickly because of the railway, which opened in 1846 and connected it with the capital. Most of the people"
-    " worked in the mills or on the farms around the town. After the war many of the mills were closed, and by 1930 the number of residents had fallen by a"
-    "lmost a third. Since the 1960s the economy has been based largely on education, health care, tourism and small business. The university, which was est"
-    "ablished in 1889, is now the largest employer in the region, followed by the hospital and the county government.\n"
+    "Regular physical activity reduces the risk of heart disease, high blood pressure and some forms of cancer. It also improves sleep, mood and memory. Yo"
+    "u do not need special equipment: walking quickly for half an hour a day is enough to make a real difference. Start slowly, increase the time gradually"
+    ", and stop if you feel any sudden pain in the joints or the back. People who have been ill, or who take medicine every day, should ask for medical adv"
+    "ice before they begin a new exercise program.\n"
     "\n"
-    "Among the notable buildings are the old court house, completed in 1862, the public library, the railway station and the church of Saint Mary, whose to"
-    "wer is 190 feet high. The museum of natural history on Main Street contains a large collection of birds, stones and maps, and is open every day except"
-    " Monday. There are two high schools, five elementary schools and one private college within the city limits.\n",
+    "A gene is a section of genetic material that tells the cell how to produce a particular protein. Changes in a gene, whether they are inherited from a "
+    "parent or happen by chance, may cause the protein to be missing, abnormal or produced in the wrong amount. In most cases the change has no effect at a"
+    "ll. Sometimes, however, it leads to a disorder that is present from birth or that develops later in childhood. Researchers have identified several tho"
+    "usand such changes, but the exact cause of many conditions is still unknown.\n"
+    "\n"
+    "The purpose of this report is to examine how the agency manages its resources and whether its programs achieve the results that were promised. We revi"
+    "ewed the relevant laws, regulations and internal policies, interviewed officials at headquarters and in six regional offices, and analyzed financial d"
+    "ata for the past three fiscal years. We conducted our work from January to September in accordance with generally accepted standards. A draft of this "
+    "report was sent to the agency for comment, and its response is discussed at the end of each chapter.\n"
+    "\n"
+    "We found that most offices follow the required procedures, but that significant weaknesses remain. First, the two departments responsible for security"
+    " do not share information effectively. Second, about one quarter of the employees had not completed the necessary training. Third, there is no reliabl"
+    "e system to measure progress, so managers cannot determine which activities are successful and which are not. According to the officials we spoke with"
+    ", these problems were mainly due to a lack of staff and to frequent changes in leadership.\n"
+    "\n"
+    "To address these concerns, we recommend that the director (1) develop a clear strategy with specific goals, (2) establish a single database for all re"
+    "ports, and (3) provide additional guidance to local offices. The agency agreed with our first two recommendations and has already taken steps to imple"
+    "ment them. It did not agree with the third, stating that the existing guidance is adequate. We continue to believe that further action is needed, beca"
+    "use without it the same errors are likely to be repeated.\n"
+    "\n"
+    "My fellow citizens, we meet today at a time of great challenges, but also of great opportunity. Our economy is growing again. More people are working "
+    "than ever before, and wages have finally begun to rise. But we cannot be satisfied as long as there are children in this country who go to bed hungry,"
+    " or families who must choose between medicine and heat in the winter. We have the resources to do better. What we need is the courage to make difficul"
+    "t decisions, and the will to work together across the lines of party, region and faith.\n"
+    "\n"
+    "I want to thank the members of the armed forces, our veterans and their families for their service. They have defended our freedom with honor and disc"
+    "ipline, often at great personal cost, and they deserve more than our words. That is why I am asking the legislature to approve new funding for hospita"
+    "ls, for job training and for affordable homes. This is not a favor. It is a debt that the nation owes, and it is time that we paid it. Thank you, good"
+    " night, and may peace be with all of you.\n"
+    "\n"
+    "No person shall operate a vehicle on a public road unless that person holds a valid license issued under this section. An application for a license sh"
+    "all be submitted in writing and shall contain the full name, the date of birth and the permanent address of the applicant. The authority may refuse, s"
+    "uspend or withdraw a license if the holder has violated any provision of this chapter, or if there are reasonable grounds to believe that public safet"
+    "y would be in danger. Any person who fails to comply with this requirement is subject to a penalty of not more than $500 for each day on which the vio"
+    "lation continues.\n"
+    "\n"
+    "The plaintiff argues that the defendant had a duty to inspect the building and that the failure to do so was the direct cause of the injury. The defen"
+    "dant replies that the evidence does not support this claim, and that in any event the action was not filed within the period established by statute. T"
+    "he trial court granted the motion to dismiss, and the plaintiff appealed. For the reasons stated below, we affirm the judgment in part, reverse it in "
+    "part, and return the case to the lower court for further proceedings consistent with this opinion.\n"
+    "\n"
+    "An amount equal to the difference shall be paid to the state not later than 60 days after the end of the calendar quarter. For purposes of this paragr"
+    "aph, the term \"qualified expense\" means any cost that is necessary for the operation of the facility, except the cost of land, interest on a debt, o"
+    "r a tax on income. The amendments made by this title shall take effect on the first day of October and shall apply to payments made on or after that d"
+    "ate.\n"
+    "\n"
+    "Trade between the two countries has increased rapidly since the agreement was signed. Last year exports of machines, chemicals and wood products rose "
+    "by 8.5 percent, while imports of food, clothing and oil fell slightly. Prices remained stable for most of the period, but the cost of energy went up s"
+    "harply in the winter months. Experts expect moderate growth in the coming year, provided that interest rates do not change and that the harvest is goo"
+    "d. The unemployment rate, now 5.8 percent, is the lowest in almost a decade.\n"
+    "\n"
+    "A bank account is the simplest way to keep money safe. The bank pays a small amount of interest on savings and charges interest on loans. Before you b"
+    "orrow, compare several offers, and look at the total cost over the whole period rather than at the monthly payment alone. If your income suddenly fall"
+    "s, tell the lender early: it is often possible to reduce the payments for a while. Never sign a contract that you have not read, and keep a copy of ev"
+    "erything you do sign.\n",
 
     "\n"
-    "As of the census of 2000, there were 18,452 people, 7,310 households, and 4,602 families living in the city. The population density was 771 people per"
-    " square mile. There were 7,984 housing units at an average density of 334 per square mile. About a quarter of the households had children under the ag"
-    "e of 18 living with them, and about one in ten had someone living alone who was 65 years of age or older. The average household size was 2.4 and the a"
-    "verage family size was 3.0. The median income for a household in the city was $38,117, and the median income for a family was $46,920.\n"
+    "Water moves in a constant cycle between the sea, the air and the land. The sun heats the surface of the ocean, and some of the water turns into vapor,"
+    " which rises, cools and forms clouds. When the drops in the clouds become too heavy, they fall as rain or snow. Part of this water flows back to the s"
+    "ea in streams and rivers; part of it sinks into the ground, where it may remain for thousands of years. Forests slow the flow and keep the soil in pla"
+    "ce, and for this reason floods are more common where the trees have been cut down.\n"
     "\n"
-    "William Henry Carter (April 12, 1838 - November 3, 1907) was an American engineer, writer and politician. He was born in a small village near Boston, "
-    "Massachusetts, the third son of a farmer. His father died when he was nine, and the family moved to New York, where he left school at the age of fourt"
-    "een to work in the office of a newspaper. He studied mathematics and mechanics at night, and in 1859 he was appointed assistant to the chief engineer "
-    "of the harbor.\n"
+    "In physics, energy is the ability to do work. It exists in several forms, such as heat, light, motion, and the energy stored in chemical bonds. Energy"
+    " can be changed from one form into another, but it can be neither created nor destroyed. When a stone falls from a height, for example, its speed incr"
+    "eases all the way down, and when it strikes the ground the energy of its motion becomes heat and sound. The unit in which energy is measured is the jo"
+    "ule; lifting a small apple by one meter takes about one joule.\n"
     "\n"
-    "Carter served as an officer in the army during the Civil War and was wounded twice. After the war he returned to his profession and designed more than"
-    " forty bridges, several of which are still in use. He published his first book, \"The Theory of Structures\", in 1871; it was translated into French, "
-    "German, Italian and Russian, and it remained a standard work for almost fifty years. In 1880 he was elected to the House of Representatives as a Repub"
-    "lican, but he was defeated two years later and never held public office again.\n"
+    "Let us consider a simple experiment. Two metal balls of the same size, one of iron and the other of aluminum, are dropped at the same moment from the "
+    "top of a tower. Most people expect the heavier ball to arrive first. In fact both reach the ground at nearly the same time, since the force that pulls"
+    " the iron ball is greater but so is the mass that must be moved. The small difference that can be observed is caused by the resistance of the air. It "
+    "is easy to repeat the test at home, and the result is always the same.\n"
     "\n"
-    "He married Mary Elizabeth Scott in 1866. They had four children, of whom two, James and Anne, survived him. His daughter became a well known painter; "
-    "his younger son, Robert, was killed in an accident in 1893. In the last years of his life he suffered from poor health and rarely left his house. He d"
-    "ied at home and was buried in the cemetery beside the church. A short biography, written by his friend Charles Wilson, was published in London the fol"
-    "lowing year, and his letters and other papers are now held by the university.\n"
+    "The planet turns once around its axis in about 24 hours and once around the sun in a little more than 365 days. Because the axis is not perpendicular "
+    "to the path, the northern half receives more light during one part of the year and the southern half during the other. This is why we have summer and "
+    "winter. The moon, which is roughly a quarter as wide as the earth, is held by gravity at an average distance of 384,000 kilometers, and it is the main"
+    " cause of the tides.\n"
     "\n"
-    "The battle began early in the morning of 6 June. The king had about nine thousand men, most of whom were tired after a march of three days, while the "
-    "enemy had taken a strong position on the hill above the road. The first attack failed, and the commander of the left wing was killed. Shortly after no"
-    "on the cavalry, led by the young prince himself, crossed the stream further to the south and appeared behind the lines. The defenders were taken by su"
-    "rprise and forced to leave the hill; by evening the army was in full retreat towards the border. According to the official report, more than two thous"
-    "and soldiers were killed or wounded, but modern historians believe that the true figure was considerably higher.\n"
+    "Birds are the only living animals with feathers. Most of them can fly, and many species travel thousands of miles every spring and autumn between the "
+    "regions where they breed and those where they spend the winter. They find their way by the sun, by the stars, and by the shape of the land beneath the"
+    "m. A pair usually returns to the same place, repairs the old nest or builds a new one, and lays between two and six eggs. Both parents feed the young "
+    "until these are strong enough to look after themselves.\n"
     "\n"
-    "As a result of the victory, the northern provinces came under the control of the crown, and a treaty of peace was signed in the autumn. It gave the me"
-    "rchants of the city the right to trade freely with the islands, and it ended a conflict which had lasted, with short breaks, for nearly thirty years. "
-    "However, the new border was never fully accepted by the local people, and there was a revolution in the province only seven years later. The republic "
-    "that was declared then lasted less than ten months.\n"
+    "The farm lies in a narrow valley between two ranges of hills. The soil is deep and rich near the stream, but thin and full of stones higher up, where "
+    "only sheep can be kept. Wheat and corn are planted in the spring and cut in late summer; apples and plums are gathered in the fall. In a good year the"
+    "re is enough hay to feed forty cattle and six horses through the winter. The house itself, with its thick walls and low roof, was built by the present"
+    " owner's great-grandfather, and hardly anything in it has been changed since.\n"
     "\n"
-    "The heart is a muscle which pumps blood through the body. In humans it lies in the middle of the chest, slightly towards the left, between the two lun"
-    "gs. It has four chambers: the upper two receive blood, and the lower two send it out again. The right side of the heart sends blood to the lungs, wher"
-    "e it takes up oxygen and gives off carbon dioxide; the left side sends it to all other parts of the body. A normal adult heart beats about seventy tim"
-    "es per minute at rest, and much faster during hard exercise.\n"
+    "During the nineteenth century the railway changed the life of the whole region. Coal, iron and grain, which had been carried on slow boats or on bad r"
+    "oads, could now be moved in a few hours, and goods from distant cities appeared in the shops of small towns. Factories were built close to the station"
+    "s, and thousands of workers and their families came from the country to look for employment. They lived in crowded streets without clean water, worked"
+    " twelve hours a day, and had little protection against accidents or sickness. It took two generations of struggle before their rights were recognized "
+    "by law.\n"
     "\n"
-    "Diseases of the heart are among the most common causes of death in the developed world. Important risk factors include high blood pressure, smoking, l"
-    "ack of exercise, age, and a family history of the disease. Treatment depends on the cause and may include medicine, changes in diet, or surgery. Patie"
-    "nts who have had one heart attack are more likely to have another, and for this reason they are usually advised to see a doctor regularly.\n"
-    "\n"
-    "In physics, energy is the ability to do work. It exists in several different forms, such as heat, light, motion, and the energy stored in chemical bon"
-    "ds or in the nucleus of an atom. Energy can be changed from one form into another, but it can neither be created nor destroyed; this principle is know"
-    "n as the conservation of energy. For example, when a stone falls from a height, its potential energy becomes kinetic energy, and when it strikes the g"
-    "round most of that energy is turned into heat and sound. The unit of energy in the international system is the joule.\n"
-    "\n"
-    "The theory was first proposed in the early twentieth century, and although it was controversial at first, it is now generally accepted by scientists. "
-    "It makes several predictions that differ from those of the classical theory, particularly at very high speeds and in strong gravitational fields. Many"
-    " experiments have been performed to test these predictions, and so far all of the results have been in agreement with the theory. Nevertheless, some p"
-    "roblems remain unsolved, and research in this field is still very active.\n"
-    "\n"
-    "A computer is a machine that can be instructed to carry out sequences of arithmetic or logical operations automatically. Modern computers follow sets "
-    "of instructions called programs, which allow them to perform a wide range of tasks. The central processing unit reads the instructions from memory, on"
-    "e after another, and carries them out; the results are written back to memory, sent to an output device such as a screen or a printer, or passed over "
-    "a network to other machines. The first electronic digital computers were developed between 1940 and 1945. They were the size of a large room and used "
-    "as much power as several hundred personal computers of today.\n"
-    "\n"
-    "Software is usually divided into two kinds. System software, such as the operating system, manages the hardware and provides services to other program"
-    "s. Application software helps the user to do particular things: to write a letter, to keep accounts, to edit photographs, to play games or to search t"
-    "he web. A program is written by people in a programming language, and it is then translated by another program, called a compiler, into the simple ins"
-    "tructions which the machine understands.\n"
-    "\n"
-    "The film was directed by Michael Brown, produced by Peter Martin and released in the United States on December 14, 1994. It is based on the novel of t"
-    "he same name by the English author Alice Cooper, and it stars Thomas King, Julia Roberts Lee and David Young. The story follows a young lawyer who ret"
-    "urns to his home town after the death of his brother and slowly discovers that the official version of what happened there is not true. The film recei"
-    "ved mostly positive reviews from critics, who praised the acting and the music but felt that it was too long. It cost 18 million dollars to make and e"
-    "arned more than 95 million at the box office worldwide. It was nominated for three awards and won one, for best supporting actress.\n",
+    "The war had lasted for six years when the two kings at last agreed to meet. They came with only a few companions, unarmed, to a small island in the mi"
+    "ddle of the river, and talked from morning until evening. Neither trusted the other; both had lost brothers and sons. Yet by sunset they had settled t"
+    "he border, promised to exchange all prisoners, and decided that the great forest should belong to no one. The peace that was made that day was kept fo"
+    "r almost a hundred years, longer than any treaty written by lawyers and sealed with gold.\n"
+    "\n",
 
-    "\n"
-    "The band was formed in 1986 by singer John Miller and guitarist Paul Davis, who had been friends since school. Their first album was recorded in only "
-    "two weeks and sold about 5,000 copies, but the second, which was released in 1989, reached number one in Britain and number four in Canada. The group "
-    "split up in 1996 and came together again nine years later for a tour of Europe, Japan and Australia. Their songs have been used in several films and t"
-    "elevision shows, and they are often mentioned as a major influence by younger artists.\n"
-    "\n"
-    "The club plays its home games at the park on the west side of the city. It was founded in 1902 and joined the league in 1921. In its first season the "
-    "team finished third; it won the championship five times between 1932 and 1951, and has won the cup twice since then. The current manager is George Har"
-    "ris, and the captain is Daniel White, who has scored 74 goals in 212 games. The team traditionally plays in green and white, and its supporters are kn"
-    "own as the Rovers. The greatest rivals of the club are United, from the other side of the river.\n"
-    "\n"
-    "The black bear is the smallest and most common species of bear in North America. Adults are usually between 120 and 200 centimeters long and weigh fro"
-    "m 60 to 300 kilograms; males are larger than females. They eat almost anything they can find, including grass, roots, berries, insects, fish and small"
-    " animals, and they spend most of the winter asleep in a den. The young, normally two or three at a time, are born in January or February and stay with"
-    " their mother for about a year and a half. Although attacks on people are extremely rare, bears that have learned to look for human food near houses c"
-    "an become dangerous.\n"
-    "\n"
-    "The language belongs to the western branch of the family and is spoken by about eight million people, mainly in the north of the country and in the ne"
-    "ighboring districts. It is written in the Latin alphabet with four additional letters. Many of its words were borrowed from Latin and French, and more"
-    " recently from English. The oldest known text in the language is a legal document of the twelfth century. There are three main dialects, which differ "
-    "from each other in pronunciation and vocabulary, but speakers of one can generally understand the others without difficulty.\n"
-    "\n"
-    "The Democratic Party won the general election of 1992 with 43 percent of the vote and formed a government with the support of two smaller parties. The"
-    " new prime minister promised to reduce taxes, to improve public services and to create a hundred thousand jobs within four years. In 1995 the finance "
-    "minister resigned after a disagreement about the budget, and the following year the government lost its majority in the senate. The president then ask"
-    "ed the leader of the opposition to form a new government. Foreign policy changed little: the country continued to support the United Nations, and rela"
-    "tions with Germany, France, Spain, Italy, Poland, India, China and the Soviet Union's former members remained good.\n"
-    "\n"
-    "Christianity, Islam, Judaism, Hinduism and Buddhism are the religions with the largest number of followers in the world. In many countries the freedom"
-    " of religion is protected by law, although the rules are not everywhere the same. The Bible is divided into the Old Testament and the New Testament. I"
-    "n the beginning God created the heaven and the earth, it says; and the earth was without form, and void, and darkness was upon the face of the deep. A"
-    "nd God said, Let there be light: and there was light. The churches of the East and the West have been divided since the eleventh century, and the Prot"
-    "estant churches separated from the Roman Catholic Church in the sixteenth.\n"
-    "\n"
-    "The aircraft was developed in the late 1930s as a light bomber and first flew on 12 October 1938. More than 7,000 were built before production ended i"
-    "n 1945. It had a crew of three and was powered by two engines of 1,200 horsepower each, which gave it a maximum speed of 480 kilometers per hour and a"
-    " range of 1,900 kilometers. It was used by the air forces of nine countries, and it saw service in every theater of the Second World War. A small numb"
-    "er of the aircraft survive in museums, and two of them are still able to fly.\n"
-    "\n"
-    "The island is about 90 kilometers long and 30 kilometers wide, with a chain of mountains along the center. The highest point, at 1,842 meters above se"
-    "a level, is a volcano that last erupted in 1911. The soil on the eastern side is rich, and coffee, sugar, rice and fruit are grown there; the western "
-    "side is dry and thinly settled. Fishing is an important source of food and income. The first Europeans to reach the island were Portuguese sailors, wh"
-    "o landed on the south coast in 1507. It became a Dutch colony in 1658 and a British one in 1796, and it has been independent since 1964.\n"
-    "\n"
-    "A dictionary is a book that lists the words of a language in alphabetical order and explains their meaning. For each word it may also give the pronunc"
-    "iation, the part of speech, the origin of the word, and examples of how it is used. The first great dictionary of English was written by Samuel Johnso"
-    "n and appeared in 1755. An encyclopedia, on the other hand, gives information about things rather than about words.\n"
-    "\n"
-    "run, v. i. [Old English rinnan.] 1. To move quickly on foot, faster than in walking. 2. To flow, as a river or a liquid. 3. To be in action; to work, "
-    "as a machine. -- n. The act of running; a distance run; a series.\n"
-    "large, a. [French, from Latin largus.] Of great size; wide; not small; as, a large house; a large sum of money. Syn. -- Big; great; broad. See Great.\n"
     "\"Well, my dear,\" said the old man, putting down his pipe and looking at her over his glasses, \"I suppose you have heard the news?\"\n"
     "\n"
     "\"No, sir,\" she answered. \"I have heard nothing at all. I have been in the garden the whole morning.\"\n"
@@ -261,8 +241,7 @@ inline constexpr std::string_view kText[] = {
     "\n"
     "\"I don't understand it,\" she said without turning her head. \"If he was alive all this time, why didn't he write to us? Why did he let my mother wai"
     "t and wait, and never send her a single word? She used to go down to the gate every evening, you know, whatever the weather was. She always said that "
-    "he would come back. I can't forgive him for that, grandfather. I won't see him.\"\n",
-
+    "he would come back. I can't forgive him for that, grandfather. I won't see him.\"\n"
     "\n"
     "\"You mustn't talk like that,\" said the old gentleman gently. \"You don't know what he has been through. He's changed a good deal, poor fellow; his h"
     "air is quite white. He asked after you before he had even taken off his coat. 'And little Mary,' he said, 'how is little Mary?' I told him that little"
@@ -333,7 +312,8 @@ inline constexpr std::string_view kText[] = {
     "\n"
     "I have been thinking about what you said, and I guess you're right: it isn't worth the money. We could buy a used one instead, or simply wait until th"
     "e prices go down. What do you think? I'd really like to have it before the holidays, but there's no hurry. Anyway, we'll talk about it at the weekend."
-    " Give my love to the kids, and don't forget to call Mom, it's her birthday tomorrow!\n"
+    " Give my love to the kids, and don't forget to call Mom, it's her birthday tomorrow!\n",
+
     "\n"
     "LONDON (Reuters) - Shares fell sharply on Monday after the central bank said it would raise interest rates by half a percentage point, the largest inc"
     "rease in more than ten years. The index closed 2.3 percent lower at 6,114 points, while the dollar rose against the euro and the yen. \"Investors were"
@@ -348,8 +328,7 @@ inline constexpr std::string_view kText[] = {
     "\n"
     "The weather tomorrow will be mostly cloudy, with some rain in the afternoon and a strong wind from the south-west. Temperatures will reach 14 to 17 de"
     "grees, falling to 6 degrees during the night. On Wednesday it will be dry and sunny in most areas, but there may still be a few showers near the coast"
-    ".\n",
-
+    ".\n"
     "\n"
     "Preheat the oven to 180 degrees. Mix the flour, the sugar, the salt and the baking powder in a large bowl. Beat the eggs with the milk, add the melted"
     " butter, and stir the mixture slowly into the flour until it is smooth. Pour it into a round pan and bake for about 40 minutes, until the top is golde"
@@ -382,136 +361,131 @@ inline constexpr std::string_view kText[] = {
     "own before they can remember it; others learn best by listening and speaking. But nearly every teacher agrees on two things: you must practice every d"
     "ay, even if it is only for a quarter of an hour, and you must not be afraid of making mistakes. Reading easy books, watching films, listening to the r"
     "adio and talking with native speakers will help you more than long lists of rules.\n"
-    "\n"
-    "To be, or not to be, that is the question. All that glitters is not gold. Early to bed and early to rise makes a man healthy, wealthy and wise. When i"
-    "n the course of human events it becomes necessary for one people to dissolve the political bands which have connected them with another, a decent resp"
-    "ect to the opinions of mankind requires that they should declare the causes. We hold these truths to be self-evident, that all men are created equal, "
-    "that they have certain rights, that among these are life, liberty and the pursuit of happiness.\n"
+    "\n",
+
+    "Early to bed and early to rise makes a man healthy, wealthy and wise. All that glitters is not gold. Better late than never. The early bird catches th"
+    "e worm, but the second mouse gets the cheese. We hold these truths to be self-evident, that all men are created equal, that they have certain rights, "
+    "that among these are life, liberty and the pursuit of happiness. Everyone has the right to freedom of thought, to work, to rest and to education; no o"
+    "ne shall be held without good reason, and everyone is equal before the law.\n"
     "\n"
     "First, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth. One, two, three, four, five, six, seven, eight, nine, ten, eleven, twelve, "
     "thirteen, fifteen, twenty, thirty, forty, fifty, sixty, seventy, eighty, ninety, hundred, thousand, million. Monday, Tuesday, Wednesday, Thursday, Fri"
     "day, Saturday, Sunday. January, February, March, April, May, June, July, August, September, October, November, December. Red, orange, yellow, green, b"
     "lue, purple, brown, black, white, gray.\n"
-    "The company was originally founded in 1923 by two brothers, Frank and Arthur Williams, as a small shop selling radios and electrical equipment in San "
-    "Francisco, California. It moved its headquarters to Chicago, Illinois in 1931 and to Los Angeles in 1958. During the Second World War the firm produce"
-    "d radio equipment for the Navy and employed more than six thousand workers, many of them women. After several difficult years in the 1970s the busines"
-    "s was reorganized, and three of its five divisions were sold to a Japanese corporation. Today it is privately owned and has offices in Washington, Tex"
-    "as, Florida, Ontario and Mexico. In addition to its commercial products it has developed software for banks and for the film industry. Critics have ar"
-    "gued that the management paid too little attention to security, and in 2004 the company was accused of having hidden the results of its own tests; it "
-    "rejected these claims, and the case was eventually settled out of court.\n"
+    "The company was started in a garage by two friends who had met at college. At first they repaired radios and television sets; later they began to desi"
+    "gn equipment of their own. Today the business employs more than 3,000 people in eleven countries and develops software for hospitals, schools and airl"
+    "ines. Its products are known for their quality rather than for their low price. Last month the board announced that the chief executive will retire at"
+    " the end of the year, and that a new manager will be chosen from inside the organization.\n"
     "\n"
-    "The team was led by head coach Jim Taylor in his fourth season. They finished the regular season with a record of ten wins and six losses, second in t"
-    "heir division, and reached the playoffs for the first time since 1987. In the opening game they defeated Dallas 27-10, but they lost the next one to P"
-    "ittsburgh in the final seconds. The star of the season was quarterback Joe Allen, a former college player from Ohio who had previously played for Phil"
-    "adelphia; he set a new team record with 31 touchdown passes and was named player of the year. Two players were injured, and one retired at the end of "
-    "the season. The stadium holds 62,000 people, and most home games were sold out.\n"
+    "Our team is looking for an experienced engineer who likes to solve complex problems. You will be involved in every stage of a project, from the first "
+    "idea to the final product, and you will work closely with designers, researchers and customers. We offer flexible hours, a competitive salary, and the"
+    " opportunity to learn new skills. Knowledge of a second language is an advantage but not a requirement. If you are interested, please send us your res"
+    "ume and a short letter in which you explain why you would like to join us.\n"
     "\n"
-    "Her debut album, which combined traditional folk music with modern dance rhythms, appeared in September 1998 and sold over two million copies worldwid"
-    "e. The first single was a huge success and topped the charts in twelve countries, including Sweden, Norway, Ireland and the Netherlands. Critics gener"
-    "ally gave it favorable reviews; one magazine described her voice as \"soft, clear and extremely powerful\". The second album was less successful comme"
-    "rcially, although many fans consider it her best work. She wrote most of the songs herself, played the piano and the guitar, and also directed three o"
-    "f the music videos. In 2003 she took a break from recording to raise her daughter. She has since appeared as an actress in two television series and i"
-    "n a musical on Broadway.\n"
+    "A good teacher does more than pass on facts. She listens, asks questions, and lets her students discover the answers for themselves. She knows which o"
+    "f them need encouragement and which need a challenge, and she is patient with both. In many schools, unfortunately, classes are so large that there is"
+    " hardly any time for individual attention. Studies have shown that smaller classes improve results, particularly for young children and for those whos"
+    "e parents had little education. The effect is moderate, but it can still be seen ten years later.\n"
     "\n"
-    "The series takes place in the distant future, when humans have settled hundreds of planets across the galaxy. The main character, a young pilot named "
-    "Alex, discovers an ancient alien space ship on a moon and is attacked by a mysterious enemy. With the help of his friends - a robot, a doctor and a th"
-    "ief called Max - he attempts to stop an evil emperor from using a powerful weapon to destroy the Earth. Each episode is about 45 minutes long. The sho"
-    "w was cancelled after its third season because of the high cost of production, but it has remained popular, and the complete series was released on DV"
-    "D in 2006. Several novels, comic books and video games based on the characters have been published. In the game, the player controls a group of up to "
-    "four characters who fight monsters, solve puzzles and gain experience points; when all of the enemies in a level are killed, the next level begins.\n",
+    "The project will be carried out in three phases. In the first phase, which begins in March, we will collect data on traffic, noise and air quality at "
+    "twenty locations throughout the city. The second phase includes the design of two new bus lines and a separate track for bicycles. Construction is exp"
+    "ected to start in the following summer and to be completed within eighteen months. The estimated cost is 12.4 million dollars, of which the federal go"
+    "vernment will contribute one half. Residents who wish to express their opinion may do so at the public hearing on May 20.\n"
+    "\n"
+    "The museum is located on the second floor of the old customs house, directly opposite the main railway station. It contains a remarkable collection of"
+    " maps, instruments and models of ships, some of which are more than four hundred years old. Guided tours are available in English, French and Spanish "
+    "and last approximately ninety minutes. Admission is free for children under twelve. Please leave large bags at the entrance, and do not touch the obje"
+    "cts or take photographs with a flash.\n"
+    "\n"
+    "He was the youngest of five children and grew up in a village without a school. His mother taught him to read, using an old newspaper and a book of so"
+    "ngs. At fourteen he went to the capital, where he worked during the day in a printing shop and studied at night. He became first a journalist, then a "
+    "member of parliament, and finally minister of education; under his direction more than two thousand schools were opened, most of them in poor areas. H"
+    "e never forgot where he came from. \"Everything I am,\" he used to say, \"I owe to a woman who had no shoes.\"\n"
+    "\n"
+    "The band played its first concert in front of thirty people, most of them relatives. Three years later their second album reached the top of the chart"
+    "s, and they were touring from one end of the continent to the other. What made their music popular was the unusual combination of a deep, almost rough"
+    " voice with light rhythms and very simple words. The critics were divided: some called it the most original sound of the decade, others found it borin"
+    "g. When the group broke up, the drummer opened a restaurant, and the singer went on to a successful career in film.\n"
+    "\n"
+    "It was not an easy match for the home team. They lost their captain through injury after only ten minutes, and just before the break the visitors scor"
+    "ed the opening goal. In the second half, however, the crowd saw a completely different game. The young forward, who had been on the field for less tha"
+    "n five minutes, headed the ball into the net, and shortly before the final whistle he scored again from a distance of twenty yards. \"We never stopped"
+    " believing,\" the coach said afterwards. With this victory the club moves up to third place in the league.\n"
+    "\n"
+    "The central processing unit reads instructions from memory, one after another, and carries them out. Because memory is much slower than the processor,"
+    " small amounts of data that are used frequently are kept in a faster storage area called a cache. A modern chip contains several cores, each of which "
+    "can run a separate program, and special units for graphics and for the protection of secret keys. The more work can be divided into independent parts,"
+    " the greater the benefit. A task whose steps depend on one another gains nothing from additional cores.\n"
+    "\n"
+    "Privacy on the internet is a growing concern. Many web sites record which pages you visit, how long you stay and what you buy, and sell this informati"
+    "on to advertising companies. You can protect yourself by using a different password for every account, by installing updates as soon as they are avail"
+    "able, and by refusing requests for personal details that are not really necessary. Be careful with unexpected messages, even if they appear to come fr"
+    "om someone you trust: do not open the attached files, and never enter your credit card number on a page that you reached through a link.\n"
+    "\n"
+    "In this paper we present a new method for estimating the age of trees without cutting them down. The approach is based on sound: a short signal is sen"
+    "t through the trunk, and its speed is measured in several directions. We tested the method on 160 trees of known age and compared the results with tho"
+    "se of three existing techniques. The average error was 4.1 years, significantly less than that of the best earlier method (7.6 years). The equipment i"
+    "s cheap and light, and a single measurement takes less than two minutes. Possible applications include the management of forests and the study of clim"
+    "ate change.\n",
 
     "\n"
-    "The empire reached its greatest extent under the emperor's grandson, who conquered Egypt, Syria and large areas of central Asia. He divided the empire"
-    " into twenty provinces, each ruled by a governor, and built roads which connected all the major cities. Trade with India and China increased greatly, "
-    "and the capital became one of the richest and most beautiful cities of the ancient world. Greek remained the language of education and science, while "
-    "Latin was used in law and in the army. In later centuries the empire slowly became weaker because of civil wars, high taxes and the constant attacks o"
-    "f northern tribes. The western half finally collapsed in the fifth century; the eastern half continued to exist for almost a thousand years. Historian"
-    "s still disagree about the reasons for the fall of Rome, and various theories have been suggested.\n"
+    "Let n be a positive integer, and suppose that the statement is true for every number smaller than n. If n is even, we can write n = 2m, where m is sma"
+    "ller than n, and the result follows at once. If n is odd, then n + 1 is even, and the same argument applies to its half. Therefore the statement holds"
+    " for all positive integers. Note that the proof does not tell us how many steps are required; it only shows that their number is finite. A more carefu"
+    "l analysis gives an upper limit of twice the number of binary digits of n.\n"
     "\n"
-    "Philosophy is the study of general questions about existence, knowledge, reason, mind and language. The word comes from the Greek and literally means "
-    "\"love of wisdom\". Philosophers have attempted to answer such questions as: What is truth? How do we know what we know? Is the mind different from th"
-    "e brain? What makes an action right or wrong? Do human beings have free will, or are all of their decisions determined by causes beyond their control?"
-    " The answers have varied widely between different schools and different periods. In the Middle Ages philosophy was closely related to religion; since "
-    "the seventeenth century it has been strongly influenced by the natural sciences. Political philosophy deals with concepts such as justice, property, p"
-    "ower, equality and the relationship between the individual and the state.\n"
-    "\n"
-    "Evolution is the change in the characteristics of populations over many generations. Individuals of a species differ from one another, and some of the"
-    "se differences are passed from parents to their children through genes. Those individuals whose features help them to survive in their environment ten"
-    "d to produce more young, so that the useful features become more common with time. This process, known as natural selection, was first explained in de"
-    "tail by Charles Darwin in 1859. All living things on the planet, from bacteria and plants to birds, dogs and humans, are descended from common ancesto"
-    "rs that lived more than three billion years ago. Evidence for evolution comes from fossils, from the geographic distribution of species, from the comp"
-    "arison of body structures and, more recently, from the study of DNA and proteins.\n"
-    "\n"
-    "Water is a chemical compound of hydrogen and oxygen. At normal pressure it is liquid between 0 and 100 degrees Celsius; below that temperature it free"
-    "zes to ice, and above it turns into steam. Metals such as iron, copper, silver, gold, lead and aluminum conduct heat and electric current well, while "
-    "glass, wood and most plastics do not. Acids react with many metals to produce salts and hydrogen gas. The atomic number of an element is the number of"
-    " protons in its nucleus; the number of electrons determines how it will react with other elements.\n"
-    "\n"
-    "The economy of the country depends mainly on agriculture, mining and the export of oil and natural gas. The gross domestic product grew by 4.2 percent"
-    " in 2007, but nearly 30 percent of the inhabitants live in poverty and the unemployment rate remains high, particularly among young people. The countr"
-    "y is divided into nine administrative regions and 74 municipalities. The president is the head of state and commander of the armed forces, and is elec"
-    "ted for a term of five years; the parliament consists of two chambers with 60 and 180 members. The official languages are English and Spanish. About 8"
-    "8 percent of the citizens are Christians, 6 percent are Muslims, and the rest follow traditional beliefs or have no religion. Nearly all children atte"
-    "nd primary school, but only half of them continue their education beyond the age of fifteen.\n"
-    "\n"
-    "The highway begins at an interchange with Interstate 80 near the southwest corner of the city, runs north past the airport, crosses the Columbia River"
-    " and ends at the state border. It has four lanes for most of its length. Construction started in 1961, and the last section was opened to traffic on O"
-    "ctober 4, 1969. An average of 41,000 vehicles per day used the road in 2010. The subway line, which runs parallel to the highway, has eleven stations "
-    "and carries around 90,000 passengers on a typical day. There are also regular bus services to the surrounding towns and a ferry to the island. The nea"
-    "rest international airport is located 35 km to the southeast.\n"
-    "\n"
-    "The court ruled by a vote of seven to two that the law violated the Constitution. Writing for the majority, Justice Stewart said that the state may no"
-    "t punish a person for expressing an opinion, however unpopular, unless there is an immediate danger of violence. The two judges who disagreed argued t"
-    "hat the legislature, not the court, was the proper place to decide such matters. The decision was criticized by conservative politicians, but it was w"
-    "elcomed by civil rights organizations. The case is often cited as an example of the influence of the federal courts on social policy.\n"
-    "\n"
-    "He studied painting at the academy of arts in Paris and later in Vienna, where he became friends with several leading artists and writers. His early w"
-    "orks show the influence of the Dutch masters; in the 1890s he developed a more personal style with bright colors and simple forms. Although he was har"
-    "dly known outside his own country during his lifetime, his pictures are now exhibited in galleries in London, New York, Berlin, Moscow and Tokyo. In 1"
-    "999 one of his landscapes was sold at auction for 3.4 million pounds. He also designed furniture and jewelry, and illustrated a number of books for ch"
-    "ildren. He never married. He suffered from severe depression, and in 1912 he committed suicide.\n"
-    "\n"
-    "The attack took place on the morning of September 11. The terrorists had planned the operation for more than two years, and intelligence agencies had "
-    "received several warnings, but these were not taken seriously. In the days that followed, the government introduced new security measures at airports,"
-    " and thousands of volunteers helped to search for the missing. The president addressed the nation on television. \"Those who are responsible will be f"
-    "ound and brought to justice,\" he said. An independent commission was appointed to investigate the event; its report, which was published in 2004, cri"
-    "ticized the lack of communication between the various agencies.\n"
-    "\n"
-    "I feel that this is getting out of hand. If you look at the history of the page you will see that I tried to discuss the problem on the talk page firs"
-    "t, but nobody responded. I don't want to start a fight, and I'm not claiming that my version is perfect, but simply reverting everything isn't helpful"
-    " either. Could someone who knows the subject please take a look? I think the article should mention both points of view and give sources for them. Per"
-    "sonally, I agree with the previous comment: the section is far too long, some of it is just trivia, and it doesn't really belong here. Maybe we could "
-    "merge it with the other article, or move it to a separate page. Anyway, thanks for your work. -- Peter 14:22, 9 Aug 2005 (UTC)\n",
-
+    "What does it mean to know something? We usually say that we know a thing if we believe it, if it is true, and if we have good reasons for believing it"
+    ". But suppose that a clock stopped exactly twelve hours ago, and that you look at it now and read the correct time. Your belief is true, and it rests "
+    "on what is normally an excellent reason; and yet most of us would hesitate to call it knowledge. The difficulty is not merely a matter of words. It co"
+    "ncerns the relation between our minds and the world, and philosophers have never reached complete agreement about it.\n"
     "\n"
     "There is something deeply human in the desire to collect things. One man fills his house with old clocks, another with stamps, books or butterflies; a"
-    " third collects nothing but memories, and perhaps he is the wisest of them, since memories need no shelves. I once knew a woman who kept every letter "
-    "she had ever received, tied up in bundles by year, and who could tell you at any moment what her aunt had written to her in the spring of 1911. When I"
-    " asked her whether she ever read them again, she laughed. \"Never,\" she said. \"But suppose there were a fire! What would I have left to prove that I"
-    " had been young?\"\n"
+    " third collects nothing but memories, and perhaps he is the wisest of them, since memories need no shelves. I once knew a lady who kept every letter s"
+    "he had ever received, tied up in bundles according to the year. She never read them again. \"It is enough,\" she told me, \"to know that they are ther"
+    "e.\" At the time I laughed at her; now that I am older, I am no longer so certain.\n"
     "\n"
-    "It is a truth not often admitted that most of our decisions are made long before we are aware of them. We say that we are still considering the matter"
-    "; we weigh the advantages and the disadvantages; we ask our friends for advice, and are secretly annoyed when they give it. But somewhere below the su"
-    "rface the thing is already settled, and all that remains is to find good reasons for it. Of course, there are exceptions. Now and then somebody really"
-    " does change his mind, and it is always an extraordinary sight, like seeing a river stop, hesitate, and begin to flow uphill.\n"
+    "It was almost dark when they reached the edge of the forest. The horse was tired, and so was the boy, who had been silent for the last hour. \"We ough"
+    "t to stop here,\" said his uncle, pointing toward a low building with a broken roof. \"There is no other shelter for miles.\" The door hung open. Insi"
+    "de, the floor was covered with leaves, but the walls were dry, and somebody had left a heap of wood beside the hearth. Before long a small fire was bu"
+    "rning, and its light touched their faces, their wet cloaks, and the old sword that lay between them.\n"
+    "\n"
+    "\"You should not have come back,\" said the queen quietly. She did not turn from the window. \"I had no choice, my lady,\" the soldier replied, and he"
+    " bowed his head. \"They have crossed the mountains, ten thousand of them. In three days they will stand before the gates.\" For a moment nothing could"
+    " be heard but the wind and the distant sound of the sea. Then she drew a deep breath and straightened her shoulders. \"Three days,\" she said. \"Very "
+    "well. A great deal may be done in three days. Wake the council, and let the bells be rung.\"\n"
     "\n"
     "\"Get out of here!\" he yelled. \"Go on, move!\" Nobody moved. Jack looked at Sarah, and Sarah looked at the floor. Outside, a car door slammed, and t"
-    "hen they heard footsteps on the gravel, slow and heavy, coming closer. \"Too late,\" whispered Jack. He grabbed the bag, pushed the girl through the k"
-    "itchen door and followed her into the yard. It was pitch dark. Somewhere to the right there had to be a hole in the fence; he'd seen it that afternoon"
-    ". \"Okay,\" he said, trying to keep his voice steady, \"listen to me. When I say run, you run, and you don't look back. Got it?\" She nodded. Her hand"
-    "s were shaking. \"What about you?\" she asked. \"I'll be right behind you,\" he lied.\n"
+    "hen they heard footsteps on the gravel, slow and heavy, coming closer. \"Too late,\" whispered Jack. He grabbed the bag, pushed her toward the back st"
+    "airs and switched off the light. \"When I say run, you run, okay? Don't wait for me.\" She nodded. Her hands were shaking. \"What about you?\" she ask"
+    "ed. \"I'll be right behind you,\" he lied.\n"
     "\n"
-    "And it came to pass in those days, that he went out into a mountain to pray, and continued all night in prayer to God. And when it was day, he called "
-    "unto him his disciples: and of them he chose twelve, whom also he named apostles. The LORD is my shepherd; I shall not want. He maketh me to lie down "
-    "in green pastures: he leadeth me beside the still waters. Thou shalt not kill. Thou shalt not steal. Honour thy father and thy mother, that thy days m"
-    "ay be long upon the land which the LORD thy God giveth thee.\n"
+    "It's me again. I tried what you suggested, but it didn't help: the screen still goes black after a few seconds, and then the whole thing restarts. I h"
+    "aven't changed anything since last week, except that I installed a new printer. My brother thinks it's the power supply, but he isn't an expert either"
+    ". Has anybody else seen this? I can't afford a new machine right now, and I really need the pictures that are on it. Any advice would be greatly appre"
+    "ciated. Sorry if this has been asked before, and thanks in advance!\n"
     "\n"
-    "What, art thou mad, my friend? Hast thou forgot\n"
-    "The oath thou swor'st to me but yesternight?\n"
-    "Nay, never shake thy head: thine eyes do speak\n"
-    "What thy false tongue would hide. O, get thee gone!\n"
-    "I loved thee once; and, by my troth, good sir,\n"
-    "'Tis pity that I must not love thee still.\n"
+    "I bought these shoes two months ago and wear them almost every day. They are light, comfortable and surprisingly warm, and they still look like new. T"
+    "he only thing I don't like is the color, which is darker than it appears in the picture. The size is correct, but if you have wide feet you should per"
+    "haps order half a size larger. Delivery took four days, and the box arrived in perfect condition. For this price you won't find anything better. I wou"
+    "ld definitely buy them again: four stars out of five.\n"
+    "\n"
+    "account: a record of money received and paid; also, a description of something that happened. See also balance, budget.\n"
+    "address: the place where a person lives or a business can be found; in a computer, the number of a place in memory.\n"
+    "agreement (noun): a promise or contract made by two or more people. Example: \"They signed an agreement to share the costs.\"\n"
+    "\n"
+    "Q: How do I change my password? A: Sign in, open your profile, choose \"Security\" and enter the old password and then the new one twice. Q: Can I get"
+    " my money back? A: Yes. If you are not satisfied, you can return the product within 30 days, and we will refund the full price. Q: Is my personal info"
+    "rmation safe? A: We never sell or share your data with third parties. For details, see our privacy policy and the terms of service. If you did not rec"
+    "eive the message, check your spam folder or contact our support team.\n"
+    "\n"
+    "The evening comes, the wind is still,\n"
+    "The lights go out along the hill,\n"
+    "And all the birds that sang today\n"
+    "Have closed their wings and gone away.\n"
+    "O sleep, my child, the night is long,\n"
+    "And I will sing you one more song.\n"
+    "\n",
+
     "<!DOCTYPE html>\n"
     "<html lang=\"en\">\n"
     "<head>\n"
@@ -616,8 +590,7 @@ inline constexpr std::string_view kText[] = {
     "  </dependencies>\n"
     "</configuration>\n"
     "\n"
-    "<?xml version=\"1.0\"?>\n",
-
+    "<?xml version=\"1.0\"?>\n"
     "<catalog>\n"
     "  <book id=\"b101\">\n"
     "    <author>Smith, John</author>\n"
@@ -626,81 +599,68 @@ inline constexpr std::string_view kText[] = {
     "    <publisher>University Press</publisher>\n"
     "    <price currency=\"USD\">24.95</price>\n"
     "    <isbn>0-19-853453-1</isbn>\n"
+    "  </book>\n",
+
+    "  <book id=\"b102\">\n"
+    "    <author>Brown, Anna</author>\n"
+    "    <title>Cooking for Two</title>\n"
+    "    <year>2004</year>\n"
+    "    <publisher>Garden Books</publisher>\n"
+    "    <price currency=\"EUR\">17.50</price>\n"
     "  </book>\n"
-    "  <PLAY><ACT><TITLE>ACT I</TITLE><SCENE><TITLE>SCENE I. A street.</TITLE>\n"
-    "  <SPEECH><SPEAKER>First Lord</SPEAKER><LINE>My lord, the king is come; I pray you, go.</LINE><LINE>What says he, sir? Speak, for thou hast my ear.</L"
-    "INE></SPEECH></SCENE></ACT></PLAY>\n"
     "</catalog>\n"
     "\n"
-    "  <page>\n"
-    "    <title>Northern Railway</title>\n"
-    "    <id>24817</id>\n"
-    "    <revision>\n"
-    "      <id>41873205</id>\n"
-    "      <timestamp>2006-02-19T11:42:08Z</timestamp>\n"
-    "      <contributor>\n"
-    "        <username>Walker</username>\n"
-    "        <id>30655</id>\n"
-    "      </contributor>\n"
-    "      <minor />\n"
-    "      <comment>/* History */ fixed link</comment>\n"
-    "      <text xml:space=\"preserve\">{{Infobox Company\n"
-    "| name = Northern Railway\n"
-    "| image = [[Image:Northern logo.png|200px]]\n"
-    "| type = [[Public company|Public]]\n"
-    "| founded = [[1846]]\n"
-    "| location = [[Leeds]], [[England]]\n"
-    "}}\n"
-    "The '''Northern Railway''' was a [[railway]] company in the north of [[England]], which existed from [[1846]] to [[1922]]. It was one of the largest r"
-    "ailway companies in the [[United Kingdom]].\n"
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+    "<feed xmlns=\"http://www.w3.org/2005/Atom\">\n"
+    "  <title>Example News</title>\n"
+    "  <link href=\"https://www.example.org/news/\" rel=\"alternate\" type=\"text/html\"/>\n"
+    "  <updated>2018-12-13T18:30:02Z</updated>\n"
+    "  <author><name>John Smith</name></author>\n"
+    "  <id>urn:uuid:60a76c80-d399-11d9-b93c-0003939e0af6</id>\n"
+    "  <entry>\n"
+    "    <title type=\"text\">Version 2.4 released</title>\n"
+    "    <link href=\"https://www.example.org/news/2018/12/13/release.html\"/>\n"
+    "    <published>2018-12-13T08:15:00Z</published>\n"
+    "    <category term=\"release\"/>\n"
+    "    <summary type=\"html\">&lt;p&gt;The new version is &lt;b&gt;faster&lt;/b&gt; and fixes several problems.&lt;/p&gt;</summary>\n"
+    "    <content type=\"xhtml\" xml:lang=\"en\"><![CDATA[Read the full text on our web site.]]></content>\n"
+    "  </entry>\n"
+    "</feed>\n"
     "\n"
-    "==History==\n"
-    "The company was formed on [[July 1]], [[1846]], by the merger of three smaller companies. By [[1870]] it owned more than 500 [[mile]]s of line. In the"
-    " [[19th century]] it was known for its ''green'' engines.&lt;ref&gt;{{cite book | last = Hughes | first = Edward | title = Railways of the North | pub"
-    "lisher = Penguin | year = 1969 | pages = 112-118 }}&lt;/ref&gt;\n"
+    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+    "<plist version=\"1.0\">\n"
+    "<dict>\n"
+    "\t<key>CFBundleIdentifier</key>\n"
+    "\t<string>com.example.app</string>\n"
+    "\t<key>CFBundleShortVersionString</key>\n"
+    "\t<string>1.0.2</string>\n"
+    "\t<key>NSHighResolutionCapable</key>\n"
+    "\t<true/>\n"
+    "\t<key>LSMinimumSystemVersion</key>\n"
+    "\t<string>10.13</string>\n"
+    "\t<key>Items</key>\n"
+    "\t<array>\n"
+    "\t\t<integer>1</integer>\n"
+    "\t\t<false/>\n"
+    "\t</array>\n"
+    "</dict>\n"
+    "</plist>\n"
     "\n"
-    "===Accidents===\n"
-    "* [[March 3]], [[1868]] - two people were killed at [[York]].\n"
-    "* [[1905]] - a train ran into the station at high speed.\n"
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\">\n"
+    "  <defs><linearGradient id=\"a\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop offset=\"0\" stop-color=\"#fff\"/></linearGradient></defs>\n"
+    "  <g fill=\"none\" stroke=\"#333333\" stroke-width=\"2\" transform=\"translate(4 8)\">\n"
+    "    <path d=\"M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5\"/>\n"
+    "    <rect x=\"3\" y=\"4.5\" width=\"18\" height=\"16\" rx=\"2\" style=\"fill:#e0e0e0;fill-opacity:1\"/>\n"
+    "    <circle cx=\"12\" cy=\"12\" r=\"3\"/>\n"
+    "    <text x=\"50%\" y=\"50%\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"12\">Label</text>\n"
+    "  </g>\n"
+    "</svg>\n"
     "\n"
-    "==See also==\n"
-    "* [[List of railway companies]]\n"
-    "* [[Rail transport in Great Britain]]\n"
-    "\n"
-    "==References==\n"
-    "&lt;references/&gt;\n"
-    "\n"
-    "==External links==\n"
-    "*[http://www.example.co.uk/railways/ The Railway Society]\n"
-    "*[http://www.bbc.co.uk/history/ History pages] at the BBC\n"
-    "\n"
-    "{{UK-rail-stub}}\n"
-    "[[Category:Railway companies of England]]\n"
-    "[[Category:1846 establishments]]\n"
-    "[[de:Northern Railway]]\n"
-    "[[fr:Northern Railway]]</text>\n"
-    "    </revision>\n"
-    "  </page>\n"
-    "  <page>\n"
-    "    <title>Northern railways</title>\n"
-    "    <id>24818</id>\n"
-    "    <redirect />\n"
-    "    <revision>\n"
-    "      <id>15900676</id>\n"
-    "      <timestamp>2002-08-05T17:20:51Z</timestamp>\n"
-    "      <contributor>\n"
-    "        <ip>62.253.64.7</ip>\n"
-    "      </contributor>\n"
-    "      <text xml:space=\"preserve\">#REDIRECT [[Northern Railway]]</text>\n"
-    "    </revision>\n"
-    "  </page>\n"
-    "{| class=\"wikitable\" align=\"center\"\n"
-    "! Year !! Population !! Change\n"
-    "|-\n"
-    "| 1991 || 4,512 || +3.1%\n"
-    "|-\n"
-    "| 2001 || 4,870 || +7.9%\n"
-    "|}\n"
+    "Year,Population,Change\n"
+    "1991,4512,+3.1%\n"
+    "2001,4870,+7.9%\n"
+    "2011,5236,+7.5%\n",
+
     "\n"
     "# Project Name\n"
     "\n"
@@ -866,8 +826,7 @@ inline constexpr std::string_view kText[] = {
     "language = en\n"
     "log_file = /var/log/example.log\n"
     "log_level = info\n"
-    "max_connections = 100\n",
-
+    "max_connections = 100\n"
     "\n"
     "[network]\n"
     "host = 127.0.0.1\n"
@@ -941,7 +900,8 @@ inline constexpr std::string_view kText[] = {
     ".SH \"SEE ALSO\"\n"
     ".BR cat (1),\n"
     ".BR open (2)\n"
-    ".Dd March 8, 2006\n"
+    ".Dd March 8, 2006\n",
+
     ".Dt EXAMPLE 3\n"
     ".Os\n"
     ".Sh NAME\n"
@@ -1080,8 +1040,7 @@ inline constexpr std::string_view kText[] = {
     "\n"
     "/*\n"
     "** CAPI3REF: Declare The Schema Of A Virtual Table\n"
-    "**\n",
-
+    "**\n"
     "** ^The [xCreate] and [xConnect] methods of a\n"
     "** [virtual table module] call this interface\n"
     "** to declare the format (the names and datatypes of the columns) of\n"
@@ -1135,7 +1094,8 @@ inline constexpr std::string_view kText[] = {
     "**\n"
     "** See [sqlite3_pcache_methods2] for additional information.\n"
     "*/\n"
-    "typedef struct sqlite3_pcache sqlite3_pcache;\n"
+    "typedef struct sqlite3_pcache sqlite3_pcache;\n",
+
     "\n"
     "/*\n"
     "** CAPI3REF: Error Logging Interface\n"
@@ -1247,8 +1207,7 @@ inline constexpr std::string_view kText[] = {
     ");\n"
     "\n"
     "/*\n"
-    "** CAPI3REF: Add A Single Change To A Changegroup\n",
-
+    "** CAPI3REF: Add A Single Change To A Changegroup\n"
     "** METHOD: sqlite3_changegroup\n"
     "**\n"
     "** This function adds the single change currently indicated by the iterator\n"
@@ -1297,7 +1256,8 @@ inline constexpr std::string_view kText[] = {
     "This function returns a pointer to the first element that matches the given key, or NULL if no such element exists. The caller is responsible for free"
     "ing the returned memory. If the length is negative, the string must be null-terminated. The behavior is undefined if the two buffers overlap. This fun"
     "ction is not thread-safe: callers must make sure that no other thread modifies the object while it is running. It was deprecated in version 3.2 and wi"
-    "ll be removed in a future release; new code should use the replacement described below.\n"
+    "ll be removed in a future release; new code should use the replacement described below.\n",
+
     "\n"
     "The following example shows how to create a new object, set its attributes and write it to a file. For compatibility with older versions, the old name"
     " is still supported, but it is no longer documented and should not be used in new applications. Note that the order of the parameters has changed. See"
@@ -1342,8 +1302,7 @@ inline constexpr std::string_view kText[] = {
     "A transaction groups several operations into a single unit: either all of them succeed, or none of them has any effect. If the database is locked by a"
     "nother connection, the statement fails with an error and the application should try again later. An index makes it faster to find rows by the value of"
     " a column, at the cost of additional disk space and slower updates. The query optimizer chooses the best plan automatically, based on statistics about"
-    " the contents of the tables.\n",
-
+    " the contents of the tables.\n"
     "\n"
     "Bugs and limitations: large files are read completely into memory. The program does not check whether the output file already exists; use the -i optio"
     "n to be asked before a file is overwritten. Symbolic links are followed unless -P is specified. Please report bugs to the mailing list, and include th"
@@ -1382,7 +1341,8 @@ inline constexpr std::string_view kText[] = {
     "\n"
     "    pthread_mutex_lock(&ctx->lock);\n"
     "    while (!ctx->finished && ctx->num_items == 0)\n"
-    "        pthread_cond_wait(&ctx->cond, &ctx->lock);\n"
+    "        pthread_cond_wait(&ctx->cond, &ctx->lock);\n",
+
     "    pthread_mutex_unlock(&ctx->lock);\n"
     "    for (i = 0; i < ctx->length; i += 4) {\n"
     "        uint32_t value = (uint32_t)src[i] | ((uint32_t)src[i + 1] << 8) | ((uint32_t)src[i + 2] << 16) | ((uint32_t)src[i + 3] << 24);\n"
@@ -1511,8 +1471,7 @@ inline constexpr std::string_view kText[] = {
     " */\n"
     "\n"
     "// Permission is hereby granted, free of charge, to any person obtaining a copy\n"
-    "// of this software and associated documentation files (the \"Software\"), to deal\n",
-
+    "// of this software and associated documentation files (the \"Software\"), to deal\n"
     "// in the Software without restriction, including without limitation the rights\n"
     "// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n"
     "// copies of the Software, and to permit persons to whom the Software is\n"
@@ -1552,7 +1511,8 @@ inline constexpr std::string_view kText[] = {
     "# GNU General Public License for more details.\n"
     "# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
     "\n"
-    "#ifndef EXAMPLE_LIST_H\n"
+    "#ifndef EXAMPLE_LIST_H\n",
+
     "#define EXAMPLE_LIST_H\n"
     "\n"
     "#include <stddef.h>\n"
@@ -1777,8 +1737,7 @@ inline constexpr std::string_view kText[] = {
     "\n"
     "    Args:\n"
     "        name: the name of the record.\n"
-    "        values: a dictionary of values, or None.\n",
-
+    "        values: a dictionary of values, or None.\n"
     "    \"\"\"\n"
     "\n"
     "    def __init__(self, name: str, values: Optional[Dict[str, Any]] = None) -> None:\n"
@@ -1831,7 +1790,8 @@ inline constexpr std::string_view kText[] = {
     "    parser.add_argument(\"-v\", \"--verbose\", action=\"store_true\", default=False)\n"
     "    args = parser.parse_args()\n"
     "    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), args.path)\n"
-    "    if not os.path.exists(path):\n"
+    "    if not os.path.exists(path):\n",
+
     "        sys.exit(1)\n"
     "    data = np.zeros((10, 3), dtype=np.float32)\n"
     "    counts = {k: len(v) for k, v in groups.items() if v is not None}\n"
@@ -2034,8 +1994,7 @@ inline constexpr std::string_view kText[] = {
     "find_package(Threads REQUIRED)\n"
     "add_library(example STATIC src/list.c src/util.c)\n"
     "target_include_directories(example PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)\n"
-    "target_link_libraries(example PRIVATE Threads::Threads)\n",
-
+    "target_link_libraries(example PRIVATE Threads::Threads)\n"
     "install(TARGETS example DESTINATION lib)\n"
     "\n"
     "-- Tables of the shop\n"
@@ -2099,7 +2058,8 @@ inline constexpr std::string_view kText[] = {
     "    open(my $fh, '<', $self->{file}) or die \"Cannot open $self->{file}: $!\";\n"
     "    while (my $line = <$fh>) {\n"
     "        chomp $line;\n"
-    "        next if $line =~ /^\\s*(#|$)/;\n"
+    "        next if $line =~ /^\\s*(#|$)/;\n",
+
     "        push @{ $self->{lines} }, split(/\\s+/, $line);\n"
     "    }\n"
     "    close($fh);\n"
@@ -2205,187 +2165,176 @@ inline constexpr std::string_view kText[] = {
 
 // The class tree of the separators, as the code writes one.
 inline constexpr std::array<std::uint8_t, 129> kSeparatorTree = {
-    64, 1, 1, 4, 1, 4, 0, 5, 2, 5, 1, 5, 0, 6, 1, 6, 1, 6, 1, 6, 0, 6, 1, 6, 1, 6, 1, 7, 1, 7, 1, 7,
-    1, 7, 1, 7, 1, 8, 1, 8, 1, 7, 1, 8, 1, 8, 1, 7, 1, 8, 1, 8, 1, 8, 1, 8, 1, 8, 1, 8, 1, 8, 1, 8,
+    64, 1, 1, 4, 1, 5, 0, 5, 2, 5, 1, 5, 0, 5, 1, 5, 1, 6, 1, 6, 1, 6, 0, 7, 1, 7, 1, 6, 1, 7, 1, 7,
+    1, 7, 1, 7, 1, 7, 1, 7, 1, 7, 1, 8, 1, 8, 1, 7, 1, 8, 1, 8, 1, 8, 1, 8, 1, 8, 1, 8, 1, 8, 1, 8,
     1, 8, 1, 8, 1, 8, 1, 9, 1, 9, 1, 8, 1, 9, 1, 9, 1, 8, 1, 9, 1, 9, 1, 8, 1, 9, 1, 9, 1, 9, 1, 9,
     1, 9, 1, 9, 1, 9, 1, 9, 1, 9, 1, 9, 1, 9, 1, 9, 1, 9, 1, 10, 1, 10, 1, 9, 1, 9, 1, 9, 1, 10, 1, 10,
     1};
 
 // The class of every separator, in the order they first come.
-inline constexpr std::array<std::uint8_t, 850> kSeparatorClasses = {
-    10, 0, 6, 4, 55, 1, 2, 63, 5, 19, 14, 18, 34, 16, 3, 56, 5, 29, 25, 2, 27, 2, 40, 5, 5, 5, 2, 2, 5, 2, 5, 2,
-    5, 3, 2, 3, 3, 5, 5, 5, 57, 7, 32, 33, 5, 42, 2, 3, 3, 5, 2, 5, 35, 3, 12, 3, 2, 5, 3, 3, 15, 28, 17, 2,
-    61, 31, 48, 30, 22, 20, 5, 3, 37, 49, 50, 51, 2, 3, 2, 46, 36, 3, 5, 5, 5, 3, 2, 2, 2, 2, 3, 2, 3, 5, 3, 2,
-    5, 5, 5, 3, 3, 3, 5, 3, 3, 3, 3, 5, 3, 3, 5, 23, 5, 3, 2, 2, 5, 5, 5, 3, 5, 9, 3, 38, 3, 5, 9, 3,
-    3, 5, 2, 5, 5, 9, 3, 3, 3, 2, 21, 5, 9, 2, 5, 3, 3, 3, 2, 5, 9, 3, 3, 5, 5, 3, 3, 3, 3, 3, 2, 3,
-    3, 2, 3, 3, 5, 9, 3, 3, 3, 9, 9, 5, 58, 3, 3, 5, 9, 3, 3, 2, 9, 3, 2, 9, 3, 3, 47, 9, 5, 3, 9, 5,
-    3, 3, 3, 9, 9, 5, 9, 9, 9, 3, 8, 2, 2, 5, 3, 3, 3, 3, 5, 3, 3, 5, 5, 3, 9, 3, 3, 3, 2, 5, 9, 3,
-    5, 3, 3, 3, 2, 41, 2, 2, 2, 2, 5, 5, 9, 59, 3, 3, 5, 3, 3, 9, 3, 3, 3, 2, 3, 3, 3, 3, 3, 5, 5, 5,
-    3, 3, 3, 3, 3, 3, 3, 9, 13, 9, 9, 5, 24, 3, 3, 5, 3, 9, 3, 3, 3, 52, 3, 5, 2, 3, 2, 2, 53, 5, 26, 5,
-    9, 9, 3, 60, 9, 3, 9, 9, 9, 3, 3, 3, 3, 3, 9, 3, 5, 3, 3, 2, 3, 9, 5, 3, 3, 3, 3, 3, 3, 2, 3, 9,
-    39, 3, 3, 3, 3, 2, 3, 3, 3, 3, 3, 3, 9, 3, 3, 3, 11, 62, 2, 3, 2, 3, 2, 2, 5, 5, 5, 9, 5, 9, 5, 9,
-    9, 3, 3, 3, 3, 5, 3, 5, 3, 3, 3, 9, 3, 3, 5, 9, 3, 3, 3, 5, 5, 3, 5, 3, 9, 9, 3, 3, 3, 9, 3, 3,
-    3, 5, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 9, 3, 3, 5, 9, 3, 9, 3, 2, 5, 3, 5, 5, 3, 3, 5, 5, 5, 2,
-    5, 43, 5, 2, 9, 9, 2, 3, 2, 5, 9, 3, 3, 45, 5, 9, 3, 3, 9, 9, 3, 3, 9, 3, 3, 3, 9, 3, 2, 3, 3, 5,
-    9, 2, 3, 3, 3, 3, 3, 2, 9, 3, 3, 3, 3, 3, 3, 9, 3, 3, 3, 5, 3, 3, 9, 44, 54, 9, 3, 3, 3, 3, 2, 5,
-    5, 3, 3, 3, 3, 3, 3, 5, 9, 9, 3, 3, 5, 3, 5, 3, 3, 5, 3, 2, 5, 3, 5, 5, 3, 3, 3, 3, 3, 9, 3, 3,
-    3, 3, 3, 3, 3, 3, 3, 5, 9, 5, 9, 3, 3, 9, 3, 3, 3, 3, 9, 5, 5, 5, 9, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-    3, 5, 3, 9, 3, 3, 9, 3, 3, 3, 9, 3, 3, 9, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 9, 3, 3, 3, 3, 3,
-    3, 3, 3, 3, 3, 3, 9, 9, 9, 3, 3, 9, 3, 5, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 9, 3, 3, 3, 3, 9, 3, 3,
-    9, 3, 3, 3, 3, 3, 5, 3, 3, 3, 3, 5, 3, 3, 3, 3, 3, 3, 3, 5, 3, 3, 3, 3, 3, 3, 3, 9, 9, 3, 3, 3,
-    3, 3, 3, 3, 3, 3, 3, 3, 9, 3, 3, 3, 3, 3, 5, 5, 3, 3, 9, 3, 9, 3, 3, 3, 3, 9, 3, 3, 3, 3, 3, 3,
-    3, 3, 3, 3, 3, 5, 3, 5, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-    3, 9, 9, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 5, 5, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-    5, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 5, 9, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 9, 9, 9, 3, 3, 3, 3, 2, 3,
-    3, 3, 3, 3, 3, 3, 3, 3, 3, 9, 3, 3, 5, 3, 9, 9, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 5, 3, 3, 3,
-    3, 3, 3, 3, 3, 3, 3, 3, 3, 5, 3, 3, 3, 9, 3, 9, 3, 3, 3, 9, 3, 9, 9, 3, 3, 3, 9, 3, 3, 3, 3, 3,
-    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3};
+inline constexpr std::array<std::uint8_t, 820> kSeparatorClasses = {
+    9, 0, 6, 4, 47, 1, 2, 2, 2, 24, 15, 19, 33, 16, 3, 58, 5, 29, 27, 37, 3, 2, 25, 30, 2, 2, 3, 2, 5, 2, 5, 3,
+    2, 3, 3, 5, 5, 5, 52, 7, 32, 34, 3, 41, 2, 5, 3, 5, 2, 5, 35, 3, 11, 3, 3, 21, 2, 3, 5, 5, 17, 28, 14, 55,
+    49, 53, 31, 2, 20, 18, 5, 3, 44, 50, 61, 45, 62, 3, 2, 48, 36, 3, 5, 5, 5, 3, 2, 2, 2, 5, 3, 2, 3, 5, 5, 2,
+    5, 5, 5, 3, 3, 3, 5, 3, 3, 3, 3, 5, 3, 3, 3, 22, 5, 3, 2, 2, 5, 5, 5, 3, 5, 5, 3, 38, 3, 5, 5, 3,
+    3, 2, 2, 5, 3, 5, 3, 3, 54, 3, 3, 5, 5, 2, 5, 5, 3, 3, 3, 3, 5, 5, 3, 51, 5, 5, 3, 5, 2, 5, 3, 3,
+    3, 5, 5, 5, 5, 5, 10, 3, 8, 2, 2, 5, 3, 3, 3, 3, 3, 5, 5, 3, 3, 5, 5, 3, 10, 3, 3, 3, 2, 5, 10, 3,
+    5, 3, 3, 3, 2, 40, 2, 2, 2, 2, 5, 5, 10, 59, 3, 3, 5, 3, 3, 10, 3, 3, 3, 2, 3, 3, 3, 3, 3, 2, 5, 5,
+    3, 3, 3, 3, 3, 3, 3, 10, 13, 10, 10, 5, 23, 3, 3, 2, 3, 10, 3, 2, 3, 3, 5, 3, 5, 2, 3, 2, 2, 56, 26, 5,
+    10, 10, 3, 60, 10, 3, 10, 10, 10, 63, 3, 3, 3, 3, 3, 10, 3, 3, 3, 2, 3, 10, 5, 3, 3, 3, 3, 3, 3, 2, 3, 10,
+    39, 3, 3, 3, 3, 2, 3, 3, 3, 3, 3, 3, 10, 3, 3, 3, 12, 2, 2, 3, 2, 3, 2, 2, 5, 5, 2, 10, 5, 10, 5, 10,
+    10, 3, 3, 3, 3, 5, 3, 5, 3, 3, 3, 10, 3, 3, 5, 10, 3, 3, 3, 5, 5, 3, 5, 3, 10, 10, 3, 3, 3, 10, 3, 3,
+    3, 5, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 10, 3, 3, 5, 10, 3, 10, 3, 2, 5, 3, 5, 5, 3, 3, 5, 5, 5, 2,
+    2, 5, 42, 5, 2, 10, 10, 2, 3, 5, 10, 3, 5, 3, 46, 5, 10, 3, 3, 10, 10, 3, 3, 10, 3, 3, 3, 10, 3, 2, 3, 3,
+    5, 10, 2, 3, 3, 3, 3, 3, 2, 10, 3, 3, 3, 3, 3, 3, 10, 3, 3, 3, 5, 3, 3, 10, 43, 57, 10, 3, 3, 3, 3, 2,
+    5, 5, 3, 3, 3, 3, 3, 3, 5, 10, 10, 3, 3, 5, 3, 5, 3, 3, 5, 3, 2, 5, 3, 5, 5, 3, 3, 3, 3, 3, 10, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 5, 10, 5, 10, 3, 3, 10, 3, 3, 3, 3, 10, 5, 5, 5, 10, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 5, 3, 10, 3, 3, 10, 3, 3, 3, 10, 3, 3, 10, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 10, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 10, 10, 10, 3, 3, 10, 3, 5, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 10, 3, 3, 3, 3, 10, 3,
+    3, 10, 3, 3, 3, 3, 3, 5, 3, 3, 3, 3, 5, 3, 3, 3, 3, 3, 3, 3, 5, 3, 3, 3, 3, 3, 3, 3, 10, 10, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 10, 3, 3, 3, 3, 3, 5, 5, 3, 3, 10, 3, 10, 3, 3, 3, 3, 10, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 5, 3, 5, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 10, 10, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 5, 5, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 5, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 5, 10, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 10, 10, 10, 3, 3, 3, 3,
+    2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 10, 3, 3, 5, 3, 10, 10, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 5, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 5, 3, 3, 3, 10, 3, 10, 3, 3, 3, 10, 3, 10, 10, 3, 3, 3, 10, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3};
 
 // The class tree of the words.
 inline constexpr std::array<std::uint8_t, 258> kWordTree = {
-    128, 1, 3, 2, 6, 0, 7, 0, 8, 0, 8, 0, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0,
-    7, 0, 7, 0, 8, 0, 8, 0, 7, 0, 7, 0, 8, 0, 8, 0, 8, 0, 8, 0, 7, 1, 8, 0, 8, 0, 7, 0, 7, 0, 7, 0,
-    7, 0, 8, 0, 8, 0, 8, 0, 8, 0, 7, 0, 7, 0, 8, 0, 8, 0, 7, 0, 8, 0, 8, 0, 8, 0, 8, 0, 7, 0, 6, 1,
-    6, 0, 7, 0, 8, 0, 8, 0, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0, 5, 0, 5, 0, 6, 0, 7, 0, 7, 0, 6, 0,
-    7, 0, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0, 6, 0, 7, 0, 7, 0, 5, 1, 7, 0, 7, 0, 7, 0, 7, 0, 8, 0, 8, 0,
-    7, 0, 8, 0, 8, 0, 8, 0, 8, 0, 7, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 7, 0, 7, 0, 8, 0, 8, 0,
-    8, 0, 8, 0, 7, 0, 7, 0, 8, 0, 8, 0, 7, 0, 8, 0, 8, 0, 7, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0, 8, 0,
-    8, 0, 8, 0, 7, 0, 8, 0, 8, 0, 8, 0, 8, 0, 7, 0, 7, 0, 8, 0, 8, 0, 7, 0, 8, 0, 8, 0, 7, 0, 8, 0,
+    128, 1, 3, 2, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0, 8, 0, 8, 0, 7, 0, 7, 0, 6, 0,
+    6, 0, 7, 0, 7, 0, 6, 0, 6, 0, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0, 8, 0, 8, 0, 6, 1, 7, 0, 8, 0, 8, 0,
+    7, 0, 8, 0, 8, 0, 7, 0, 8, 0, 8, 0, 8, 0, 8, 0, 7, 0, 7, 0, 8, 0, 8, 0, 8, 0, 8, 0, 7, 0, 8, 0,
+    8, 0, 7, 0, 8, 0, 8, 0, 7, 0, 7, 0, 7, 0, 7, 0, 8, 0, 8, 0, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0,
+    7, 0, 8, 0, 8, 0, 8, 0, 8, 0, 7, 0, 7, 0, 8, 0, 8, 0, 8, 0, 8, 0, 7, 0, 4, 0, 5, 1, 7, 0, 7, 0,
+    7, 0, 7, 0, 7, 0, 8, 0, 8, 0, 8, 0, 8, 0, 7, 0, 8, 0, 8, 0, 7, 0, 7, 0, 8, 0, 8, 0, 8, 0, 8, 0,
+    7, 0, 7, 0, 8, 0, 8, 0, 7, 0, 8, 0, 8, 0, 7, 0, 8, 0, 8, 0, 7, 0, 7, 0, 7, 0, 8, 0, 8, 0, 8, 0,
+    8, 0, 7, 0, 7, 0, 8, 0, 8, 0, 7, 0, 8, 0, 8, 0, 7, 0, 8, 0, 8, 0, 7, 0, 8, 0, 8, 0, 7, 0, 8, 0,
     8, 0};
 
 // The class of every word, in the order they first come.
-inline constexpr std::array<std::uint8_t, 4194> kWordClasses = {
-    1, 0, 0, 99, 0, 0, 0, 1, 2, 0, 0, 99, 0, 1, 0, 0, 99, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 118, 12, 1, 0, 0, 1, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 118, 0, 0, 5, 74,
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 118, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 2, 127,
-    0, 0, 0, 0, 0, 102, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 59, 0, 0, 0, 0, 1, 1, 0, 0,
-    1, 0, 0, 0, 0, 95, 0, 1, 0, 1, 0, 1, 1, 1, 0, 0, 0, 1, 0, 1, 1, 1, 42, 0, 0, 0, 0, 0, 0, 82, 0, 0,
-    0, 0, 0, 0, 0, 0, 67, 0, 0, 0, 0, 0, 33, 81, 0, 0, 118, 0, 0, 0, 1, 82, 0, 0, 0, 0, 0, 0, 0, 0, 118, 0,
-    0, 54, 0, 0, 0, 0, 0, 0, 0, 0, 0, 108, 85, 0, 1, 51, 0, 0, 77, 0, 1, 0, 0, 40, 0, 0, 0, 0, 0, 0, 1, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-    0, 0, 1, 0, 1, 0, 0, 0, 43, 0, 118, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 76, 0, 0, 95, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    61, 0, 0, 0, 0, 99, 83, 0, 0, 116, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 41, 0, 1, 0, 0, 43, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 77, 0, 0,
-    0, 25, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 1, 0, 75, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 47, 0, 1, 0, 0, 0,
-    0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0,
+inline constexpr std::array<std::uint8_t, 3894> kWordClasses = {
+    1, 0, 0, 31, 0, 0, 0, 1, 1, 0, 0, 9, 0, 1, 0, 0, 122, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 73, 63, 1, 0, 0, 1, 0, 0, 55, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 67, 0, 0, 7, 54,
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 88, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 72, 78,
+    0, 0, 0, 0, 0, 108, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 33, 27, 0, 0, 0, 0, 1, 1, 0, 0,
+    30, 0, 0, 0, 0, 60, 0, 1, 0, 39, 0, 1, 1, 1, 0, 0, 0, 1, 0, 1, 1, 1, 83, 0, 0, 0, 0, 0, 0, 44, 0, 0,
+    0, 0, 0, 0, 0, 0, 14, 0, 0, 0, 0, 0, 22, 118, 0, 0, 7, 0, 0, 0, 1, 28, 0, 0, 0, 0, 0, 0, 0, 0, 81, 0,
+    0, 23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 39, 87, 0, 1, 121, 0, 0, 124, 0, 1, 0, 0, 60, 0, 0, 0, 0, 0, 0, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 39, 0, 1, 0, 0, 0, 59, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    0, 0, 1, 0, 1, 0, 0, 0, 79, 0, 87, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 31, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 121, 0, 0, 53, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    4, 0, 0, 0, 0, 1, 1, 0, 0, 98, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 65, 0, 1, 0, 0, 121, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+    0, 77, 0, 0, 39, 0, 0, 0, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 19, 0, 39, 0, 0, 0,
+    0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 60, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 61, 0, 23, 13, 27, 0, 0, 0, 0, 0, 1, 0, 0,
-    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 13, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 61, 0, 23, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 73, 67, 0, 0, 0, 0, 0, 1, 0, 0,
+    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0,
     0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    58, 68, 57, 0, 37, 67, 3, 67, 32, 9, 3, 68, 71, 0, 52, 0, 67, 68, 20, 30, 0, 53, 0, 24, 14, 55, 67, 46, 0, 51, 62, 0,
-    56, 67, 62, 67, 64, 9, 6, 100, 11, 30, 64, 0, 54, 0, 0, 63, 30, 0, 6, 36, 62, 23, 13, 30, 14, 43, 104, 95, 95, 98, 0, 99,
-    68, 93, 99, 49, 8, 3, 37, 0, 0, 50, 12, 0, 1, 0, 68, 36, 126, 98, 99, 98, 0, 98, 3, 4, 68, 62, 0, 55, 16, 35, 0, 7,
-    4, 68, 4, 0, 54, 0, 33, 45, 44, 125, 101, 30, 40, 35, 64, 5, 0, 67, 0, 33, 52, 7, 127, 0, 67, 0, 15, 0, 51, 62, 56, 0,
-    67, 127, 0, 8, 6, 0, 0, 69, 64, 62, 30, 0, 37, 64, 0, 101, 45, 8, 71, 34, 0, 0, 13, 65, 2, 0, 0, 119, 75, 63, 67, 0,
-    31, 36, 0, 0, 0, 6, 0, 8, 125, 120, 102, 39, 69, 0, 8, 0, 0, 115, 7, 2, 38, 35, 21, 8, 6, 9, 0, 3, 90, 107, 96, 0,
-    0, 0, 63, 96, 0, 68, 4, 2, 0, 76, 0, 0, 95, 0, 67, 8, 56, 67, 9, 15, 37, 0, 5, 64, 63, 124, 97, 63, 97, 68, 36, 48,
-    0, 0, 0, 0, 0, 0, 1, 42, 98, 0, 96, 0, 0, 67, 0, 0, 24, 30, 63, 0, 0, 5, 0, 7, 6, 16, 36, 8, 14, 69, 71, 33,
-    44, 45, 0, 2, 3, 0, 15, 0, 0, 36, 31, 30, 0, 0, 0, 0, 0, 62, 8, 15, 30, 29, 0, 27, 10, 4, 52, 0, 27, 38, 30, 92,
-    67, 66, 0, 30, 56, 69, 71, 0, 0, 56, 65, 7, 0, 30, 0, 0, 33, 15, 36, 15, 30, 5, 15, 0, 0, 0, 23, 35, 66, 0, 0, 0,
-    37, 2, 12, 115, 43, 0, 8, 0, 30, 111, 0, 8, 44, 6, 0, 6, 0, 0, 56, 69, 0, 30, 5, 8, 0, 50, 64, 114, 5, 64, 0, 0,
-    44, 2, 67, 56, 62, 6, 5, 0, 123, 3, 33, 71, 32, 106, 68, 36, 62, 62, 115, 68, 0, 0, 0, 0, 30, 63, 0, 0, 0, 0, 40, 62,
-    45, 56, 127, 0, 0, 0, 53, 5, 7, 0, 54, 63, 0, 62, 13, 0, 7, 86, 33, 31, 113, 0, 0, 43, 92, 0, 61, 23, 105, 0, 0, 0,
-    0, 0, 33, 0, 44, 41, 24, 0, 14, 69, 42, 0, 32, 3, 52, 109, 86, 102, 0, 0, 32, 9, 0, 0, 45, 10, 6, 62, 0, 0, 6, 5,
-    92, 23, 4, 0, 0, 55, 63, 5, 0, 0, 42, 125, 2, 33, 14, 45, 45, 10, 50, 0, 0, 34, 126, 6, 0, 0, 9, 0, 68, 59, 84, 0,
-    58, 0, 8, 67, 30, 63, 122, 0, 0, 90, 16, 0, 67, 0, 0, 127, 0, 18, 0, 66, 0, 0, 0, 0, 40, 60, 57, 30, 40, 39, 69, 0,
-    0, 37, 0, 50, 8, 115, 43, 6, 6, 0, 30, 69, 0, 5, 0, 19, 28, 30, 114, 18, 30, 33, 31, 0, 0, 73, 69, 0, 99, 9, 0, 11,
-    0, 0, 0, 0, 36, 67, 105, 81, 0, 0, 0, 33, 0, 51, 0, 50, 6, 16, 4, 0, 16, 22, 0, 0, 21, 0, 0, 87, 23, 32, 67, 70,
-    0, 40, 33, 27, 0, 3, 70, 111, 0, 65, 0, 0, 0, 0, 0, 6, 35, 5, 76, 111, 63, 29, 101, 0, 0, 26, 123, 0, 8, 0, 14, 113,
-    14, 124, 29, 118, 98, 116, 116, 30, 56, 40, 0, 0, 0, 0, 36, 123, 69, 6, 124, 60, 70, 30, 105, 105, 0, 0, 14, 44, 106, 111, 107, 69,
-    37, 39, 2, 39, 84, 0, 0, 122, 5, 113, 70, 0, 67, 63, 69, 0, 64, 30, 0, 1, 1, 61, 0, 30, 64, 0, 61, 9, 0, 0, 64, 65,
-    121, 74, 0, 0, 0, 0, 0, 68, 0, 0, 14, 0, 90, 0, 20, 15, 37, 35, 27, 42, 98, 69, 55, 37, 0, 0, 71, 32, 21, 68, 6, 9,
-    121, 0, 99, 67, 33, 0, 0, 17, 68, 0, 45, 0, 30, 0, 0, 74, 0, 0, 0, 0, 2, 7, 63, 0, 0, 30, 95, 126, 62, 0, 52, 127,
-    0, 127, 110, 0, 9, 0, 0, 0, 0, 6, 6, 10, 4, 29, 0, 32, 68, 5, 62, 35, 0, 67, 0, 0, 0, 0, 62, 64, 39, 0, 0, 0,
-    0, 109, 75, 0, 0, 70, 0, 36, 0, 1, 0, 0, 0, 9, 0, 0, 62, 0, 4, 66, 0, 67, 0, 0, 0, 94, 0, 39, 0, 0, 0, 10,
-    0, 41, 61, 38, 15, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 16, 2, 20, 8, 0, 0, 0, 17, 9, 66, 28, 0, 0, 64, 123,
-    0, 7, 36, 62, 0, 0, 65, 0, 9, 3, 0, 0, 86, 69, 101, 0, 0, 34, 65, 0, 20, 33, 120, 42, 0, 0, 22, 63, 0, 0, 0, 67,
-    38, 5, 0, 0, 1, 32, 0, 40, 110, 115, 95, 0, 0, 0, 0, 62, 39, 66, 0, 62, 44, 0, 0, 63, 12, 32, 14, 0, 0, 0, 0, 0,
-    0, 0, 40, 42, 0, 0, 77, 102, 125, 6, 0, 0, 0, 0, 0, 0, 0, 5, 0, 66, 104, 8, 66, 0, 0, 66, 68, 41, 68, 62, 41, 79,
-    64, 56, 68, 0, 15, 76, 67, 0, 0, 0, 0, 0, 0, 64, 6, 0, 0, 0, 95, 0, 126, 0, 0, 5, 97, 0, 26, 124, 98, 99, 68, 0,
-    0, 68, 14, 35, 0, 66, 0, 0, 0, 62, 95, 0, 0, 55, 4, 0, 45, 0, 0, 120, 116, 0, 0, 31, 0, 64, 0, 0, 54, 0, 21, 81,
-    29, 0, 37, 0, 65, 0, 39, 0, 0, 0, 0, 69, 0, 0, 0, 0, 9, 0, 67, 34, 0, 68, 0, 2, 63, 41, 36, 122, 0, 0, 37, 63,
-    0, 6, 0, 0, 114, 4, 0, 85, 103, 0, 104, 0, 0, 41, 43, 45, 122, 32, 104, 63, 0, 123, 8, 61, 0, 0, 72, 82, 24, 2, 0, 37,
-    0, 0, 7, 0, 32, 22, 35, 120, 41, 24, 0, 30, 0, 64, 17, 0, 19, 18, 99, 0, 41, 41, 0, 41, 67, 17, 15, 30, 0, 0, 2, 0,
-    51, 30, 41, 7, 0, 63, 44, 68, 0, 0, 22, 0, 8, 98, 66, 33, 23, 0, 0, 0, 71, 0, 40, 64, 0, 51, 0, 55, 55, 68, 62, 0,
-    0, 0, 14, 69, 17, 26, 42, 122, 89, 0, 52, 0, 40, 69, 16, 0, 17, 89, 64, 15, 19, 17, 0, 0, 66, 37, 0, 0, 41, 0, 0, 15,
-    0, 16, 17, 0, 36, 0, 0, 20, 47, 44, 0, 68, 19, 0, 16, 62, 31, 6, 117, 0, 126, 0, 5, 10, 0, 0, 0, 0, 0, 0, 0, 0,
-    29, 0, 45, 62, 0, 0, 0, 0, 44, 0, 37, 0, 9, 0, 41, 0, 5, 0, 0, 15, 0, 101, 0, 66, 0, 0, 16, 104, 19, 28, 0, 16,
-    34, 0, 16, 63, 0, 51, 0, 44, 14, 0, 0, 0, 0, 16, 37, 0, 0, 98, 18, 17, 74, 31, 36, 0, 30, 69, 51, 37, 0, 0, 34, 0,
-    77, 0, 45, 0, 12, 5, 0, 0, 119, 7, 0, 0, 0, 2, 36, 67, 8, 0, 120, 0, 29, 0, 0, 0, 36, 0, 0, 33, 38, 0, 0, 18,
-    41, 98, 0, 0, 40, 0, 6, 0, 0, 44, 0, 42, 0, 0, 0, 0, 0, 119, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    29, 37, 0, 0, 0, 0, 66, 28, 118, 27, 0, 0, 8, 0, 18, 36, 0, 0, 60, 9, 101, 0, 23, 84, 6, 35, 43, 29, 39, 0, 0, 0,
-    0, 45, 32, 103, 6, 0, 0, 0, 0, 79, 0, 43, 0, 0, 0, 98, 95, 0, 38, 39, 65, 0, 99, 106, 104, 18, 22, 107, 111, 17, 0, 43,
-    51, 0, 0, 0, 0, 114, 9, 41, 16, 17, 121, 27, 112, 123, 117, 111, 102, 69, 19, 30, 106, 64, 86, 104, 0, 0, 24, 17, 0, 0, 125, 53,
-    5, 17, 0, 41, 19, 0, 3, 0, 0, 70, 0, 0, 105, 0, 0, 0, 0, 86, 0, 55, 0, 0, 121, 0, 51, 0, 0, 0, 0, 0, 0, 0,
-    0, 71, 5, 29, 0, 0, 8, 7, 0, 0, 0, 24, 0, 51, 69, 0, 0, 2, 37, 0, 0, 0, 0, 28, 0, 0, 0, 0, 0, 0, 40, 0,
-    122, 86, 41, 89, 0, 68, 0, 22, 0, 0, 3, 0, 0, 0, 39, 0, 62, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 68, 0, 65,
-    0, 0, 0, 0, 0, 0, 0, 84, 0, 7, 30, 38, 0, 9, 0, 0, 0, 39, 105, 103, 0, 0, 0, 74, 0, 0, 82, 0, 116, 44, 92, 0,
-    68, 68, 0, 0, 4, 50, 114, 45, 63, 0, 50, 0, 0, 115, 0, 27, 0, 0, 21, 114, 29, 3, 42, 5, 0, 0, 0, 0, 44, 105, 30, 68,
-    0, 108, 0, 0, 111, 123, 67, 8, 98, 0, 0, 63, 68, 96, 67, 102, 119, 0, 0, 42, 114, 93, 65, 108, 0, 0, 64, 0, 29, 0, 0, 0,
-    24, 10, 0, 31, 101, 70, 76, 0, 111, 111, 10, 103, 28, 112, 0, 23, 83, 0, 71, 0, 0, 0, 38, 115, 0, 16, 40, 0, 0, 0, 0, 0,
-    0, 44, 37, 0, 118, 0, 65, 0, 0, 0, 0, 0, 67, 62, 37, 0, 63, 0, 0, 0, 0, 0, 0, 39, 0, 83, 0, 32, 0, 63, 0, 0,
-    62, 62, 0, 0, 0, 0, 0, 35, 0, 31, 0, 0, 0, 0, 95, 0, 74, 0, 0, 0, 0, 0, 0, 0, 0, 71, 0, 0, 0, 37, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 41, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 37, 102,
-    127, 0, 66, 45, 0, 0, 33, 5, 102, 0, 0, 0, 0, 0, 0, 126, 0, 0, 0, 0, 45, 0, 62, 0, 0, 0, 119, 0, 0, 0, 0, 106,
-    0, 34, 36, 0, 16, 0, 0, 15, 0, 0, 0, 0, 56, 98, 0, 0, 77, 0, 0, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    6, 60, 0, 0, 0, 0, 0, 0, 0, 92, 0, 0, 0, 0, 32, 0, 0, 0, 0, 116, 0, 0, 101, 0, 24, 0, 0, 0, 0, 0, 26, 14,
-    122, 111, 0, 0, 0, 0, 54, 0, 0, 0, 0, 42, 0, 0, 0, 63, 0, 69, 0, 0, 0, 0, 0, 0, 45, 62, 44, 0, 0, 0, 0, 0,
-    127, 0, 0, 68, 0, 0, 0, 0, 67, 0, 0, 0, 0, 0, 0, 85, 0, 38, 0, 36, 0, 64, 0, 0, 20, 0, 3, 8, 43, 12, 0, 0,
-    0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 42, 0, 41, 91, 0, 0, 0, 38, 66, 0, 0, 0, 68, 63, 0, 120,
-    67, 0, 28, 102, 70, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 67, 0, 0, 0, 0, 8, 83, 0, 0, 0, 0, 0, 2,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 121, 0, 5, 0, 0, 0, 16, 66, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 21, 0, 0, 0,
-    0, 0, 0, 67, 23, 0, 0, 0, 0, 0, 0, 0, 111, 62, 0, 0, 0, 2, 127, 0, 70, 0, 0, 14, 0, 123, 0, 37, 0, 62, 0, 35,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 36, 0, 0, 69, 0, 0, 0, 103, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 42, 127, 0, 0, 26, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 127, 0, 0, 0, 0, 0, 0, 0, 96, 0, 0, 68, 0, 2, 86, 0, 0, 0, 0, 0, 0, 104, 0, 0, 29, 0, 0, 66,
-    0, 0, 30, 101, 39, 0, 17, 115, 0, 0, 0, 0, 0, 0, 29, 105, 0, 2, 126, 0, 0, 0, 100, 0, 0, 37, 0, 28, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 29, 0, 0, 0, 0, 0, 0, 0, 37, 0, 0, 0, 0, 0, 0,
-    0, 35, 10, 118, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 40, 0, 0, 0, 38, 0, 65, 0, 0, 0, 0,
-    0, 62, 0, 0, 0, 0, 0, 0, 24, 41, 0, 0, 0, 23, 0, 33, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0, 51, 122, 0, 0, 0,
-    0, 0, 0, 0, 80, 81, 91, 0, 95, 0, 83, 99, 0, 96, 125, 12, 122, 82, 83, 0, 101, 124, 69, 107, 0, 0, 122, 121, 0, 17, 120, 92,
-    85, 114, 81, 117, 92, 92, 0, 92, 126, 73, 74, 74, 75, 113, 0, 92, 115, 0, 74, 65, 113, 118, 123, 0, 0, 127, 82, 0, 34, 105, 87, 0,
-    82, 17, 95, 78, 78, 0, 0, 0, 92, 0, 0, 77, 77, 0, 0, 0, 92, 113, 78, 78, 10, 78, 102, 78, 78, 116, 84, 127, 117, 39, 87, 104,
-    76, 21, 0, 118, 0, 14, 81, 21, 95, 99, 0, 0, 79, 79, 102, 106, 97, 0, 117, 109, 0, 122, 0, 0, 0, 0, 0, 0, 0, 120, 104, 56,
-    75, 127, 85, 45, 98, 99, 18, 0, 0, 0, 74, 75, 91, 0, 0, 88, 0, 92, 0, 90, 43, 125, 123, 0, 0, 0, 0, 80, 84, 84, 88, 83,
-    93, 119, 75, 84, 101, 86, 0, 0, 79, 0, 2, 122, 71, 102, 79, 92, 90, 85, 0, 94, 93, 92, 92, 92, 115, 110, 92, 0, 121, 122, 94, 93,
-    0, 94, 93, 0, 62, 0, 0, 92, 0, 85, 98, 0, 0, 0, 92, 85, 0, 0, 85, 15, 0, 0, 0, 0, 0, 34, 0, 0, 86, 0, 0, 0,
-    0, 0, 54, 0, 0, 0, 122, 0, 30, 0, 0, 0, 0, 0, 90, 0, 117, 80, 113, 91, 0, 73, 0, 89, 0, 0, 92, 0, 0, 19, 0, 0,
-    94, 0, 0, 0, 0, 0, 85, 83, 73, 73, 73, 0, 118, 0, 73, 0, 66, 82, 120, 121, 0, 73, 0, 0, 77, 121, 0, 0, 109, 91, 84, 74,
-    73, 109, 0, 0, 0, 92, 74, 78, 83, 4, 0, 92, 66, 0, 9, 38, 0, 0, 124, 97, 0, 0, 86, 85, 104, 0, 126, 86, 75, 30, 0, 0,
-    0, 119, 104, 0, 99, 0, 15, 0, 29, 44, 0, 107, 116, 0, 30, 112, 0, 86, 0, 36, 0, 121, 0, 79, 29, 0, 112, 0, 80, 0, 94, 0,
-    0, 74, 0, 79, 94, 0, 0, 0, 0, 0, 6, 0, 28, 0, 112, 108, 108, 96, 117, 94, 93, 0, 61, 71, 100, 94, 120, 74, 80, 0, 121, 0,
-    0, 0, 0, 53, 0, 0, 0, 77, 83, 0, 0, 0, 0, 80, 123, 83, 119, 15, 0, 119, 17, 86, 0, 0, 0, 0, 0, 0, 94, 92, 12, 0,
-    0, 0, 0, 1, 0, 0, 0, 0, 88, 122, 0, 0, 0, 0, 88, 29, 122, 79, 0, 0, 0, 0, 0, 0, 0, 0, 91, 103, 0, 0, 0, 0,
-    0, 91, 76, 0, 0, 0, 0, 0, 104, 0, 94, 0, 0, 88, 0, 0, 0, 0, 22, 0, 102, 0, 126, 0, 108, 65, 0, 0, 0, 99, 0, 0,
-    0, 0, 65, 127, 0, 0, 94, 0, 120, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 71, 0, 0, 39, 100, 0, 77,
-    0, 111, 92, 96, 0, 107, 91, 21, 0, 97, 90, 0, 80, 123, 0, 79, 90, 87, 88, 126, 79, 29, 0, 0, 0, 0, 119, 0, 125, 66, 90, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 104, 0, 0, 80, 126, 13, 103, 112, 66, 29, 0, 117, 83, 82, 20, 39, 125, 0, 0, 0, 0, 90, 109, 91,
-    102, 127, 57, 109, 0, 66, 54, 0, 0, 125, 0, 103, 70, 0, 0, 100, 70, 0, 107, 103, 70, 0, 0, 110, 71, 120, 0, 0, 75, 87, 0, 105,
-    0, 107, 117, 124, 0, 0, 0, 0, 0, 124, 0, 0, 70, 14, 27, 38, 0, 0, 43, 30, 0, 0, 21, 0, 29, 6, 0, 29, 0, 0, 87, 81,
-    80, 103, 80, 0, 111, 0, 110, 0, 0, 18, 0, 0, 80, 29, 91, 68, 70, 100, 0, 67, 100, 0, 0, 71, 0, 0, 13, 34, 0, 0, 0, 0,
-    19, 117, 42, 40, 0, 0, 102, 102, 112, 0, 0, 110, 71, 0, 0, 0, 0, 45, 0, 0, 0, 0, 90, 71, 0, 29, 0, 114, 0, 0, 75, 79,
-    107, 91, 0, 0, 112, 0, 27, 0, 0, 0, 0, 0, 110, 43, 0, 124, 64, 104, 0, 0, 36, 0, 0, 0, 0, 0, 0, 0, 61, 4, 0, 0,
-    0, 112, 69, 71, 87, 112, 0, 91, 30, 0, 100, 110, 87, 71, 108, 0, 0, 0, 0, 0, 0, 106, 117, 107, 0, 0, 0, 34, 39, 105, 105, 0,
-    0, 83, 0, 0, 17, 0, 0, 0, 0, 104, 96, 0, 26, 71, 0, 0, 0, 10, 0, 68, 0, 0, 71, 76, 0, 0, 0, 0, 0, 0, 94, 0,
-    0, 0, 0, 0, 0, 126, 119, 56, 70, 0, 0, 0, 0, 0, 28, 112, 114, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 30, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 103, 0, 0, 70, 0, 4, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 13, 0, 0, 111, 0, 34, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 22, 75, 0, 38, 12, 0,
-    0, 0, 84, 0, 0, 0, 0, 0, 0, 0, 67, 70, 32, 0, 69, 0, 0, 0, 0, 43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 119, 0, 0, 0, 0, 0, 0, 123, 42, 0, 0, 0, 0, 0, 0, 3, 43, 0, 0, 0, 0, 0, 122, 0, 0, 0, 0, 0, 14,
-    0, 36, 103, 75, 124, 124, 94, 124, 88, 0, 122, 122, 0, 122, 0, 96, 0, 112, 91, 0, 0, 127, 0, 0, 0, 0, 0, 92, 93, 0, 0, 92,
-    0, 48, 90, 120, 0, 60, 0, 0, 0, 0, 0, 113, 90, 0, 84, 94, 0, 88, 88, 77, 77, 77, 88, 0, 88, 61, 0, 0, 0, 89, 0, 0,
-    0, 0, 115, 0, 0, 0, 0, 108, 109, 0, 118, 0, 42, 0, 43, 126, 0, 3, 0, 105, 0, 0, 65, 19, 119, 116, 29, 126, 38, 0, 0, 0,
-    0, 0, 0, 0, 24, 0, 0, 0, 0, 9, 66, 48, 112, 0, 0, 0, 0, 0, 0, 0, 0, 112, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 73, 0, 0, 0, 0, 30, 0, 0, 0, 0, 0, 0, 101, 121, 0, 0, 0, 0, 0, 90, 113, 113, 0, 0, 0, 0, 94, 94, 126, 0,
-    0, 0, 113, 0, 89, 88, 0, 0, 0, 0, 124, 94, 92, 84, 0, 88, 0, 0, 0, 0, 87, 114, 0, 0, 0, 0, 0, 84, 0, 90, 93, 0,
-    0, 105, 0, 0, 0, 80, 0, 0, 0, 89, 0, 0, 91, 0, 0, 0, 0, 0, 71, 0, 113, 0, 82, 0, 0, 121, 121, 0, 121, 0, 0, 26,
-    0, 113, 83, 0, 0, 0, 82, 117, 0, 117, 79, 0, 0, 0, 115, 0, 0, 0, 0, 108, 0, 0, 0, 0, 0, 55, 0, 0, 0, 0, 0, 91,
-    0, 105, 65, 0, 34, 0, 0, 0, 0, 0, 0, 0, 80, 91, 0, 0, 0, 0, 73, 121, 75, 80, 0, 0, 0, 96, 0, 29, 0, 94, 0, 0,
-    0, 27, 0, 49, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 75, 0, 76, 50, 0, 0, 0, 0, 0, 0, 109, 0, 122, 0, 0, 0, 0,
-    0, 0, 0, 91, 94, 0, 0, 0, 0, 0, 90, 120, 0, 114, 0, 0, 0, 121, 0, 109, 0, 0, 0, 0, 0, 0, 40, 0, 0, 0, 40, 0,
-    0, 0, 0, 0, 86, 0, 0, 91, 0, 108, 0, 0, 117, 0, 81, 0, 0, 0, 0, 77, 0, 0, 92, 103, 0, 0, 0, 85, 0, 0, 0, 0,
-    0, 0};
+    75, 10, 107, 61, 53, 9, 18, 0, 58, 15, 46, 112, 36, 64, 60, 60, 110, 62, 74, 0, 80, 0, 101, 0, 3, 0, 22, 0, 14, 106, 0, 0,
+    49, 0, 0, 0, 21, 17, 0, 41, 0, 0, 38, 0, 0, 14, 62, 59, 100, 40, 56, 14, 65, 50, 44, 59, 3, 105, 62, 53, 53, 37, 110, 43,
+    56, 0, 114, 0, 0, 0, 0, 57, 0, 0, 0, 66, 91, 8, 60, 9, 25, 0, 57, 0, 25, 99, 0, 59, 74, 66, 48, 16, 17, 2, 0, 20,
+    58, 0, 0, 0, 74, 50, 66, 0, 14, 8, 0, 35, 0, 13, 55, 0, 26, 71, 100, 0, 0, 34, 0, 69, 53, 9, 62, 0, 0, 0, 0, 3,
+    0, 68, 10, 0, 46, 0, 48, 64, 59, 3, 0, 0, 35, 7, 14, 52, 0, 10, 86, 9, 51, 14, 0, 109, 58, 0, 0, 13, 51, 0, 66, 58,
+    58, 29, 0, 0, 77, 70, 74, 34, 0, 100, 98, 96, 0, 0, 0, 70, 0, 34, 13, 38, 17, 0, 25, 9, 51, 24, 0, 28, 14, 32, 48, 0,
+    0, 96, 2, 14, 0, 13, 6, 22, 46, 0, 26, 0, 0, 7, 56, 59, 17, 0, 72, 22, 58, 3, 10, 26, 8, 58, 12, 11, 40, 105, 45, 100,
+    0, 8, 0, 9, 60, 0, 2, 62, 44, 72, 0, 0, 14, 0, 57, 0, 0, 10, 0, 60, 0, 23, 0, 0, 6, 0, 60, 0, 36, 0, 55, 63,
+    53, 0, 21, 0, 1, 0, 95, 52, 0, 116, 0, 97, 28, 51, 0, 81, 0, 59, 0, 72, 7, 0, 48, 57, 66, 100, 0, 8, 43, 14, 0, 67,
+    51, 11, 56, 3, 68, 0, 81, 0, 0, 0, 31, 44, 36, 0, 57, 52, 67, 36, 70, 0, 0, 0, 0, 0, 0, 47, 64, 0, 0, 123, 0, 0,
+    91, 11, 0, 124, 0, 34, 108, 105, 122, 24, 46, 70, 108, 13, 0, 52, 13, 66, 10, 65, 0, 0, 36, 0, 13, 44, 77, 96, 52, 26, 80, 8,
+    0, 0, 0, 28, 11, 0, 44, 36, 8, 0, 13, 5, 59, 64, 57, 52, 43, 44, 0, 80, 0, 49, 51, 11, 57, 100, 58, 0, 14, 29, 32, 57,
+    7, 54, 70, 0, 38, 0, 31, 69, 0, 102, 12, 125, 0, 31, 41, 2, 0, 0, 0, 54, 8, 0, 3, 0, 0, 22, 14, 0, 43, 70, 0, 0,
+    0, 0, 57, 0, 0, 0, 0, 98, 0, 0, 44, 34, 7, 11, 17, 29, 80, 0, 89, 104, 46, 47, 34, 108, 0, 24, 5, 0, 49, 0, 3, 94,
+    3, 0, 0, 0, 0, 0, 0, 108, 0, 14, 80, 0, 71, 31, 0, 67, 0, 100, 52, 0, 0, 0, 15, 8, 0, 8, 0, 0, 14, 13, 3, 7,
+    0, 0, 14, 17, 0, 8, 13, 0, 0, 72, 23, 9, 0, 0, 100, 0, 37, 0, 0, 81, 113, 106, 10, 0, 52, 71, 12, 97, 0, 105, 0, 89,
+    0, 0, 0, 3, 0, 47, 8, 63, 0, 7, 0, 112, 9, 101, 49, 0, 36, 0, 0, 22, 100, 23, 7, 107, 92, 0, 0, 4, 36, 53, 125, 125,
+    104, 0, 0, 0, 60, 9, 0, 36, 0, 72, 2, 63, 53, 25, 0, 67, 51, 0, 3, 53, 23, 0, 0, 0, 12, 0, 64, 34, 98, 104, 0, 13,
+    41, 7, 51, 0, 34, 0, 0, 0, 0, 81, 0, 49, 103, 23, 7, 57, 0, 0, 66, 0, 9, 41, 0, 52, 0, 67, 34, 6, 49, 95, 69, 53,
+    0, 0, 7, 4, 8, 0, 0, 0, 77, 25, 0, 0, 0, 14, 17, 0, 59, 13, 12, 0, 0, 0, 0, 0, 8, 70, 46, 12, 70, 0, 2, 14,
+    9, 0, 8, 114, 0, 0, 41, 4, 10, 0, 0, 30, 51, 5, 56, 43, 52, 26, 36, 60, 125, 117, 36, 0, 0, 0, 47, 10, 53, 73, 0, 107,
+    0, 16, 41, 71, 20, 110, 0, 0, 0, 2, 4, 0, 0, 98, 2, 0, 0, 101, 0, 14, 74, 66, 68, 14, 0, 52, 0, 51, 45, 70, 0, 52,
+    0, 102, 7, 99, 51, 0, 79, 26, 2, 122, 9, 59, 0, 0, 88, 0, 64, 24, 0, 12, 0, 0, 11, 0, 52, 0, 96, 2, 0, 0, 89, 0,
+    14, 11, 0, 0, 0, 0, 0, 0, 43, 14, 0, 0, 0, 46, 0, 66, 9, 97, 0, 0, 40, 0, 3, 0, 0, 0, 3, 11, 88, 8, 43, 59,
+    56, 0, 0, 0, 54, 0, 0, 34, 0, 22, 0, 58, 0, 53, 0, 57, 0, 0, 0, 58, 70, 0, 0, 9, 0, 0, 22, 6, 53, 0, 9, 58,
+    14, 57, 8, 93, 70, 50, 51, 0, 0, 3, 3, 0, 0, 51, 56, 55, 0, 31, 34, 49, 4, 0, 10, 0, 0, 0, 100, 0, 0, 63, 0, 67,
+    0, 0, 106, 63, 9, 3, 23, 12, 0, 54, 0, 0, 105, 0, 56, 0, 0, 0, 0, 0, 2, 4, 0, 29, 57, 36, 66, 0, 0, 54, 0, 0,
+    89, 0, 0, 0, 8, 0, 60, 0, 53, 0, 0, 112, 76, 11, 26, 14, 0, 39, 0, 49, 58, 0, 54, 51, 117, 56, 73, 0, 52, 11, 17, 60,
+    70, 72, 65, 0, 59, 0, 26, 4, 73, 67, 9, 0, 73, 0, 58, 51, 54, 73, 0, 14, 96, 52, 0, 0, 0, 71, 0, 0, 60, 21, 12, 0,
+    0, 0, 7, 0, 7, 0, 63, 107, 0, 63, 14, 8, 63, 0, 0, 54, 59, 6, 30, 33, 0, 106, 112, 0, 30, 41, 72, 57, 54, 98, 52, 0,
+    44, 17, 7, 36, 30, 42, 0, 32, 44, 0, 0, 13, 59, 0, 3, 48, 21, 0, 17, 31, 0, 59, 0, 109, 0, 8, 0, 73, 17, 10, 4, 14,
+    10, 0, 34, 54, 22, 56, 99, 0, 14, 0, 14, 19, 49, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 26, 0, 72, 14,
+    60, 67, 54, 63, 13, 0, 0, 85, 0, 14, 0, 2, 0, 0, 30, 0, 32, 0, 79, 70, 51, 0, 42, 73, 57, 9, 0, 24, 0, 55, 0, 38,
+    0, 0, 55, 0, 0, 0, 63, 44, 70, 60, 36, 17, 0, 41, 9, 9, 0, 0, 46, 0, 122, 0, 68, 0, 6, 0, 14, 0, 0, 0, 0, 14,
+    3, 0, 0, 105, 80, 0, 0, 4, 0, 56, 0, 0, 0, 0, 0, 63, 11, 38, 0, 65, 56, 8, 0, 11, 0, 0, 0, 20, 0, 53, 0, 0,
+    0, 0, 13, 0, 108, 60, 8, 0, 83, 8, 9, 0, 0, 0, 0, 0, 0, 0, 58, 59, 3, 0, 0, 0, 0, 120, 39, 100, 44, 57, 43, 0,
+    7, 0, 0, 0, 0, 49, 13, 19, 91, 5, 61, 70, 44, 41, 0, 0, 0, 0, 54, 8, 0, 0, 0, 0, 80, 94, 0, 54, 0, 0, 0, 36,
+    125, 39, 0, 8, 99, 49, 0, 26, 50, 86, 49, 30, 127, 0, 75, 7, 0, 0, 0, 0, 125, 49, 125, 122, 32, 0, 0, 79, 0, 112, 55, 4,
+    104, 92, 42, 89, 122, 34, 114, 83, 89, 79, 106, 0, 0, 0, 62, 52, 30, 0, 66, 102, 51, 30, 0, 0, 31, 0, 12, 0, 0, 0, 0, 0,
+    72, 0, 0, 0, 39, 8, 115, 0, 13, 3, 107, 51, 125, 0, 31, 0, 0, 0, 0, 0, 0, 0, 0, 34, 8, 2, 73, 52, 0, 0, 9, 0,
+    0, 73, 0, 0, 7, 34, 0, 34, 127, 0, 21, 11, 0, 0, 0, 0, 0, 0, 13, 0, 0, 0, 7, 0, 65, 40, 0, 0, 0, 0, 0, 120,
+    122, 0, 57, 0, 56, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 90, 0, 0, 0, 0, 0, 4, 0, 0, 85, 0, 0, 0, 56, 0,
+    0, 0, 22, 0, 72, 0, 44, 57, 49, 100, 4, 104, 98, 31, 0, 49, 3, 100, 0, 0, 0, 106, 0, 42, 0, 73, 47, 49, 109, 0, 47, 57,
+    65, 9, 25, 78, 60, 10, 7, 89, 42, 0, 0, 110, 60, 0, 72, 0, 0, 60, 60, 47, 52, 20, 0, 0, 106, 0, 0, 0, 38, 78, 0, 0,
+    48, 0, 14, 58, 57, 23, 0, 54, 0, 105, 26, 90, 81, 22, 105, 126, 121, 13, 0, 7, 14, 0, 0, 0, 0, 0, 57, 59, 0, 116, 100, 92,
+    0, 8, 82, 109, 0, 112, 64, 0, 36, 86, 0, 97, 0, 0, 0, 65, 0, 37, 0, 59, 0, 64, 9, 0, 14, 0, 0, 0, 0, 21, 0, 0,
+    0, 0, 0, 56, 6, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 85, 0, 22, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0, 0, 0, 0, 60,
+    0, 0, 0, 0, 0, 53, 0, 0, 0, 0, 0, 0, 0, 0, 107, 43, 0, 0, 53, 0, 0, 54, 0, 0, 0, 0, 24, 14, 99, 0, 100, 74,
+    0, 10, 112, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 99, 0, 104, 0, 0, 29, 0, 0, 0, 0, 0, 56, 0, 0,
+    0, 34, 44, 41, 6, 0, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 74, 0, 0, 0, 10, 17, 65, 0, 28, 0, 8, 0, 44, 0, 0, 0,
+    0, 0, 0, 34, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 109, 0, 120, 0, 0, 14, 0, 23, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0,
+    0, 52, 87, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 111, 0, 0, 0, 0, 127, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0,
+    17, 0, 0, 0, 0, 0, 66, 0, 0, 0, 0, 0, 0, 14, 0, 0, 52, 84, 0, 0, 0, 0, 0, 111, 0, 63, 0, 0, 0, 105, 0, 0,
+    0, 0, 0, 17, 43, 0, 0, 0, 0, 0, 64, 0, 57, 3, 0, 107, 9, 0, 2, 102, 0, 0, 112, 89, 12, 0, 106, 0, 0, 0, 58, 0,
+    72, 0, 0, 0, 102, 40, 0, 0, 109, 0, 0, 11, 0, 43, 0, 6, 105, 52, 0, 67, 67, 0, 0, 105, 17, 0, 0, 2, 114, 55, 108, 0,
+    14, 0, 0, 53, 98, 0, 0, 0, 0, 0, 103, 0, 0, 0, 0, 106, 96, 0, 88, 99, 48, 0, 0, 37, 52, 0, 0, 12, 0, 0, 0, 0,
+    0, 107, 42, 75, 3, 0, 60, 8, 0, 0, 0, 0, 0, 0, 105, 0, 0, 0, 0, 0, 0, 0, 0, 68, 0, 0, 17, 72, 0, 0, 0, 0,
+    0, 0, 0, 0, 45, 0, 23, 0, 0, 0, 0, 0, 102, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    38, 0, 0, 0, 0, 95, 70, 58, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 105, 0, 0, 0, 98, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 47, 18, 0, 107, 0, 0, 111, 37, 0, 0, 0, 102, 0, 81, 44, 48, 0, 0, 0, 14,
+    0, 98, 0, 0, 43, 0, 0, 0, 0, 0, 115, 88, 120, 113, 0, 122, 0, 121, 39, 6, 0, 90, 80, 104, 81, 0, 118, 0, 107, 87, 83, 34,
+    33, 83, 0, 0, 87, 88, 0, 82, 83, 111, 80, 110, 118, 121, 111, 111, 0, 111, 83, 108, 91, 120, 120, 119, 118, 0, 111, 78, 97, 0, 47, 83,
+    26, 108, 96, 0, 94, 85, 0, 4, 12, 118, 0, 115, 79, 12, 127, 2, 0, 0, 0, 111, 0, 0, 93, 93, 0, 0, 0, 87, 111, 106, 127, 127,
+    127, 127, 5, 127, 41, 78, 86, 92, 42, 49, 7, 118, 53, 0, 86, 0, 70, 39, 74, 62, 0, 0, 0, 39, 90, 95, 101, 0, 85, 97, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 89, 88, 118, 17, 113, 111, 121, 120, 120, 0, 0, 0, 119, 119, 113, 0, 0, 88, 0, 111, 0, 114, 121, 0, 79,
+    7, 0, 0, 96, 0, 0, 106, 41, 108, 116, 108, 38, 108, 120, 120, 94, 85, 0, 117, 122, 0, 14, 112, 113, 106, 123, 84, 112, 111, 48, 87, 0,
+    88, 120, 111, 111, 111, 10, 85, 111, 0, 94, 117, 119, 111, 0, 89, 0, 121, 0, 0, 124, 121, 0, 0, 94, 0, 121, 0, 0, 0, 126, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 105, 0, 124, 0, 122, 0, 116, 0, 0, 0, 0, 113, 88, 0, 112, 81, 78, 95, 119, 0, 0, 0, 0, 91, 88,
+    0, 121, 94, 116, 95, 0, 0, 0, 0, 124, 104, 121, 39, 112, 121, 0, 118, 0, 0, 0, 0, 0, 0, 0, 0, 0, 125, 0, 0, 124, 78, 0,
+    0, 93, 0, 95, 119, 94, 0, 0, 0, 0, 122, 0, 88, 112, 120, 117, 0, 0, 119, 0, 105, 0, 0, 6, 108, 88, 107, 0, 119, 0, 0, 93,
+    99, 0, 36, 0, 107, 113, 125, 120, 117, 120, 0, 0, 0, 111, 119, 93, 95, 0, 107, 0, 124, 72, 0, 47, 108, 0, 0, 78, 127, 122, 0, 0,
+    113, 87, 0, 33, 36, 86, 103, 53, 0, 0, 0, 99, 48, 0, 10, 0, 53, 0, 52, 39, 0, 35, 44, 60, 0, 0, 51, 57, 115, 0, 90, 0,
+    22, 105, 0, 91, 0, 90, 80, 0, 0, 113, 0, 109, 0, 0, 0, 85, 123, 0, 0, 0, 0, 24, 120, 0, 0, 109, 103, 123, 91, 122, 119, 106,
+    125, 106, 119, 0, 116, 0, 0, 0, 0, 47, 0, 0, 0, 102, 0, 0, 0, 0, 116, 2, 90, 89, 53, 86, 81, 30, 33, 39, 97, 0, 0, 0,
+    0, 0, 83, 111, 64, 0, 0, 0, 0, 0, 88, 0, 0, 0, 0, 97, 46, 52, 46, 104, 0, 0, 0, 0, 0, 0, 0, 0, 89, 83, 0, 0,
+    0, 0, 113, 116, 0, 0, 16, 0, 0, 0, 0, 82, 0, 122, 0, 39, 0, 122, 0, 0, 0, 0, 120, 0, 0, 107, 0, 102, 0, 123, 83, 0,
+    0, 0, 122, 0, 0, 0, 0, 108, 78, 0, 0, 122, 0, 88, 0, 0, 0, 0, 0, 0, 0, 121, 121, 0, 0, 0, 0, 0, 0, 99, 0, 16,
+    111, 0, 93, 0, 7, 111, 125, 12, 84, 6, 48, 53, 0, 123, 0, 114, 0, 87, 78, 0, 90, 114, 115, 116, 105, 0, 115, 0, 0, 0, 0, 85,
+    0, 111, 114, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 95, 0, 96, 0, 91, 105, 62, 13, 109, 52, 0, 105, 56, 0, 110, 86, 0, 0, 104,
+    41, 0, 0, 0, 0, 114, 4, 115, 81, 58, 48, 4, 100, 23, 0, 0, 102, 0, 79, 100, 0, 0, 100, 0, 101, 6, 100, 0, 0, 0, 84, 101,
+    48, 0, 0, 104, 90, 110, 0, 5, 0, 5, 93, 84, 0, 0, 0, 0, 100, 0, 0, 59, 13, 52, 26, 0, 0, 80, 4, 82, 0, 0, 74, 0,
+    46, 22, 52, 0, 115, 92, 39, 52, 0, 0, 103, 0, 0, 0, 29, 0, 35, 52, 41, 115, 105, 100, 89, 0, 10, 97, 0, 110, 0, 0, 48, 43,
+    0, 0, 0, 16, 48, 0, 0, 98, 105, 0, 0, 0, 0, 59, 5, 0, 0, 0, 51, 12, 0, 0, 0, 116, 101, 0, 53, 0, 4, 0, 0, 0,
+    77, 79, 45, 89, 0, 0, 42, 0, 59, 0, 0, 0, 0, 0, 82, 3, 0, 92, 7, 86, 0, 0, 63, 0, 0, 0, 0, 0, 0, 0, 122, 0,
+    0, 0, 118, 101, 110, 102, 0, 110, 109, 0, 7, 74, 52, 0, 14, 84, 101, 101, 103, 52, 0, 0, 0, 0, 0, 0, 34, 105, 84, 0, 0, 41,
+    11, 5, 82, 0, 0, 85, 0, 0, 79, 5, 103, 111, 0, 0, 126, 0, 8, 102, 0, 0, 0, 90, 0, 0, 2, 124, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 28, 0, 0, 0, 0, 0, 112, 99, 22, 5, 0, 0, 0, 0, 0, 51, 112, 0, 0, 0, 0, 0, 0, 0, 0, 0, 53, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 49, 0, 0, 99, 0, 0, 2, 53, 0, 80, 54, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 98, 0, 0, 58, 0, 0, 0, 0, 4, 0, 0, 0, 108, 0, 49, 29, 0, 0, 0, 0, 0, 0, 0, 0, 38, 95, 0, 14, 98, 0,
+    0, 0, 79, 0, 0, 0, 0, 0, 100, 43, 0, 98, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 12, 0, 0, 0, 0, 2, 54, 0, 0, 0, 0, 0, 0, 0, 3, 0, 53, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 1, 0, 16, 85,
+    121, 104, 96, 30, 30, 116, 0, 116, 39, 0, 0, 6, 0, 0, 109, 115, 0, 0, 102, 0, 0, 0, 0, 0, 114, 122, 0, 0, 111, 0, 16, 116,
+    106, 14, 0, 87, 0, 0, 0, 0, 0, 121, 114, 101, 126, 116, 41, 127, 127, 127, 116, 0, 116, 0, 0, 0, 91, 0, 0, 0, 0, 0, 0, 0,
+    0, 92, 0, 99, 0, 0, 2, 0, 12, 0, 0, 0, 11, 29, 89, 108, 52, 6, 49, 0, 0, 0, 0, 0, 56, 0, 0, 0, 0, 0, 109, 97,
+    109, 0, 0, 0, 0, 0, 0, 0, 0, 80, 0, 0, 0, 0, 47, 0, 0, 0, 0, 0, 0, 0, 0, 122, 0, 0, 0, 53, 0, 0, 0, 0,
+    115, 117, 0, 0, 0, 0, 0, 0, 115, 97, 0, 95, 9, 0, 0, 0, 0, 124, 124, 90, 0, 0, 0, 77, 0, 78, 97, 0, 0, 0, 0, 123,
+    82, 124, 109, 0, 92, 0, 0, 0, 0, 47, 0, 0, 0, 0, 0, 91, 0, 114, 121, 0, 0, 97, 0, 0, 0, 93, 91, 0, 0, 0, 115, 0,
+    0, 113, 0, 0, 0, 0, 80, 0, 90, 0, 115, 0, 0, 0, 117, 95, 0, 117, 0, 0, 0, 39, 110, 0, 0, 0, 91, 117, 0, 87, 81, 0,
+    0, 0, 92, 0, 0, 0, 0, 92, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 113, 0, 97, 115, 99, 0, 118, 0, 0, 0, 0, 87, 0, 0,
+    0, 85, 115, 0, 0, 117, 117, 119, 91, 0, 0, 0, 65, 0, 90, 104, 0, 0, 0, 48, 121, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    89, 0, 92, 39, 0, 0, 0, 0, 0, 55, 0, 81, 0, 0, 0, 0, 0, 0, 0, 0, 113, 124, 0, 0, 0, 0, 0, 114, 118, 0, 82, 0,
+    0, 0, 0, 0, 88, 0, 0, 0, 0, 0, 0, 0, 0, 55, 120, 0, 56, 0, 0, 0, 0, 85, 0, 0, 113, 118, 0, 0, 92, 0, 93, 0,
+    0, 0, 0, 93, 92, 0, 0, 111, 93, 99, 0, 0, 0, 80, 0, 0, 0, 0, 0, 0, 0, 0};
 
 }  // namespace flz::detail::word_primer

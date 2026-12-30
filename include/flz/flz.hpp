@@ -82,6 +82,12 @@ struct CompressOptions {
     // time those before left over, in the estimate's nanoseconds. This input
     // may use it too, and leaves here what is left then.
     std::int64_t* spare_time = nullptr;
+    // With spare_time: no input after this one takes the time it leaves
+    // over, as for the last input of an archive. Under a limit on the time,
+    // the word code's books table is tried only for such an input (or one
+    // without spare_time), and only where it is coded whole: the time the
+    // table takes is then time nothing else would have used.
+    bool last_input = false;
     // With xz_speed: raw photographs unpack as fast as their sizes allow. Their
     // sensor data is always coded, whatever time is left, by the quick coder
     // (Bayer and X-Trans), what the camera compressed decompressed first and
@@ -98,7 +104,10 @@ struct CompressOptions {
     // by its own model; a stream holding sensor data codes no machine code.
     // Empty: the input is one file.
     std::vector<std::uint64_t> member_starts;
-    // Called from the calling thread with the completed fraction in [0, 1].
+    // Called with the completed fraction in [0, 1], which never goes down, by
+    // one thread at a time: the calling one or one of the library's own. An
+    // estimate: how much of the time each part of the work takes differs from
+    // file to file.
     std::function<void(double)> progress;
 };
 

@@ -58,7 +58,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -66,6 +65,7 @@
 #include <vector>
 
 #include "format.hpp"
+#include "page_memory.hpp"
 
 // Forced inlining for the per-bit steps of the literal model: called as
 // functions, they would pass the model's state through memory on every bit.
@@ -132,18 +132,40 @@ inline constexpr std::array<std::int16_t, kProbabilityOne> kStretch = [] {
 
 constexpr int stretch(int p) { return kStretch[static_cast<std::size_t>(p)]; }
 
-// Bits that coding `bit` takes at probability `p` (12 bits, 1..4095) of a one.
-inline float bit_cost(int bit, int p)
+// Costs that steer the encoder are integers in units of 2^-kCostBits bits
+// (kBit is one bit): no choice depends on floating point, so the output is
+// the same on every machine and with every compiler.
+inline constexpr int kCostBits = 16;
+inline constexpr std::int64_t kBit = std::int64_t{1} << kCostBits;
+
+// log2(x) in units of 2^-kCostBits bits, rounded down, for x >= 1: the
+// leading one gives the whole bits; squaring the mantissa, kept to 31 bits
+// below its point, gives the fraction one bit at a time.
+constexpr std::int64_t compute_log2(std::uint64_t x)
 {
-    static const std::array<float, kProbabilityOne> cost = [] {
-        std::array<float, kProbabilityOne> c{};
-        c[0] = static_cast<float>(kProbabilityBits);
-        for (std::size_t i = 1; i < c.size(); ++i)
-            c[i] = static_cast<float>(-std::log2(static_cast<double>(i) / kProbabilityOne));
-        return c;
-    }();
-    return cost[static_cast<std::size_t>(bit ? p : kProbabilityOne - p)];
+    const int top = static_cast<int>(std::bit_width(x)) - 1;
+    std::uint64_t y = top >= 31 ? x >> (top - 31) : x << (31 - top);  // 1 <= y / 2^31 < 2
+    std::int64_t result = std::int64_t{top} << kCostBits;
+    for (int bit = kCostBits - 1; bit >= 0; --bit) {
+        y = (y * y) >> 31;
+        if (y >= (std::uint64_t{1} << 32)) {
+            y >>= 1;
+            result |= std::int64_t{1} << bit;
+        }
+    }
+    return result;
 }
+
+// -log2(p / kProbabilityOne) for every 12-bit probability p from 1 on, in units of 2^-kCostBits bits.
+inline constexpr std::array<std::int32_t, kProbabilityOne> kBitCost = [] {
+    std::array<std::int32_t, kProbabilityOne> t{};
+    for (std::size_t p = 1; p < t.size(); ++p)
+        t[p] = static_cast<std::int32_t>(compute_log2(kProbabilityOne) - compute_log2(p));
+    return t;
+}();
+
+// What coding `bit` takes at probability `p` (12 bits, 1..4095) of a one, in units of 2^-kCostBits bits.
+inline std::int64_t bit_cost(int bit, int p) { return kBitCost[static_cast<std::size_t>(bit ? p : kProbabilityOne - p)]; }
 
 // An adaptive bit probability packed in 32 bits: a 22-bit probability of a 1
 // above a 10-bit count of updates. The adaptation rate is 1 / (count + 1.5)
@@ -208,7 +230,7 @@ private:
         return r;
     }();
 
-    std::vector<std::uint32_t> slots_;
+    PageVector<std::uint32_t> slots_;
     std::uint32_t* data_;  // first slot, 64-byte aligned
     std::uint32_t limit_;
 };
@@ -370,7 +392,7 @@ private:
     static std::uint64_t check(std::uint64_t h) { return (h >> 8 & 0xFFFFFF) | 1; }
 
     int bits_;
-    std::vector<std::uint64_t> table_;
+    PageVector<std::uint64_t> table_;
     std::size_t done_ = 0;     // positions recorded so far
     std::size_t pointer_ = 0;  // position of the predicted byte
     std::size_t length_ = 0;   // for how many bytes the prediction has held, 0 without one
@@ -762,7 +784,7 @@ private:
     int hashed_bits_;  // log2 of the slots of each hashed table
     int refine_bits_;  // log2 of the contexts of the refinement map
     Counters order0_, order1_, order2_, order3_, order4_, text_, order5_, instruction_, match_, context_match_;
-    std::vector<std::uint16_t> refine_;
+    PageVector<std::uint16_t> refine_;
     ContextMatcher matcher_;
     std::array<std::int32_t, kSets * kInputs> weights_{};
 };
@@ -900,14 +922,15 @@ public:
         return v << low;
     }
 
-    // Bits that code() would take for `value` as the models stand, without
-    // coding it or learning from it; with `split`, as code() given a split
-    // pointer (the low bits it leaves out are not counted).
-    float cost(std::size_t selector, int max_value_bits, std::uint32_t value, bool split = false) const
+    // What code() would take for `value` as the models stand, in units of
+    // 2^-kCostBits bits, without coding it or learning from it; with `split`,
+    // as code() given a split pointer (the low bits it leaves out are not
+    // counted).
+    std::int64_t cost(std::size_t selector, int max_value_bits, std::uint32_t value, bool split = false) const
     {
         const int exponent_bits = exponent_width(max_value_bits);
         const int width = bit_width(value);
-        float bits = 0;
+        std::int64_t bits = 0;
         std::size_t node = 1;
         for (int i = exponent_bits - 1; i >= 0; --i) {
             const int b = (width >> i) & 1;
@@ -926,7 +949,7 @@ public:
             node = node << 1 | static_cast<std::size_t>(b);
         }
         const int low = split && width >= kSplitExponent ? kSplitBits : 0;
-        return bits + static_cast<float>(mantissa_bits - modelled - low);
+        return bits + (mantissa_bits - modelled - low) * kBit;
     }
 
     static constexpr int kModelledMantissaBits = 4;
@@ -963,11 +986,11 @@ public:
         return static_cast<std::uint32_t>(node - 4);
     }
 
-    // Bits that code() would take for `value`, like ValueModel::cost.
-    float cost(std::uint32_t recent_distance, std::uint32_t value) const
+    // What code() would take for `value`, like ValueModel::cost.
+    std::int64_t cost(std::uint32_t recent_distance, std::uint32_t value) const
     {
         const std::size_t context = static_cast<std::size_t>(recent_distance & 3) * 4;
-        float bits = 0;
+        std::int64_t bits = 0;
         std::size_t node = 1;
         for (int i = 1; i >= 0; --i) {
             const int b = (value >> i) & 1;
@@ -1199,7 +1222,8 @@ struct LearningCoder {
 
 // Runs models on known bits and keeps each bit with its probability, so that
 // they can be coded later through a RangeEncoder (replay) exactly as the
-// models saw them; cost() is what coding them takes.
+// models saw them; cost() is what coding them takes, in units of 2^-kCostBits
+// bits.
 class RecordingCoder {
 public:
     static constexpr bool kEncodes = true;
@@ -1211,7 +1235,7 @@ public:
         return bit;
     }
 
-    float cost() const { return cost_; }
+    std::int64_t cost() const { return cost_; }
 
     void replay(RangeEncoder& coder) const
     {
@@ -1227,7 +1251,7 @@ public:
 
 private:
     std::vector<std::pair<int, int>> bits_;
-    float cost_ = 0;
+    std::int64_t cost_ = 0;
 };
 
 }  // namespace flz::detail

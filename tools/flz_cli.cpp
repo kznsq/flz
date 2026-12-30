@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "archive.hpp"
+#include "console.hpp"
 #include "files.hpp"
 #include "flz/flz.hpp"
 
@@ -24,7 +25,7 @@ constexpr std::string_view kExtension = ".flz";
 constexpr std::string_view kArchiveExtension = ".flza";
 
 // The version of the program; the same as the project's in CMakeLists.txt.
-constexpr const char* kVersion = "2.2";
+constexpr const char* kVersion = "2.3";
 
 void usage()
 {
@@ -46,6 +47,8 @@ void usage()
         "  photographs). 32-bit network weights whose 16-bit copy is in the\n"
         "  directory are packed against that copy. Folders, links, permissions\n"
         "  and times are kept.\n"
+        "  In a terminal a bar shows how far the work is, and a line at the end the\n"
+        "  number of files, their size before and after, and the time spent.\n"
         "\n"
         "Options:\n"
         "  -m0 .. -m4  compression level: 0 fastest .. 4 best (default 3)\n"
@@ -198,11 +201,24 @@ int run_archive(ArchiveTask task, const fs::path& input, std::optional<fs::path>
                 bool raw_speed, std::uint32_t time_allowed, std::uint64_t memory_allowed, bool force, bool verbose, bool low_memory)
 {
     const auto start = std::chrono::steady_clock::now();
+    std::optional<flz_console::ProgressBar> bar;
     const auto report = [&](const std::string& line) {
-        if (verbose) {
-            std::printf("%s\n", line.c_str());
-            std::fflush(stdout);
-        }
+        if (verbose)
+            bar->aside([&] {
+                std::printf("%s\n", line.c_str());
+                std::fflush(stdout);
+            });
+    };
+    const auto position = [&](const flz_archive::Position& p) {
+        bar->files(p.files, p.all_files);
+        bar->at(p.all_bytes != 0 ? static_cast<double>(p.bytes) / static_cast<double>(p.all_bytes) : 1.0);
+    };
+    // The line at the end: with -v among the others, else for who sees it.
+    const auto finish = [&](const std::string& names, const std::string& summary) {
+        if (verbose)
+            std::printf("%s\n%s\n", names.c_str(), summary.c_str());
+        else if (flz_console::in_terminal())
+            std::fprintf(stderr, "%s\n", summary.c_str());
     };
     if (task == ArchiveTask::kPack) {
         const fs::path dir = without_trailing_separator(input);
@@ -222,18 +238,23 @@ int run_archive(ArchiveTask task, const fs::path& input, std::optional<fs::path>
         options.time_allowed = time_allowed;
         options.memory_allowed = memory_allowed;
         options.report = report;
-        flz_archive::pack_directory(dir, *output, options);
-        if (verbose)
-            std::printf("%s -> %s: %llu bytes, %.1f s\n", text(dir).c_str(), text(*output).c_str(),
-                        static_cast<unsigned long long>(fs::file_size(*output)), seconds_since(start));
+        options.position = position;
+        bar.emplace("Packing");
+        const flz_archive::Position packed = flz_archive::pack_directory(dir, *output, options);
+        bar.reset();
+        finish(text(dir) + " -> " + text(*output),
+               flz_console::summary("Packed", packed.files, packed.bytes, fs::file_size(flz_files::openable(*output)), true, seconds_since(start)));
         return 0;
     }
     flz_archive::UnpackOptions unpacking;
     unpacking.report = report;
+    unpacking.position = position;
     if (low_memory)
         unpacking.decode_ahead = 0;
     if (task == ArchiveTask::kTest) {
+        bar.emplace("Testing");
         flz_archive::unpack_archive(input, {}, unpacking);
+        bar.reset();
         std::printf("%s: OK, %.1f s\n", text(input).c_str(), seconds_since(start));
         return 0;
     }
@@ -245,9 +266,11 @@ int run_archive(ArchiveTask task, const fs::path& input, std::optional<fs::path>
         std::fprintf(stderr, "flz: %s exists; an archive unpacks only into a new directory\n", text(*output).c_str());
         return 1;
     }
-    flz_archive::unpack_archive(input, *output, unpacking);
-    if (verbose)
-        std::printf("%s -> %s, %.1f s\n", text(input).c_str(), text(*output).c_str(), seconds_since(start));
+    bar.emplace("Unpacking");
+    const flz_archive::Position unpacked = flz_archive::unpack_archive(input, *output, unpacking);
+    bar.reset();
+    finish(text(input) + " -> " + text(*output),
+           flz_console::summary("Unpacked", unpacked.files, fs::file_size(flz_files::openable(input)), unpacked.bytes, false, seconds_since(start)));
     return 0;
 }
 
@@ -422,6 +445,22 @@ int main(int argc, char* argv[])
         const auto start = std::chrono::steady_clock::now();
         const std::vector<std::uint8_t> in = read_file(*input);
 
+        if (!output) {
+            output = *input;
+            if (mode == Mode::Compress)
+                *output += kExtension;
+            else if (has_flz_extension(*input))
+                output->replace_extension();
+            else
+                *output += ".out";
+        }
+        if (mode != Mode::Test && !force && fs::exists(*output)) {
+            std::fprintf(stderr, "flz: %s exists; use -f to overwrite\n", text(*output).c_str());
+            return 1;
+        }
+
+        std::optional<flz_console::ProgressBar> bar;
+        bar.emplace(mode == Mode::Compress ? "Packing" : mode == Mode::Test ? "Testing" : "Unpacking");
         std::vector<std::uint8_t> result;
         if (mode == Mode::Compress) {
             flz::CompressOptions options;
@@ -433,35 +472,22 @@ int main(int argc, char* argv[])
             options.raw_speed = coding == Coding::RawSpeed;
             options.time_allowed = coding == Coding::XzSpeed ? time_allowed : 100;
             options.memory_allowed = memory_allowed;
-            if (flz_files::is_terminal(stderr))
-                options.progress = [](double f) { std::fprintf(stderr, "\r%3d%%", static_cast<int>(f * 100)); };
+            if (flz_console::in_terminal())
+                options.progress = [&](double fraction) { bar->at(fraction); };
             result = flz::compress(in, options);
-            if (options.progress)
-                std::fputs("\r    \r", stderr);
         } else {
             result = flz::decompress(in);
         }
         const double elapsed = seconds_since(start);
 
         if (mode == Mode::Test) {
+            bar.reset();
             std::printf("%s: OK, %zu bytes\n", text(*input).c_str(), result.size());
             return 0;
         }
 
-        if (!output) {
-            output = *input;
-            if (mode == Mode::Compress)
-                *output += kExtension;
-            else if (has_flz_extension(*input))
-                output->replace_extension();
-            else
-                *output += ".out";
-        }
-        if (!force && fs::exists(*output)) {
-            std::fprintf(stderr, "flz: %s exists; use -f to overwrite\n", text(*output).c_str());
-            return 1;
-        }
         write_file(*output, result);
+        bar.reset();
 
         if (verbose) {
             const std::size_t original = mode == Mode::Compress ? in.size() : result.size();
@@ -471,6 +497,10 @@ int main(int argc, char* argv[])
                         original ? 100.0 * static_cast<double>(packed) / static_cast<double>(original) : 0.0, elapsed,
                         elapsed > 0 ? static_cast<double>(original) / elapsed / 1e6 : 0.0);
             std::printf("coding: %s\n", flz::describe(mode == Mode::Compress ? std::span<const std::uint8_t>(result) : std::span<const std::uint8_t>(in)).c_str());
+        } else if (flz_console::in_terminal()) {
+            const bool packing = mode == Mode::Compress;
+            std::fprintf(stderr, "%s\n",
+                         flz_console::summary(packing ? "Packed" : "Unpacked", 1, in.size(), result.size(), packing, seconds_since(start)).c_str());
         }
         return 0;
     } catch (const std::exception& e) {

@@ -132,7 +132,7 @@ inline bool encode_olympus_rows(const std::uint16_t* samples, std::uint64_t widt
     using namespace olympus_detail;
     std::uint64_t buffer = run.last;
     int count = run.count;
-    std::vector<std::uint8_t>& out = run.bytes;
+    PageVector<std::uint8_t>& out = run.bytes;
     out.reserve(out.size() + static_cast<std::size_t>((y1 - y0) * width * 2));
     const auto put = [&](std::uint32_t v, int n) {
         buffer = buffer << n | v;
@@ -186,11 +186,10 @@ inline bool encode_olympus(const std::uint16_t* samples, std::uint64_t width, st
                            std::vector<std::uint8_t>& out, bool pad = false)
 {
     BitRun run;
-    run.bytes.swap(out);
     const bool ok = encode_olympus_rows(samples, width, 0, height, escape_bit, run);
     if (pad && run.count > 0)
         run.bytes.push_back(static_cast<std::uint8_t>(run.last << (8 - run.count)));
-    out.swap(run.bytes);
+    out.insert(out.end(), run.bytes.begin(), run.bytes.end());
     return ok;
 }
 

@@ -6,12 +6,14 @@
 #include <span>
 #include <vector>
 
+#include "page_memory.hpp"
+
 namespace flz::detail {
 
 // Bits that end part-way through a byte: whole bytes, then `count` (0 to 7)
 // bits more, the low ones of `last`.
 struct BitRun {
-    std::vector<std::uint8_t> bytes;
+    PageVector<std::uint8_t> bytes;
     std::uint32_t last = 0;
     int count = 0;
 
