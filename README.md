@@ -37,7 +37,7 @@ each of them from the start.
 | option | in short | size and speed |
 |---|---|---|
 | none | automatic: text as whole words, each predicted from the words before it; everything else with byte codes (below); XML documents both ways, keeping the smaller | the best size for the time: 14% smaller than xz over 45 files, packed 1.2 times as fast as xz and unpacked about as fast |
-| `-y` | byte codes for everything: finds repeats and codes the rest with Huffman codes, which give frequent bytes short codes | unpacks text several times as fast as with no option, but text packs a tenth to a half larger; other files come out the same |
+| `-y` | byte codes for everything: finds repeats and codes the rest with Huffman codes, which give frequent bytes short codes | unpacks text several times as fast as with no option, but text packs a tenth to a half larger, and so do databases, for their texts; other files come out the same |
 | `-x` | finds repeats, then predicts every bit from what came before it and spends bits by how sure the prediction was | the smallest output, 1% smaller than with no option, but slow to unpack (3 to 16 MB/s on text, executables and network models) |
 | `-s` | byte codes, and in the time they leave over the quickest coders that know the data: uncompressed pictures, sound, raw photographs | unpacks no slower than xz on four cores or more, and packs uncompressed pictures, sound and raw photographs far smaller than xz does |
 | `-sN` | as `-s`, with N times as much time to unpack as xz would need: more of the coders that know the data, then for whole streams token cells, context models and the word code, as far as the time reaches | one setting from xz's unpacking time up to the smallest output: on the Silesia corpus 43.5 MB unpacked in 0.8 s with `-s`, 37.6 MB in 12 s with `-s16`, 28.5 MB in 116 s with `-s128`, 25.4 MB in ten minutes with `-s1000` (xz: 48.1 MB in 1.9 s) |
@@ -50,7 +50,7 @@ each of them from the start.
 (smallest); the default is 3.
 
 **Models for each kind of data**: executables and their instructions, tables
-of records, XML,
+of records, SQLite databases, XML,
 program source, raw photographs, JPEG and PNG images, PDF documents, H.264 videos, ZIP and gzip
 files, text that is largely numbers and uncompressed sound and pictures,
 described
@@ -339,6 +339,8 @@ gives the smallest output for the time it takes:
   on a scripting dictionary). So are PDF documents whose pages are plain text,
   and files that are text only in part, such as a database of records with
   text fields, which byte codes pack a sixth smaller.
+- **SQLite databases** are opened (below), and what texts they hold together are
+  coded as text.
 - **Everything else**, such as executables, raw photographs, network models
   and shorter text, is coded with byte codes, with the model for its kind of
   data. For these files no option and `-y` give the same output.
@@ -554,6 +556,17 @@ mode but `-1`, with no further option.
   write them, are opened first, and the fax code is written again when
   unpacking: five scanned documents of 26 to 47 pages pack 69% to 74% smaller
   than before.
+- **SQLite databases**, which most programs of phones and desktops keep their
+  data in. A database stores its rows one after the other, so that a name stands
+  beside a date and a price, and for every index it stores the indexed columns
+  once more, sorted. FLZ opens the file and packs all names together, all dates
+  together and so on, and leaves out the indexes, which it sorts again when
+  unpacking; the file comes back byte for byte, with what deleted rows left
+  behind. It finds databases inside other files too, those of ZIP and TAR
+  archives among them. A database that SQLite wrote in another way than FLZ
+  knows, or a damaged one, is packed like any other data. Unpacking holds one
+  table of it at a time in memory: about the size of the file for most, up to 4
+  times that for some.
 - **H.264 videos**. Most video (screen recordings, phone and camera video,
   much of the web) is H.264, and its last step is an arithmetic coder, CABAC,
   whose output no general compressor can shrink. FLZ follows the video's
@@ -666,8 +679,8 @@ mode but `-1`, with no further option.
 (machine code, text, compressed media, raw photographs, large and small binary
 data), and each kind is packed as one stream, so a repeat between two files is
 found as easily as a repeat within one file, while every executable, raw
-photograph, JPEG and PNG image, PDF document, H.264 video and ZIP or gzip file
-still gets its own model, and the numbers of text files are coded as numbers
+photograph, JPEG and PNG image, PDF document, SQLite database, H.264 video and
+ZIP or gzip file still gets its own model, and the numbers of text files are coded as numbers
 where a tenth or more of a file is digits. Binary files that have little in
 common, such as a scanned page beside a table, are packed apart where that is
 smaller.

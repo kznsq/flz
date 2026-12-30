@@ -48,6 +48,7 @@
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
 #include "pdf_text_coding.hpp"
+#include "database_coding.hpp"
 #include "gif_coding.hpp"
 #include "number_coding.hpp"
 #include "object_coding.hpp"
@@ -3403,15 +3404,30 @@ std::vector<std::uint8_t> code_tokens(std::span<const std::uint8_t> input, const
             Found best;
             const std::size_t reach = std::min(i, model.window() - 1);
             const auto longest = static_cast<std::uint32_t>(std::min<std::size_t>(kMaxRepeat, end - i));
+            // The longest run seen, and the most that a run of up to that
+            // length can save before its distance is paid.
+            std::uint32_t seen = 0;
+            std::int64_t most = std::numeric_limits<std::int64_t>::min();
+            const auto saved = [&](std::uint32_t run) {
+                return sum[i + run - begin] - sum[i - begin] - leave[i - begin] - kSaying - length_price(run);
+            };
             const auto offer = [&](std::size_t j) {
+                const auto far = static_cast<std::uint32_t>(i - j);
+                const std::int64_t distance = distance_price(far, model.last_far());
+                // A place whose run is no longer than one seen, and whose
+                // distance costs too much for any such run, need not be
+                // compared.
+                if (seen != 0 && (seen == longest || ids[j + seen] != ids[i + seen]) && most - distance <= best.gain)
+                    return;
                 std::uint32_t run = 0;
                 while (run < longest && ids[i + run] != 0 && ids[j + run] == ids[i + run])
                     ++run;
                 if (run < kMinRepeat)
                     return;
-                const auto far = static_cast<std::uint32_t>(i - j);
-                const std::int64_t gain = sum[i + run - begin] - sum[i - begin] - leave[i - begin] - kSaying - length_price(run) -
-                                          distance_price(far, model.last_far());
+                for (std::uint32_t r = std::max(seen + 1, kMinRepeat); r <= run; ++r)
+                    most = std::max(most, saved(r));
+                seen = std::max(seen, run);
+                const std::int64_t gain = saved(run) - distance;
                 if (gain > best.gain)
                     best = {far, run, gain};
             };
@@ -5888,6 +5904,68 @@ std::vector<std::uint8_t> encode_gifs(std::span<const std::uint8_t> input, const
     return encode_documents(input, options, both_ways, pace);
 }
 
+// SQLite databases (database_coding.hpp): the stream of the input with each
+// database as the columns of its tables, after the table that says where they
+// stood; the transformed input is coded as the input would be. Every database
+// that comes back exactly is taken, unless its streams look to pack no
+// smaller. Where the unpacking time or memory is held to a limit, only when
+// putting them together again fits into it.
+std::vector<std::uint8_t> encode_databases(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
+{
+    if (may_transform(input, options) && holds(input, database_detail::kMagic) && (pace == nullptr || pace->left() > 0)) {
+        // Rows or columns, and whether to open a database at all, by what the
+        // lowest level packs them to: texts as words where they may be coded so,
+        // which finds repeats among keys that byte codes do not.
+        CompressOptions quick;
+        quick.level = kMinLevel;
+        (options.token_cells || options.context_model || goes_slowest(options, pace) ? quick.token_cells : quick.byte_codes) = true;
+        const auto size_of = [&](std::span<const std::uint8_t> bytes) -> std::uint64_t { return encode_gifs(bytes, quick, false).size(); };
+        DatabaseTransform t = transform_databases(input, options.member_starts, size_of);
+        Pace as_it_is = pace != nullptr ? *pace : Pace{};
+        if (pace != nullptr && !t.databases.empty()) {
+            std::uint64_t size = 0;
+            for (const DatabaseEntry& e : t.databases)
+                size += e.size;
+            const std::int64_t time = static_cast<std::int64_t>(size) * unpack_time::kDatabaseByte +
+                                      static_cast<std::int64_t>(t.values) * unpack_time::kDatabaseValue + static_cast<std::int64_t>(t.sorted) * unpack_time::kSortedValue +
+                                      unpack_time::byte_codes(0, t.transformed.size() - std::min(t.transformed.size(), input.size()));
+            if (pace->memory_fits(unpack_memory::databases(t.transformed.size(), t.held)) && pace->fits(time))
+                pace->take(time);
+            else
+                t.databases.clear();
+        }
+        if (!t.databases.empty()) {
+            CompressOptions inner = options;
+            inner.member_starts = std::move(t.member_starts);
+            std::vector<std::uint8_t> packed;
+            {
+                const Holding holding(pace, unpack_memory::opened_databases(t.transformed.size()));
+                packed = encode_gifs(t.transformed, inner, both_ways, pace);
+            }
+            std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+            write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kDatabases}});
+            write_database_table(out, t);
+            out.insert(out.end(), packed.begin(), packed.end());
+            // Without the databases where the packed file may not be as small
+            // (kMaxExpansion), and as in encode_documents.
+            if (input.size() > out.size() * kMaxExpansion) {
+                if (pace != nullptr)
+                    *pace = as_it_is;
+                return encode_gifs(input, options, both_ways, pace);
+            }
+            if (pace != nullptr && pace->was_short()) {
+                std::vector<std::uint8_t> other = encode_gifs(input, options, both_ways, &as_it_is);
+                if (other.size() <= out.size()) {
+                    *pace = as_it_is;
+                    return other;
+                }
+            }
+            return out;
+        }
+    }
+    return encode_gifs(input, options, both_ways, pace);
+}
+
 // The ECOFF files of Alpha programs in `input` (object_coding.hpp): the
 // streams of their sections by kind, each coded as an input of its own, up to
 // four at once. Under a pace they are coded one after the other, as each
@@ -5904,7 +5982,7 @@ std::vector<std::uint8_t> encode_objects(std::span<const std::uint8_t> input, co
     if (pace != nullptr && !pace->memory_fits(held + unpack_memory::kLittle))
         held += unpack_memory::kGivenBack;
     if (!streams || (pace != nullptr && !pace->memory_fits(unpack_memory::byte_codes_with(held))))
-        return encode_gifs(input, options, both_ways, pace);
+        return encode_databases(input, options, both_ways, pace);
     CompressOptions inner = options;
     inner.member_starts.clear();
     std::vector<std::int64_t> work_of_streams;
@@ -5917,7 +5995,7 @@ std::vector<std::uint8_t> encode_objects(std::span<const std::uint8_t> input, co
         for (std::size_t n; (n = next++) < kObjectStreams;) {
             const std::size_t k = object_detail::kStreamOrder[n];
             if (!(*streams)[k].empty())
-                packed[k] = encode_gifs((*streams)[k], telling(inner, shares, k), both_ways, pace);
+                packed[k] = encode_databases((*streams)[k], telling(inner, shares, k), both_ways, pace);
         }
     };
     {

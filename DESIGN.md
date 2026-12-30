@@ -230,6 +230,12 @@ models; the pictures of GIF files by a model that looks at the pixels around
 scanned pages, wherever they lie uncompressed or in a PDF document (kind 33,
 below); and text that lies among other data is packed apart (kind 30, below).
 
+SQLite databases, the files that most programs of phones and desktops keep
+their data in, are opened in every coding but the classic one: the values of
+each table go column by column into streams of numbers and of texts, and an
+index, which repeats columns of its table sorted, is left out and sorted again
+when unpacking (kind 34, below).
+
 XML documents (those that start with an XML declaration) are transformed
 too: a closing tag that closes the innermost open element becomes one byte,
 and attribute values move to streams of their own, one per attribute name, so
@@ -614,6 +620,12 @@ at the high end of what was measured:
 * data opened while unpacking, held whole while the files are written
   again: ZIP and gzip members 96 MiB and 1.25 times their opened size, PDF
   streams 8 MiB and 1.75 times, GIF pictures 8 MiB and twice;
+* SQLite databases 8 MiB and their opened size, and when they are put together
+  again what the encoder counts for the largest: of one table at a time its
+  records and 16 bytes per row, and of the tree being written its records, 64
+  bytes per row and, for an index, 16 per value. That is about the size of
+  the database for half of 81 real ones and at most 4 times it, and up to 9 times
+  for rows of a byte or two;
 * the text of PDF drawing operators taken out: the text and the rest, and
   the model of the literals' numbers (up to 20 MiB, sized after the text, or up
   to 38 where the numbers follow from the lines);
@@ -1103,7 +1115,8 @@ relocation tables left out, 29 = the whole input, coded byte by byte by its
 place in records, 30 = the whole input with its text packed apart, 31 = the
 whole input with its tables of molecules taken out, 32 = the whole input with
 the numbers that follow rules taken out, 33 = the whole input with its
-black-and-white pictures taken out, below),
+black-and-white pictures taken out, 34 = the whole input with its SQLite
+databases opened into columns, below),
 its distance from the end of the region before (from the start of the data for
 the first) and its size. 64-bit Arm regions start and end on multiples of 4.
 Positions below are offsets in the whole unpacked data.
@@ -1843,7 +1856,7 @@ the other bits 0); a varint with the size of the deflate code and the code (as
 for PNG images, above), without its first two bytes if bit 0. Then a whole
 packed stream, with its own byte 0, that unpacks to the transformed input; it
 may be a stream of kind 18, so that the PDF documents inside ZIP and gzip files
-have their streams decompressed too, of kind 21 or 22, or of kind 20 again, for
+have their streams decompressed too, of kind 21, 22 or 34, or of kind 20 again, for
 members inside members, as long as at most three streams of kind 20 nest, but
 never one of kind 19. The decoder unpacks the transformed input, writes each member's
 deflate data from its decompressed bytes and its code, on all cores, the
@@ -2116,7 +2129,7 @@ reaches); where a limit on the memory gave the table's pass a lower scale
 than that version takes by itself, its code is made apart.
 
 Only the context models at level 4 and those two settings write this kind. The word code holds no other stream; the stream inside a region of
-kind 18 to 22 or 24 may be of kind 23.
+kind 18 to 22, 24, 25, 28, 30 or 34 may be of kind 23.
 
 **GIF images (kind 25).** Byte 0 is 17 (byte codes and code regions) whatever
 the coding, and the table holds one region of kind 25, the whole unpacked
@@ -2145,8 +2158,8 @@ coded as colours and plus 128 where guesses that are as good as certain take no
 model, a varint with the size of the code of their pixels, and the code follow.
 Then a whole packed stream, with its own byte 0, that unpacks to the transformed
 input without the pixels of pictures with flag 8; it never holds a region of
-kind 19, 20 or 25 itself, while the stream inside a kind 20 region may be of
-kind 25. The decoder
+kind 19, 20, 25 to 28 or 34 itself, while the stream inside a region of kind
+20, 26 to 28 or 34 may be of kind 25. The decoder
 unpacks the transformed input and puts the input together: the bytes kept,
 then per picture its minimum code size and its LZW data written again from
 its pixels, in sub-blocks of the length given (the last shorter or as long),
@@ -2221,6 +2234,99 @@ before the model of pictures, it
 packed to 2,333,717 bytes, against 2,423,238 without, and with `-s` 11.4% smaller (3,183,268 against
 3,592,346), unpacked in 0.13 s; Mozilla's tar file, whose GIF files lie in
 ZIP archives, 1.1% smaller with `-x -m4`.
+
+**SQLite databases (kind 34).** Byte 0 is 17 (byte codes and code regions)
+whatever the coding, and the table holds one region of kind 34, the whole
+unpacked data. A [database file](https://www.sqlite.org/fileformat2.html) is a
+row of pages, and each of its tables and indexes is a tree of them. The cells of
+a page lie from its end down in the order they were written, each a record: the
+types of its values, then the values, so that a name stands beside a number and
+a date, and the next name far off. An index holds nothing new: its entries are
+columns of the rows of its table, sorted, each with the number of its row.
+[src/database_coding.hpp](src/database_coding.hpp) is the definition.
+
+The table: a varint with the size of the transformed input (at most 4 times the
+unpacked size and 4,096 bytes, and 4 GiB less one byte); a varint with the
+number of databases (one or more); per database a varint with the bytes kept as
+they are since the end of the one before (or the start), one with its size, and
+four with the sizes of its streams, which stand one after the other in its place
+in the transformed input. Then a whole packed stream, with its own byte 0, that
+unpacks to the transformed input; it never holds a region of kind 19, 20, 26,
+27, 28 or 34 itself, while the stream inside a region of kind 20, 27 or 28 may
+be of kind 34, and no other.
+
+The streams: *side* (the shape of the trees, the types of the values, the order
+of the cells on their pages), *numbers* (whole numbers and floats, the numbers
+of rows and pages, bytes of unknown meaning), *text*, and *raw* (the first 100
+bytes, what deleted cells left behind, the pages of no tree). First stands the
+number of trees; then the trees, one after the other: the one that lists the
+others; each table with its indexes after it, so that unpacking holds one table
+at a time; and those of no such table. Last come the pages of no tree, and,
+where a byte in *side* says so, the ends of all pages that the header reserves
+for other programs; then up to 15 zeros, so that the streams end as far from a
+multiple of 16 as the database does, for the machine code of programs after it.
+The decoder refuses what no encoder writes: a byte or a bit that means nothing,
+anything left over at the end of a stream. Per tree:
+
+* a byte with its kind (0 a table, 1 a tree of rows of its own, 2 an index of
+  the table before) and one with its height;
+* its pages, each before its children, each the number of its cells (a varint in
+  *side*) and how far its number is from that of the page after the one before
+  (a varint in *numbers*, folded so that small distances of either sign are
+  small numbers);
+* of a table the numbers of its rows, each less that of the row before less 1;
+  how far the keys of its inner pages are from the last row before them; and its
+  records (below);
+* of an index a byte each: whether it is sorted, which rows it holds (1: all),
+  whether numbers of rows 0 and 1 are written as old versions do, and its number
+  of columns; per column a byte with the table's column (255: the number of the
+  row) and one with its order (1: falling, 2: small letters and capitals are the
+  same); then, where it is not sorted, the numbers of its rows in its order; or,
+  where it does not hold all, a mark for each row of the table (0), or for fewer
+  than an eighth of them their numbers in *numbers* (2);
+* the pages on which long records go on, and what is left of the last of each;
+* per cell, from the end of its page down, how it was found among those left: 0
+  the first, 1 the last, 2 the one whose row comes first in the table, 3 by its
+  number in *numbers*; the gaps between cells; and per page what its head says
+  that does not follow from the cells, and what lies in the free place in its
+  middle.
+
+Records go column by column or, where rows repeat as wholes, as when each order
+names its shop, the shop's street and its city, one after the other in *raw* as
+they are; the encoder packs both at the lowest level and keeps the smaller,
+table by table, and then all by columns once more, where what stands in several
+tables is found again. A byte says which (4: as they are), and for columns
+whether the types (1) and the floats (2) stand row by row instead, as for a
+curve of floats in each row. Then follow per row its number of values, and per
+column the kinds of its values (nothing, a whole number, a float, bytes, a text;
+where a column holds other values and whole numbers of 0 to 95 only, those
+numbers stand among the kinds), its whole numbers in as many bytes as the
+longest takes, as they are or as differences, its floats as they are, its texts,
+each ended by a line feed or a zero byte where none of them holds one, and its
+bytes, which like other texts are all of one length or stand after their
+lengths. The size SQLite chooses for a whole number follows from its value;
+where a column holds others they are written.
+
+The encoder looks at every place where a database's first 16 bytes stand, takes
+as many pages as the header says, follows the trees, and puts the database
+together again from its streams: one that does not come back byte for byte (a
+damaged one, or one of an extension that writes its pages otherwise) stays as it
+is, as does one that a joined file starts in, and one whose streams pack larger
+than the file at the lowest level. So does one whose pages stand in the input
+once more outside of databases, as in the log SQLite writes beside it or in a
+damaged copy: there they are found as repeats of the file, not of its streams.
+Four places on each page are looked for, and what part of them is found counts
+as saved already. A database of an old version, which does not say how many
+pages it has, ends with the last that its trees reach. Whether a tree is an
+index is found from the values alone: every entry must end with the number of a
+row of the table that the list of trees names, and each of its other values must
+stand in one column of those rows. So nothing is read of the text of `CREATE
+INDEX`, and an index over an expression is packed as a tree of its own. The
+order of floats and whole numbers in an index is computed in whole numbers.
+
+Under a limit on the unpacking time a database is opened where putting it
+together again (2 ns a byte, 20 ns a value or a row and 120 ns a value of an
+index) and the byte codes of the larger input fit.
 
 **Programs (kind 28).** Byte 0 is 17 (byte codes and code regions) whatever
 the coding, and the table holds one region of kind 28, the whole unpacked
@@ -3418,7 +3524,8 @@ by [src/program_coding.hpp](src/program_coding.hpp),
 [src/relocation_coding.hpp](src/relocation_coding.hpp) and
 [src/object_coding.hpp](src/object_coding.hpp), the pictures of GIF files by
 [src/gif_coding.hpp](src/gif_coding.hpp) and
-[src/palette_coding.hpp](src/palette_coding.hpp), the records of kind 29 by
+[src/palette_coding.hpp](src/palette_coding.hpp), the databases of kind 34 by
+[src/database_coding.hpp](src/database_coding.hpp), the records of kind 29 by
 [src/record_coding.hpp](src/record_coding.hpp), the split of kind 30 by
 [src/text_split.hpp](src/text_split.hpp), the molecules of kind 31 by
 [src/molecule_coding.hpp](src/molecule_coding.hpp), the pictures of kind 33 by
@@ -3489,7 +3596,8 @@ pictures with trained filters by
 * A `.flz` file never claims more than 16,384 times its packed size, so that
   a damaged header cannot ask for an absurd amount of memory. `-x`, `-y`,
   `-z`, `-s` and `-r` can pack very repetitive input tighter than that;
-  such input is stored with the classic coding instead.
+  such input is stored with the classic coding instead, one with databases
+  first with these left closed.
 * Inputs larger than 4 GiB − 1 bytes are refused: the container stores 32-bit sizes.
 * Damaged input raises `flz::Error`; the decoder checks every read and copy.
 * The context model needs up to about 53 MB of model tables in both directions

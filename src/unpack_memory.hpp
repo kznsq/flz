@@ -112,5 +112,12 @@ constexpr std::uint64_t pdf_text(std::uint64_t text, std::uint64_t rest, bool fo
 constexpr std::uint64_t zip(std::uint64_t opened) { return 96 * kMiB + opened * 5 / 4; }
 constexpr std::uint64_t pdf(std::uint64_t opened) { return 8 * kMiB + opened * 7 / 4; }
 constexpr std::uint64_t gif(std::uint64_t opened) { return 8 * kMiB + opened * 2; }
+// An input whose SQLite databases are opened to `opened` bytes in all
+// (database_coding.hpp): the opened data, held whole while it is unpacked,
+// and once it is, the `held` bytes that putting the largest database together
+// takes, as the encoder counts them. Measured on 90 databases: 55% to 104% of
+// that count for all of more than a megabyte.
+constexpr std::uint64_t opened_databases(std::uint64_t opened) { return 8 * kMiB + opened; }
+constexpr std::uint64_t databases(std::uint64_t opened, std::uint64_t held) { return opened_databases(opened) + held; }
 
 }  // namespace flz::detail::unpack_memory
