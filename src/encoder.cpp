@@ -40,6 +40,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string_view>
 
@@ -52,6 +53,7 @@
 #include "object_coding.hpp"
 #include "program_coding.hpp"
 #include "record_coding.hpp"
+#include "bitmap_coding.hpp"
 #include "sample_coding.hpp"
 #include "video_coding.hpp"
 #include "word_coding.hpp"
@@ -5363,6 +5365,28 @@ std::vector<std::uint8_t> encode_mixed(std::span<const std::uint8_t> input, cons
     return out;
 }
 
+// The joined files of `input` (which start at `starts`), or all of it, that
+// hold machine code or the sensor data of a photograph.
+std::vector<SampleRange> files_kept_whole(std::span<const std::uint8_t> input, const std::vector<std::uint64_t>& starts)
+{
+    std::vector<SampleRange> skip;
+    std::vector<std::uint64_t> places;
+    for (const CodeRegion& r : regions_of(input, starts))
+        places.push_back(r.offset);
+    for (const SensorRegion& r : sensor_regions_of(input, starts))
+        places.push_back(r.offset);
+    std::sort(places.begin(), places.end());
+    for (const std::uint64_t place : places) {
+        const auto after = std::upper_bound(starts.begin(), starts.end(), place);
+        const SampleRange file{after == starts.begin() ? 0 : *(after - 1), after == starts.end() ? input.size() : *after};
+        if (skip.empty() || skip.back().end <= file.begin)
+            skip.push_back(file);
+        else
+            skip.back().end = std::max(skip.back().end, file.end);
+    }
+    return skip;
+}
+
 // The packed stream of `input`, as encode_stream makes it once the zlib
 // streams of PDF documents are decompressed; `both_ways` as for encode_input.
 // Arrays of binary samples (sample_coding.hpp: uncompressed sound and
@@ -5379,26 +5403,7 @@ std::vector<std::uint8_t> encode_mixed(std::span<const std::uint8_t> input, cons
 std::vector<std::uint8_t> encode_samples(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
 {
     if (may_transform(input, options) && input.size() >= sample_detail::kMinBlocks * sample_detail::kSampleBlock) {
-        // The joined files (or the whole input) that hold machine code or
-        // sensor data.
-        std::vector<SampleRange> skip;
-        {
-            std::vector<std::uint64_t> places;
-            for (const CodeRegion& r : regions_of(input, options.member_starts))
-                places.push_back(r.offset);
-            for (const SensorRegion& r : sensor_regions_of(input, options.member_starts))
-                places.push_back(r.offset);
-            std::sort(places.begin(), places.end());
-            const std::vector<std::uint64_t>& starts = options.member_starts;
-            for (const std::uint64_t place : places) {
-                const auto after = std::upper_bound(starts.begin(), starts.end(), place);
-                const SampleRange file{after == starts.begin() ? 0 : *(after - 1), after == starts.end() ? input.size() : *after};
-                if (skip.empty() || skip.back().end <= file.begin)
-                    skip.push_back(file);
-                else
-                    skip.back().end = std::max(skip.back().end, file.end);
-            }
-        }
+        const std::vector<SampleRange> skip = files_kept_whole(input, options.member_starts);
         CompressOptions quiet = options;
         quiet.progress = {};
         quiet.member_starts.clear();
@@ -5621,6 +5626,122 @@ std::vector<std::uint8_t> encode_pdf_text(std::span<const std::uint8_t> input, c
     return encode_molecules(input, options, both_ways, pace);
 }
 
+// The packed stream of `input`, as encode_stream makes it once the zlib streams
+// of PDF documents are decompressed; `both_ways` as for encode_input. Where
+// unpacking may take long, black-and-white pictures, those in a fax code too,
+// are taken out and coded pixel by pixel (bitmap_coding.hpp), and `next` packs
+// the rest. A picture is taken only when a part of it, tried, comes out smaller
+// than any other coding makes it; none is taken from a file that is packed whole.
+std::vector<std::uint8_t> encode_bitmaps(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace,
+                                         std::vector<std::uint8_t> (*next)(std::span<const std::uint8_t>, const CompressOptions&, bool, Pace*))
+{
+    using bitmap_detail::Bitmap;
+    const auto otherwise = [&] { return next(input, options, both_ways, pace); };
+    // With no limit at all, the coding beside the paced one does it.
+    const bool twice = pace != nullptr && pace->beside_another;
+    if (!goes_slowest(options, pace) || twice || !may_transform(input, options))
+        return otherwise();
+    BitmapTransform t;
+    t.pictures = find_fax_bitmaps(input, options.member_starts);
+    // What looks like a picture by its bytes is none where a fax code is.
+    for (const std::size_t faxes = t.pictures.size(); Bitmap& p : find_bitmaps(input, options.member_starts))
+        if (std::none_of(t.pictures.begin(), t.pictures.begin() + static_cast<std::ptrdiff_t>(faxes), [&](const Bitmap& f) { return f.begin < p.begin + p.bytes() && p.begin < f.begin + f.fax_bytes; }))
+            t.pictures.push_back(std::move(p));
+    if (t.pictures.empty())
+        return otherwise();
+    std::sort(t.pictures.begin(), t.pictures.end(), [](const Bitmap& a, const Bitmap& b) { return a.begin < b.begin; });
+    const std::vector<SampleRange> skip = files_kept_whole(input, options.member_starts);
+    std::erase_if(t.pictures, [&](const Bitmap& p) { return std::any_of(skip.begin(), skip.end(), [&](const SampleRange& r) { return p.begin < r.end && r.begin < p.begin + p.in_input(); }); });
+    // The trial, on whole rows from the middle, against the slowest coders,
+    // which a pace that gets here has time for, too.
+    constexpr std::size_t kTried = std::size_t{1} << 17, kEntry = 16;  // bytes, of the table
+    CompressOptions slowest;
+    slowest.context_model = true;
+    slowest.level = kMaxLevel;
+    std::vector<char> pays(t.pictures.size(), 0);
+    const auto attempt = [&](std::size_t k) {
+        Bitmap part = t.pictures[k];
+        if (part.fax_bytes != 0) {
+            // Against its fax code, which no coder here makes much smaller.
+            const std::vector<std::uint8_t> rows = bitmap_detail::rows_of(part, input);
+            const std::size_t all = part.rows;
+            part.rows = std::min(all, std::max<std::size_t>(kTried / part.row, 16));
+            const std::uint8_t* const middle = rows.data() + (all - part.rows) / 2 * part.row;
+            bitmap_detail::look_at(part, middle);
+            const std::size_t size = bitmap_detail::encode_bitmap(part, middle).size() + kEntry;
+            FaxForm form;
+            form.columns = part.fax.columns;
+            const std::vector<std::uint8_t> fax = write_fax(form, middle, part.rows);
+            pays[k] = size * 20 < fax.size() * 19 && size * 20 < modelled_size(fax) * 19;
+            t.pictures[k].ones = part.ones;
+            return;
+        }
+        part.rows = std::min(part.rows, std::max<std::size_t>(kTried / part.row, 16));
+        part.begin += (t.pictures[k].rows - part.rows) / 2 * part.row;
+        const std::span<const std::uint8_t> bytes = input.subspan(static_cast<std::size_t>(part.begin), static_cast<std::size_t>(part.bytes()));
+        bitmap_detail::look_at(part, bytes.data());
+        const std::size_t size = bitmap_detail::encode_bitmap(part, bytes.data()).size() + kEntry;
+        pays[k] = size * 20 < modelled_size(bytes) * 19 && size * 20 < encode_samples(bytes, slowest, both_ways).size() * 19;
+        t.pictures[k].ones = part.ones;
+    };
+    // The largest first, some at a time, until none of them pays: an input may
+    // hold thousands of stretches that look like pictures and are tables.
+    constexpr std::size_t kAtATime = 16;
+    std::vector<std::size_t> order(t.pictures.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return t.pictures[a].bytes() > t.pictures[b].bytes(); });
+    for (std::size_t done = 0; done < order.size();) {
+        const std::span<const std::size_t> now = std::span(order).subspan(done, std::min(kAtATime, order.size() - done));
+        bitmap_detail::for_each_bitmap(now.size(), bitmap_detail::kBitmapThreads, [&](std::size_t k) { attempt(now[k]); });
+        if (std::none_of(now.begin(), now.end(), [&](std::size_t k) { return pays[k] != 0; }))
+            break;
+        done += now.size();
+    }
+    for (std::size_t k = t.pictures.size(); k-- > 0;)
+        if (pays[k] == 0)
+            t.pictures.erase(t.pictures.begin() + static_cast<std::ptrdiff_t>(k));
+    if (t.pictures.empty())
+        return otherwise();
+    join_bitmaps(t.pictures);
+    // The memory of the largest sheets that unpack at the same time, or, under a limit, of one.
+    std::vector<std::uint64_t> each;
+    for (const bitmap_detail::Sheet& s : bitmap_detail::sheets_of(t.pictures))
+        each.push_back(bitmap_detail::Coder<true>::memory(s.all.row, s.all.rows) + s.all.bytes());
+    std::sort(each.begin(), each.end(), std::greater<>());
+    const std::size_t at_once = pace != nullptr && pace->memory != 0 ? 1 : std::min(bitmap_detail::kBitmapThreads, each.size());
+    const std::uint64_t memory = std::accumulate(each.begin(), each.begin() + static_cast<std::ptrdiff_t>(at_once), std::uint64_t{input.size()});
+    if (pace != nullptr && !pace->memory_fits(memory)) {
+        pace->fell_short();
+        return otherwise();
+    }
+    take_bitmaps(input, options.member_starts, bitmap_detail::kBitmapThreads, t);
+    if (pace != nullptr) {
+        std::int64_t all = 0, longest = 0;
+        for (const Bitmap& p : t.pictures)
+            all += static_cast<std::int64_t>(p.fax_bytes) * unpack_time::kFaxByte;
+        for (const std::uint64_t pixels : t.pixels) {
+            const std::int64_t time = static_cast<std::int64_t>(pixels) * unpack_time::kBitmapPixel;
+            all += time;
+            longest = std::max(longest, time);
+        }
+        const std::int64_t time = at_once == 1 ? all : unpack_time::spread(all, longest);
+        if (!pace->fits(time))
+            return otherwise();
+        pace->take(time);
+    }
+    std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+    write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kBitmaps}});
+    write_bitmap_table(out, t, at_once);
+    if (!t.rest.empty()) {
+        CompressOptions inner = options;
+        inner.member_starts = std::move(t.member_starts);
+        const Holding holding(pace, memory);
+        const std::vector<std::uint8_t> packed = next(t.rest, inner, both_ways, pace);
+        out.insert(out.end(), packed.begin(), packed.end());
+    }
+    return out;
+}
+
 // Takes off `pace` what writing the deflate data of `streams` again takes,
 // and unpacking `more` bytes more; false, and nothing is taken, when it does
 // not reach.
@@ -5665,7 +5786,7 @@ std::vector<std::uint8_t> encode_documents(std::span<const std::uint8_t> input, 
             std::vector<std::uint8_t> packed;
             {
                 const Holding holding(pace, unpack_memory::pdf(pdf.transformed.size()));
-                packed = encode_pdf_text(pdf.transformed, inner, true, pace);
+                packed = encode_bitmaps(pdf.transformed, inner, true, pace, encode_pdf_text);
             }
             std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
             write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kPdf}});
@@ -5674,7 +5795,7 @@ std::vector<std::uint8_t> encode_documents(std::span<const std::uint8_t> input, 
             // Without the time that writing the streams again takes, coders
             // that did not fit may.
             if (pace != nullptr && pace->was_short()) {
-                std::vector<std::uint8_t> other = encode_samples(input, options, both_ways, &as_it_is);
+                std::vector<std::uint8_t> other = encode_bitmaps(input, options, both_ways, &as_it_is, encode_samples);
                 if (other.size() <= out.size()) {
                     *pace = as_it_is;
                     return other;
@@ -5683,7 +5804,7 @@ std::vector<std::uint8_t> encode_documents(std::span<const std::uint8_t> input, 
             return out;
         }
     }
-    return encode_pdf_text(input, options, both_ways, pace);
+    return encode_bitmaps(input, options, both_ways, pace, encode_pdf_text);
 }
 
 // GIF images (gif_coding.hpp): the stream of the input with the LZW data of

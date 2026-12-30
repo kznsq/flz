@@ -543,6 +543,17 @@ mode but `-1`, with no further option.
   smaller with `-s` for having its pictures decompressed, and 13% smaller with
   `-x -m4` for the model. Pictures from encoders that optimise their strings
   are taken too: the few places where they chose a shorter string are kept.
+- **Black-and-white pictures**. A scanned page, a fax or a mask holds one bit a
+  pixel. With `-x -m4`, `-smax` and `-sN` where the time allows, FLZ finds such
+  pictures in any file, uncompressed or among the decompressed parts of a PDF
+  document, and codes them pixel by pixel: from the pixels around, from where
+  the rows above change, and from earlier places of the page that look the same,
+  as the letters of a text do. On 21 pictures from documents of all kinds that
+  took 59% off what `-x -m4` made of them before. Pages that a PDF document or a
+  TIFF file holds in the fax code of ITU-T T.6 ("Group 4"), as most scanners
+  write them, are opened first, and the fax code is written again when
+  unpacking: five scanned documents of 26 to 47 pages pack 69% to 74% smaller
+  than before.
 - **H.264 videos**. Most video (screen recordings, phone and camera video,
   much of the web) is H.264, and its last step is an arithmetic coder, CABAC,
   whose output no general compressor can shrink. FLZ follows the video's

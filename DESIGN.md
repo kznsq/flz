@@ -226,8 +226,9 @@ In the same modes, other binary data (tables of records, databases, the data
 of programs) is coded byte by byte by its place in the records that the
 encoder finds in it (kind 29, below), where that is smaller than the context
 models; the pictures of GIF files by a model that looks at the pixels around
-(kind 25, below); and text that lies among other data is packed apart (kind
-30, below).
+(kind 25, below), as are black-and-white pictures of one bit a pixel, such as
+scanned pages, wherever they lie uncompressed or in a PDF document (kind 33,
+below); and text that lies among other data is packed apart (kind 30, below).
 
 XML documents (those that start with an XML declaration) are transformed
 too: a closing tag that closes the innermost open element becomes one byte,
@@ -1099,7 +1100,10 @@ their own (an earlier form of 28, read but not written), 27 = the whole input
 with the sections of its Alpha files sorted by kind, 28 = the whole input with
 the instructions of its programs coded by models of their own and its
 relocation tables left out, 29 = the whole input, coded byte by byte by its
-place in records, 30 = the whole input with its text packed apart, below),
+place in records, 30 = the whole input with its text packed apart, 31 = the
+whole input with its tables of molecules taken out, 32 = the whole input with
+the numbers that follow rules taken out, 33 = the whole input with its
+black-and-white pictures taken out, below),
 its distance from the end of the region before (from the start of the data for
 the first) and its size. 64-bit Arm regions start and end on multiples of 4.
 Positions below are offsets in the whole unpacked data.
@@ -2865,6 +2869,58 @@ the star catalogue sao packs with `-x -m4` to 1,866,854 bytes instead of
 instead of 2,065,461; a made-up track of 30,000 positions in degrees with six
 decimals packs to half.
 
+**Black-and-white pictures (kind 33).** Byte 0 is 17 (byte codes and code
+regions) whatever the coding, and the table holds one region of kind 33, the
+whole unpacked data. [src/bitmap_coding.hpp](src/bitmap_coding.hpp) is the
+definition. Only `-x -m4`, and `-sN` and `-smax` where the time allows it, write
+it.
+
+Scanned pages, faxes, masks and halftones hold one bit a pixel. The encoder
+knows no file format here: it looks for stretches whose bytes are mostly all
+paper or all ink, whose other bytes hold few changes, and that are far more like
+themselves at one distance, the length of a row, than at others. Where a
+pattern repeats after several rows, the row is the shortest part of that length
+that is a minimum of its own. So it finds bare pictures, those of PBM, BMP and
+TIFF files, and those of PDF documents whose zlib streams are decompressed. It
+takes 8 KiB or more in rows of 8 bytes or more, and none across the border of
+two joined files, nor from a program or a raw photograph. This comes right after
+the zlib streams of PDF documents are decompressed, before their text is taken
+out. A part of 128 KiB from
+the middle of each is coded by this model, by the context models and by whatever
+else would take it; the picture is taken only when this model saves a twentieth
+or more. The largest are tried first, sixteen at a time, until none of sixteen
+is taken. In an input with many stretches that look like pictures and have no
+rows, the search passes over some blocks after each, a few more every time, and
+may miss a small picture that lies in them.
+
+Most scanned pages in PDF documents, and many TIFF files, hold their rows in the
+fax code of ITU-T T.6 ("Group 4"). [src/fax_coding.hpp](src/fax_coding.hpp)
+reads it: the streams with the filter `CCITTFaxDecode` and a K below 0, and the
+strips of TIFF files with the compression 4. T.6 leaves its encoder no choice, so
+the rows alone give the code back; unpacking writes it again. Some encoders write
+two runs where T.6 passes over many changes; the places where they do are listed
+in the table, a byte or two each. The encoder writes every row again as it reads
+it, and ends the picture before the first one that would come out differently;
+what follows stays in the rest. The code of T.4 ("Group 3") and JBIG2 stay as
+they are.
+
+Pictures that follow each other with rows of the same length, the pages of a
+document or the strips of a page, are joined into sheets of up to 8 MiB of rows
+and coded as one picture, so that a page starts with the letters of the page
+before: 4% to 8% less for four pages.
+
+Every sheet has a model of its own, so that up to four unpack at once, beside
+the rest of the input. A stretch of 32 paper pixels inside paper is one
+decision, which more than half of a scanned page goes by. Every other pixel is
+mixed from 32 contexts: templates of the pixels around, some of which were
+found by a search over scanned pages; where the two rows above change; the ink
+around; and what stands beside earlier places that look the same. A page of text
+repeats its letters, so the encoder and the decoder keep, by two hashes of the
+nearest pixels, the last eight places each, compare them over a window of 21
+columns and 11 rows, follow the best two and let all vote. For halftones the
+encoder writes the two offsets at which the picture is most like itself, and the
+pixels there are contexts too.
+
 **PDF text (kind 24).** Byte 0 is 17 (byte codes and code regions) whatever
 the coding, and the table holds one region of kind 24, the whole unpacked
 data. A PDF document draws its text with operators whose operands are
@@ -3365,7 +3421,8 @@ by [src/program_coding.hpp](src/program_coding.hpp),
 [src/palette_coding.hpp](src/palette_coding.hpp), the records of kind 29 by
 [src/record_coding.hpp](src/record_coding.hpp), the split of kind 30 by
 [src/text_split.hpp](src/text_split.hpp), the molecules of kind 31 by
-[src/molecule_coding.hpp](src/molecule_coding.hpp), the numbers of kind 32 by
+[src/molecule_coding.hpp](src/molecule_coding.hpp), the pictures of kind 33 by
+[src/bitmap_coding.hpp](src/bitmap_coding.hpp), the numbers of kind 32 by
 [src/rule_coding.hpp](src/rule_coding.hpp) and
 [src/soft_double.hpp](src/soft_double.hpp), and the words of kind 23 by
 [src/word_coding.hpp](src/word_coding.hpp),

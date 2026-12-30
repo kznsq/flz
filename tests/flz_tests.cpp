@@ -41,6 +41,7 @@
 #include <vector>
 
 #include "archive.hpp"
+#include "bitmap_coding.hpp"
 #include "code_filter.hpp"
 #include "files.hpp"
 #include "float_twins.hpp"
@@ -4800,6 +4801,382 @@ void test_gif_coding(const fs::path& dir)
 // The coder of pictures alone: flat pictures, noise, all values, pictures a
 // pixel wide and of one pixel, the last row short; damaged code gives some
 // pixels.
+// A page of `lines` lines of made-up letters, some with a halftone below, one
+// bit a pixel; `ones`: paper is ones.
+Bytes generated_page(std::size_t row, std::size_t lines, std::uint32_t seed, bool ones, bool halftone = false)
+{
+    std::mt19937 rng(seed);
+    std::vector<std::array<std::uint32_t, 24>> letters(20);
+    for (auto& letter : letters) {
+        letter = {};
+        for (int stroke = 0; stroke < 3; ++stroke) {  // a bar or a slope, three pixels wide
+            const std::uint32_t from = rng() % 12, slope = rng() % 3;
+            for (std::uint32_t y = 0; y < 24; ++y)
+                letter[y] |= rng() % 40 == 0 ? 0u : 7u << (from + (slope == 0 ? 0 : slope == 1 ? y / 4 : (23 - y) / 4));
+            if (stroke == 0)
+                letter[seed % 24] |= 0x3FFFF;
+        }
+    }
+    const std::size_t height = lines * 40 + (halftone ? 64 : 0);
+    Bytes page(row * height);
+    const auto ink = [&](std::size_t x, std::size_t y) { page[y * row + x / 8] |= static_cast<std::uint8_t>(128 >> (x % 8)); };
+    for (std::size_t line = 0; line < lines; ++line)
+        for (std::size_t x = 40; x + 70 < row * 8; x += 22) {
+            const std::uint32_t which = rng() % 26;
+            for (std::size_t y = 0; y < 24 && which < letters.size(); ++y)
+                for (std::size_t k = 0; k < 24; ++k)
+                    if ((letters[which][y] >> k & 1) != 0)
+                        ink(x + k, line * 40 + 8 + y);
+        }
+    if (halftone)
+        for (std::size_t y = height - 64; y < height; ++y)
+            for (std::size_t x = 40; x + 40 < row * 8; ++x)
+                if (((x + y) % 6 < 3 && (x + 5 * y) % 6 < 3) != (rng() % 50 == 0))
+                    ink(x, y);
+    if (ones)
+        for (std::uint8_t& b : page)
+            b = static_cast<std::uint8_t>(~b);
+    return page;
+}
+
+// A picture in the fax code of T.6 as a PDF document holds it.
+Bytes fax_in_pdf(const Bytes& page, std::size_t row, const std::string& more, flz::detail::FaxForm form = {})
+{
+    form.columns = static_cast<std::uint32_t>(row * 8);
+    const Bytes code = flz::detail::write_fax(form, page.data(), page.size() / row);
+    const std::string head = "%PDF-1.4\n7 0 obj\n<</Type/XObject/Width 9 0 R/Filter/CCITTFaxDecode/DecodeParms<</Columns " + std::to_string(row * 8) + "/K -1" + more + ">>/Length " +
+                             std::to_string(code.size()) + ">>stream\r\n",
+                      tail = "\nendstream\nendobj\n";
+    Bytes out(head.begin(), head.end());
+    out.insert(out.end(), code.begin(), code.end());
+    out.insert(out.end(), tail.begin(), tail.end());
+    return out;
+}
+
+// The fax code of T.6 (fax_coding.hpp): pictures of many widths written and
+// read again in every form, places coded another way than T.6 says, damaged
+// codes, which end the picture and are written as they were, and the places of
+// codes in PDF documents and TIFF files.
+void test_fax_coding()
+{
+    namespace d = flz::detail;
+    std::mt19937 rng(31);
+    const auto read = [](const Bytes& code, d::FaxForm form) {
+        form.end_mark = false;
+        form.last = 0;
+        form.others.clear();
+        return d::read_fax(code, form, SIZE_MAX);
+    };
+    for (int trial = 0; trial < 400; ++trial) {
+        d::FaxForm form;
+        form.columns = trial % 4 == 0 ? 1 + rng() % 20 : 1 + rng() % 6000;
+        form.aligned = rng() % 3 == 0;
+        form.reversed = rng() % 3 == 0;
+        form.end_mark = trial % 2 == 0;
+        const std::size_t row = (form.columns + 7) / 8, rows = 1 + rng() % 30;
+        Bytes pixels(row * rows);
+        const std::uint32_t how = rng() % 4;
+        for (std::uint8_t& b : pixels) {
+            const std::uint32_t any = rng();
+            b = static_cast<std::uint8_t>(how == 0 ? any : how == 1 ? (any % 11 == 0 ? any >> 8 : 0) : how == 2 ? 255 : any % 3 == 0 ? 0 : 15);
+        }
+        for (std::size_t y = 1; y < rows; ++y)  // some rows like the one above
+            if (rng() % 2 == 0)
+                std::copy_n(pixels.begin() + static_cast<std::ptrdiff_t>((y - 1) * row), row, pixels.begin() + static_cast<std::ptrdiff_t>(y * row));
+        if (form.columns % 8 != 0)
+            for (std::size_t y = 0; y < rows; ++y)
+                pixels[y * row + row - 1] &= static_cast<std::uint8_t>(0xFF00 >> (form.columns % 8));
+        const Bytes code = d::write_fax(form, pixels.data(), rows);
+        const d::FaxPicture p = read(code, form);
+        CHECK(p.rows >= rows && std::equal(pixels.begin(), pixels.end(), p.pixels.begin()));
+        CHECK(!form.end_mark || (p.rows == rows && p.form.end_mark && p.bytes == code.size()));
+        CHECK(d::write_fax(p.form, p.pixels.data(), p.rows) == Bytes(code.begin(), code.begin() + static_cast<std::ptrdiff_t>(p.bytes)));
+        // One place coded another way.
+        d::FaxForm other = form;
+        other.others = {rng() % 40 * 2 + rng() % 2};
+        if (const Bytes different = d::write_fax(other, pixels.data(), rows); !different.empty() && different != code && form.end_mark) {
+            const d::FaxPicture q = read(different, form);
+            CHECK(q.rows == rows && q.pixels == pixels && q.form.others == other.others && d::write_fax(q.form, q.pixels.data(), q.rows) == different);
+        }
+        Bytes bad = code;
+        bad[rng() % bad.size()] ^= static_cast<std::uint8_t>(1u << rng() % 8);
+        const d::FaxPicture q = read(bad, form);
+        CHECK(q.bytes <= bad.size() && d::write_fax(q.form, q.pixels.data(), q.rows) == Bytes(bad.begin(), bad.begin() + static_cast<std::ptrdiff_t>(q.bytes)));
+    }
+    // A code made by hand from the tables of T.4 and T.6: 16 white pixels (1);
+    // five white, three black, then white (001 1100 10, 1); the end mark.
+    {
+        const Bytes code{0x9C, 0xA0, 0x02, 0x00, 0x20};
+        d::FaxForm form;
+        form.columns = 16;
+        const d::FaxPicture p = read(code, form);
+        CHECK(p.rows == 2 && (p.pixels == Bytes{0, 0, 7, 0}) && p.form.end_mark && p.bytes == code.size());
+        form.end_mark = true;
+        CHECK(d::write_fax(form, p.pixels.data(), 2) == code);
+    }
+    const Bytes page = generated_page(40, 6, 33, false);
+    const auto found = [](const Bytes& in) { return d::find_faxes(in, 0, in.size()); };
+    const Bytes document = fax_in_pdf(page, 40, "/EncodedByteAlign true", {0, true});
+    CHECK(found(document).size() == 1 && found(document)[0].form.columns == 320 && found(document)[0].form.aligned);
+    CHECK(found(fax_in_pdf(page, 40, "/BlackIs1 true")).size() == 1);
+    const auto places = d::find_fax_bitmaps(document, {});
+    CHECK(places.size() == 1 && places[0].row == 40 && places[0].rows >= 240);
+    CHECK(d::find_fax_bitmaps(document, {document.size() / 2}).empty() || d::find_fax_bitmaps(document, {document.size() / 2})[0].begin + d::find_fax_bitmaps(document, {document.size() / 2})[0].fax_bytes <= document.size() / 2);
+}
+
+// A TIFF file with a picture in strips of the compression 4, in either order of bytes.
+Bytes fax_in_tiff(const Bytes& page, std::size_t row, std::size_t strips, bool little, bool reversed)
+{
+    Bytes out;
+    const auto put = [&](std::uint32_t v, std::size_t bytes) {
+        for (std::size_t k = 0; k < bytes; ++k)
+            out.push_back(static_cast<std::uint8_t>(v >> 8 * (little ? k : bytes - 1 - k)));
+    };
+    const std::size_t rows = page.size() / row, each = (rows + strips - 1) / strips;
+    flz::detail::FaxForm form;
+    form.columns = static_cast<std::uint32_t>(row * 8);
+    form.reversed = reversed;
+    form.end_mark = true;
+    std::vector<Bytes> codes;
+    std::size_t size = 8;
+    for (std::size_t y = 0; y < rows; y += each) {
+        codes.push_back(flz::detail::write_fax(form, page.data() + y * row, std::min(each, rows - y)));
+        size += codes.back().size();
+    }
+    out = little ? Bytes{'I', 'I', 42, 0} : Bytes{'M', 'M', 0, 42};
+    put(static_cast<std::uint32_t>(size + 8 * codes.size()), 4);
+    for (const Bytes& c : codes)
+        out.insert(out.end(), c.begin(), c.end());
+    for (std::size_t k = 0, at = 8; k < codes.size(); at += codes[k++].size())
+        put(static_cast<std::uint32_t>(at), 4);
+    for (const Bytes& c : codes)
+        put(static_cast<std::uint32_t>(c.size()), 4);
+    const std::uint32_t count = static_cast<std::uint32_t>(codes.size()), lists = static_cast<std::uint32_t>(size);
+    put(6, 2);
+    const auto entry = [&](std::uint32_t tag, std::uint32_t n, std::uint32_t value) {
+        put(tag, 2);
+        put(4, 2);
+        put(n, 4);
+        put(value, 4);
+    };
+    entry(256, 1, form.columns);
+    entry(257, 1, static_cast<std::uint32_t>(rows));
+    entry(259, 1, 4);
+    entry(266, 1, reversed ? 2 : 1);
+    entry(273, count, count == 1 ? 8 : lists);
+    entry(279, count, count == 1 ? static_cast<std::uint32_t>(codes[0].size()) : lists + 4 * count);
+    put(0, 4);
+    return out;
+}
+
+// Black-and-white pictures (bitmap_coding.hpp): found where they lie by their
+// bytes alone, or in the fax code of PDF documents and TIFF files, taken out,
+// coded, and put back.
+void test_bitmap_coding(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    const auto text = [](std::size_t size, std::uint32_t seed) {
+        std::mt19937 rng(seed);
+        Bytes t;
+        while (t.size() < size) {
+            const std::uint32_t number = rng() % 500, end = rng() % 9;  // in this order with every compiler
+            for (const char c : "word" + std::to_string(number) + (end == 0 ? "\n" : " "))
+                t.push_back(static_cast<std::uint8_t>(c));
+        }
+        t.resize(size);
+        return t;
+    };
+    const auto joined = [](std::initializer_list<Bytes> parts) {
+        Bytes all;
+        for (const Bytes& p : parts)
+            all.insert(all.end(), p.begin(), p.end());
+        return all;
+    };
+    const auto rebuilt = [](const Bytes& input, const d::BitmapTransform& t) {
+        Bytes table;
+        d::write_bitmap_table(table, t, 2);
+        for (std::size_t cut = 0; cut < table.size(); cut += table.size() < 200 ? 1 : 97) {
+            d::BitmapTable part;
+            std::size_t at = 0;
+            CHECK(!d::read_bitmap_table(std::span(table).first(cut), at, input.size(), part));
+        }
+        d::BitmapTable read;
+        std::size_t at = 0;
+        Bytes back(input.size());
+        if (!d::read_bitmap_table(table, at, input.size(), read) || at != table.size() || read.rest_size != t.rest.size())
+            return false;
+        return d::put_bitmaps(read, back) && d::put_around_bitmaps(read, t.rest, back) && back == input;
+    };
+    // Small pictures between text, after stretches that look like a part of one
+    // block by block and have no rows: the search must not pass over them.
+    {
+        std::mt19937 rng(8);
+        Bytes smooth;  // bytes with one or two changes from bit to bit
+        for (unsigned v = 1; v < 255; ++v)
+            if (std::popcount((v ^ v >> 1) & 127) <= 2)
+                smooth.push_back(static_cast<std::uint8_t>(v));
+        const auto rowless = [&] {
+            Bytes b(12288);
+            for (auto& v : b)
+                v = rng() % 5 < 2 ? std::uint8_t{0} : smooth[rng() % smooth.size()];
+            return b;
+        };
+        const Bytes page = generated_page(50, 12, 9, false), between = text(30000, 7);
+        Bytes input;
+        std::vector<std::size_t> starts;
+        for (int k = 0; k < 6; ++k)
+            input = joined({input, rowless(), between});
+        for (int k = 0; k < 3; ++k) {
+            starts.push_back(input.size());
+            input = joined({input, page, between, rowless(), between});
+        }
+        const auto pictures = d::find_bitmaps(input, {});
+        for (const std::size_t start : starts)
+            CHECK(std::any_of(pictures.begin(), pictures.end(), [&](const auto& p) {
+                return p.row == 50 && p.begin < start + page.size() / 4 && p.begin + p.bytes() > start + page.size() * 3 / 4;
+            }));
+    }
+    flz::CompressOptions slowest;
+    slowest.context_model = true;
+    slowest.level = flz::kMaxLevel;
+    // Rows of an even and of an odd number of bytes, paper zeros and ones, by itself and after a header.
+    for (const auto& [row, ones, halftone] : {std::tuple{std::size_t{100}, false, false}, std::tuple{std::size_t{77}, true, false}, std::tuple{std::size_t{130}, false, true}}) {
+        const Bytes page = generated_page(row, 14, static_cast<std::uint32_t>(row), ones, halftone);
+        for (const std::size_t before : {std::size_t{0}, std::size_t{4000}, std::size_t{10001}}) {
+            const Bytes input = before == 0 ? page : joined({text(before, 3), page, text(7000, 4)});
+            d::BitmapTransform t;
+            t.pictures = d::find_bitmaps(input, {});
+            CHECK(t.pictures.size() == 1);
+            if (t.pictures.size() != 1)
+                continue;
+            const auto& p = t.pictures[0];
+            CHECK(p.row == row);
+            CHECK(p.begin + 2 * row >= before && p.begin <= before + 2 * row && p.bytes() + 5 * row >= page.size() && p.bytes() <= page.size() + 20 * row);
+            d::take_bitmaps(input, {}, 1, t);
+            CHECK(t.pictures[0].ones == ones);
+            CHECK(rebuilt(input, t));
+        }
+    }
+    const Bytes first = generated_page(100, 12, 5, false), second = generated_page(150, 9, 6, true, true);
+    const Bytes both = joined({text(5000, 7), first, text(9000, 8), second, text(3000, 9)});
+    {
+        // Two files, the border inside the first picture: no picture reaches across it.
+        const std::uint64_t border = 5000 + 100 * 200;
+        d::BitmapTransform t;
+        t.pictures = d::find_bitmaps(both, {border});
+        CHECK(!t.pictures.empty());
+        for (const auto& p : t.pictures)
+            CHECK(p.begin >= border || p.begin + p.bytes() <= border);
+        d::take_bitmaps(both, {border}, 4, t);
+        CHECK(t.member_starts.size() == 1 && t.member_starts[0] < border && rebuilt(both, t));
+    }
+    // Nothing in text, in random bytes, or in an input of zeros.
+    {
+        std::mt19937 rng(11);
+        Bytes noise(60000);
+        for (std::uint8_t& b : noise)
+            b = static_cast<std::uint8_t>(rng());
+        CHECK(d::find_bitmaps(text(60000, 12), {}).empty() && d::find_bitmaps(noise, {}).empty() && d::find_bitmaps(Bytes(60000), {}).empty() && d::find_bitmaps(Bytes(100), {}).empty());
+    }
+    // Pictures of every small size, of anything.
+    {
+        std::mt19937 rng(13);
+        for (const std::size_t row : {8, 9, 15, 16, 31})
+            for (const std::size_t rows : {1, 2, 3, 40})
+                for (int what = 0; what < 4; ++what) {
+                    d::bitmap_detail::Bitmap b;
+                    b.row = row;
+                    b.rows = rows;
+                    Bytes in(row * rows), out(row * rows);
+                    for (std::uint8_t& v : in)
+                        v = what == 0 ? 0 : what == 1 ? 255 : what == 2 ? static_cast<std::uint8_t>(rng()) : static_cast<std::uint8_t>(rng() % 9 == 0 ? rng() : 0);
+                    d::bitmap_detail::look_at(b, in.data());
+                    d::bitmap_detail::decode_bitmap(b, d::bitmap_detail::encode_bitmap(b, in.data()), out.data());
+                    CHECK(in == out);
+                    // Any code unpacks to some picture.
+                    Bytes any(50);
+                    for (std::uint8_t& v : any)
+                        v = static_cast<std::uint8_t>(rng());
+                    d::bitmap_detail::decode_bitmap(b, any, out.data());
+                }
+    }
+    const Bytes packed = flz::compress(both, slowest);
+    CHECK(flz::decompress(packed) == both);
+    CHECK(region_kinds(packed, both.size()) == std::vector<d::CodeKind>{d::CodeKind::kBitmaps});
+    CHECK(flz::compress(both, slowest) == packed);
+    CHECK(flz::describe(packed).find("black-and-white pictures") != std::string::npos);
+    // By itself, and by codings that unpack faster, which leave the pictures alone.
+    const Bytes alone = flz::compress(first, slowest);
+    CHECK(flz::decompress(alone) == first && alone.size() * 5 < flz::compress(first).size() * 3);
+    CHECK(flz::decompress(flz::compress(both)) == both);
+    // Pages of a document in the fax code make a sheet, strips of a TIFF file, too.
+    {
+        const Bytes pages = joined({text(3000, 41), fax_in_pdf(generated_page(80, 8, 42, false), 80, ""), fax_in_pdf(generated_page(80, 8, 42, false), 80, "/EncodedByteAlign true", {0, true}),
+                                    fax_in_pdf(generated_page(60, 8, 43, false), 60, "")});
+        d::BitmapTransform t;
+        t.pictures = d::find_fax_bitmaps(pages, {});
+        d::join_bitmaps(t.pictures);
+        CHECK(t.pictures.size() == 3 && t.pictures[1].follows && !t.pictures[2].follows);
+        d::take_bitmaps(pages, {}, 2, t);
+        CHECK(t.codes.size() == 2 && rebuilt(pages, t));
+        const Bytes small = flz::compress(pages, slowest);
+        CHECK(flz::decompress(small) == pages && flz::describe(small).find("fax code opened") != std::string::npos);
+        for (const auto& [strips, little, reversed] : {std::tuple{std::size_t{1}, true, false}, std::tuple{std::size_t{5}, true, true}, std::tuple{std::size_t{5}, false, false}}) {
+            const Bytes tiff = fax_in_tiff(generated_page(90, 10, 44, false), 90, strips, little, reversed);
+            d::BitmapTransform u;
+            u.pictures = d::find_fax_bitmaps(tiff, {});
+            d::join_bitmaps(u.pictures);
+            CHECK(u.pictures.size() == strips && std::count_if(u.pictures.begin(), u.pictures.end(), [](const auto& p) { return p.follows; }) == static_cast<std::ptrdiff_t>(strips - 1));
+            d::take_bitmaps(tiff, {}, 1, u);
+            CHECK(u.codes.size() == 1 && rebuilt(tiff, u));
+        }
+    }
+    // The golden file: a page and one with a halftone, between text, and two in a fax code.
+    {
+        const Bytes input = joined({text(3000, 21), generated_page(64, 5, 22, false), text(5000, 23), generated_page(40, 5, 24, true, true), text(2000, 25), fax_in_pdf(generated_page(50, 6, 26, false), 50, ""), fax_in_pdf(generated_page(50, 5, 26, false, true), 50, "")});
+        const Bytes golden = read_file(dir / "bitmaps_m4x.flz");
+        CHECK(flz::decompress(golden) == input);
+        CHECK(flz::compress(input, slowest) == golden);
+        CHECK(region_kinds(golden, input.size()) == std::vector<d::CodeKind>{d::CodeKind::kBitmaps});
+        CHECK(d::find_bitmaps(input, {}).size() == 2 && d::find_fax_bitmaps(input, {}).size() == 2);
+    }
+    // Under limits.
+    for (const auto& [time, memory, taken] : {std::tuple{200000u, std::uint64_t{0}, true}, std::tuple{200u, std::uint64_t{0}, false}, std::tuple{200000u, std::uint64_t{256} << 20, true},
+                                              std::tuple{200000u, std::uint64_t{8} << 20, false}, std::tuple{flz::kNoTimeLimit, std::uint64_t{0}, true}}) {
+        flz::CompressOptions options;
+        options.byte_codes = true;
+        options.xz_speed = true;
+        options.level = flz::kMaxLevel;
+        options.time_allowed = time;
+        options.memory_allowed = memory;
+        const Bytes limited = flz::compress(both, options);
+        CHECK(flz::decompress(limited) == both);
+        const auto kinds = region_kinds(limited, both.size());
+        CHECK((kinds == std::vector<d::CodeKind>{d::CodeKind::kBitmaps}) == taken);
+    }
+    // Damage is told, or changes the data; it never does harm.
+    std::mt19937 rng(17);
+    for (int trial = 0; trial < 60; ++trial) {
+        Bytes bad = packed;
+        // Half of them in the tables at the start.
+        const std::size_t at = 9 + rng() % ((trial % 2 == 0 ? std::min<std::size_t>(bad.size(), 60) : bad.size()) - 9);
+        bad[at] = static_cast<std::uint8_t>(bad[at] ^ (1u << (rng() % 8)));
+        try {
+            CHECK(flz::decompress(bad) != both);
+        } catch (const flz::Error&) {
+        }
+    }
+    for (std::size_t size = 0; size < packed.size(); size += 1 + packed.size() / 40) {
+        bool told = false;
+        try {
+            (void)flz::decompress(std::span(packed).first(size));
+        } catch (const flz::Error&) {
+            told = true;
+        }
+        CHECK(told);
+    }
+}
+
 void test_palette_coding()
 {
     namespace d = flz::detail;
@@ -13155,7 +13532,7 @@ void test_corrupt_input(const fs::path& dir)
                              "slow_alpha.flz", "slow_gif.flz", "slow_gif2.flz", "slow_records.flz", "slow_records2.flz"})
         archives.push_back(read_file(dir / name));
     const std::size_t slowest = archives.size();
-    for (const char* name : {"slow_hinted.flz", "slow_hinted_windows.flz", "slow_addresses.flz", "addresses_m4x.flz", "addresses_elf_m4x.flz", "names_m4x.flz", "names_elf_m4x.flz", "names_sorted_m4x.flz", "names_others_m4x.flz", "names_older_m4x.flz"})
+    for (const char* name : {"slow_hinted.flz", "slow_hinted_windows.flz", "slow_addresses.flz", "addresses_m4x.flz", "addresses_elf_m4x.flz", "names_m4x.flz", "names_elf_m4x.flz", "names_sorted_m4x.flz", "names_others_m4x.flz", "names_older_m4x.flz", "bitmaps_m4x.flz"})
         archives.push_back(read_file(dir / name));
     const auto damage = [&](std::size_t a) {
         const Bytes& good = archives[a];
@@ -13981,6 +14358,8 @@ int main(int argc, char* argv[])
         {"pdf text", test_pdf_text},
         {"gif coding", test_gif_coding},
         {"palette coding", [](const fs::path&) { test_palette_coding(); }},
+        {"bitmap coding", test_bitmap_coding},
+        {"fax coding", [](const fs::path&) { test_fax_coding(); }},
         {"fine steps", [](const fs::path&) { test_fine_steps(); }},
         {"values at once", [](const fs::path&) { test_values_at_once(); }},
         {"instruction coding", [](const fs::path&) { test_instruction_coding(); }},

@@ -16,6 +16,7 @@
 #include "program_coding.hpp"
 #include "record_coding.hpp"
 #include "word_coding.hpp"
+#include "bitmap_coding.hpp"
 #include "sample_coding.hpp"
 #include "video_coding.hpp"
 #include "zip_coding.hpp"
@@ -786,6 +787,17 @@ bool holds_rules(std::span<const std::uint8_t> inner)
     return inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && is_rule_table(inner, 1);
 }
 
+// Whether the region table at `at` is that of an input whose black-and-white
+// pictures are taken out: one region, of kind kBitmaps.
+bool is_bitmap_table(std::span<const std::uint8_t> packed, std::size_t at)
+{
+    return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kBitmaps);
+}
+bool holds_bitmaps(std::span<const std::uint8_t> inner)
+{
+    return inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && is_bitmap_table(inner, 1);
+}
+
 // Unpacks into `output` an input whose tables hold numbers that a rule makes
 // short (rule_coding.hpp): the region table at `at` (its one region must cover
 // the whole output), the tables with their rules, then the packed stream of
@@ -798,7 +810,7 @@ void decode_rules(std::span<const std::uint8_t> packed, std::size_t at, std::spa
         regions[0].size != output.size() || !read_rule_table(packed, at, output.size(), table))
         corrupt("bad rule table");
     const std::span<const std::uint8_t> inner = packed.subspan(at);
-    if (holds_transform(inner) || holds_pdf_text(inner) || holds_gifs(inner) || holds_molecules(inner) || holds_rules(inner))
+    if (holds_transform(inner) || holds_pdf_text(inner) || holds_gifs(inner) || holds_molecules(inner) || holds_rules(inner) || holds_bitmaps(inner))
         corrupt("bad rule table");
     std::vector<std::uint8_t> rest(static_cast<std::size_t>(table.rest_size));
     std::vector<std::vector<std::uint32_t>> lists;
@@ -821,7 +833,7 @@ void decode_molecule_text(std::span<const std::uint8_t> packed, std::size_t at, 
         regions[0].offset != 0 || regions[0].size != output.size() || !read_molecule_table(packed, at, output.size(), table))
         corrupt("bad molecule table");
     const std::span<const std::uint8_t> inner = packed.subspan(at);
-    if (holds_transform(inner) || holds_samples(inner) || holds_pdf_text(inner) || holds_gifs(inner) || holds_text_apart(inner) || holds_molecules(inner) || holds_rules(inner))
+    if (holds_transform(inner) || holds_samples(inner) || holds_pdf_text(inner) || holds_gifs(inner) || holds_text_apart(inner) || holds_molecules(inner) || holds_rules(inner) || holds_bitmaps(inner))
         corrupt("bad molecule table");
     std::vector<std::uint8_t> rest(static_cast<std::size_t>(table.rest_size));
     MoleculeText molecules;
@@ -846,7 +858,7 @@ void decode_mixed(std::span<const std::uint8_t> packed, std::size_t at, std::spa
     const std::span<const std::uint8_t> text_stream = packed.subspan(at, static_cast<std::size_t>(table.packed_text));
     const std::span<const std::uint8_t> other_stream = packed.subspan(at + static_cast<std::size_t>(table.packed_text));
     for (const auto& inner : {text_stream, other_stream})
-        if (holds_transform(inner) || holds_samples(inner) || holds_pdf_text(inner) || holds_gifs(inner) || holds_text_apart(inner) || holds_molecules(inner) || holds_rules(inner))
+        if (holds_transform(inner) || holds_samples(inner) || holds_pdf_text(inner) || holds_gifs(inner) || holds_text_apart(inner) || holds_molecules(inner) || holds_rules(inner) || holds_bitmaps(inner))
             corrupt("bad text table");
     std::vector<std::uint8_t> text(table.text);
     auto beside = std::async(std::launch::async, [&] { decode_stream(text_stream, text); });
@@ -889,13 +901,37 @@ void decode_samples(std::span<const std::uint8_t> packed, std::size_t at, std::s
         regions[0].offset != 0 || regions[0].size != output.size() || !read_sample_table(packed, at, output.size(), table))
         corrupt("bad sample table");
     const std::span<const std::uint8_t> inner = packed.subspan(at);
-    if (table.rest_size == 0 ? !inner.empty() : holds_transform(inner) || holds_samples(inner) || holds_pdf_text(inner) || holds_gifs(inner) || holds_molecules(inner) || holds_rules(inner))
+    if (table.rest_size == 0 ? !inner.empty() : holds_transform(inner) || holds_samples(inner) || holds_pdf_text(inner) || holds_gifs(inner) || holds_molecules(inner) || holds_rules(inner) || holds_bitmaps(inner))
         corrupt("bad sample table");
     std::vector<std::uint8_t> rest(static_cast<std::size_t>(table.rest_size));
     if (!rest.empty())
         decode_stream(inner, rest);
     if (!restore_samples(table, rest, output))
         corrupt("samples do not fit the input");
+}
+
+// Unpacks into `output` an input whose black-and-white pictures were taken out
+// and coded pixel by pixel (bitmap_coding.hpp): the region table at `at` (its
+// one region must cover the whole output), the table with the pictures and
+// their codes, then, unless nothing is left of the input, the packed stream of
+// the rest, which may hold the tables of PDF text, molecules, rules, samples or
+// numbers but never that of another transform. The pictures unpack beside the rest.
+void decode_bitmaps(std::span<const std::uint8_t> packed, std::size_t at, std::span<std::uint8_t> output)
+{
+    std::vector<CodeRegion> regions;
+    BitmapTable table;
+    if (!read_code_regions(packed, at, output.size(), regions) || regions.size() != 1 || regions[0].kind != CodeKind::kBitmaps ||
+        regions[0].offset != 0 || regions[0].size != output.size() || !read_bitmap_table(packed, at, output.size(), table))
+        corrupt("bad table of pictures");
+    const std::span<const std::uint8_t> inner = packed.subspan(at);
+    if (table.rest_size == 0 ? !inner.empty() : holds_transform(inner) || holds_gifs(inner) || holds_bitmaps(inner))
+        corrupt("bad table of pictures");
+    std::vector<std::uint8_t> rest(static_cast<std::size_t>(table.rest_size));
+    auto pictures = std::async(std::launch::async, [&] { return put_bitmaps(table, output); });
+    if (!rest.empty())
+        decode_stream(inner, rest);
+    if (!pictures.get() || !put_around_bitmaps(table, rest, output))
+        corrupt("pictures do not fit the input");
 }
 
 // Unpacks into `output` an input whose numerals were taken out and coded as
@@ -911,7 +947,7 @@ void decode_numbers(std::span<const std::uint8_t> packed, std::size_t at, std::s
         regions[0].offset != 0 || regions[0].size != output.size() || !read_number_table(packed, at, output.size(), table))
         corrupt("bad number table");
     const std::span<const std::uint8_t> inner = packed.subspan(at);
-    if (holds_transform(inner) || holds_samples(inner) || holds_numbers(inner) || holds_pdf_text(inner) || holds_gifs(inner) || holds_text_apart(inner) || holds_molecules(inner) || holds_rules(inner))
+    if (holds_transform(inner) || holds_samples(inner) || holds_numbers(inner) || holds_pdf_text(inner) || holds_gifs(inner) || holds_text_apart(inner) || holds_molecules(inner) || holds_rules(inner) || holds_bitmaps(inner))
         corrupt("bad number table");
     std::vector<std::uint8_t> skeleton(static_cast<std::size_t>(table.skeleton_size));
     decode_stream(inner, skeleton);
@@ -965,7 +1001,7 @@ void decode_pdf_text(std::span<const std::uint8_t> packed, std::size_t at, std::
     const std::span<const std::uint8_t> rest_stream = packed.subspan(at, static_cast<std::size_t>(rest_packed));
     const std::span<const std::uint8_t> text_stream = packed.subspan(at + static_cast<std::size_t>(rest_packed));
     for (const auto& inner : {rest_stream, text_stream})
-        if (holds_transform(inner) || holds_pdf_text(inner) || holds_gifs(inner))
+        if (holds_transform(inner) || holds_pdf_text(inner) || holds_gifs(inner) || holds_bitmaps(inner))
             corrupt("bad PDF text table");
     std::vector<std::uint8_t> rest(static_cast<std::size_t>(table.rest_size)), text(static_cast<std::size_t>(table.text_size));
     auto side = std::async(std::launch::async, [&] { decode_stream(text_stream, text); });
@@ -1012,7 +1048,7 @@ void decode_video(std::span<const std::uint8_t> packed, std::size_t at, std::spa
         regions[0].offset != 0 || regions[0].size != output.size() || !read_video_table(packed, at, output.size(), table))
         corrupt("bad video table");
     const std::span<const std::uint8_t> inner = packed.subspan(at);
-    if (holds_transform(inner) || holds_samples(inner) || holds_numbers(inner) || holds_pdf_text(inner) || holds_gifs(inner) || holds_text_apart(inner) || holds_molecules(inner) || holds_rules(inner))
+    if (holds_transform(inner) || holds_samples(inner) || holds_numbers(inner) || holds_pdf_text(inner) || holds_gifs(inner) || holds_text_apart(inner) || holds_molecules(inner) || holds_rules(inner) || holds_bitmaps(inner))
         corrupt("bad video table");
     std::vector<std::uint8_t> reduced(static_cast<std::size_t>(table.reduced_size));
     decode_stream(inner, reduced);
@@ -1239,6 +1275,12 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                 if (header_flags != (kByteCodes | kCodeRegions))
                     corrupt("bad sample table");
                 decode_samples(packed, start, output);
+                return;
+            }
+            if (is_bitmap_table(packed, start)) {
+                if (header_flags != (kByteCodes | kCodeRegions))
+                    corrupt("bad table of pictures");
+                decode_bitmaps(packed, start, output);
                 return;
             }
             if (is_gif_table(packed, start)) {
@@ -1723,6 +1765,7 @@ const char* kind_name(CodeKind k)
     case CodeKind::kTextApart: return "text apart";
     case CodeKind::kMolecules: return "molecules";
     case CodeKind::kRules: return "numbers by rules";
+    case CodeKind::kBitmaps: return "black-and-white pictures";
     }
     return "regions";
 }
@@ -1851,6 +1894,13 @@ std::string describe_stream(std::span<const std::uint8_t> s, std::uint64_t size,
                 const std::string rest = describe_stream(s.subspan(at + static_cast<std::size_t>(t.packed_text)), size, depth + 1);
                 return with_count(kind_name(k), t.stretches.size()) + " > text: " + text + "; rest: " + rest;
             }
+            break;
+        }
+        case CodeKind::kBitmaps: {
+            BitmapTable t;
+            if (read_bitmap_table(s, at, size, t))
+                return with_count(kind_name(k), t.pictures.size()) +
+                       (std::any_of(t.pictures.begin(), t.pictures.end(), [](const auto& p) { return p.fax_bytes != 0; }) ? ", fax code opened" : "") + (t.rest_size != 0 ? " > " + inner(t.rest_size) : std::string{});
             break;
         }
         case CodeKind::kRules: {

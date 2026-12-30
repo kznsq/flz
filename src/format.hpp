@@ -174,6 +174,13 @@
 // rest, which may hold a region of kind kSamples, kNumbers, kWords, kRecords
 // or kTextApart but none of any other of these kinds. It stands where a region
 // of kind kMolecules may.
+// A region of kind kBitmaps (an input whose black-and-white pictures are taken
+// out and coded pixel by pixel, bitmap_coding.hpp) is again the only region,
+// covering the whole unpacked data, under byte 0 = kByteCodes | kCodeRegions;
+// the table of the pictures and their codes follow, then, unless nothing is
+// left of the input, the packed stream of the rest, which may hold a region of
+// kind kSamples, kNumbers, kWords, kRecords or kTextApart but none of any
+// other of these kinds. It stands where a region of kind kSamples may.
 #pragma once
 
 #include <array>
