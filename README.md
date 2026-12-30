@@ -21,10 +21,11 @@ pictures, sound, documents and raw photographs), `flz` with no option packs to
 58.4%. FLZ's output is 14% smaller than xz's; FLZ packs 1.2 times as fast as xz
 and unpacks about as fast. Where time does not matter, `flz -smax` packs them to
 44.3%, and the twelve files of the Silesia corpus, on which compressors are
-usually compared, to 25,285,713 bytes: less than any other program on
-[the public list](https://mattmahoney.net/dc/silesia.html) of 24 December 2026,
-the best of which has 25,578,391. [SILESIA.md](SILESIA.md) has the numbers of
-every file, and how to repeat them.
+usually compared, to 25,285,713 bytes. On
+[the public list](https://mattmahoney.net/dc/silesia.html) of 28 December 2026 FLZ
+is second, after silpack, which is written for these twelve files and has
+19,508,675; the next program has 25,578,391. [SILESIA.md](SILESIA.md) has the
+numbers of every file, and how to repeat them.
 
 ## What it can do
 
