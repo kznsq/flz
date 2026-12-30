@@ -5561,9 +5561,15 @@ std::vector<std::uint8_t> encode_pdf_text(std::span<const std::uint8_t> input, c
     // apart fits only then.
     if ((pace == nullptr || (pace->allowed > 100 && pace->slower)) && may_transform(input, options) && holds(input, "%PDF-")) {
         PdfTextTransform t = transform_pdf_text(input, options.member_starts);
-        const std::int64_t time = static_cast<std::int64_t>(t.text.size()) * unpack_time::kPdfText;
-        const std::uint64_t memory = unpack_memory::pdf_text(t.text.size(), t.rest.size());
-        if (t.literals != 0 && (pace == nullptr || (time <= pace->left() && pace->memory_fits(memory)))) {
+        const auto time_of = [&] { return static_cast<std::int64_t>(t.text.size()) * ((t.flags & kPdfTextFollowed) != 0 ? unpack_time::kPdfTextFollowed : unpack_time::kPdfText); };
+        const auto memory_of = [&] { return unpack_memory::pdf_text(t.text.size(), t.rest.size(), (t.flags & kPdfTextFollowed) != 0); };
+        const auto fits = [&] { return pace == nullptr || (time_of() <= pace->left() && pace->memory_fits(memory_of())); };
+        // Following the lines takes longer, and more memory.
+        if ((t.flags & kPdfTextFollowed) != 0 && !fits())
+            t.unfollow();
+        if (t.literals != 0 && fits()) {
+            const std::int64_t time = time_of();
+            const std::uint64_t memory = memory_of();
             const ProgressShares shares(options.progress, {work_of(options, t.rest.size()), work_of(options, t.text.size()), work_of(options, input.size())});
             // Under a pace, the input as it is gets a copy of it; the text and
             // then the rest share the time that is left after the text's own.

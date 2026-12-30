@@ -1838,7 +1838,7 @@ std::string describe_stream(std::span<const std::uint8_t> s, std::uint64_t size,
             if (read_pdf_text_table(s, at, static_cast<std::size_t>(size), t) && read_varint(s, at, rest_packed) && rest_packed <= s.size() - at) {
                 const std::string rest = describe_stream(s.subspan(at, static_cast<std::size_t>(rest_packed)), t.rest_size, depth + 1);
                 const std::string text = describe_stream(s.subspan(at + static_cast<std::size_t>(rest_packed)), t.text_size, depth + 1);
-                return with_count(kind_name(k), t.literals) + " > rest: " + rest + "; text: " + text;
+                return with_count(kind_name(k), t.literals) + ((t.flags & kPdfTextFollowed) != 0 ? ", letter spacing followed" : "") + " > rest: " + rest + "; text: " + text;
             }
             break;
         }

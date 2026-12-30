@@ -509,7 +509,8 @@ beat the context models on some tables of records, and token cells beat them
 on some text. So the next quicker way that fits, or else byte codes, is coded
 beside the chosen one, the smaller is kept and the time of the other given
 back. Where the time allows, the text of PDF documents is taken out of their
-drawing operators too (82 ns for each byte of text).
+drawing operators too (82 ns for each byte of text, or 145 where its numbers
+follow from the lines; where only the first fits, they are coded as they are).
 
 On the Silesia corpus (211.9 MB; Apple M3 Pro, wall-clock times of the
 whole program), against the fixed codings:
@@ -613,7 +614,8 @@ at the high end of what was measured:
   again: ZIP and gzip members 96 MiB and 1.25 times their opened size, PDF
   streams 8 MiB and 1.75 times, GIF pictures 8 MiB and twice;
 * the text of PDF drawing operators taken out: the text and the rest, and
-  the model of the literals' numbers (up to 20 MiB, sized after the text);
+  the model of the literals' numbers (up to 20 MiB, sized after the text, or up
+  to 38 where the numbers follow from the lines);
 * numbers 64 MiB and 12 bytes per numeral, arrays of samples 8 MiB and a
   byte per byte, the quick coder of raw photographs 16 MiB and a byte per
   byte, JPEG images 8 MiB and 24 bytes per byte, PNG pixels 16 MiB and twice
@@ -2891,7 +2893,8 @@ literal ends with a line feed. The rest is the input with each literal
 replaced by the mark (a byte value the encoder chooses) and every byte of
 the input equal to the mark written twice; no literal is followed by the
 mark in the input, so a lone mark is a literal and two marks one byte. The
-table: a flags byte (1, 2, 4 as above, the other bits 0), the mark, a
+table: a flags byte (1, 2, 4 as above, 8 for numbers that follow from the
+lines, below, the other bits 0), the mark, a
 varint with the size of the rest, a varint with the size of the text, a
 varint with the number of literals (64 or more), a varint with the size of
 the code and the code; then a varint with the size of the packed stream of
@@ -2922,6 +2925,72 @@ chooses. All arithmetic is integer. The decoder unpacks the rest and the text
 side by side and walks the rest: its bytes go to the output, two marks as
 one, and for every lone mark the next line of the text is written as the
 literal the code describes.
+
+*Numbers that follow from the lines (flag 8).* A typesetting program such as
+pdfTeX knows the width of each letter to a small part of a point, but the
+numbers in an array are whole thousandths of the font size. So it follows two
+positions, its own and the one a reader of the document arrives at, and
+wherever they are half a thousandth or more apart it ends the string and
+writes the difference: word spaces, kerns, and the many small moves of 1 that
+make up for the rounding of the letters before. All of these follow from few
+facts, and with flag 8 they are computed
+([src/pdf_spacing.hpp](src/pdf_spacing.hpp)). Both sides read from the rest,
+from each `%PDF-` to the next, the fonts named in `/Font` dictionaries and
+their `/FirstChar` and `/Widths` (objects written as `12 0 obj` and those in
+streams of objects; the later of an object written twice), and at each literal
+the font, its size (`Tf`), the place on the page (`Td`, `TD`, `Tm`) and whether
+the next literal within 96 bytes stands further right on the same line. The
+code of an array is that above, with these decisions put before its own:
+
+* Facts, told where they are first needed: for a font, whether its spaces are
+  known, and if so their natural width, what the end of a sentence adds, and
+  whether the spaces after punctuation differ (after `.`, `?`, `!` a space
+  takes three times the stretch of another, after `:` twice, after `;` 1.5
+  times, after `,` 1.25 times, and that much less of the shrinking; not after a
+  capital letter); for a letter of a font, by how much its own width exceeds
+  the one in `/Widths`; for a pair of letters of a font, at its first kern, the
+  kern beyond the number written. Lengths are in 1,024ths of a thousandth.
+* The first space of a line is guessed from the stretch of the line, whether
+  each guess holds being one bit: the stretch of an earlier literal on the same
+  line (of the last eight whose stretch is known; one in the same font first),
+  so that a formula in between does not end it; the one that brings the line's end to
+  where the next literal starts, with a space before it or not; the one that
+  brings it to where the most lines so far ended, up to four such places; none.
+* After it, the stretch is known between two bounds, and every number, and
+  every place without one, narrows them, as the positions are then less than
+  half a thousandth apart. A further space is the nearest number to what the
+  middle of the bounds gives, or the next nearest; whether a string ends
+  between two letters is a bit whose contexts are how far the difference is
+  from half a thousandth and how far the bounds reach; the number there is the
+  nearest one to the difference (at a kern), or 1 or -1. A guessed stretch is
+  held to until the bounds exclude it, then the next guess, then the bounds
+  alone.
+* A space before the dot of a dotted line is that before the last dot, or one
+  more or less, in contexts of how the last twelve differed.
+* What does not follow from its line often depends on the letters beside it, as
+  the spaces of formulas do: the last such space between the same two letters in
+  the font is a guess, asked before those of the line once it has come again;
+  so is the last kern of the pair in any font, and the last number before
+  the first string of an array that came after the same letter and font. That
+  number may also be a space of the line that the array goes on, unless each
+  space of that line is stretched by more than four times the font size.
+
+A number no guess names is coded as without flag 8, in contexts of the font and
+of the letters. Each of these bits has eight contexts, whose counters vote, and
+one more vote for what is known beforehand, how far the difference is from
+where the number would change against how well it is known; two mixers, one
+chosen by the kind of the decision and one by its aspect too, are averaged, and
+a table refines the sum. After several numbers in one gap, a decimal, or a jump
+of more than 30,000 the line is followed anew. The encoder finds the facts from all
+lines of a font: the natural space is where the most lines have theirs, or
+what makes the spaces after punctuation agree with the others; the errors of
+the letters and the kerns start at 0 and at the mean of their numbers, and
+wherever a line contradicts itself at every stretch, those between the two
+places that contradict each other the most are moved, each by its part, just
+as far as makes them agree (Kaczmarz's method), in up to twelve rounds over
+the lines. It codes the numbers as they are, following the lines, and
+following them without errors and kerns told (for documents that give the
+letters' own widths), and keeps the smallest.
 
 The encoder looks for literals in an input that holds `%PDF-`, after the
 first `%PDF-`, at most 64 KiB each; it chooses flag 2 when no fewer bytes

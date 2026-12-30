@@ -94,13 +94,15 @@ constexpr std::uint64_t jpeg(std::uint64_t blocks, std::uint64_t bytes) { return
 constexpr std::uint64_t png(std::uint64_t raw) { return 16 * kMiB + raw * 2; }
 // Text taken out of the drawing operators of PDF documents
 // (pdf_text_coding.hpp): the text and the rest, held whole, and the model
-// of the literals' numbers, sized after the text as the model sizes itself.
-constexpr std::uint64_t pdf_text(std::uint64_t text, std::uint64_t rest)
+// of the literals' numbers, sized after the text as the model sizes itself;
+// where the numbers follow from the lines, another table of its counters, and
+// the fonts and kerns of one document.
+constexpr std::uint64_t pdf_text(std::uint64_t text, std::uint64_t rest, bool followed)
 {
     int bits = 12;
     while (bits < 22 && (std::uint64_t{1} << bits) < text * 2)
         ++bits;
-    return text + rest + (std::uint64_t{4} << bits) + (std::uint64_t{16} << std::clamp(bits - 4, 12, 18));
+    return text + rest + (std::uint64_t{4} << bits) + (std::uint64_t{16} << std::clamp(bits - 4, 12, 18)) + (followed ? (std::uint64_t{4} << bits) + 2 * kMiB : 0);
 }
 // ZIP and gzip members, PDF streams and GIF pictures opened to `opened`
 // bytes: the opened data, held whole while the files are written again,

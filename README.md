@@ -521,9 +521,13 @@ mode but `-1`, with no further option.
   words into pieces with small moves between letters and writes letters
   beyond ASCII as escapes, and FLZ puts the words together again in a text of
   their own, which the text coders see whole, while the moves are coded by a
-  model that knows the letters on both sides and the font. The Polish novel
-  of the Silesia corpus, a PDF file set by TeX, packs 22% smaller with
-  `-x -m4` (737 KB, where paq8px makes 675 KB) and unpacks faster.
+  model that knows the letters on both sides and the font. Where TeX set the
+  document, most of the moves need not be stored at all: they follow from the
+  widths of the letters, which the document holds, the kerns between them and
+  where the lines end, and FLZ computes them again. The Polish novel of the
+  Silesia corpus, a PDF file set by TeX, packs 39% smaller with `-x -m4` than
+  with its text left in place (580 KB, where paq8px makes 675 KB) and unpacks
+  faster.
 - **GIF images**. A GIF picture's pixels are compressed with LZW, which packs
   them far less well than FLZ's own coders do. FLZ decompresses the picture
   data where it stands, codes the pixels with the rest of the input, and

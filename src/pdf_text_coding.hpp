@@ -50,9 +50,43 @@
 // move and word space of the line; a number is first guessed to be the one
 // that came last in the same place. All integer arithmetic.
 //
+// The code of numbers that follow from the lines (flag kPdfTextFollowed). A
+// typesetting program's numbers all follow from its letters' own widths, its
+// kerns and how much it stretched each line (pdf_spacing.hpp), and most of
+// these can be read or guessed, so that the numbers are computed and only
+// what does not hold is told. The rest is unpacked before the literals are
+// put back, so the encoder and the decoder alike read from it, wherever a
+// document starts (%PDF-), the widths of its fonts, and at every literal the
+// font, its size and the place on the page. The decisions of an array are
+// those above, except that:
+//   * a font, where it first comes, says whether its spaces are known: their
+//     natural width, what the end of a sentence adds, and whether spaces
+//     after punctuation differ; a letter, where it first comes in a font, how
+//     much wider it is than the document's /Widths say; a pair of letters,
+//     at its first kern, the kern to a part of a thousandth. The encoder
+//     finds these facts from the lines (FactFinder);
+//   * the first space of a line is guessed by how much the line would be
+//     stretched if it were as an earlier literal on the same line, ended
+//     where the next literal starts, ended where most lines end, or were not
+//     stretched; a further space by what the numbers so far say of the
+//     stretch; whether a string ends between two letters, and the number
+//     there, by how far the two positions are apart. A dot of a dotted line
+//     repeats the space before the one before it;
+//   * numbers that did not follow from their line are guesses where they were
+//     met: a space between the same two letters (those of formulas), a kern
+//     of the same pair in another font, the number before an array's first
+//     string after the same letter;
+//   * a number that no guess names is coded much as it is without this.
+// Whether each guess holds is a bit. Its probability mixes the votes of eight
+// contexts and one of how far the difference is from where the number would
+// change, against how well it is known.
+// Arrays of more than one number in a gap, decimals and jumps are followed no
+// further: the line starts anew after them. The encoder codes the numbers
+// both ways and keeps the smaller code.
+//
 // Table, after a code region table whose one region, of kind kPdfText, covers
-// the whole input: a flags byte (kSpaces, kOctalHigh, kOctalParens), the mark
-// byte, a varint with the size of the rest, a varint with the size of the
+// the whole input: a flags byte (kPdfTextSpaces, kPdfTextOctalHigh,
+// kPdfTextOctalParens, kPdfTextFollowed), the mark byte, a varint with the size of the rest, a varint with the size of the
 // text, a varint with the number of literals, a varint with the size of the
 // code and the code. Then a varint with the size of the packed stream of the
 // rest, that stream, and the packed stream of the text to the end, each with
@@ -65,20 +99,26 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "code_filter.hpp"
+#include "decision_coding.hpp"
 #include "model.hpp"
+#include "pdf_spacing.hpp"
 
 namespace flz::detail {
 
 inline constexpr std::uint8_t kPdfTextSpaces = 1;       // word spaces are spaces of the text
 inline constexpr std::uint8_t kPdfTextOctalHigh = 2;    // bytes from 128 are written \ddd
 inline constexpr std::uint8_t kPdfTextOctalParens = 4;  // '(', ')' and '\' are written \050 \051 \134
+inline constexpr std::uint8_t kPdfTextFollowed = 8;     // the numbers follow from the letters' widths and the lines' ends
 
 namespace pdf_text_detail {
 
@@ -89,25 +129,10 @@ inline constexpr int kMaxDigits = 15;
 inline constexpr int kMaxFraction = 6;
 inline constexpr std::size_t kMaxEdge = 8;  // numbers before the first string or after the last
 
-constexpr std::uint64_t mix(std::uint64_t x)
-{
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ULL;
-    x ^= x >> 33;
-    return x;
-}
-constexpr std::uint64_t hash(std::uint64_t a, std::uint64_t b) { return mix(a * 0x9E3779B97F4A7C15ULL + b + 0x632BE59BD9B4E019ULL); }
-constexpr std::uint64_t hash(std::uint64_t a, std::uint64_t b, std::uint64_t c) { return hash(hash(a, b), c); }
-constexpr std::uint64_t hash(std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d) { return hash(hash(a, b, c), d); }
-
-constexpr bool is_white(std::uint8_t c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\f' || c == 0; }
-constexpr bool is_delimiter(std::uint8_t c)
-{
-    return is_white(c) || c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '%';
-}
-constexpr bool is_digit(std::uint8_t c) { return c >= '0' && c <= '9'; }
+using pdf_spacing::hash;
+using pdf_spacing::is_delimiter;
+using pdf_spacing::is_digit;
+using pdf_spacing::is_white;
 
 struct Number {
     std::int64_t value = 0;
@@ -390,7 +415,7 @@ enum Decision : std::size_t {
     kZero, kSign, kWidth, kMantissa, kDecisions
 };
 // Kinds of numbers, which keep apart their statistics.
-enum NumberKind : std::uint64_t { kLeadNumber = 1, kTrailNumber, kMoveNumber, kSpaceNumber };
+enum NumberKind : std::uint64_t { kLeadNumber = 1, kTrailNumber, kMoveNumber, kSpaceNumber, kFactNumber };
 
 class Model {
 public:
@@ -644,6 +669,1255 @@ bool code_literal(Model& m, Coder& c, Literal& l, std::uint8_t flags)
     return code_edge(m, c, font, 1, t.back(), l.trail);
 }
 
+// Where a literal stands on its page.
+struct LiteralPlace {
+    std::uint64_t font = 0;
+    std::int64_t size = 0, x = 0, y = 0;
+    std::uint32_t block = 0;
+    // The next literal of the text block stands on the same line, `advance`
+    // to the right, both in thousandths of a point.
+    bool goes_on = false;
+    std::int64_t advance = 0;
+};
+
+// The place of the literal whose mark stands at rest[i], `before` having been
+// fed all bytes of its page up to there. What follows it is read up to the
+// next mark, for the move to the next literal.
+inline LiteralPlace place_literal(const pdf_spacing::PlaceTracker& before, std::span<const std::uint8_t> rest, std::size_t i, std::uint8_t mark)
+{
+    constexpr std::size_t kAhead = 96;
+    LiteralPlace p{before.font(), before.size(), before.x(), before.y(), before.block(), false, 0};
+    pdf_spacing::PlaceTracker after = before;
+    const std::size_t end = std::min(rest.size(), i + 1 + kAhead);
+    for (std::size_t k = i + 1; k < end; ++k) {
+        if (rest[k] == mark) {
+            p.goes_on = after.block() == p.block && after.y() == p.y && after.x() > p.x;
+            p.advance = after.x() - p.x;
+            break;
+        }
+        after.feed(rest[k]);
+    }
+    return p;
+}
+
+// What the encoder found out about a font from all its lines, and the
+// decoder is told where the font, a letter or a pair of letters first comes.
+struct FontFacts {
+    bool spaces_known = false;
+    pdf_spacing::SpaceWidths spaces;
+    std::array<std::int32_t, 256> error{};  // how much wider than the document says each letter is
+    std::vector<std::pair<std::int64_t, std::int32_t>> kerns;   // by the pair of letters, sorted
+
+    static const std::int32_t* of(const std::vector<std::pair<std::int64_t, std::int32_t>>& facts, std::int64_t what)
+    {
+        const auto k = std::lower_bound(facts.begin(), facts.end(), what, [](const auto& a, std::int64_t b) { return a.first < b; });
+        return k != facts.end() && k->first == what ? &k->second : nullptr;
+    }
+};
+
+// Codes the numbers of literals as they follow from the letters' widths and
+// from where the lines end (pdf_spacing.hpp). Each number is first guessed;
+// where no guess holds, Model codes it as it does without them.
+class FollowingModel {
+public:
+    explicit FollowingModel(std::size_t text_size)
+    {
+        int bits = 12;
+        while (bits < 22 && (std::size_t{1} << bits) < text_size * 2)
+            ++bits;
+        counters_ = std::make_unique<Counters>(std::size_t{1} << bits, 255);
+        mask_ = (std::size_t{1} << bits) - 1;
+        kerns_.resize(kKernSlots);
+        refiner_.set_up(kQuestions);
+    }
+
+    // A document starts, whose fonts have `widths`: nothing of the one before
+    // holds in it.
+    void start_document(std::vector<pdf_spacing::FontWidths> widths)
+    {
+        widths_ = std::move(widths);
+        fonts_.clear();
+        edges_.clear();
+        before_.fill(Before{});
+        document_ = pdf_spacing::mix(std::uint64_t{clock_} + 1);  // another one once there was an array to learn from
+    }
+
+    // Codes literal `l` at `place`, as code_literal does; `facts`, of its
+    // font, only when encoding.
+    template <class Coder>
+    bool literal(Model& m, Coder& c, Literal& l, std::uint8_t flags, const LiteralPlace& place, const FontFacts* facts);
+
+private:
+    // Kinds of decisions, which choose the mixers' weights; those of the
+    // first space of a line, one for each kind of guess, come after them.
+    enum Question : std::size_t {
+        kSpaceIs = 0,
+        kSpaceIsNext,
+        kDots,       // three
+        kGap = 5,    // eight
+        kMove = 13,
+        kMoveUp,
+        kKernIs,
+        kKernIsNext,
+        kHasFact,
+        kPairSpace,
+        kPairSpaceFirst,
+        kPairKern,
+        kLeadMore,
+        kPairLead,
+        kLeadIsSpace,
+        kFirstSpace,
+        kQuestions = kFirstSpace + 8
+    };
+    // Guesses of a line's stretch: that of the literal before it on the same
+    // line, in the same font or another; what brings the pen to the next
+    // literal of the line, with a space before it or not; none; what brings
+    // the line's end to where others ended.
+    enum Guess : std::size_t { kSameFont, kOtherFont, kToNext, kToNextClose, kNatural, kEdge, kNone = 15 };
+
+    struct Font {
+        std::uint64_t name = 0;
+        pdf_spacing::SpaceWidths spaces;
+        const pdf_spacing::FontWidths* widths = nullptr;
+        std::array<std::int32_t, 256> error{};
+        std::int64_t dots = 0;  // the space before the latest dot of a dotted line
+        std::uint64_t dot_steps = 0;  // how the spaces before the latest dots differed, two bits each
+        std::uint64_t misses = 0;  // of the latest guesses of a space, a bit each
+    };
+    struct Kern {
+        std::uint64_t key = 0;  // of the document, the font and the pair of letters
+        std::int64_t width = 0;
+    };
+    struct Edge {
+        std::int64_t at = 0;  // from the left, in 1,024ths of a thousandth of a point
+        std::uint32_t lines = 0, last = 0;
+    };
+    // A number met before beside the same letters, which did not follow from
+    // its line, and how often in a row it came again.
+    struct Learned {
+        std::uint64_t key = 0;
+        std::int64_t value = 0;
+        std::uint32_t held = 0;
+    };
+    // A literal before, the stretch of its line known.
+    struct Before {
+        bool known = false;
+        std::uint32_t block = 0;
+        std::int64_t y = 0, size = 0, low = 0, high = 0;
+        std::uint64_t font = 0;
+    };
+    static constexpr std::size_t kContexts = 8, kAspects = 16;
+    using Contexts = std::array<std::uint64_t, kContexts>;
+    static constexpr std::int32_t kUntold = std::numeric_limits<std::int32_t>::min();
+    static constexpr std::size_t kKernSlots = 8192, kEdges = 24, kEdgesTried = 4;
+    static constexpr std::int64_t kLargest = 30000;  // of a number that a line is followed across
+    static constexpr std::int64_t kLongest = std::int64_t{1} << 38;  // of a line, in parts of kUnit
+
+    // Whether `value`, a decision of kind `question`: each context votes, and
+    // `expected`, what is known of it beforehand, on the logistic scale; two
+    // mixings of the votes, one that goes by `aspect` (below kAspects) too,
+    // are averaged and then refined by what came true after such a sum.
+    template <class Coder>
+    int bit(Coder& c, std::size_t question, const Contexts& contexts, int value, std::uint64_t aspect = 0, std::int64_t expected = 0)
+    {
+        std::array<std::size_t, kContexts> at{};
+        std::array<int, kContexts + 1> p{};
+        for (std::size_t k = 0; k < kContexts; ++k) {
+            at[k] = static_cast<std::size_t>(hash(contexts[k], question, k)) & mask_;
+            p[k] = std::clamp(counters_->p(at[k]), 1, kProbabilityOne - 1);
+        }
+        p[kContexts] = std::clamp(word_detail::squash16(static_cast<int>(std::clamp<std::int64_t>(expected, -2047, 2047))) >> 4, 1, kProbabilityOne - 1);
+        const int d = (stretch(mixer_.p(question, p)) + stretch(by_aspect_.p(question * kAspects + static_cast<std::size_t>(aspect), p))) / 2;
+        const int mixed = word_detail::squash16(d), refined = refiner_.refine(d, question);
+        const int b = c.bit(value, std::clamp((mixed + refined) >> 5, 1, kProbabilityOne - 1));
+        mixer_.update(b);
+        by_aspect_.update(b);
+        refiner_.learn(b);
+        for (const std::size_t a : at)
+            counters_->update(a, b);
+        return b;
+    }
+
+    // The size of a length in steps of a quarter octave, and its sign.
+    static std::uint64_t scale(std::int64_t length)
+    {
+        const auto m = static_cast<std::uint64_t>(length < 0 ? -length : length);
+        const auto w = static_cast<std::uint64_t>(std::bit_width(m));
+        return (w < 3 ? m : w * 4 + ((m >> (w - 3)) & 3)) << 1 | (length < 0 ? 1 : 0);
+    }
+    // How likely a difference known to `spread` lies within `room`, on the
+    // logistic scale.
+    static std::int64_t likely(std::int64_t room, std::int64_t spread) { return std::clamp<std::int64_t>(room * 1024 / (spread + 12), -2047, 2047); }
+    // How often a spread reaches across the room up to where a number changes.
+    static std::uint64_t reach(std::int64_t room, std::int64_t spread)
+    {
+        return static_cast<std::uint64_t>(std::clamp<std::int64_t>(room * 8 / (spread + 4), -20, 40) + 20);
+    }
+
+    // A fact of the document's fonts, in contexts of what it is about.
+    template <class Coder>
+    bool fact(Model& m, Coder& c, std::uint64_t what, std::uint64_t about, std::int64_t least, std::int64_t most, std::int64_t& value)
+    {
+        Number n;
+        if constexpr (Coder::kEncodes)
+            n.value = value;
+        if (!m.number(c, kFactNumber, hash(what, about), what, hash(what, 1), n) || n.fraction != 0 || n.value < least || n.value > most)
+            return false;
+        value = n.value;
+        return true;
+    }
+
+    // The numbers before the first string of an array, which starts with
+    // `first`.
+    template <class Coder>
+    bool lead(Model& m, Coder& c, const Font& f, const Before* on_line, const LiteralPlace& place, std::uint8_t first, std::vector<Number>& numbers);
+
+    template <class Coder>
+    Font* font(Model& m, Coder& c, std::uint64_t name, const FontFacts* facts);
+
+    Learned& learned(std::uint64_t key) { return learned_[static_cast<std::size_t>(key) & (kKernSlots - 1)]; }
+    // How the number learned under `key` did: 0 for none.
+    std::uint64_t state(std::uint64_t key)
+    {
+        const Learned& e = learned(key);
+        return e.key == key ? 1 + std::min<std::uint32_t>(e.held, 6) : 0;
+    }
+    // Whether the number is the one learned under `key`.
+    template <class Coder>
+    bool is_learned(Coder& c, std::size_t question, std::uint64_t key, std::uint64_t about, std::int64_t& value)
+    {
+        Learned& e = learned(key);
+        if (e.key != key)
+            return false;
+        const std::uint64_t held = std::min<std::uint32_t>(e.held, 15);
+        const bool same = bit(c, question, {held, key, hash(about, held), about, hash(key, held), hash(about, static_cast<std::uint64_t>(e.value))}, Coder::kEncodes ? value == e.value : 0) != 0;
+        e.held = same ? e.held + 1 : 0;
+        if (same)
+            value = e.value;
+        return same;
+    }
+    void learn(std::uint64_t key, std::int64_t value)
+    {
+        Learned& e = learned(key);
+        if (e.key != key || e.value != value)
+            e = Learned{key, value, 0};
+    }
+    // The slot of the kern of `key`, a font and a pair, and whether it has it.
+    Kern& kern(std::uint64_t key) { return kerns_[static_cast<std::size_t>(key) & (kKernSlots - 1)]; }
+    bool holds(const Kern& k, std::uint64_t key) const { return k.key == (key ^ document_); }
+
+    std::unique_ptr<Counters> counters_;
+    std::size_t mask_ = 0;
+    Mixer<kContexts + 1> mixer_{kQuestions}, by_aspect_{kQuestions * kAspects};
+    word_detail::Refiner refiner_;
+    std::vector<pdf_spacing::FontWidths> widths_;
+    std::vector<Font> fonts_;
+    std::vector<Kern> kerns_;
+    std::vector<Learned> learned_ = std::vector<Learned>(kKernSlots);
+    std::vector<Edge> edges_;
+    std::array<Before, 8> before_{};  // of the latest lines
+    std::size_t next_before_ = 0;
+    std::uint32_t clock_ = 0;
+    std::uint64_t last_font_ = 0;    // of the array before
+    std::uint8_t last_letter_ = 0;   // it ended with
+    std::uint64_t document_ = 0;
+    std::uint64_t guesses_ = 0;  // which guesses of first spaces held lately
+};
+
+// The font called `name`, told about when it first comes; null for facts no
+// encoder writes.
+template <class Coder>
+FollowingModel::Font* FollowingModel::font(Model& m, Coder& c, std::uint64_t name, const FontFacts* facts)
+{
+    using namespace pdf_spacing;
+    for (Font& f : fonts_)
+        if (f.name == name)
+            return &f;
+    if (fonts_.size() == kMaxFonts)
+        fonts_.clear();
+    Font& f = fonts_.emplace_back();
+    f.name = name;
+    f.error.fill(kUntold);
+    for (const FontWidths& w : widths_)
+        if (w.name == name)
+            f.widths = &w;
+    if (bit(c, kHasFact, {1, 1, 1, 1, 1, 1}, Coder::kEncodes ? facts->spaces_known : 0)) {
+        std::int64_t plain = 0, after = 0;
+        if constexpr (Coder::kEncodes) {
+            plain = facts->spaces.plain;
+            after = facts->spaces.after;
+        }
+        if (!fact(m, c, 1, 0, 0, 4000 * kUnit, plain) || !fact(m, c, 2, 0, -4000 * kUnit, 4000 * kUnit, after))
+            return nullptr;
+        f.spaces.plain = static_cast<std::int32_t>(plain);
+        f.spaces.after = static_cast<std::int32_t>(after);
+        f.spaces.factors = bit(c, kHasFact, {2, 2, 2, 2, 2, 2}, Coder::kEncodes ? facts->spaces.factors : 0) != 0;
+    }
+    return &f;
+}
+
+template <class Coder>
+bool FollowingModel::lead(Model& m, Coder& c, const Font& f, const Before* on_line, const LiteralPlace& place, std::uint8_t first, std::vector<Number>& numbers)
+{
+    using namespace pdf_spacing;
+    constexpr bool kEncodes = Coder::kEncodes;
+    const std::uint64_t both = hash(f.name, first, last_font_, last_letter_), letters = hash(static_cast<std::uint64_t>(last_letter_) << 8 | first, 3);
+    const std::uint64_t fonts = hash(f.name, last_font_, 4), where = (on_line != nullptr ? 1U : 0U) | (place.goes_on ? 2U : 0U);
+    std::size_t count = 0;
+    while (bit(c, kLeadMore, {hash(count, f.name), hash(count, f.name, first), hash(count, both), hash(count, letters), hash(count, fonts, where), hash(count, state(both), where)},
+               kEncodes ? count < numbers.size() : 0) != 0)
+        if (++count > kMaxEdge)
+            return false;
+    if (!kEncodes)
+        numbers.assign(count, Number{});
+    for (std::size_t k = 0; k < count; ++k) {
+        Number& n = numbers[k];
+        const bool whole = !kEncodes || n.fraction == 0;
+        std::int64_t v = whole ? n.value : Model::kNone;
+        if (k == 0) {
+            if (is_learned(c, kPairLead, both, where, v)) {
+                n = Number{v, 0};
+                continue;
+            }
+            // The space of the line it goes on, unless no line is stretched
+            // that much.
+            const std::int64_t stretch = on_line != nullptr && place.size > 0 ? (on_line->low + on_line->high) / 2 * on_line->size / place.size : LinePosition::kMost + 1;
+            if (stretch >= -LinePosition::kMost && stretch <= LinePosition::kMost) {
+                const std::int64_t space = -rounded(f.spaces.plain + ((stretch * stretch_share(1000)) >> kProductBits));
+                bool known = false;
+                for (const std::int64_t away : {0, 1, -1})
+                    if (const auto by = static_cast<std::uint64_t>(away); !known &&
+                        bit(c, kLeadIsSpace, {hash(1, by), hash(fonts, by), hash(letters, by), hash(f.name, by), hash(both, 5), hash(state(both), by)}, v == space + away ? 1 : 0)) {
+                        n = Number{space + away, 0};
+                        known = true;
+                    }
+                if (known)
+                    continue;
+            }
+        }
+        if (!m.number(c, kLeadNumber, hash(fonts, k), hash(letters, k), hash(f.name, first, k), n))
+            return false;
+        if (k == 0 && n.fraction == 0)
+            learn(both, n.value);
+    }
+    return true;
+}
+
+template <class Coder>
+bool FollowingModel::literal(Model& m, Coder& c, Literal& l, std::uint8_t flags, const LiteralPlace& place, const FontFacts* facts)
+{
+    using namespace pdf_spacing;
+    constexpr bool kEncodes = Coder::kEncodes;
+    const std::uint64_t name = place.font;
+    l.array = m.bit(c, kIsArray, hash(name, m.last_type), m.last_type, name, 0, kEncodes ? l.array : 0) != 0;
+    m.last_type = l.array ? 1 : 2;
+    if (!l.array)
+        return true;
+    const std::vector<std::uint8_t>& t = l.text;
+    if (t.empty() || t.size() > kMaxLiteral)
+        return false;
+    Font* const found = font(m, c, name, facts);
+    if (found == nullptr)
+        return false;
+    Font& f = *found;
+    ++clock_;
+    // What an earlier literal of the same line tells of its stretch, the
+    // latest in this font if there is one.
+    const Before* on_line = nullptr;
+    for (std::size_t k = 1; k <= before_.size(); ++k) {
+        const Before& b = before_[(next_before_ + before_.size() - k) % before_.size()];
+        if (b.known && b.block == place.block && b.y == place.y && b.size > 0 && (on_line == nullptr || (b.font == name && on_line->font != name)))
+            on_line = &b;
+    }
+    if (!lead(m, c, f, on_line, place, t.front(), l.lead))
+        return false;
+    const bool spaces = (flags & kPdfTextSpaces) != 0;
+    const std::span<const std::uint8_t> text = t;
+
+    // What is known of the whole line before its numbers: the letters, the
+    // kerns met before, the spaces.
+    std::int64_t natural = 0, wide = 0, narrow = 0, printed = 0;
+    std::uint64_t space_count = 0;
+    bool measured = f.widths != nullptr && place.size > 0 && place.size <= 10000000, dotted = false;
+    for (std::size_t p = 0; p < t.size(); ++p) {
+        const std::uint8_t a = t[p];
+        if (spaces && a == ' ') {
+            if (before_dot(text, p)) {
+                dotted = true;
+                continue;
+            }
+            const int factor = f.spaces.factor(text, p);
+            natural += f.spaces.natural(factor);
+            wide += stretch_share(factor);
+            narrow += shrink_share(factor);
+            ++space_count;
+            continue;
+        }
+        if (f.error[a] == kUntold) {
+            std::int64_t e = 0;
+            if constexpr (kEncodes)
+                e = facts->error[a];
+            if (!fact(m, c, 3, a, -kUnit, kUnit, e))
+                return false;
+            f.error[a] = static_cast<std::int32_t>(e);
+        }
+        if (measured && f.widths->width[a] == FontWidths::kNone)
+            measured = false;
+        if (measured)
+            printed += f.widths->width[a];
+        natural += f.error[a];
+        if (p + 1 < t.size() && !(spaces && t[p + 1] == ' ')) {
+            const std::uint64_t key = hash(name, static_cast<std::uint64_t>(a) << 8 | t[p + 1]);
+            if (const Kern& k = kern(key); holds(k, key))
+                natural += k.width;
+        }
+    }
+    natural += printed;
+    const auto on_page = [&](std::int64_t length) { return std::clamp(length, -kLongest, kLongest) * place.size / 10000; };
+    const auto in_font = [&](std::int64_t length) { return length * 10000 / place.size; };
+
+    if (!kEncodes)
+        l.gaps.clear();
+    LinePosition line;
+    if (!l.lead.empty())
+        line.restart();
+    std::size_t next_gap = 0;
+    std::int64_t small = 0, line_space = Model::kNone, line_other = Model::kNone, moved = 0;
+    std::uint64_t since = 0, run = 0, run_before = 0, hits = 0;
+    bool strayed = false;  // a number that did not follow from the line
+    for (std::size_t p = 1; p < t.size(); ++p) {
+        const std::uint8_t a = t[p - 1], b = t[p];
+        if (spaces && a == ' ')
+            continue;
+        line.add(f.error[a]);
+        if (spaces && b == ' ') {
+            if (p + 1 >= t.size() || t[p + 1] == ' ')
+                return false;
+            Gap g;
+            if (kEncodes) {
+                g = l.gaps[next_gap++];
+            } else {
+                g.at = p;
+                g.space = true;
+                g.numbers.assign(1, Number{});
+            }
+            const std::int64_t value = kEncodes ? -g.numbers[0].value : 0;  // to the right
+            std::int64_t v = 0;
+            bool known = false;
+            const auto is = [&](std::size_t question, const Contexts& contexts, std::int64_t guess, std::int64_t expected = 0, std::uint64_t aspect = 0) {
+                if (-guess > kSpaceLimit || !bit(c, question, contexts, kEncodes ? value == guess : 0, aspect, expected))
+                    return false;
+                v = guess;
+                known = true;
+                return true;
+            };
+            const int factor = f.spaces.factor(text, p);
+            const auto kind = static_cast<std::uint64_t>(factor);
+            const std::int64_t width = f.spaces.natural(factor);
+            const bool dot = before_dot(text, p), first_space = !dot && !line.stretch_known();
+            const std::uint64_t beside = hash(name, static_cast<std::uint64_t>(a) << 8 | t[p + 1], 1), strays = dot ? 0 : state(beside);
+            bool apart = false;  // a space of its own, not of the line's
+            const auto is_apart = [&] {
+                v = value;
+                apart = known = is_learned(c, first_space ? kPairSpaceFirst : kPairSpace, beside, first_space ? 1 : 0, v);
+            };
+            if (strays >= 2)
+                is_apart();
+            if (known) {
+            } else if (dot) {
+                // The first space of the dots takes what is left of the line.
+                if (a == '.' && f.dots != 0)
+                    for (const int away : {0, 1, -1})
+                        if (is(kDots + static_cast<std::size_t>(away + 1), {name, hits, 1, hash(f.dot_steps & 15, 1), hash(f.dot_steps & 0xFFF, 2), hash(f.dot_steps & 0xFFFFFF, 3)}, f.dots + away))
+                            break;
+            } else if (first_space) {
+                struct Tried {
+                    std::int64_t low = 0, high = 0;
+                    std::size_t guess = 0, kind = 0;
+                };
+                std::array<Tried, 5 + kEdgesTried> tried{};
+                std::size_t count = 0;
+                const std::int64_t least = -std::int64_t{f.spaces.plain} * 32, most = std::int64_t{f.spaces.plain} * 128;  // of a stretch
+                const auto offer = [&](std::size_t guess, std::int64_t low, std::int64_t high) {
+                    if (low + high >= 2 * least && low + high <= 2 * most)
+                        tried[count++] = {low, high, guess, std::min<std::size_t>(guess, 7)};
+                };
+                // The stretch that makes the line `length` long.
+                const auto offer_length = [&](std::size_t guess, std::int64_t length, std::int64_t more, std::int64_t more_share) {
+                    const std::int64_t left = length - natural - more, share = (left >= 0 ? wide : narrow) + more_share;
+                    if (left > -(std::int64_t{1} << 36) && left < std::int64_t{1} << 36 && share > 0) {
+                        const std::int64_t s = (left << kProductBits) / share, slack = (std::int64_t{160} << kProductBits) / share;
+                        offer(guess, s - slack, s + slack);
+                    }
+                };
+                if (on_line != nullptr && on_line->font == name)
+                    offer(kSameFont, on_line->low, on_line->high);
+                else if (on_line != nullptr && place.size > 0)
+                    offer(kOtherFont, on_line->low * on_line->size / place.size, on_line->high * on_line->size / place.size);
+                std::uint64_t fullness = 31;
+                if (measured && !dotted) {
+                    if (place.goes_on) {
+                        const std::int64_t length = in_font(place.advance * kUnit);
+                        offer_length(kToNext, length, f.spaces.plain, std::int64_t{1} << kStretchBits);
+                        offer_length(kToNextClose, length, 0, 0);
+                    } else {
+                        // The ends of the most lines, the latest first among equals.
+                        std::array<const Edge*, kEdgesTried> best{};
+                        const auto worth = [](const Edge& e) { return std::uint64_t{e.lines} * 40 + e.last; };
+                        for (const Edge& e : edges_) {
+                            const Edge* in = &e;
+                            for (const Edge*& have : best)
+                                if (have == nullptr || worth(*in) > worth(*have))
+                                    if (std::swap(in, have); in == nullptr)
+                                        break;
+                        }
+                        for (std::size_t k = 0; k < best.size() && best[k] != nullptr; ++k) {
+                            const std::size_t had = count;
+                            offer_length(kEdge + k, in_font(best[k]->at - place.x * kUnit), 0, 0);
+                            if (k == 0) {
+                                const std::int64_t s = count > had ? (tried[had].low + tried[had].high) / 2 : most;
+                                fullness = static_cast<std::uint64_t>(std::clamp<std::int64_t>(s / (std::int64_t{f.spaces.plain} * 8 + 1), -4, 16) + 4);
+                                offer(kNatural, -(std::int64_t{40} << 6), std::int64_t{40} << 6);
+                            }
+                        }
+                    }
+                }
+                if (std::none_of(tried.begin(), tried.begin() + static_cast<std::ptrdiff_t>(count), [](const Tried& x) { return x.guess == kNatural; }))
+                    offer(kNatural, -(std::int64_t{40} << 6), std::int64_t{40} << 6);
+                const std::uint8_t last = t.back();
+                const std::uint64_t ending = last == '-' ? 1 : last == '.' || last == '?' || last == '!' ? 2 : last == ',' || last == ':' || last == ';' ? 3 : 0;
+                const std::uint64_t many = std::min<std::uint64_t>(space_count, 8);
+                std::array<std::int64_t, 5 + kEdgesTried> gone{};
+                std::size_t gone_count = 0;
+                for (std::size_t k = 0; k < count && !known; ++k) {
+                    const std::int64_t guess = rounded(line.middle_at(width, factor, (tried[k].low + tried[k].high) / 2));
+                    if (std::find(gone.begin(), gone.begin() + static_cast<std::ptrdiff_t>(gone_count), guess) != gone.begin() + static_cast<std::ptrdiff_t>(gone_count))
+                        continue;
+                    gone[gone_count++] = guess;
+                    const std::uint64_t which = tried[k].guess;
+                    if (is(kFirstSpace + tried[k].kind,
+                           {hash(which, gone_count, guesses_ & 15), hash(which, fullness, ending), hash(which, guesses_ & 255),
+                            hash(which, name, gone_count), hash(which, many, fullness, place.goes_on ? 1 : 0), hash(which, strays, beside)},
+                           guess)) {
+                        for (std::size_t o = k; o < count; ++o)
+                            line.offer(tried[o].low, tried[o].high);
+                        guesses_ = guesses_ << 4 | std::min<std::uint64_t>(which, 14);
+                    }
+                }
+                if (!known)
+                    guesses_ = guesses_ << 4 | kNone;
+            } else {
+                const std::int64_t at = line.middle_after(width, factor), spread = line.spread_after(factor);
+                const std::int64_t near = rounded(at), off = at - near * kUnit, room = kHalf - (off < 0 ? -off : off);
+                const std::uint64_t far = reach(room, spread), missed = f.misses & 15;
+                const Contexts contexts{hash(scale(room), scale(spread)), hash(far, kind), hash(hits, missed), hash(name, kind, missed), hash(far, missed, line.guessed() ? 1 : 0), hash(strays, beside)};
+                if (!is(kSpaceIs, contexts, near, likely(room, spread), missed))
+                    is(kSpaceIsNext, contexts, off < 0 ? near - 1 : near + 1);
+                f.misses = f.misses << 1 | (known ? 0 : 1);
+                hits = known ? std::min<std::uint64_t>(hits + 1, 7) : 0;
+            }
+            if (!known && strays == 1)
+                is_apart();
+            if (known) {
+                g.numbers[0] = Number{-v, 0};
+            } else {
+                // As without the line: the guesses are its last space and its
+                // other value.
+                const bool first = line_space == Model::kNone;
+                const std::uint64_t held = std::min<std::uint64_t>(run, 7) << 3 | std::min<std::uint64_t>(run_before, 7);
+                if (!m.number(c, kSpaceNumber, hash(name, first ? 1 : 4), first ? hash(name, static_cast<std::uint64_t>(m.last_space)) : hash(static_cast<std::uint64_t>(a) << 8 | t[p + 1], 5),
+                              first ? 3 : held, g.numbers[0], first ? m.last_space : line_space, first ? Model::kNone : line_other) ||
+                    g.numbers[0].value > kSpaceLimit || g.numbers[0].fraction != 0)
+                    return false;
+                v = -g.numbers[0].value;
+                if (!dot)
+                    learn(beside, v);
+            }
+            if (dot) {
+                if (a == '.')
+                    hits = known ? std::min<std::uint64_t>(hits + 1, 7) : 0;
+                f.dot_steps = f.dot_steps << 2 | (v == f.dots ? 0 : v == f.dots + 1 ? 1 : v == f.dots - 1 ? 2 : 3);
+                f.dots = v;
+                line.restart();
+            } else if (apart || v > kLargest) {
+                strayed = true;
+                line.restart();
+            } else {
+                if (first_space) {
+                    const std::int64_t left = v * kUnit - width - line.middle(), one = left >= 0 ? stretch_share(factor) : shrink_share(factor);
+                    line.set_stretch(((left - kHalf) << kProductBits) / one, ((left + kHalf) << kProductBits) / one);
+                } else if (!known) {
+                    strayed = true;
+                }
+                if (known || line_space == Model::kNone) {
+                    line.add(width - v * kUnit);
+                    line.add_space(factor);
+                    line.settle();
+                } else {
+                    line.restart();
+                }
+            }
+            moved += std::min(v, kLargest) * kUnit;
+            if (line_space == Model::kNone || -v == line_space) {
+                ++run;
+            } else {
+                run_before = run;
+                run = 1;
+                line_other = line_space;
+            }
+            line_space = m.last_space = -v;
+            if (!kEncodes)
+                l.gaps.push_back(std::move(g));
+            since = 0;
+            continue;
+        }
+        ++since;
+        const std::uint64_t pair = static_cast<std::uint64_t>(a) << 8 | b, key = hash(name, pair);
+        Kern& k = kern(key);
+        const bool kerned = holds(k, key);
+        const std::int64_t at = line.middle(), spread = line.spread(), room = kHalf - (at < 0 ? -at : at);
+        const std::uint64_t far = reach(room, spread), close = room > 192 ? 0 : room > 64 ? 1 : room > 0 ? 2 : 3;
+        const bool here = kEncodes && next_gap < l.gaps.size() && !l.gaps[next_gap].space && l.gaps[next_gap].at == p;
+        if (!bit(c, kGap + close * 2 + (kerned ? 1 : 0),
+                 {hash(scale(room), scale(spread), kerned ? 1 : 0), hash(key, 1), hash(key, far),
+                  hash(key, static_cast<std::uint64_t>(small), std::min<std::uint64_t>(since, 7)), hash(far, kerned ? 1 : 0, std::min<std::uint64_t>(since, 3)), hash(pair, kerned ? 1 : 0),
+                  hash(name, a, kerned ? 5 : 3), hash(name, b, kerned ? 6 : 4)},
+                 here ? 1 : 0, std::min<std::uint64_t>(static_cast<std::uint64_t>(std::bit_width(static_cast<std::uint64_t>(spread))), 11), kerned ? 512 : -likely(room, spread))) {
+            line.settle();
+            continue;
+        }
+        Gap g;
+        if (kEncodes) {
+            g = l.gaps[next_gap++];
+        } else {
+            g.at = p;
+        }
+        std::size_t count = 1;
+        const std::uint64_t small_context = hash(name, static_cast<std::uint64_t>(small));
+        if (!m.bit(c, kCountOne, key, pair, small_context, 0, kEncodes ? g.numbers.size() == 1 : 0)) {
+            if (m.bit(c, kCountZero, key, pair, small_context, 0, kEncodes ? g.numbers.empty() : 0)) {
+                count = 0;
+            } else {
+                count = 2;
+                while (m.bit(c, kCountMore, key, pair, small_context, count, kEncodes ? count < g.numbers.size() : 0))
+                    if (++count > 64)
+                        return false;
+            }
+        }
+        if (!kEncodes)
+            g.numbers.assign(count, Number{});
+        bool known = false;
+        if (count == 1) {
+            const std::int64_t value = kEncodes && g.numbers[0].fraction == 0 ? -g.numbers[0].value : 0;  // 0 is none a guess names
+            const auto is = [&](std::size_t question, const Contexts& contexts, std::int64_t guess, std::int64_t expected = 0) {
+                if (guess == 0 || !bit(c, question, contexts, kEncodes ? value == guess : 0, 0, expected))
+                    return;
+                g.numbers[0] = Number{-guess, 0};
+                known = true;
+            };
+            if (kerned) {
+                const std::int64_t to = at + k.width, near = rounded(to), off = to - near * kUnit, left = kHalf - (off < 0 ? -off : off);
+                const Contexts contexts{hash(scale(left), scale(spread)), key, hash(reach(left, spread), 1), hash(name, 1), 1, pair};
+                is(kKernIs, contexts, near, likely(left, spread));
+                if (!known)
+                    is(kKernIsNext, contexts, off < 0 ? near - 1 : near + 1);
+            }
+            // The kern of the pair in the font that had it last.
+            const std::uint64_t anywhere = hash(pair, 2);
+            if (!known) {
+                std::int64_t v = value;
+                if (is_learned(c, kPairKern, anywhere, kerned ? 1 : 0, v)) {
+                    g.numbers[0] = Number{-v, 0};
+                    known = true;
+                }
+            }
+            if (!known && bit(c, kMove, {hash(scale(room), kerned ? 1 : 0), key, hash(name, far), pair, kerned ? 1U : 0U, hash(far, 2)}, value == 1 || value == -1 ? 1 : 0)) {
+                const std::int64_t one = bit(c, kMoveUp, {hash(scale(at), 1), hash(far, at < 0 ? 1 : 0), key, at < 0 ? 1U : 0U, 1, 2}, value == 1 ? 1 : 0) ? 1 : -1;
+                g.numbers[0] = Number{-one, 0};
+                known = true;
+            }
+        }
+        if (!known)
+            for (Number& n : g.numbers)
+                if (!m.number(c, kMoveNumber, hash(name, 7), pair, hash(name, a, 8), n))
+                    return false;
+        for (const Number& n : g.numbers)
+            if (n.fraction == 0 && n.value >= -2 && n.value <= 2)
+                small = n.value;
+        const std::int64_t v = count == 1 ? -g.numbers[0].value : 0;
+        if (count == 1 && g.numbers[0].fraction == 0 && (v > 2 || v < -2))
+            learn(hash(pair, 2), v);
+        if (count != 1 || g.numbers[0].fraction != 0 || v > kLargest || v < -kLargest) {
+            strayed = true;
+            line.restart();
+        } else {
+            moved += v * kUnit;
+            const std::int64_t off = at + k.width - v * kUnit;
+            if (kerned && off >= -2 * kUnit && off <= 2 * kUnit) {
+                line.add(k.width - v * kUnit);
+                line.settle();
+            } else if (v >= -2 && v <= 2) {
+                line.add(-v * kUnit);
+                line.settle();
+            } else if (!kerned) {
+                std::int64_t more = 0;  // of the kern beyond v
+                const std::int32_t* const exact = facts != nullptr ? FontFacts::of(facts->kerns, static_cast<std::int64_t>(pair)) : nullptr;
+                if (kEncodes && exact != nullptr && *exact - v * kUnit >= -2 * kUnit && *exact - v * kUnit <= 2 * kUnit)
+                    more = *exact - v * kUnit;
+                if (!fact(m, c, 4, hash(name, static_cast<std::uint64_t>(v)), -2 * kUnit, 2 * kUnit, more))
+                    return false;
+                k = Kern{key ^ document_, v * kUnit + more};
+                line.add(more);
+                line.settle();
+            } else {
+                strayed = true;
+                line.restart();
+            }
+        }
+        if (!kEncodes)
+            l.gaps.push_back(std::move(g));
+        since = 0;
+    }
+    if (kEncodes && next_gap != l.gaps.size())
+        return false;
+    if (!code_edge(m, c, name, 1, t.back(), l.trail))
+        return false;
+    last_font_ = name;
+    last_letter_ = t.back();
+
+    if (line.stretch_known() && (on_line == nullptr || !strayed)) {
+        before_[next_before_] = Before{true, place.block, place.y, place.size, line.low(), line.high(), name};
+        next_before_ = (next_before_ + 1) % before_.size();
+    }
+    if (measured && !dotted && !strayed && !place.goes_on && line.stretch_known() && line.spread() < kUnit / 4) {
+        const std::int64_t end = place.x * kUnit + on_page(printed + moved + line.middle());
+        // Ends within a hundredth of a point are the same.
+        const auto same = std::find_if(edges_.begin(), edges_.end(), [&](const Edge& e) { return e.at - end <= 10 * kUnit && end - e.at <= 10 * kUnit; });
+        if (same != edges_.end()) {
+            ++same->lines;
+            same->last = clock_;
+            same->at += (end - same->at) / std::min<std::int64_t>(same->lines, 32);
+        } else if (edges_.size() < kEdges) {
+            edges_.push_back({end, 1, clock_});
+        } else {
+            *std::min_element(edges_.begin(), edges_.end(), [](const Edge& x, const Edge& y) { return std::uint64_t{x.lines} * 40 + x.last < std::uint64_t{y.lines} * 40 + y.last; }) = {end, 1, clock_};
+        }
+    }
+    return true;
+}
+
+// Finds the facts of a font (FontFacts) from the lines set in it. Every
+// number, and every place without one, says that the two positions of
+// LinePosition are within half a thousandth there. Where a line cannot hold
+// all it says at any stretch, the errors of the letters between the two
+// places that contradict each other the most are moved, each by its part in
+// it, just as far as makes them agree (Kaczmarz's method); a few rounds over
+// the lines bring nearly all to agree. All integer arithmetic.
+class FactFinder {
+public:
+    // `lines`: the arrays set in the font.
+    FontFacts find(const std::vector<const Literal*>& lines, bool spaces)
+    {
+        spaces_ = spaces;
+        FontFacts facts;
+        lines_.clear();
+        std::size_t letters = 0;
+        for (const Literal* const l : lines)
+            letters += l->text.size();
+        // So many letters tell all there is to know.
+        const std::size_t step = letters / kLetters + 1;
+        for (std::size_t k = 0; k < lines.size(); k += step)
+            if (lines[k]->lead.empty() && lines[k]->text.size() > 2 && lines[k]->text.size() <= kLongestLine)
+                lines_.push_back(lines[k]);
+        find_spaces(facts);
+        find_kerns();
+        error_.fill(0);
+        static constexpr std::array<int, 12> kStep{16, 16, 16, 16, 12, 12, 8, 8, 6, 4, 3, 2};
+        for (const int part : kStep) {
+            bool agreed = true;
+            for (const Literal* const l : lines_)
+                agreed &= follow(*l, facts.spaces, part);
+            if (agreed)
+                break;
+        }
+        if (facts.spaces_known)
+            refine_spaces(facts.spaces);
+        std::array<std::size_t, 256> seen{};
+        for (const Literal* const l : lines_)
+            for (const std::uint8_t c : l->text)
+                ++seen[c];
+        for (std::size_t c = 0; c < 256; ++c)
+            if (seen[c] >= kSeen)
+                facts.error[c] = std::clamp((error_[c] + 8) >> 4, -1000, 1000);
+        for (const Kern& k : kerns_)
+            if (k.seen >= kSeen)
+                facts.kerns.emplace_back(k.pair, static_cast<std::int32_t>((k.width + 8) >> 4));
+        return facts;
+    }
+
+private:
+    static constexpr std::size_t kLetters = 1 << 20, kSeen = 6;
+    static constexpr std::size_t kLongestLine = 4096;  // letters; a longer array is not a line, and could add up to more than 64 bits hold
+    static constexpr std::int64_t kFine = pdf_spacing::kUnit * 16;  // a thousandth of the font size, here
+    static constexpr std::int64_t kRoom = kFine / 2 - kFine / 64;   // the positions stay a little nearer than they must
+
+    struct Kern {
+        std::uint32_t pair = 0;
+        std::size_t seen = 0;
+        std::int64_t width = 0;
+    };
+
+    // The plain spaces of a line and their mean, in parts of kUnit.
+    std::size_t mean_space(const Literal& l, std::int64_t& mean) const
+    {
+        std::size_t n = 0;
+        std::int64_t sum = 0;
+        for (const Gap& g : l.gaps)
+            if (g.space && !pdf_spacing::before_dot(l.text, g.at) && pdf_spacing::space_factor(l.text, g.at) == 1000 && g.numbers[0].value >= -kWidest) {
+                sum -= g.numbers[0].value;
+                ++n;
+            }
+        mean = n != 0 ? sum * pdf_spacing::kUnit / static_cast<std::int64_t>(n) : 0;
+        return n;
+    }
+
+    // The width that most lines leave their spaces at, and what punctuation
+    // adds, as makes the spaces after it follow best from the line's others.
+    void find_spaces(FontFacts& facts) const
+    {
+        using namespace pdf_spacing;
+        struct Seen {
+            std::int64_t mean = 0, space = 0;
+            int factor = 0;
+        };
+        std::vector<Seen> seen;
+        std::vector<std::int64_t> means;
+        for (const Literal* const line : lines_) {
+            const Literal& l = *line;
+            std::int64_t mean = 0;
+            if (!spaces_ || mean_space(l, mean) < 2)
+                continue;
+            means.push_back(mean);
+            for (const Gap& g : l.gaps)
+                if (const int f = g.space && !before_dot(l.text, g.at) ? space_factor(l.text, g.at) : 1000; f != 1000 && seen.size() < 1000)
+                    seen.push_back({mean, -g.numbers[0].value * kUnit, f});
+        }
+        if (means.size() < 4)
+            return;
+        std::sort(means.begin(), means.end());
+        std::size_t first = 0, best = 0, best_first = 0;
+        for (std::size_t k = 0; k < means.size(); ++k) {
+            while (means[k] - means[first] > kUnit * 3 / 10)
+                ++first;
+            if (k + 1 - first > best) {
+                best = k + 1 - first;
+                best_first = first;
+            }
+        }
+        std::int64_t usual = 0;
+        for (std::size_t k = 0; k < best; ++k)
+            usual += means[best_first + k];
+        usual /= static_cast<std::int64_t>(best);
+        // How far off spaces of the natural width `plain` leave those seen
+        // after punctuation, and the least of it by what sentences add.
+        std::vector<std::int64_t> added;
+        const auto cost = [&](std::int64_t plain, std::int64_t& after) {
+            std::int64_t sum = 0;
+            added.clear();
+            for (const Seen& s : seen) {
+                const std::int64_t stretch = s.mean - plain, share = stretch >= 0 ? stretch_share(s.factor) : shrink_share(s.factor);
+                const std::int64_t off = s.space - plain - ((stretch * share) >> kStretchBits);
+                if (s.factor >= 2000)
+                    added.push_back(off);
+                else
+                    sum += std::min(off < 0 ? -off : off, 4 * kUnit);
+            }
+            after = plain / 3;
+            if (!added.empty()) {
+                std::nth_element(added.begin(), added.begin() + static_cast<std::ptrdiff_t>(added.size() / 2), added.end());
+                after = added[added.size() / 2];
+                for (const std::int64_t a : added)
+                    sum += std::min(a < after ? after - a : a - after, 4 * kUnit);
+            }
+            return sum;
+        };
+        facts.spaces_known = true;
+        std::int64_t after = 0, least = cost(usual, after), plain = usual;
+        std::int64_t same = 0;  // without anything added
+        for (const Seen& s : seen)
+            same += std::min(s.space < s.mean ? s.mean - s.space : s.space - s.mean, 4 * kUnit);
+        if (seen.size() >= 8) {
+            // Where no line has its natural width, the punctuation shows it.
+            std::int64_t from = 150 * kUnit, to = 700 * kUnit, best_plain = usual, best_cost = least * 3 / 4;
+            for (const std::int64_t step : {kUnit * 4, kUnit, kUnit / 8}) {
+                for (std::int64_t p = from; p <= to; p += step)
+                    if (std::int64_t a = 0, now = cost(p, a); now < best_cost) {
+                        best_cost = now;
+                        best_plain = p;
+                    }
+                from = best_plain - step;
+                to = best_plain + step;
+            }
+            if (best_plain != usual) {
+                plain = best_plain;
+                least = cost(plain, after);
+            }
+        }
+        facts.spaces.factors = seen.empty() || least < same;
+        if (!facts.spaces.factors)
+            plain = usual;
+        facts.spaces.plain = static_cast<std::int32_t>(std::clamp<std::int64_t>(plain, 0, 4000 * kUnit));
+        facts.spaces.after = static_cast<std::int32_t>(std::clamp<std::int64_t>(facts.spaces.factors ? after : 0, -4000 * kUnit, 4000 * kUnit));
+    }
+
+    static bool is_kern(const Gap& g) { return !g.space && g.numbers.size() == 1 && g.numbers[0].fraction == 0 && (g.numbers[0].value > 2 || g.numbers[0].value < -2); }
+
+    // The pairs of letters with a kern, the mean of its numbers at first.
+    void find_kerns()
+    {
+        std::vector<std::pair<std::uint32_t, std::int64_t>> all;
+        for (const Literal* const l : lines_)
+            for (const Gap& g : l->gaps)
+                if (is_kern(g) && g.numbers[0].value >= -kWidest && g.numbers[0].value <= kWidest)
+                    all.emplace_back(pair_at(*l, g.at), -g.numbers[0].value);
+        std::sort(all.begin(), all.end());
+        kerns_.clear();
+        slot_.assign(65536, 0);
+        for (std::size_t k = 0; k < all.size();) {
+            std::size_t end = k;
+            std::int64_t sum = 0;
+            for (; end < all.size() && all[end].first == all[k].first; ++end)
+                sum += all[end].second;
+            // A distance between two columns or the like is no kern.
+            if (all[end - 1].second - all[k].second <= 2) {
+                kerns_.push_back({all[k].first, end - k, sum * kFine / static_cast<std::int64_t>(end - k)});
+                slot_[all[k].first] = static_cast<std::uint32_t>(kerns_.size());
+            }
+            k = end;
+        }
+    }
+    static std::uint32_t pair_at(const Literal& l, std::size_t p) { return static_cast<std::uint32_t>(l.text[p - 1]) << 8 | l.text[p]; }
+
+    // Calls each(p, length, share) for every place p of `l` up to the first
+    // number that does not follow from its line: what the place adds to the
+    // difference of the positions, and to its share of the stretch.
+    template <class Each>
+    void steps(const Literal& l, const pdf_spacing::SpaceWidths& spaces, bool wide, const Each& each) const
+    {
+        using namespace pdf_spacing;
+        const std::vector<std::uint8_t>& t = l.text;
+        std::size_t next = 0;
+        for (std::size_t p = 1; p < t.size(); ++p) {
+            if (spaces_ && t[p - 1] == ' ')
+                continue;
+            std::int64_t length = error_[t[p - 1]], share = 0;
+            const Gap* g = next < l.gaps.size() && l.gaps[next].at == p ? &l.gaps[next++] : nullptr;
+            if (g != nullptr && g->space) {
+                if (before_dot(t, p) || g->numbers[0].value < -kWidest)
+                    return;
+                const int factor = spaces.factor(t, p);
+                length += (spaces.natural(factor) << 4) + g->numbers[0].value * kFine;
+                share = wide ? stretch_share(factor) : shrink_share(factor);
+            } else if (g != nullptr) {
+                if (g->numbers.size() != 1 || g->numbers[0].fraction != 0 || g->numbers[0].value < -kWidest || g->numbers[0].value > kWidest)
+                    return;
+                length += g->numbers[0].value * kFine;
+                if (is_kern(*g)) {
+                    const std::uint32_t k = slot_[pair_at(l, p)];
+                    if (k == 0)
+                        return;
+                    length += kerns_[k - 1].width;
+                }
+            }
+            if (!each(p, length, share))
+                return;
+        }
+    }
+
+    // The bounds of the stretch of a line, by all its numbers.
+    struct Stretch {
+        std::int64_t low = 0, high = 0;
+        bool known = false;
+    };
+
+    // The lines that are not stretched lie at one stretch, within what
+    // find_spaces could tell: this is taken into the plain space.
+    void refine_spaces(pdf_spacing::SpaceWidths& spaces)
+    {
+        constexpr std::int64_t kNear = kStretch / 4, kSame = kStretch / 32;
+        std::vector<std::int64_t> middles;
+        for (const Literal* const l : lines_) {
+            Stretch s;
+            follow(*l, spaces, 0, &s);
+            const std::int64_t middle = (s.low + s.high) / 2;
+            if (s.known && s.high - s.low < kNear && middle > -kNear && middle < kNear)
+                middles.push_back(middle);
+        }
+        std::sort(middles.begin(), middles.end());
+        std::size_t first = 0, best = 0, best_first = 0;
+        for (std::size_t k = 0; k < middles.size(); ++k) {
+            while (middles[k] - middles[first] > kSame)
+                ++first;
+            if (k + 1 - first > best) {
+                best = k + 1 - first;
+                best_first = first;
+            }
+        }
+        if (best < 4)
+            return;
+        std::int64_t sum = 0;
+        for (std::size_t k = 0; k < best; ++k)
+            sum += middles[best_first + k];
+        spaces.plain += static_cast<std::int32_t>(sum / static_cast<std::int64_t>(best) / (kStretch / pdf_spacing::kUnit));
+    }
+
+    // Follows line `l` and, where it contradicts itself, moves the errors by
+    // `part` sixteenths of what makes it agree; whether it did not. With
+    // `found`, the bounds of its stretch, in parts of kStretch.
+    bool follow(const Literal& l, const pdf_spacing::SpaceWidths& spaces, int part, Stretch* found = nullptr)
+    {
+        using namespace pdf_spacing;
+        std::int64_t mean = spaces.plain;
+        (void)mean_space(l, mean);
+        const bool wide = mean >= spaces.plain;
+        // The bounds of the stretch and where each comes from; before the
+        // first space, the place where the difference is the furthest off.
+        struct Bound {
+            std::int64_t stretch = 0, share = 0, length = 0;
+            std::size_t at = 0;
+        };
+        Bound low, high, most, least;  // most, least: of the places since the last space
+        std::int64_t length = 0, share = 0, off = 0;
+        std::size_t off_at = 0;
+        const auto close = [&] {
+            if (share == 0)
+                return;
+            const std::int64_t from = ((-kRoom - least.length) << kScale) / share, to = ((kRoom - most.length) << kScale) / share;
+            if (low.at == 0 || from > low.stretch)
+                low = {from, share, least.length, least.at};
+            if (high.at == 0 || to < high.stretch)
+                high = {to, share, most.length, most.at};
+        };
+        steps(l, spaces, wide, [&](std::size_t p, std::int64_t more, std::int64_t more_share) {
+            length += more;
+            if (more_share != 0) {
+                close();
+                share += more_share;
+                most.length = least.length = length;
+                most.at = least.at = p;
+            } else if (share == 0) {
+                if (length > kRoom && length > (off < 0 ? -off : off)) {
+                    off = length;
+                    off_at = p;
+                } else if (length < -kRoom && -length > (off < 0 ? -off : off)) {
+                    off = length;
+                    off_at = p;
+                }
+            } else if (length > most.length) {
+                most.length = length;
+                most.at = p;
+            } else if (length < least.length) {
+                least.length = length;
+                least.at = p;
+            }
+            return share < std::int64_t{1} << 23;
+        });
+        close();
+        if (found != nullptr) {
+            *found = Stretch{low.stretch, high.stretch, low.at != 0 && high.at != 0};
+            return true;
+        }
+        bool agrees = true;
+        if (off_at != 0) {
+            const std::int64_t over = off > 0 ? off - kRoom : off + kRoom;
+            agrees = false;
+            if (over < kFine && over > -kFine)
+                move(l, spaces, wide, off_at, 1, 0, 0, over, part);
+        }
+        if (low.at != 0 && high.at != 0 && low.stretch > high.stretch) {
+            agrees = false;
+            // How much the difference at either place is off, times the
+            // share of the other.
+            const std::int64_t over = (-kRoom - low.length) * (high.share >> 8) - (kRoom - high.length) * (low.share >> 8);
+            if (((low.stretch - high.stretch) * std::min(low.share, high.share)) >> kScale < kFine * 3 / 2)
+                move(l, spaces, wide, high.at, low.share >> 8, low.at, high.share >> 8, over, part);
+        }
+        return agrees;
+    }
+
+    // Takes `over` off the sum of the errors up to place `to`, times
+    // `weight`, less those up to `other`, times `other_weight`: part/16 of
+    // the smallest move of all errors that does it.
+    void move(const Literal& l, const pdf_spacing::SpaceWidths& spaces, bool wide, std::size_t to, std::int64_t weight, std::size_t other,
+              std::int64_t other_weight, std::int64_t over, int part)
+    {
+        const std::size_t end = std::max(to, other);
+        std::array<std::int64_t, 256> letters{};
+        std::vector<std::pair<std::uint32_t, std::int64_t>> kerns;
+        std::size_t next = 0;
+        steps(l, spaces, wide, [&](std::size_t p, std::int64_t, std::int64_t) {
+            if (p > end)
+                return false;
+            const std::int64_t w = (p <= to ? weight : 0) - (p <= other ? other_weight : 0);
+            letters[l.text[p - 1]] += w;
+            while (next < l.gaps.size() && l.gaps[next].at < p)
+                ++next;
+            if (next < l.gaps.size() && l.gaps[next].at == p && is_kern(l.gaps[next])) {
+                const std::uint32_t k = slot_[pair_at(l, p)] - 1;
+                const auto same = std::find_if(kerns.begin(), kerns.end(), [&](const auto& x) { return x.first == k; });
+                if (same != kerns.end())
+                    same->second += w;
+                else
+                    kerns.emplace_back(k, w);
+            }
+            return true;
+        });
+        std::int64_t squares = 0;
+        for (const std::int64_t w : letters)
+            squares += w * w;
+        for (const auto& [k, w] : kerns)
+            squares += w * w;
+        if (squares == 0)
+            return;
+        const auto moved = [&](std::int64_t w) { return over * w / (squares * 16 / part); };
+        for (std::size_t c = 0; c < 256; ++c)
+            if (letters[c] != 0)
+                error_[c] = static_cast<std::int32_t>(std::clamp<std::int64_t>(error_[c] - moved(letters[c]), -kFine, kFine));
+        for (const auto& [k, w] : kerns)
+            kerns_[k].width -= moved(w);
+    }
+
+    static constexpr std::int64_t kWidest = 4000;  // of a space or a kern looked at
+    static constexpr int kScale = 24;              // bits below the point of a length over a share, which is a stretch
+    static constexpr std::int64_t kStretch = (kFine << kScale) >> pdf_spacing::kStretchBits;  // of one thousandth
+
+    bool spaces_ = false;
+    std::vector<const Literal*> lines_;
+    std::vector<Kern> kerns_;
+    std::vector<std::uint32_t> slot_;  // by the pair of letters, one more than its place in kerns_; 0: no kern
+    std::array<std::int32_t, 256> error_{};
+};
+
+// Follows the pages in the rest of a document: feeds its bytes, and tells
+// the model where a document starts, with the fonts of the pages up to the
+// next one.
+class DocumentWalk {
+public:
+    DocumentWalk(std::span<const std::uint8_t> rest, std::uint8_t mark) : rest_(rest), mark_(mark) { find_next(0); }
+
+    // Before the byte or mark at `i`; whether a document starts there.
+    bool starts(std::size_t i) const { return i == next_; }
+    std::vector<pdf_spacing::FontWidths> start(std::size_t i)
+    {
+        find_next(i + 1);
+        place_ = pdf_spacing::PlaceTracker{};
+        return pdf_spacing::read_fonts(rest_.subspan(i, next_ - i));
+    }
+    void feed(std::uint8_t c) { place_.feed(c); }
+    LiteralPlace literal(std::size_t i) const { return place_literal(place_, rest_, i, mark_); }
+
+private:
+    void find_next(std::size_t from) { next_ = std::min(pdf_spacing::reading::as_text(rest_).find("%PDF-", from), rest_.size()); }
+
+    std::span<const std::uint8_t> rest_;
+    std::uint8_t mark_ = 0;
+    std::size_t next_ = 0;
+    pdf_spacing::PlaceTracker place_;
+};
+
+// The code of the numbers of `literals`, as they are.
+inline std::vector<std::uint8_t> code_plain(const std::vector<Literal>& literals, std::uint8_t flags, std::size_t text_size)
+{
+    Model model(text_size);
+    RangeEncoder coder;
+    Literal l;
+    for (const Literal& next : literals) {
+        l = next;
+        if (!code_literal(model, coder, l, flags))
+            return {};  // never for literals read from the input
+    }
+    return coder.finish();
+}
+
+// The same, whose marks stand in `rest`, as the numbers follow from the lines
+// (kPdfTextFollowed).
+inline std::vector<std::uint8_t> code_followed(const std::vector<Literal>& literals, std::span<const std::uint8_t> rest, std::uint8_t mark, std::uint8_t flags,
+                                               std::size_t text_size)
+{
+    // The places, and the lines of each font of each document.
+    std::vector<LiteralPlace> places;
+    struct Document {
+        std::size_t first = 0;  // literal
+        std::vector<pdf_spacing::FontWidths> widths;
+    };
+    std::vector<Document> documents;
+    std::vector<std::vector<const Literal*>> lines;
+    std::vector<std::uint32_t> facts_of(literals.size());
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> fonts;  // of the document
+    places.reserve(literals.size());
+    DocumentWalk walk(rest, mark);
+    for (std::size_t i = 0; i < rest.size();) {
+        if (walk.starts(i)) {
+            Document d{places.size(), walk.start(i)};
+            if (!documents.empty() && documents.back().first == d.first)
+                documents.back() = std::move(d);
+            else
+                documents.push_back(std::move(d));
+            fonts.clear();
+        }
+        const std::uint8_t c = rest[i];
+        if (c == mark && (i + 1 >= rest.size() || rest[i + 1] != mark)) {
+            places.push_back(walk.literal(i));
+            const std::uint64_t name = places.back().font;
+            auto f = std::find_if(fonts.begin(), fonts.end(), [&](const auto& x) { return x.first == name; });
+            if (f == fonts.end()) {
+                fonts.emplace_back(name, static_cast<std::uint32_t>(lines.size()));
+                lines.emplace_back();
+                f = fonts.end() - 1;
+            }
+            facts_of[places.size() - 1] = f->second;
+            if (literals[places.size() - 1].array)
+                lines[f->second].push_back(&literals[places.size() - 1]);
+            ++i;
+            continue;
+        }
+        walk.feed(c);
+        i += c == mark ? 2 : 1;
+    }
+    std::vector<FontFacts> facts(lines.size());
+    {
+        FactFinder finder;
+        for (std::size_t k = 0; k < lines.size(); ++k)
+            if (!lines[k].empty())
+                facts[k] = finder.find(lines[k], (flags & kPdfTextSpaces) != 0);
+    }
+    const auto code = [&](const std::vector<FontFacts>& told) {
+        Model model(text_size);
+        FollowingModel following(text_size);
+        RangeEncoder coder;
+        Literal l;
+        std::size_t next = 0;
+        for (std::size_t k = 0; k < literals.size(); ++k) {
+            if (next < documents.size() && documents[next].first == k)
+                following.start_document(documents[next++].widths);
+            l = literals[k];
+            if (!following.literal(model, coder, l, flags, places[k], &told[facts_of[k]]))
+                return std::vector<std::uint8_t>{};  // never for literals read from the input
+        }
+        return coder.finish();
+    };
+    // Where the document gives the letters' own widths, the errors cost more
+    // than they save.
+    std::vector<FontFacts> spaces_only(facts.size());
+    for (std::size_t k = 0; k < facts.size(); ++k) {
+        spaces_only[k].spaces = facts[k].spaces;
+        spaces_only[k].spaces_known = facts[k].spaces_known;
+    }
+    auto without = std::async(std::launch::async, [&] { return code(spaces_only); });
+    std::vector<std::uint8_t> best = code(facts), other = without.get();
+    return other.size() < best.size() ? other : best;
+}
+
 }  // namespace pdf_text_detail
 
 // An input with the text of its drawing operators taken out.
@@ -651,9 +1925,18 @@ struct PdfTextTransform {
     std::vector<std::uint8_t> rest;            // the input with the mark in place of every literal, and marks of the input doubled
     std::vector<std::uint8_t> text;            // the literals' text, a line each
     std::vector<std::uint8_t> code;            // the range code of their numbers and gaps
+    std::vector<std::uint8_t> plain_code;      // the same coded as they are, where `code` follows the lines (kPdfTextFollowed)
     std::uint64_t literals = 0;                // 0: none taken
     std::uint8_t flags = 0, mark = 0;
     std::vector<std::uint64_t> member_starts;  // those of the input, moved into the rest
+
+    // Takes the numbers coded as they are.
+    void unfollow()
+    {
+        code = std::move(plain_code);
+        plain_code.clear();
+        flags &= static_cast<std::uint8_t>(~kPdfTextFollowed);
+    }
 };
 
 // Takes the literals out of `data`, a PDF document or what holds one (see
@@ -738,14 +2021,13 @@ inline PdfTextTransform transform_pdf_text(std::span<const std::uint8_t> data, c
         out.member_starts.push_back(out.rest.size());
     if (literals.size() < kMinLiterals)
         return PdfTextTransform{};
-    Model model(out.text.size());
-    RangeEncoder coder;
-    for (Literal& lit : literals)
-        if (!code_literal(model, coder, lit, flags))
-            return PdfTextTransform{};  // never for literals read from the input
-    out.code = coder.finish();
+    auto plain = std::async(std::launch::async, [&] { return code_plain(literals, flags, out.text.size()); });
+    out.code = code_followed(literals, out.rest, mark, flags, out.text.size());
+    out.plain_code = plain.get();
+    out.flags = flags | kPdfTextFollowed;
+    if (out.plain_code.size() <= out.code.size())
+        out.unfollow();
     out.literals = literals.size();
-    out.flags = flags;
     out.mark = mark;
     return out;
 }
@@ -780,7 +2062,7 @@ inline bool read_pdf_text_table(std::span<const std::uint8_t> packed, std::size_
         return false;
     t.flags = packed[at++];
     t.mark = packed[at++];
-    if ((t.flags & ~(kPdfTextSpaces | kPdfTextOctalHigh | kPdfTextOctalParens)) != 0 || !read_varint(packed, at, t.rest_size) ||
+    if ((t.flags & ~(kPdfTextSpaces | kPdfTextOctalHigh | kPdfTextOctalParens | kPdfTextFollowed)) != 0 || !read_varint(packed, at, t.rest_size) ||
         t.rest_size == 0 || t.rest_size > 2 * static_cast<std::uint64_t>(output_size) || !read_varint(packed, at, t.text_size) ||
         t.text_size == 0 || t.text_size > output_size || !read_varint(packed, at, t.literals) ||
         t.literals < pdf_text_detail::kMinLiterals || t.literals > t.text_size || t.literals > t.rest_size ||
@@ -800,11 +2082,21 @@ inline bool restore_pdf_text(const PdfTextTable& t, std::span<const std::uint8_t
     Model model(text.size());
     RangeDecoder coder(t.code);
     FontTracker fonts;
+    const bool follows = (t.flags & kPdfTextFollowed) != 0;
+    std::unique_ptr<FollowingModel> following;
+    std::optional<DocumentWalk> walk;
+    if (follows) {
+        following = std::make_unique<FollowingModel>(text.size());
+        following->start_document({});
+        walk.emplace(rest, t.mark);
+    }
     Literal l;
     std::vector<std::uint8_t> written;
     std::size_t out = 0, line = 0;
     std::uint64_t literals = 0;
     for (std::size_t i = 0; i < rest.size();) {
+        if (follows && walk->starts(i))
+            following->start_document(walk->start(i));
         const std::uint8_t c = rest[i];
         if (c == t.mark && (i + 1 >= rest.size() || rest[i + 1] != t.mark)) {
             if (++literals > t.literals || line >= text.size())
@@ -815,7 +2107,7 @@ inline bool restore_pdf_text(const PdfTextTable& t, std::span<const std::uint8_t
             l.text.assign(text.begin() + static_cast<std::ptrdiff_t>(line), end);
             line = static_cast<std::size_t>(end - text.begin()) + 1;
             l.font = fonts.font();
-            if (l.text.empty() || !code_literal(model, coder, l, t.flags))
+            if (l.text.empty() || !(follows ? following->literal(model, coder, l, t.flags, walk->literal(i), nullptr) : code_literal(model, coder, l, t.flags)))
                 return false;
             written.clear();
             write_literal(written, l, t.flags);
@@ -829,7 +2121,10 @@ inline bool restore_pdf_text(const PdfTextTable& t, std::span<const std::uint8_t
         if (out >= output.size())
             return false;
         output[out++] = c;
-        fonts.feed(c);
+        if (follows)
+            walk->feed(c);
+        else
+            fonts.feed(c);
         i += c == t.mark ? 2 : 1;
     }
     return literals == t.literals && line == text.size() && out == output.size() && coder.overrun() == 0;

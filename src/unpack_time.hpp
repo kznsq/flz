@@ -41,6 +41,7 @@ inline constexpr std::int64_t kJpegByte = 210;       // a byte of a JPEG image (
 inline constexpr std::int64_t kVideoByte = 570;      // a byte of slice data (video_coding.hpp)
 inline constexpr std::int64_t kPngByte = 3;          // a byte of a PNG file's rows, for its filters and checks
 inline constexpr std::int64_t kPdfText = 82;         // a byte of the text of a PDF document taken out, put back with byte codes (pdf_text_coding.hpp)
+inline constexpr std::int64_t kPdfTextFollowed = 145;  // the same where the numbers follow from the lines (pdf_spacing.hpp)
 inline constexpr std::int64_t kGifPixel = 6;         // a GIF picture's pixel, its LZW data written again (gif_coding.hpp)
 inline constexpr std::int64_t kPalettePixel = 330;    // and by the model of pictures (palette_coding.hpp), by its index
 inline constexpr std::int64_t kColourPixel = 460;     // or as a colour

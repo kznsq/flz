@@ -4224,13 +4224,164 @@ Bytes generated_pdf_text(std::size_t lines, std::uint32_t seed)
     return Bytes(s.begin(), s.end());
 }
 
+// Documents as a typesetting program makes them, whose numbers between the
+// strings follow from the letters' own widths (which the /Widths of the
+// document round), kerns, and spaces stretched so that every line but a
+// paragraph's last ends at the margin: two positions are followed, and the
+// difference is written where it reaches half a thousandth. Two documents:
+// the first with its fonts written out, its text in two sizes, dotted lines
+// of contents and lines of two pieces in two fonts; the second with its fonts
+// inside a stream of objects and other widths under the same names. All in
+// 1,024ths of a thousandth of the font size. `exact`: the documents give the
+// letters' own widths.
+Bytes generated_typeset(std::size_t paragraphs, std::uint32_t seed, bool exact = false)
+{
+    std::mt19937 rng(seed);
+    static constexpr std::array<const char*, 28> kWords{"the", "river", "rises", "slowly", "over", "stones", "and", "every", "winter", "Anna", "waits",
+                                                        "for", "boats", "that", "never", "carry", "news", "of", "travellers", "who", "went", "away",
+                                                        "tomorrow", "bridge", "is", "a", "quiet", "place"};
+    struct Font {
+        std::array<std::int64_t, 128> width{}, shown{};  // the letters' own, and as the document gives them
+        std::int64_t space = 0;
+    };
+    const auto make_font = [&](std::int64_t space) {
+        Font f;
+        f.space = space;
+        for (std::size_t c = 33; c < 127; ++c) {
+            f.width[c] = (250 + static_cast<std::int64_t>(rng() % 500)) * 1024;
+            f.width[c] += static_cast<std::int64_t>(rng() % 1024);
+            f.shown[c] = exact ? f.width[c] : (f.width[c] + 512) / 1024 * 1024;
+        }
+        return f;
+    };
+    const auto kern = [](char a, char b) -> std::int64_t {
+        const auto is = [&](std::string_view pair) { return pair[0] == a && pair[1] == b; };
+        return is("ve") || is("wa") || is("ay") ? -28444 : is("bo") || is("ow") ? 28444 : is("An") ? -85333 : 0;
+    };
+    const auto number = [](std::int64_t v) { return std::to_string(v); };
+    // A width as a document writes it, with up to three digits after the point.
+    const auto shown = [&](std::int64_t w) {
+        std::string digits = number((w % 1024 * 1000 + 512) / 1024);
+        return w % 1024 == 0 ? number(w / 1024) : number(w / 1024) + "." + std::string(3 - digits.size(), '0') + digits;
+    };
+    const auto is_end = [](char c) { return c == '.' || c == '?'; };
+    std::string s;
+    // The words from `first` to `last` as one array, each space `stretch`
+    // wider (in 65,536ths) than its natural width.
+    const auto set = [&](const Font& f, const std::vector<std::string>& words, std::size_t first, std::size_t last, std::int64_t stretch) {
+        std::int64_t own = 0, reader = 0;
+        s += "[(";
+        for (std::size_t w = first; w < last; ++w) {
+            if (w > first) {
+                const char before = words[w - 1].back();
+                own += f.space + (is_end(before) ? 113778 : 0) + stretch * (is_end(before) ? 3000 : before == ',' ? 1250 : 1000) / 1000 / 64;
+            }
+            for (std::size_t k = 0; k < words[w].size(); ++k) {
+                const char c = words[w][k];
+                if (k > 0)
+                    own += kern(words[w][k - 1], c);
+                const std::int64_t off = own - reader;
+                if (off >= 512 || off <= -512) {
+                    const std::int64_t v = off > 0 ? (off + 512) / 1024 : -((512 - off) / 1024);
+                    s += ")" + number(-v) + "(";
+                    reader += v * 1024;
+                }
+                s += c;
+                own += f.width[static_cast<std::size_t>(c)];
+                reader += f.shown[static_cast<std::size_t>(c)];
+            }
+        }
+        s += ")]TJ";
+    };
+    const auto natural = [&](const Font& f, const std::vector<std::string>& words, std::size_t first, std::size_t last, std::int64_t& shares) {
+        std::int64_t length = 0;
+        shares = 0;
+        for (std::size_t w = first; w < last; ++w) {
+            if (w > first) {
+                const char before = words[w - 1].back();
+                length += f.space + (is_end(before) ? 113778 : 0);
+                shares += is_end(before) ? 3000 : before == ',' ? 1250 : 1000;
+            }
+            for (std::size_t k = 0; k < words[w].size(); ++k)
+                length += f.width[static_cast<std::size_t>(words[w][k])] + (k > 0 ? kern(words[w][k - 1], words[w][k]) : 0);
+        }
+        return length;
+    };
+    for (int document = 0; document < 2; ++document) {
+        const std::array<Font, 2> fonts{make_font(341333), make_font(384000)};
+        s += "%PDF-1.5\n";
+        const auto widths = [&](const Font& f) {
+            std::string all = "[";
+            for (std::size_t c = 33; c < 127; ++c)
+                all += (c > 33 ? " " : "") + shown(f.shown[c]);
+            return all + "]";
+        };
+        const std::string font_start = "<< /Type /Font /Subtype /Type1 /FirstChar 33 /LastChar 126 /Widths ";
+        if (document == 0) {
+            s += "1 0 obj\n<< /Font << /F1 2 0 R /F2 3 0 R /F9 77 0 R >> >>\nendobj\n";
+            s += "2 0 obj\n" + font_start + "4 0 R >>\nendobj\n3 0 obj\n" + font_start + widths(fonts[1]) + " >>\nendobj\n";
+            s += "4 0 obj\n[1 2 3]\nendobj\n4 0 obj\n" + widths(fonts[0]) + "\nendobj\n";
+        } else {
+            const std::array<std::string, 4> objects{"<< /F1 6 0 R /F2 7 0 R >>", font_start + "8 0 R >>", font_start + "9 0 R >>", widths(fonts[0])};
+            std::string index, body;
+            for (std::size_t k = 0; k < objects.size(); ++k) {
+                index += number(static_cast<std::int64_t>(k + 5)) + " " + number(static_cast<std::int64_t>(body.size())) + " ";
+                body += objects[k] + "\n";
+            }
+            s += "1 0 obj\n<< /Font 5 0 R >>\nendobj\n9 0 obj\n" + widths(fonts[1]) + "\nendobj\n";
+            s += "2 0 obj\n<< /Type /ObjStm /N 4 /First " + number(static_cast<std::int64_t>(index.size())) + " >>\nstream\n" + index + body + "endstream\nendobj\n";
+        }
+        s += "10 0 obj << /Length 0 >>\nstream\nBT\n/F1 10.909 Tf 148.712 707.125 Td ";
+        for (int entry = 0; entry < 12; ++entry) {  // the contents
+            s += "[(" + std::string(kWords[rng() % kWords.size()]) + ")";
+            for (int dot = 0; dot < 20; ++dot)
+                s += dot == 0 ? "-" + number(400 + entry * 7) + "(.)" : "-777(.)";
+            s += "]TJ 0 -13.549 Td ";
+        }
+        for (std::size_t paragraph = 0; paragraph < paragraphs; ++paragraph) {
+            const Font& f = fonts[paragraph % 5 == 4 ? 1 : 0];
+            const std::int64_t margin = (paragraph % 5 == 4 ? std::int64_t{38000} : std::int64_t{31625}) * 1024;
+            s += paragraph % 5 == 4 ? "/F2 8.966 Tf " : "/F1 10.909 Tf ";
+            std::vector<std::string> words;
+            for (std::size_t n = 40 + rng() % 60; n > 0; --n) {
+                std::string word = kWords[rng() % kWords.size()];
+                const std::uint32_t mark = rng() % 12;
+                words.push_back(word + (mark == 0 ? "," : mark == 1 ? "." : ""));
+            }
+            for (std::size_t first = 0; first < words.size();) {
+                std::size_t last = first + 1;
+                std::int64_t shares = 0;
+                while (last < words.size() && natural(f, words, first, last + 1, shares) <= margin)
+                    ++last;
+                const std::int64_t left = margin - natural(f, words, first, last, shares);
+                set(f, words, first, last, last < words.size() && shares > 0 ? left * 64 * 1000 / shares : 0);
+                s += " 0 -13.549 Td ";
+                first = last;
+            }
+            // A line of two pieces: a title and what follows it.
+            const std::vector<std::string> title{"Anna", "waits", "for", "news"};
+            std::int64_t shares = 0;
+            const std::int64_t length = natural(fonts[1], title, 0, title.size(), shares) * 10909 / 1024 / 1000 + 5000;  // in thousandths of a point
+            s += "\n/F2 10.909 Tf ";
+            set(fonts[1], title, 0, title.size(), 0);
+            const std::string decimals = number(length % 1000);
+            s += "/F1 10.909 Tf " + number(length / 1000) + "." + std::string(3 - decimals.size(), '0') + decimals + " 0 Td ";
+            set(fonts[0], title, 0, title.size(), 0);
+            s += " -" + number(length / 1000) + "." + std::string(3 - decimals.size(), '0') + decimals + " -20.5 Td ";
+        }
+        s += "\nET\nendstream\nendobj\n%%EOF\n";
+    }
+    return Bytes(s.begin(), s.end());
+}
+
 // Text of PDF documents taken out of its drawing operators
 // (pdf_text_coding.hpp): the literals are taken and put back exactly, those
 // written otherwise stay in the rest, none is taken across the start of a
 // joined file; every coding packs the document back exactly, context models
 // with the text taken out and smaller than with it in; a document of strings
-// with spaces gets no word spaces; damaged codes are refused or give some
-// bytes; and a reference archive decodes.
+// with spaces gets no word spaces; the numbers of a typeset document follow
+// from its widths and lines (pdf_spacing.hpp) in a fraction of the bytes;
+// damaged codes are refused or give some bytes; and reference archives decode.
 void test_pdf_text(const fs::path& dir)
 {
     namespace d = flz::detail;
@@ -4308,9 +4459,128 @@ void test_pdf_text(const fs::path& dir)
             }
         }
     }
+    // Numbers that follow from the lines (pdf_spacing.hpp).
+    for (const bool exact : {false, true}) {
+        const Bytes set = generated_typeset(40, 51, exact);
+        const d::PdfTextTransform t = d::transform_pdf_text(set, {});
+        CHECK((t.flags & d::kPdfTextFollowed) != 0 && restored(t, set.size()) == set);
+        if (t.code.size() * 4 >= t.plain_code.size()) {
+            std::fprintf(stderr, "Letter spacing does not follow: %zu vs %zu\n", t.code.size(), t.plain_code.size());
+            ++g_failures;
+        }
+        d::PdfTextTransform plain = t;
+        plain.unfollow();
+        CHECK((plain.flags & d::kPdfTextFollowed) == 0 && restored(plain, set.size()) == set);
+        // The fonts of the document alone: without them the numbers cost more.
+        Bytes nameless = set;
+        for (std::string_view key : {"/Widths", "/ObjStm"})
+            for (auto at = nameless.begin(); (at = std::search(at, nameless.end(), key.begin(), key.end())) != nameless.end();)
+                at[1] = 'X';
+        const d::PdfTextTransform without = d::transform_pdf_text(nameless, {});
+        CHECK(restored(without, nameless.size()) == nameless && without.code.size() > t.code.size());
+    }
+    // The widths of both ways to write a font, the later of an object written
+    // twice; places on the page.
+    {
+        const Bytes set = generated_typeset(1, 53);
+        constexpr std::string_view kStart = "%PDF-";
+        const auto second = std::search(set.begin() + 5, set.end(), kStart.begin(), kStart.end());
+        const std::array<Bytes, 2> documents{Bytes(set.begin(), second), Bytes(second, set.end())};
+        for (const Bytes& document : documents) {
+            const std::vector<d::pdf_spacing::FontWidths> fonts = d::pdf_spacing::read_fonts(document);
+            CHECK(fonts.size() == 2);
+            for (const auto& f : fonts) {
+                CHECK(f.width[32] == d::pdf_spacing::FontWidths::kNone && f.width[127] == d::pdf_spacing::FontWidths::kNone);
+                for (std::size_t c = 33; c < 127; ++c)
+                    CHECK(f.width[c] >= 250 * 1024 && f.width[c] <= 750 * 1024 && f.width[c] % 1024 == 0);
+            }
+        }
+        d::pdf_spacing::PlaceTracker place;
+        for (const char c : std::string_view("BT /F8 9.9626 Tf 1 0 0 1 72 -10.5 Tm 5.25 -11.955 Td -.5 0 Td [] TJ "))
+            place.feed(static_cast<std::uint8_t>(c));
+        CHECK(place.size() == 99626 && place.x() == 76750 && place.y() == -22455);
+    }
+    {
+        // Every coding packs such a document back exactly; held to little
+        // time or memory, its numbers are coded as they are or stay.
+        const Bytes set = generated_typeset(40, 51);
+        flz::CompressOptions options;
+        options.context_model = true;
+        const Bytes packed = flz::compress(set, options);
+        CHECK(flz::decompress(packed) == set && flz::describe(packed).find("letter spacing followed") != std::string::npos);
+        CHECK(flz::decompress(flz::compress(set)) == set);
+        for (const std::uint32_t time : {300U, 1000U, flz::kNoTimeLimit})
+            for (const std::uint64_t memory : {std::uint64_t{0}, std::uint64_t{8} << 20}) {
+                flz::CompressOptions held;
+                held.xz_speed = true;
+                held.time_allowed = time;
+                held.memory_allowed = memory;
+                CHECK(flz::decompress(flz::compress(set, held)) == set);
+            }
+        // Damaged codes, texts and widths are refused or give other bytes,
+        // never more.
+        const d::PdfTextTransform t = d::transform_pdf_text(set, {});
+        std::mt19937 rng(59);
+        for (int trial = 0; trial < 300; ++trial) {
+            d::PdfTextTransform bad = t;
+            Bytes& part = trial % 3 == 0 ? bad.code : trial % 3 == 1 ? bad.rest : bad.text;
+            for (int k = 0; k < 1 + trial % 7; ++k) {
+                const std::size_t at = rng() % (trial % 6 == 1 ? std::min<std::size_t>(part.size(), 4000) : part.size());
+                part[at] = static_cast<std::uint8_t>(trial % 2 == 0 ? part[at] ^ (1u << (rng() % 8)) : '0' + rng() % 10);
+            }
+            (void)restored(bad, set.size());
+        }
+    }
+    {
+        // Lines whose arrays change between very large and very small fonts,
+        // so that a stretch taken from one to the other has no bounds.
+        static constexpr std::array<const char*, 6> kSizes{"99999.9999", "0.0001", "10", "0.01", "5000", "1"};
+        std::mt19937 rng(67);
+        std::string s = "%PDF-1.4\n";
+        for (int line = 0; line < 300; ++line) {
+            s += "BT\n";
+            for (int part = 0; part < 4; ++part) {
+                const std::size_t font = rng() % 3, size = rng() % kSizes.size();
+                s += "/F" + std::to_string(font) + " " + kSizes[size] + " Tf [";
+                if (part > 0)
+                    s += "-" + std::to_string(rng() % 2000);
+                for (int word = 0; word < 5; ++word) {
+                    if (word > 0)
+                        s += rng() % 2 != 0 ? "-30000" : "-334";
+                    s += std::string("(ab") + static_cast<char>('a' + rng() % 20) + ")";
+                }
+                s += "]TJ\n";
+            }
+            s += "ET\n";
+        }
+        const Bytes sizes(s.begin(), s.end());
+        const d::PdfTextTransform t = d::transform_pdf_text(sizes, {});
+        CHECK(t.literals == 1200 && restored(t, sizes.size()) == sizes);
+    }
+    {
+        // A kern and spaces that a few lines have with up to fifteen digits.
+        static constexpr std::array<const char*, 6> kOdd{"999999999999999", "-149", "4001", "-999999999999999", "123456789012", "30001"};
+        std::mt19937 rng(71);
+        std::string s = "%PDF-1.4\n/F1 10 Tf BT\n";
+        for (int line = 0; line < 600; ++line) {
+            const auto odd = rng() % 80;
+            s += "[(w)";
+            s += odd < kOdd.size() ? kOdd[odd] : "28";
+            s += "(ave)-";
+            s += odd == kOdd.size() ? "999999999999999" : std::to_string(330 + rng() % 9);
+            s += "(over.)-444(it)-" + std::to_string(330 + rng() % 9) + "(all)]TJ\n";
+        }
+        s += "ET\n";
+        const Bytes kerns(s.begin(), s.end());
+        const d::PdfTextTransform t = d::transform_pdf_text(kerns, {});
+        CHECK(t.literals == 600 && restored(t, kerns.size()) == kerns);
+    }
     const Bytes golden = read_file(dir / "pdf_text_m3x.flz");
     CHECK(flz::decompress(golden) == generated_pdf_text(300, 47));
     CHECK(region_kinds(golden, generated_pdf_text(300, 47).size()) == std::vector<d::CodeKind>{d::CodeKind::kPdfText});
+    const Bytes followed = read_file(dir / "pdf_text_followed_m3x.flz");
+    CHECK(flz::decompress(followed) == generated_typeset(12, 61));
+    CHECK(flz::describe(followed).find("letter spacing followed") != std::string::npos);
 }
 
 // A GIF file of `images` pictures (an animation after the first, the second
@@ -12820,7 +13090,7 @@ void test_corrupt_input(const fs::path& dir)
                              "png_rgb16_m3y.flz", "png_pillow_net_m3x.flz", "png_rgba_net_m3x.flz", "pdf_m3y.flz", "pdf_m3x.flz",
                              "video_m3y.flz", "video_m3x.flz", "zip_m3y.flz", "zip_m3x.flz", "numbers_m3y.flz", "numbers_m3x.flz",
                              "samples_m3y.flz", "samples_m3x.flz", "samples_shared_m3y.flz", "samples_shared_m3x.flz", "samples_speed.flz", "records_m3y.flz", "columns_m3y.flz", "kinds_m3y.flz", "words_v5.flz",
-                             "words_m4x.flz", "words2_m4x.flz", "words3_m4x.flz", "words4_m4x.flz", "words6_m4x.flz", "words6_all_m4x.flz", "pdf_text_m3x.flz", "gif_m3x.flz",
+                             "words_m4x.flz", "words2_m4x.flz", "words3_m4x.flz", "words4_m4x.flz", "words6_m4x.flz", "words6_all_m4x.flz", "pdf_text_m3x.flz", "pdf_text_followed_m3x.flz", "gif_m3x.flz",
                              "programs_m3y.flz", "alpha_m3y.flz",
                              "raw_speed.flz"})
         archives.push_back(read_file(dir / name));
