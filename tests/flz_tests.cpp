@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -50,6 +51,7 @@
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
 #include "pdf_text_coding.hpp"
+#include "database_coding.hpp"
 #include "gif_coding.hpp"
 #include "field_model.hpp"
 #include "instruction_coding.hpp"
@@ -4660,6 +4662,385 @@ Bytes generated_gif(int images, std::uint32_t seed, int length, bool early, bool
     return g;
 }
 
+// SQLite databases (database_coding.hpp), opened into columns and put together
+// again. The samples, made up: tables and indexes of every kind SQLite's own
+// functions make, with long records, free places and a table without row
+// numbers, on pages of 1024 bytes; UTF-16 with a map of pointers and curves of
+// floats; and pages of 512 bytes that keep 12 at their ends, 0 and 1 written
+// as old versions do.
+void test_database_coding(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    namespace b = d::database_detail;
+    const auto rebuilt = [](const Bytes& input, const d::DatabaseTransform& t) {
+        Bytes table;
+        d::write_database_table(table, t);
+        std::size_t at = 0;
+        std::uint64_t size = 0;
+        std::vector<d::DatabaseEntry> read;
+        Bytes back(input.size(), 0xAA);
+        return d::read_database_table(table, at, input.size(), size, read) && at == table.size() && size == t.transformed.size() &&
+               d::restore_databases(read, t.transformed, back) && back == input;
+    };
+    std::vector<Bytes> samples;
+    Bytes joined;
+    for (const char* name : {"database_places.db", "database_curves.db", "database_older.db", "database_orders.db"}) {
+        samples.push_back(read_file(dir / name));
+        const Bytes& file = samples.back();
+        const d::DatabaseTransform t = d::transform_databases(file, {});
+        CHECK(t.databases.size() == 1 && t.databases[0].size == file.size() && rebuilt(file, t));
+        CHECK(t.values > 0 && t.sorted > 0 && t.held > 0 && t.transformed.size() < file.size() * 7 / 10);
+        joined.insert(joined.end(), file.begin(), file.end());
+    }
+
+    // The order of whole numbers and floats, exact where a float cannot hold the number.
+    {
+        const auto bits = [](double v) { return std::bit_cast<std::uint64_t>(v); };
+        const auto order = [](std::int64_t v, double f) {
+            if (f >= 9223372036854775808.0 || f < -9223372036854775808.0)
+                return f > 0 ? -1 : 1;
+            const auto whole = static_cast<std::int64_t>(f);
+            const double rest = f - static_cast<double>(whole);
+            return v != whole ? (v < whole ? -1 : 1) : rest > 0 ? -1 : rest < 0 ? 1 : 0;
+        };
+        constexpr std::int64_t kMost = std::numeric_limits<std::int64_t>::max(), kLeast = std::numeric_limits<std::int64_t>::min();
+        std::vector<std::int64_t> whole{0, 1, -1, 2, kMost, kMost - 1, kLeast, kLeast + 1, (std::int64_t{1} << 53) + 1, -(std::int64_t{1} << 53) - 1, std::int64_t{1} << 53};
+        std::vector<double> floats{0.0, -0.0, 0.5, -0.5, 1.0, -1.0, 1e300, -1e300, 5e-324, 9223372036854775808.0, -9223372036854775808.0, 9007199254740992.0, 9007199254740994.0,
+                                   std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
+        std::mt19937_64 rng(81);
+        for (int k = 0; k < 300; ++k) {
+            whole.push_back(static_cast<std::int64_t>(rng()) >> (rng() % 64));
+            floats.push_back(static_cast<double>(whole.back()));
+            floats.push_back(std::nextafter(floats.back(), rng() % 2 == 0 ? 1e300 : -1e300));
+        }
+        bool good = true;
+        for (const std::int64_t v : whole)
+            for (const double f : floats)
+                good = good && b::compare_with_float(v, bits(f)) == order(v, f);
+        for (const double x : floats)
+            for (const double y : floats)
+                good = good && (b::place_of(bits(x)) < b::place_of(bits(y))) == (x < y);
+        CHECK(good);
+    }
+
+    // What is opened stays an input that can be packed.
+    CHECK(d::max_databases_transformed(100) == 4496 && d::max_databases_transformed(flz::kMaxInputSize) == flz::kMaxInputSize);
+
+    // Records of every mix of values, by columns and back: whole numbers small
+    // and large, of the types SQLite gives them, old versions gave them or
+    // none would; floats in curves; texts of one length, with and without line
+    // feeds and zero bytes; rows of different lengths, or without values.
+    {
+        std::mt19937_64 rng(83);
+        int as_records = 0;
+        for (int trial = 0; trial < 400; ++trial) {
+            const std::size_t columns = trial % 7 == 0 ? 0 : 1 + rng() % 9, count = rng() % (trial % 2 == 0 ? 40 : 200);
+            const bool ragged = trial % 5 == 0, old = trial % 3 == 0;
+            std::vector<int> mix(columns);
+            for (int& m : mix)
+                m = static_cast<int>(rng() % 10);
+            std::deque<Bytes> held;
+            b::Rows rows;
+            for (std::size_t r = 0; r < count; ++r) {
+                for (std::size_t c = 0; c < (ragged ? rng() % (columns + 1) : columns); ++c) {
+                    Bytes& data = held.emplace_back(8);
+                    std::uint64_t type = 0;
+                    const auto whole = [&](std::int64_t v, bool odd) {
+                        type = odd ? 6 : b::type_of(v, old);
+                        b::put_whole(data.data(), v, b::length_of(type));
+                    };
+                    const int m = mix[c] == 9 ? static_cast<int>(rng() % 9) : mix[c];
+                    if (m == 1 || (m == 2 && rng() % 2 == 0))
+                        whole(static_cast<std::int64_t>(rng() % (rng() % 9 == 0 ? 100 : 96)), false);
+                    else if (m == 3)
+                        whole(static_cast<std::int64_t>(rng()) >> (rng() % 64), false);
+                    else if (m == 4)
+                        whole(static_cast<std::int64_t>(rng() % 3), rng() % 4 == 0);
+                    else if (m == 5) {
+                        type = 7;
+                        const std::uint64_t bits = std::bit_cast<std::uint64_t>(static_cast<double>(r * 10 + c) / 8);
+                        for (int k = 0; k < 8; ++k)
+                            data[static_cast<std::size_t>(k)] = static_cast<std::uint8_t>(bits >> (56 - 8 * k));
+                    } else if (m >= 6) {
+                        data.resize(m == 6 ? 5 : rng() % 12);
+                        for (std::uint8_t& v : data)
+                            v = m == 8 ? static_cast<std::uint8_t>(rng()) : static_cast<std::uint8_t>('a' + rng() % 26);
+                        if (m == 7 && !data.empty() && rng() % 9 == 0)
+                            data[0] = trial % 2 == 0 ? '\n' : 0;
+                        type = 12 + 2 * data.size() + (m == 8 ? 0 : 1);
+                    }
+                    rows.fields.push_back({type, data.data()});
+                }
+                rows.first.push_back(rows.fields.size());
+            }
+            b::Streams out;
+            // By columns, by records, or whichever a coin says.
+            const b::SizeOf coin = [&](b::View v) -> std::uint64_t { return trial % 4 == 1 ? v.size() : trial % 4 == 2 ? ~v.size() : v[0]; };
+            const bool records = b::put_rows(out, rows, trial % 4 == 0 ? b::SizeOf{} : coin);
+            as_records += records ? 1 : 0;
+            b::Readers in{b::Reader(out.side), b::Reader(out.numbers), b::Reader(out.text), b::Reader(out.raw)};
+            std::size_t r = 0;
+            const bool same = b::get_rows(in, count, rows.fields.size(), [&](std::span<const b::Field> row) {
+                const std::span<const b::Field> good = r < rows.size() ? rows[r] : std::span<const b::Field>{};
+                ++r;
+                return std::equal(row.begin(), row.end(), good.begin(), good.end(), [](const b::Field& x, const b::Field& y) {
+                    return x.type == y.type && std::equal(x.data, x.data + b::length_of(x.type), y.data);
+                });
+            });
+            CHECK(same && r == count && in.side.rest().empty() && in.numbers.rest().empty() && in.text.rest().empty() && in.raw.rest().empty());
+            b::Readers again{b::Reader(out.side), b::Reader(out.numbers), b::Reader(out.text), b::Reader(out.raw)};
+            CHECK(rows.fields.empty() || !b::get_rows(again, count, rows.fields.size() - 1, [](std::span<const b::Field>) { return true; }));  // more than are allowed
+        }
+        CHECK(as_records > 20 && as_records < 300);
+    }
+
+    // Joined files: databases at any place, their starts moved; none across the start of a file.
+    {
+        const std::string_view words = "between the databases";
+        const Bytes between(words.begin(), words.end());
+        Bytes input = between;
+        std::vector<std::uint64_t> starts{0};
+        for (const Bytes& file : samples) {
+            starts.push_back(input.size());
+            input.insert(input.end(), file.begin(), file.end());
+            starts.push_back(input.size());
+            input.insert(input.end(), between.begin(), between.end());
+        }
+        const d::DatabaseTransform t = d::transform_databases(input, starts);
+        CHECK(t.databases.size() == samples.size() && rebuilt(input, t) && t.member_starts.size() == starts.size());
+        for (std::size_t k = 0; k < starts.size() && k < t.member_starts.size(); ++k)
+            if (k % 2 == 0)
+                CHECK(std::equal(between.begin(), between.end(), t.transformed.begin() + static_cast<std::ptrdiff_t>(t.member_starts[k])) &&
+                      t.member_starts[k] % b::kAlignment == starts[k] % b::kAlignment);
+        const std::uint64_t inside = starts[3] + 5000;
+        const d::DatabaseTransform cut = d::transform_databases(input, {0, inside});
+        CHECK(cut.databases.size() == samples.size() - 1 && cut.member_starts.size() == 2 && rebuilt(input, cut));
+        // Databases that do not say how many pages they have end with the last one in use.
+        Bytes old;
+        for (const Bytes& file : samples) {
+            const std::size_t at = old.size();
+            old.insert(old.end(), file.begin(), file.end());
+            std::fill_n(old.begin() + static_cast<std::ptrdiff_t>(at) + 28, 4, std::uint8_t{0});
+        }
+        old.insert(old.end(), between.begin(), between.end());
+        const d::DatabaseTransform all = d::transform_databases(old, {});
+        CHECK(all.databases.size() == samples.size() && rebuilt(old, all));
+    }
+    // One whose pages stand beside it once more, as in its log, stays as it is:
+    // there they would no longer be found again. Two alike are both opened.
+    {
+        const b::SizeOf size = [](b::View v) { return v.size(); };
+        const Bytes& file = samples[0];
+        constexpr std::size_t kPage = 1024;
+        Bytes log = file;
+        for (std::size_t at = kPage; at < file.size(); at += kPage) {
+            log.insert(log.end(), 24, std::uint8_t{7});
+            log.insert(log.end(), file.begin() + static_cast<std::ptrdiff_t>(at), file.begin() + static_cast<std::ptrdiff_t>(at + kPage));
+        }
+        CHECK(d::transform_databases(log, {}).databases.size() == 1 && d::transform_databases(log, {}, size).databases.empty());
+        Bytes twice = file;
+        twice.insert(twice.end(), file.begin(), file.end());
+        CHECK(d::transform_databases(twice, {}, size).databases.size() == 2);
+        CHECK(b::found_outside(log, {{0, file.size(), kPage}})[0] > 240 && b::found_outside(twice, {{0, file.size(), kPage}, {file.size(), file.size(), kPage}})[1] == 0);
+    }
+    // What no encoder writes is refused: bits that mean nothing, bytes left
+    // over at the end of a stream, other bytes than zeros to fill it up.
+    for (const Bytes& file : samples) {
+        const d::DatabaseTransform t = d::transform_databases(file, {}, [](b::View v) { return v.size(); });
+        CHECK(t.databases.size() == 1 && rebuilt(file, t));
+        const d::DatabaseEntry& e = t.databases[0];
+        Bytes back(file.size());
+        const auto side = static_cast<std::size_t>(e.streams[0]);
+        int unseen = 0;
+        for (std::size_t at = 0; at < side; at += side > 4000 ? 1 + side / 4000 : 1) {
+            Bytes bad = t.transformed;
+            bad[at] ^= 64;
+            unseen += d::restore_database(bad, e, back) && back == file ? 1 : 0;
+        }
+        CHECK(unseen == 0);
+        std::size_t end = 0;
+        for (std::size_t k = 0; k < b::kStreams; ++k) {
+            end += static_cast<std::size_t>(e.streams[k]);
+            Bytes longer = t.transformed;
+            longer.insert(longer.begin() + static_cast<std::ptrdiff_t>(end), k == 3 ? b::kAlignment : 1, std::uint8_t{0});
+            d::DatabaseEntry more = e;
+            more.streams[k] += k == 3 ? b::kAlignment : 1;
+            CHECK(!d::restore_database(longer, more, back));
+        }
+        Bytes filled = t.transformed;
+        filled.push_back(1);
+        d::DatabaseEntry more = e;
+        ++more.streams[3];
+        CHECK(!d::restore_database(filled, more, back));
+    }
+    // One that was cut short, one whose first page is not a table, headers with nothing behind them.
+    {
+        const Bytes& file = samples[0];
+        CHECK(d::transform_databases(std::span(file).first(file.size() - 1024), {}).databases.empty());
+        Bytes other = file;
+        other[100] = 7;
+        CHECK(d::transform_databases(other, {}).databases.empty());
+        Bytes headers;
+        for (int k = 0; k < 3000; ++k)
+            headers.insert(headers.end(), file.begin(), file.begin() + 100);
+        CHECK(d::transform_databases(headers, {}).databases.empty());
+        CHECK(d::transform_databases({}, {}).databases.empty() && d::transform_databases(std::span(file).first(100), {}).databases.empty());
+    }
+
+    // Every coding opens them, and packs them smaller for it.
+    for (int coding = 1; coding < 4; ++coding) {
+        flz::CompressOptions options;
+        options.context_model = coding == 1;
+        options.byte_codes = coding == 2;
+        options.token_cells = coding == 3;
+        const Bytes packed = flz::compress(joined, options);
+        CHECK(flz::decompress(packed) == joined && flz::compress(joined, options) == packed);
+        CHECK(region_kinds(packed, joined.size()) == std::vector<d::CodeKind>{d::CodeKind::kDatabases});
+        CHECK(flz::describe(packed).find("SQLite databases (4) > ") == 0);
+        Bytes plain = joined;
+        for (std::size_t i = 0; i + b::kMagic.size() <= plain.size(); ++i)
+            if (std::memcmp(&plain[i], b::kMagic.data(), b::kMagic.size()) == 0)
+                plain[i] = 'X';
+        const std::size_t without = flz::compress(plain, options).size();
+        if (packed.size() * 10 >= without * 9) {
+            std::fprintf(stderr, "database coding does not pay%s: %zu vs %zu\n", kCodings[static_cast<std::size_t>(coding)], packed.size(), without);
+            ++g_failures;
+        }
+    }
+    CHECK(flz::decompress(flz::compress(joined)) == joined);
+    // Under limits: opened where the time and the memory reach, and otherwise left as they are.
+    {
+        flz::CompressOptions options;
+        options.xz_speed = true;
+        options.time_allowed = 100000;
+        const Bytes packed = flz::compress(joined, options);
+        CHECK(flz::decompress(packed) == joined);
+        CHECK(region_kinds(packed, joined.size()) == std::vector<d::CodeKind>{d::CodeKind::kDatabases});
+        options.memory_allowed = std::uint64_t{8} << 20;
+        const Bytes small = flz::compress(joined, options);
+        CHECK(flz::decompress(small) == joined);
+        CHECK(region_kinds(small, joined.size()) != std::vector<d::CodeKind>{d::CodeKind::kDatabases});
+    }
+
+    // What no encoder writes: an index of 250 columns that are all the same one,
+    // of a table of 20,500 rows, for a file of 256 KiB. Refused before its
+    // values are gathered.
+    {
+        constexpr std::size_t kPage = 4096, kPages = 64, kLeaves = 41, kCells = 500;
+        b::Streams s;
+        s.raw.assign(samples[0].begin(), samples[0].begin() + b::kHeader);
+        b::put16(&s.raw[16], kPage);
+        d::write_varint(s.side, 2);
+        for (const std::uint8_t kind : {b::kTable, b::kIndex}) {
+            s.side.push_back(kind);
+            s.side.push_back(1);
+            const std::size_t leaves = kind == b::kTable ? kLeaves : 10;
+            for (std::size_t p = 0; p <= leaves; ++p) {
+                d::write_varint(s.side, p == 0 ? leaves - 1 : kCells);
+                d::write_varint(s.numbers, 0);  // the page after the one before
+            }
+            if (kind == b::kTable) {
+                b::put_numbers(s.numbers, std::vector<std::int64_t>(kLeaves * kCells, 0));
+                b::put_numbers(s.numbers, std::vector<std::int64_t>(kLeaves - 1, 0));
+                s.side.push_back(0);  // by columns
+                b::put_marks(s.side, std::vector<std::uint64_t>(kLeaves * kCells, 1));
+                s.side.push_back(0);
+                b::put_marks(s.side, std::vector<std::uint64_t>(kLeaves * kCells, b::kNothing));
+                s.side.insert(s.side.end(), kLeaves * kCells + kLeaves - 1, 0);  // the cells in order
+                d::write_varint(s.numbers, 0);  // no gaps
+                s.side.push_back(0);
+                s.side.insert(s.side.end(), kLeaves + 1, 0);
+            } else {
+                for (const std::uint8_t v : {1, 0, 0, 250})
+                    s.side.push_back(v);
+                s.side.insert(s.side.end(), 500, 0);
+                for (std::size_t r = 0; r < kLeaves * kCells; ++r)
+                    s.side.push_back(r < 10 * kCells + 9);
+            }
+        }
+        const auto restores = [&](const b::Streams& of) {
+            d::DatabaseEntry e{0, kPage * kPages, {of.side.size(), of.numbers.size(), of.text.size(), of.raw.size()}};
+            Bytes all = of.side;
+            for (const Bytes* more : {&of.numbers, &of.text, &of.raw})
+                all.insert(all.end(), more->begin(), more->end());
+            Bytes file(kPage * kPages);
+            return d::restore_database(all, e, file);
+        };
+        CHECK(!restores(s));
+        // The table alone, whose other pages are empty.
+        b::Streams table = s;
+        table.side.resize(table.side.size() - (2 + 1 + 10 * 2 + 4 + 500 + kLeaves * kCells));
+        table.side[0] = 1;
+        table.side.push_back(0);
+        table.numbers.resize(table.numbers.size() - 11);
+        table.raw.resize(table.raw.size() + (kPages - 1 - kLeaves) * kPage);
+        CHECK(restores(table));
+    }
+    // Damaged streams, tables and databases: read or refused, and a damaged
+    // database that is opened comes back as it was.
+    {
+        std::mt19937 rng(82);
+        for (const Bytes& file : samples) {
+            const d::DatabaseTransform t = d::transform_databases(file, {});
+            Bytes table, back(file.size());
+            d::write_database_table(table, t);
+            for (int trial = 0; trial < 1500; ++trial) {
+                Bytes bad = t.transformed;
+                for (int k = 0; k <= trial % 3; ++k)
+                    bad[rng() % (trial % 2 == 0 ? std::min<std::size_t>(bad.size(), 300) : bad.size())] = static_cast<std::uint8_t>(trial % 5 == 0 ? 255 : rng());
+                (void)d::restore_databases(t.databases, bad, back);
+                Bytes other = table;
+                other[rng() % other.size()] = static_cast<std::uint8_t>(rng());
+                std::size_t at = 0;
+                std::uint64_t size = 0;
+                std::vector<d::DatabaseEntry> entries;
+                if (d::read_database_table(other, at, file.size(), size, entries)) {
+                    bad = t.transformed;
+                    bad.resize(static_cast<std::size_t>(size));
+                    (void)d::restore_databases(entries, bad, back);
+                }
+                Bytes changed = file;
+                for (int k = 0; k <= trial % 4; ++k)
+                    changed[rng() % (trial % 2 == 0 ? std::size_t{600} : changed.size())] = static_cast<std::uint8_t>(rng());
+                const d::DatabaseTransform again = d::transform_databases(changed, {});
+                CHECK(again.databases.empty() || rebuilt(changed, again));
+            }
+        }
+    }
+    // A table of databases inside another is no packed file of ours.
+    {
+        flz::CompressOptions options;
+        options.byte_codes = true;
+        const Bytes packed = flz::compress(samples[2], options);
+        d::DatabaseTransform t = d::transform_databases(samples[2], {});
+        Bytes nested(8);
+        nested.push_back(d::kByteCodes | d::kCodeRegions);
+        d::write_code_regions(nested, {d::CodeRegion{0, samples[2].size(), d::CodeKind::kDatabases}});
+        d::write_database_table(nested, t);
+        const Bytes inner = flz::compress(t.transformed, options);
+        Bytes good = nested;
+        good.insert(good.end(), inner.begin() + 8, inner.end());
+        nested.insert(nested.end(), packed.begin() + 8, packed.end());
+        for (Bytes* file : {&good, &nested}) {
+            d::store_le32(file->data(), static_cast<std::uint32_t>(samples[2].size()));
+            d::store_le32(file->data() + 4, static_cast<std::uint32_t>(file->size() - 8));
+        }
+        CHECK(flz::decompress(good) == samples[2]);
+        bool refused = false;
+        try {
+            (void)flz::decompress(nested);
+        } catch (const flz::Error& e) {
+            refused = std::string(e.what()).find("bad table of databases") != std::string::npos;
+        }
+        CHECK(refused);
+    }
+    // Archives kept as they were written: every later version reads them.
+    for (const char* name : {"databases_m3y.flz", "databases_m4x.flz"}) {
+        CHECK(flz::describe(read_file(dir / name)).find("SQLite databases (4) > ") == 0);
+        CHECK(flz::decompress(read_file(dir / name)) == joined);
+    }
+}
+
 // GIF images (gif_coding.hpp): the LZW data of every picture the encoder
 // writes again exactly is decompressed in place and written back exactly, in
 // files with 255- and 254-byte sub-blocks, a table cleared one code early,
@@ -4854,7 +5235,7 @@ void test_palette_coding()
 // transform with what it took, the word code's version; an empty container,
 // one cut short and damaged ones are described without unpacking or
 // throwing.
-void test_describe(const fs::path&)
+void test_describe(const fs::path& dir)
 {
     const auto has = [](const std::string& s, std::string_view what) {
         if (s.find(what) == std::string::npos) {
@@ -4870,6 +5251,7 @@ void test_describe(const fs::path&)
     models.context_model = true;
     Bytes gifs = generated_gif(3, 255, 255, false);
     has(flz::describe(flz::compress(gifs, models)), "GIF pictures (3) > ");
+    has(flz::describe(flz::compress(read_file(dir / "database_places.db"), models)), "SQLite databases (1) > ");
     has(flz::describe(flz::compress(generated_pdf_text(1500, 41), models)), "PDF text (");
     flz::CompressOptions cells;
     cells.token_cells = true;
@@ -7777,7 +8159,7 @@ void test_progress(const fs::path& dir)
     using O = flz::CompressOptions;
     const std::vector<O> ways{{.token_cells = true}, {.byte_codes = true}, {.context_model = true}, {.level = flz::kMaxLevel, .context_model = true},
                               {.xz_speed = true, .time_allowed = 100000}, {}};
-    for (const char* name : {"sample.txt", "sample.bin", "numbers_sample.txt", "pdf_sample.pdf", "progressive_gray.jpg", "samples_sample.bin"}) {
+    for (const char* name : {"sample.txt", "sample.bin", "numbers_sample.txt", "pdf_sample.pdf", "progressive_gray.jpg", "samples_sample.bin", "database_older.db"}) {
         const Bytes input = read_file(dir / name);
         CHECK(!input.empty());
         for (O options : ways) {
@@ -7969,7 +8351,8 @@ void test_no_time_limit(const fs::path& dir)
     models.time_allowed = flz::kNoTimeLimit;
     std::vector<std::pair<std::string, Bytes>> inputs{{"prose", generated_prose(300000, 743, false)},
                                                       {"ZIP file", read_file(dir / "zip_sample.zip")},
-                                                      {"PNG image", read_file(dir / "png_pillow_rgb.png")}};
+                                                      {"PNG image", read_file(dir / "png_pillow_rgb.png")},
+                                                      {"SQLite database", read_file(dir / "database_curves.db")}};
     for (const auto& [name, data] : executables())
         if (name == "x86 ELF")
             inputs.emplace_back(name, data);
@@ -12963,6 +13346,18 @@ void test_program_coding(const fs::path& dir)
     }
     CHECK(flz::describe(read_file(dir / "programs_m4x.flz")).find("Arm code (1), page checksums (2) > ") != std::string::npos);
     CHECK(flz::describe(read_file(dir / "alpha_m4x.flz")).find("Alpha code (1) > Alpha sections") != std::string::npos);
+    // A database beside an Alpha program is opened as well.
+    {
+        const Bytes database = read_file(dir / "database_places.db");
+        Bytes both = alpha_library(300, 10);
+        flz::CompressOptions options;
+        options.context_model = true;
+        options.level = flz::kMaxLevel;
+        const std::size_t alone = flz::compress(both, options).size();
+        both.insert(both.end(), database.begin(), database.end());
+        const Bytes packed = flz::compress(both, options);
+        CHECK(flz::decompress(packed) == both && packed.size() < alone + database.size() / 7);
+    }
     // The same with the models that code for every machine shares, and
     // Windows programs.
     CHECK(flz::decompress(read_file(dir / "programs2_m4x.flz")) == signed_program(20000, 9));
@@ -13111,7 +13506,7 @@ void test_corrupt_input(const fs::path& dir)
                              "video_m3y.flz", "video_m3x.flz", "zip_m3y.flz", "zip_m3x.flz", "numbers_m3y.flz", "numbers_m3x.flz",
                              "samples_m3y.flz", "samples_m3x.flz", "samples_shared_m3y.flz", "samples_shared_m3x.flz", "samples_speed.flz", "records_m3y.flz", "columns_m3y.flz", "kinds_m3y.flz", "words_v5.flz",
                              "words_m4x.flz", "words2_m4x.flz", "words3_m4x.flz", "words4_m4x.flz", "words6_m4x.flz", "words6_all_m4x.flz", "pdf_text_m3x.flz", "pdf_text_followed_m3x.flz", "gif_m3x.flz",
-                             "programs_m3y.flz", "alpha_m3y.flz",
+                             "databases_m3y.flz", "programs_m3y.flz", "alpha_m3y.flz",
                              "raw_speed.flz"})
         archives.push_back(read_file(dir / name));
     // Token cells in several blocks, with repeats, with small tables, and
@@ -13150,7 +13545,7 @@ void test_corrupt_input(const fs::path& dir)
     // second: fewer of them.
     const std::size_t slower = archives.size();
     for (const char* name : {"words7_m4x.flz", "words7_list_m4x.flz", "words8_list_slow.flz", "renamed_m4x.flz", "words7_renamed_m4x.flz", "words8_renamed_slow.flz",
-                             "words10_table_slow.flz", "words10_table_alone.flz", "words12_m4x.flz", "words13_slow.flz", "number_rules_slow.flz", "programs_m4x.flz", "alpha_m4x.flz", "programs2_m4x.flz", "programs3_m4x.flz", "windows2_m4x.flz", "windows2_64_m4x.flz", "alpha2_m4x.flz", "windows_m4x.flz", "windows64_m4x.flz", "gif_m4x.flz", "gif2_m4x.flz", "records_m4x.flz", "records2_m4x.flz", "mixed_m4x.flz",
+                             "words10_table_slow.flz", "words10_table_alone.flz", "words12_m4x.flz", "words13_slow.flz", "number_rules_slow.flz", "programs_m4x.flz", "alpha_m4x.flz", "programs2_m4x.flz", "programs3_m4x.flz", "windows2_m4x.flz", "windows2_64_m4x.flz", "alpha2_m4x.flz", "windows_m4x.flz", "windows64_m4x.flz", "gif_m4x.flz", "gif2_m4x.flz", "databases_m4x.flz", "records_m4x.flz", "records2_m4x.flz", "mixed_m4x.flz",
                              "slow_molecules.flz", "slow_stars.flz", "slow_rows.flz", "slow_text.flz", "slow_scan.flz", "slow_arm.flz", "slow_arm2.flz", "slow_x86.flz", "slow_x86_64.flz", "slow_x86_2.flz", "slow_x86_64_2.flz",
                              "slow_alpha.flz", "slow_gif.flz", "slow_gif2.flz", "slow_records.flz", "slow_records2.flz"})
         archives.push_back(read_file(dir / name));
@@ -13979,6 +14374,7 @@ int main(int argc, char* argv[])
         {"small bands", test_small_bands},
         {"pdf coding", test_pdf_coding},
         {"pdf text", test_pdf_text},
+        {"database coding", test_database_coding},
         {"gif coding", test_gif_coding},
         {"palette coding", [](const fs::path&) { test_palette_coding(); }},
         {"fine steps", [](const fs::path&) { test_fine_steps(); }},

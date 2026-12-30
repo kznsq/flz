@@ -40,7 +40,7 @@
 // (palette_coding.hpp). The palettes are found in the rest (GifPalettes).
 // Then the packed stream, with its own byte 0, of the transformed input but
 // for the pixels of pictures with flag 8; it never holds a region of kind
-// kGif, kVideo or kZip itself.
+// kGif, kDatabases, kObjects, kMachineCode, kPrograms, kVideo or kZip itself.
 #pragma once
 
 #include <algorithm>

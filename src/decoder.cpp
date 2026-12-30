@@ -10,6 +10,7 @@
 #include "jpeg_coding.hpp"
 #include "pdf_coding.hpp"
 #include "pdf_text_coding.hpp"
+#include "database_coding.hpp"
 #include "gif_coding.hpp"
 #include "number_coding.hpp"
 #include "object_coding.hpp"
@@ -667,6 +668,13 @@ bool is_gif_table(std::span<const std::uint8_t> packed, std::size_t at)
     return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kGif);
 }
 
+// Whether the region table at `at` is that of an input whose SQLite databases
+// were opened: one region, of kind kDatabases.
+bool is_database_table(std::span<const std::uint8_t> packed, std::size_t at)
+{
+    return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kDatabases);
+}
+
 // Whether the region table at `at` is that of an input whose machine code is
 // coded as instructions or whose page checksums or relocation tables are left
 // out: one region, of kind kMachineCode or kPrograms.
@@ -698,6 +706,13 @@ bool holds_objects(std::span<const std::uint8_t> inner)
 }
 
 // Whether `inner`, the packed stream inside a transform, opens with the table
+// of SQLite databases opened.
+bool holds_databases(std::span<const std::uint8_t> inner)
+{
+    return inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && is_database_table(inner, 1);
+}
+
+// Whether `inner`, the packed stream inside a transform, opens with the table
 // of GIF pictures decompressed in place.
 bool holds_gifs(std::span<const std::uint8_t> inner)
 {
@@ -713,10 +728,10 @@ bool holds_pdf_text(std::span<const std::uint8_t> inner)
 
 // Whether `inner`, the packed stream inside a transform, opens with the table
 // of a transform itself: of PDF documents, of an H.264 video, of ZIP members,
-// of programs or of sections sorted by kind.
+// of programs, of sections sorted by kind or of databases.
 bool holds_transform(std::span<const std::uint8_t> inner)
 {
-    return holds_outer(inner) || holds_objects(inner) || (inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && is_pdf_table(inner, 1));
+    return holds_outer(inner) || holds_objects(inner) || holds_databases(inner) || (inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && is_pdf_table(inner, 1));
 }
 
 // Whether `inner`, the packed stream inside a transform, opens with the table
@@ -924,7 +939,8 @@ void decode_numbers(std::span<const std::uint8_t> packed, std::size_t at, std::s
 // region must cover the whole output), the table of the pictures, with the
 // code of the pixels that are coded apart, then the packed stream of the rest
 // of the transformed input, which may hold any table but that of GIF
-// pictures, of an H.264 video or of ZIP members.
+// pictures, of databases, of sections sorted by kind, of programs, of an H.264
+// video or of ZIP members.
 void decode_gifs(std::span<const std::uint8_t> packed, std::size_t at, std::span<std::uint8_t> output)
 {
     std::vector<CodeRegion> regions;
@@ -933,7 +949,7 @@ void decode_gifs(std::span<const std::uint8_t> packed, std::size_t at, std::span
         regions[0].offset != 0 || regions[0].size != output.size() || !read_gif_table(packed, at, output.size(), table))
         corrupt("bad GIF table");
     const std::span<const std::uint8_t> inner = packed.subspan(at);
-    if (holds_gifs(inner) || holds_outer(inner) || holds_objects(inner))
+    if (holds_gifs(inner) || holds_outer(inner) || holds_objects(inner) || holds_databases(inner))
         corrupt("bad GIF table");
     std::vector<std::uint8_t> t(static_cast<std::size_t>(table.transformed));
     const std::span<std::uint8_t> rest = std::span(t).subspan(static_cast<std::size_t>(table.apart));
@@ -945,6 +961,28 @@ void decode_gifs(std::span<const std::uint8_t> packed, std::size_t at, std::span
         put_apart(table, pixels.valid() ? pixels.get() : decode_apart(table, rest), t);
     if (!restore_gifs(table.entries, t, output))
         corrupt("GIF pictures do not fit the input");
+}
+
+// Unpacks into `output` an input whose SQLite databases were opened
+// (database_coding.hpp): the region table at `at` (its one region must cover
+// the whole output), the table of the databases, then the packed stream of
+// the transformed input, which may hold any table but that of databases, of
+// sections sorted by kind, of programs, of an H.264 video or of ZIP members.
+void decode_databases(std::span<const std::uint8_t> packed, std::size_t at, std::span<std::uint8_t> output)
+{
+    std::vector<CodeRegion> regions;
+    std::vector<DatabaseEntry> entries;
+    std::uint64_t transformed = 0;
+    if (!read_code_regions(packed, at, output.size(), regions) || regions.size() != 1 || regions[0].kind != CodeKind::kDatabases ||
+        regions[0].offset != 0 || regions[0].size != output.size() || !read_database_table(packed, at, output.size(), transformed, entries))
+        corrupt("bad table of databases");
+    const std::span<const std::uint8_t> inner = packed.subspan(at);
+    if (holds_databases(inner) || holds_outer(inner) || holds_objects(inner))
+        corrupt("bad table of databases");
+    std::vector<std::uint8_t> t(static_cast<std::size_t>(transformed));
+    decode_stream(inner, t);
+    if (!restore_databases(entries, t, output))
+        corrupt("databases do not fit the input");
 }
 
 // Unpacks into `output` an input whose PDF text was taken out of its drawing
@@ -1239,6 +1277,12 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                 if (header_flags != (kByteCodes | kCodeRegions))
                     corrupt("bad sample table");
                 decode_samples(packed, start, output);
+                return;
+            }
+            if (is_database_table(packed, start)) {
+                if (header_flags != (kByteCodes | kCodeRegions))
+                    corrupt("bad table of databases");
+                decode_databases(packed, start, output);
                 return;
             }
             if (is_gif_table(packed, start)) {
@@ -1717,6 +1761,7 @@ const char* kind_name(CodeKind k)
     case CodeKind::kWords: return "words";
     case CodeKind::kPdfText: return "PDF text";
     case CodeKind::kGif: return "GIF pictures";
+    case CodeKind::kDatabases: return "SQLite databases";
     case CodeKind::kPrograms: case CodeKind::kMachineCode: return "programs";
     case CodeKind::kObjects: return "Alpha sections";
     case CodeKind::kRecords: return "records";
@@ -1781,6 +1826,12 @@ std::string describe_stream(std::span<const std::uint8_t> s, std::uint64_t size,
         case CodeKind::kZip: {
             std::vector<ZipEntry> entries;
             if (read_zip_table(s, at, size, transformed, entries))
+                return with_count(kind_name(k), entries.size()) + " > " + inner(transformed);
+            break;
+        }
+        case CodeKind::kDatabases: {
+            std::vector<DatabaseEntry> entries;
+            if (read_database_table(s, at, size, transformed, entries))
                 return with_count(kind_name(k), entries.size()) + " > " + inner(transformed);
             break;
         }

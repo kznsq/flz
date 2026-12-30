@@ -114,8 +114,8 @@
 // encoder chooses, word_coding.hpp) is again the only region, covering the
 // whole unpacked data, under byte 0 = kByteCodes | kCodeRegions; the word
 // code follows to the end, and holds no other stream. Only the context
-// models at the highest level write it, on a whole input or on the stream
-// inside a region of kind kPdf to kSamples or kPdfText. The packed stream
+// models at the highest level write it, on a whole input or on a stream
+// inside a region of another kind. The packed stream
 // inside a kPdf or kZip region may hold a kSamples, a kNumbers or a kPdfText
 // region; the one inside a kVideo region never does. A region of kind
 // kPdfText (an input whose PDF text operands are taken out into a text of
@@ -130,8 +130,10 @@
 // decompressed in place, gif_coding.hpp) is again the only region, covering
 // the whole unpacked data, under byte 0 = kByteCodes | kCodeRegions; the
 // table of the pictures follows, then a whole packed stream of the
-// transformed input, which may hold any region but one of kind kGif, kVideo
-// or kZip; the packed stream inside a kZip region may hold a kGif region.
+// transformed input, which may hold any region but one of kind kGif,
+// kDatabases, kObjects, kMachineCode, kPrograms, kVideo or kZip. It stands in
+// a stream inside a region of one of these kinds but kGif and kVideo, or in
+// none.
 // A region of kind kMachineCode (an input whose machine code is coded as
 // instructions and whose page checksums and relocation tables are left out,
 // program_coding.hpp) is again the only region, covering the whole unpacked
@@ -174,6 +176,14 @@
 // rest, which may hold a region of kind kSamples, kNumbers, kWords, kRecords
 // or kTextApart but none of any other of these kinds. It stands where a region
 // of kind kMolecules may.
+// A region of kind kDatabases (an input whose SQLite databases are opened into
+// the columns of their tables, database_coding.hpp) is again the only region,
+// covering the whole unpacked data, under byte 0 = kByteCodes | kCodeRegions;
+// the table of the databases follows, then a whole packed stream of the
+// transformed input, which may hold any region but one of kind kDatabases,
+// kObjects, kMachineCode, kPrograms, kVideo or kZip. It stands in a stream
+// inside a region of kind kZip, kObjects or kMachineCode, or in none. Kind 33
+// is given to nothing.
 #pragma once
 
 #include <array>
