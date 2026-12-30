@@ -1,12 +1,6 @@
 // Archives of directory trees (.flza): see archive.hpp.
 #include "archive.hpp"
 
-#include <dirent.h>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -31,6 +25,7 @@
 #include <vector>
 
 #include "flz/flz.hpp"
+#include "files.hpp"
 #include "float_twins.hpp"
 
 namespace flz_archive {
@@ -38,6 +33,8 @@ namespace {
 
 namespace fs = std::filesystem;
 using Bytes = std::vector<std::uint8_t>;
+using flz_files::path_of;
+using flz_files::text;
 
 constexpr char kMagic[4] = {'F', 'L', 'Z', 'A'};
 constexpr std::uint8_t kVersion = 1;
@@ -90,11 +87,6 @@ struct Catalog {
 };
 
 [[noreturn]] void fail(const std::string& what) { throw flz::Error(what); }
-
-std::string system_message(const std::string& what, const fs::path& p)
-{
-    return what + " " + p.string() + ": " + std::strerror(errno);
-}
 
 std::uint64_t align_up(std::uint64_t v, std::uint8_t log2)
 {
@@ -395,42 +387,41 @@ struct Stat {
     std::uint64_t size;
 };
 
+// The details of `p` itself, where it is a directory, a file or a link.
 std::optional<Stat> stat_of(const fs::path& p)
 {
-    struct stat st {};
-    if (::lstat(p.c_str(), &st) != 0)
-        fail(system_message("cannot read the details of", p));
+    const flz_files::Details d = flz_files::details_of(p);
     Stat s{};
-    if (S_ISDIR(st.st_mode))
+    switch (d.type) {
+    case flz_files::Type::kDirectory:
         s.type = Type::kDirectory;
-    else if (S_ISREG(st.st_mode))
+        break;
+    case flz_files::Type::kFile:
         s.type = Type::kFile;
-    else if (S_ISLNK(st.st_mode))
+        break;
+    case flz_files::Type::kLink:
         s.type = Type::kLink;
-    else
+        break;
+    case flz_files::Type::kOther:
         return std::nullopt;
-    s.mode = static_cast<std::uint32_t>(st.st_mode & 07777);
-#if defined(__APPLE__)
-    s.seconds = st.st_mtimespec.tv_sec;
-    s.nanoseconds = static_cast<std::uint32_t>(st.st_mtimespec.tv_nsec);
-#else
-    s.seconds = st.st_mtim.tv_sec;
-    s.nanoseconds = static_cast<std::uint32_t>(st.st_mtim.tv_nsec);
-#endif
-    s.size = static_cast<std::uint64_t>(st.st_size);
+    }
+    s.mode = d.mode;
+    s.seconds = d.seconds;
+    s.nanoseconds = d.nanoseconds;
+    s.size = d.size;
     return s;
 }
 
 Bytes read_file(const fs::path& p, std::uint64_t expected)
 {
-    std::ifstream in(p, std::ios::binary);
+    std::ifstream in(flz_files::openable(p), std::ios::binary);
     if (!in)
-        fail("cannot open " + p.string());
+        fail("cannot open " + text(p));
     Bytes data(static_cast<std::size_t>(expected));
     if (expected > 0 && !in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(expected)))
-        fail("cannot read " + p.string());
+        fail("cannot read " + text(p));
     if (in.peek() != std::char_traits<char>::eof())
-        fail(p.string() + " changed while it was packed");
+        fail(text(p) + " changed while it was packed");
     return data;
 }
 
@@ -439,21 +430,11 @@ Bytes read_file(const fs::path& p, std::uint64_t expected)
 void walk(const fs::path& root, const std::string& rel, std::vector<Entry>& out,
           const std::function<void(const std::string&)>& report)
 {
-    const fs::path dir = rel.empty() ? root : root / rel;
-    DIR* d = ::opendir(dir.c_str());
-    if (d == nullptr)
-        fail(system_message("cannot list", dir));
-    std::vector<std::string> names;
-    while (const dirent* e = ::readdir(d)) {
-        const std::string name = e->d_name;
-        if (name != "." && name != "..")
-            names.push_back(name);
-    }
-    ::closedir(d);
+    std::vector<std::string> names = flz_files::names_in(rel.empty() ? root : root / path_of(rel));
     std::sort(names.begin(), names.end());
     for (const std::string& name : names) {
         const std::string path = rel.empty() ? name : rel + "/" + name;
-        const fs::path full = root / path;
+        const fs::path full = root / path_of(path);
         const std::optional<Stat> s = stat_of(full);
         if (!s) {
             if (report)
@@ -468,13 +449,8 @@ void walk(const fs::path& root, const std::string& rel, std::vector<Entry>& out,
         e.nanoseconds = s->nanoseconds;
         if (e.type == Type::kFile)
             e.size = s->size;
-        if (e.type == Type::kLink) {
-            std::vector<char> buf(4096);
-            const ssize_t n = ::readlink(full.c_str(), buf.data(), buf.size());
-            if (n < 0 || static_cast<std::size_t>(n) >= buf.size())
-                fail(system_message("cannot read the link", full));
-            e.target.assign(buf.data(), static_cast<std::size_t>(n));
-        }
+        if (e.type == Type::kLink)
+            e.target = flz_files::link_target(full);
         out.push_back(e);
         if (e.type == Type::kDirectory)
             walk(root, path, out, report);
@@ -537,16 +513,16 @@ std::string extension_of(const std::string& path)
 
 class Output {
 public:
-    explicit Output(const fs::path& path) : path_(path), out_(path, std::ios::binary | std::ios::trunc)
+    explicit Output(const fs::path& path) : path_(path), out_(flz_files::openable(path), std::ios::binary | std::ios::trunc)
     {
         if (!out_)
-            fail("cannot create " + path.string());
+            fail("cannot create " + text(path));
     }
     void write(std::span<const std::uint8_t> bytes)
     {
         out_.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         if (!out_)
-            fail("cannot write " + path_.string());
+            fail("cannot write " + text(path_));
         written_ += bytes.size();
     }
     std::uint64_t written() const { return written_; }
@@ -554,7 +530,7 @@ public:
     {
         out_.close();
         if (!out_)
-            fail("cannot write " + path_.string());
+            fail("cannot write " + text(path_));
     }
 
 private:
@@ -874,7 +850,7 @@ void find_twins(const fs::path& root, const std::vector<Entry>& entries, std::ve
     for (std::uint32_t e = 0; e < entries.size(); ++e) {
         if (info[e].runs.empty())
             continue;
-        const Bytes data = read_file(root / entries[e].path, entries[e].size);
+        const Bytes data = read_file(root / path_of(entries[e].path), entries[e].size);
         const std::vector<std::uint64_t> a = rounding_anchors(data, info[e].runs);
         anchor_count[e] = a.size();
         for (std::uint64_t x : a)
@@ -888,7 +864,7 @@ void find_twins(const fs::path& root, const std::vector<Entry>& entries, std::ve
     for (std::uint32_t g = 0; g < entries.size(); ++g) {
         if (entries[g].type != Type::kFile || info[g].kind != Kind::kLarge)
             continue;
-        const Bytes data = read_file(root / entries[g].path, entries[g].size);
+        const Bytes data = read_file(root / path_of(entries[g].path), entries[g].size);
         AnchorHash hash;
         for (std::uint8_t b : data)
             hash.feed(b, [&](std::uint64_t a) {
@@ -954,7 +930,7 @@ void pack_directory(const fs::path& dir, const fs::path& archive, const PackOpti
             fail("piece sizes must be multiples of 4096 below 4 GiB");
     const std::optional<Stat> top = stat_of(dir);
     if (!top || top->type != Type::kDirectory)
-        fail(dir.string() + " is not a directory");
+        fail(text(dir) + " is not a directory");
     Catalog c;
     Entry root;
     root.type = Type::kDirectory;
@@ -969,7 +945,7 @@ void pack_directory(const fs::path& dir, const fs::path& archive, const PackOpti
     for (std::size_t e = 0; e < c.entries.size(); ++e) {
         if (c.entries[e].type != Type::kFile)
             continue;
-        const Bytes data = read_file(dir / c.entries[e].path, c.entries[e].size);
+        const Bytes data = read_file(dir / path_of(c.entries[e].path), c.entries[e].size);
         info[e].kind = kind_of(data);
         if (info[e].kind == Kind::kLarge) {
             std::vector<FloatRun> runs = find_float_runs(data);
@@ -997,7 +973,8 @@ void pack_directory(const fs::path& dir, const fs::path& archive, const PackOpti
             group.insert(group.end(), it->second.begin(), it->second.end());
         groups[static_cast<std::size_t>(info[e].kind)].push_back(std::move(group));
     }
-    const fs::path temp = archive.string() + ".part";
+    fs::path temp = archive;
+    temp += ".part";
     Output out(temp);
     const std::uint8_t header[kHeaderSize] = {'F', 'L', 'Z', 'A', kVersion, 0, 0, 0};
     out.write(header);
@@ -1041,7 +1018,7 @@ void pack_directory(const fs::path& dir, const fs::path& archive, const PackOpti
                 pieces.start_file(entry.path, entry.size, e == group.front());
                 if (entry.size == 0)
                     continue;
-                Bytes data = read_file(dir / entry.path, entry.size);
+                Bytes data = read_file(dir / path_of(entry.path), entry.size);
                 if (info[e].twin >= 0) {
                     FloatFile f;
                     f.entry = e;
@@ -1069,129 +1046,15 @@ void pack_directory(const fs::path& dir, const fs::path& archive, const PackOpti
     std::error_code ec;
     fs::rename(temp, archive, ec);
     if (ec)
-        fail("cannot rename " + temp.string() + " to " + archive.string() + ": " + ec.message());
+        fail("cannot rename " + text(temp) + " to " + text(archive) + ": " + ec.message());
 }
 
 // ---- Unpacking -----------------------------------------------------------
 
 namespace {
 
-// A range of memory from mmap: the bytes of a file, or fresh zero bytes. Large
-// buffers come from here rather than from malloc, which can keep hundreds of
-// megabytes of freed blocks resident; a mapping is returned whole on release.
-class Mapping {
-public:
-    Mapping() = default;
-    static Mapping zeros(std::size_t size)
-    {
-        Mapping m;
-        if (size == 0)
-            return m;
-        void* p = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (p == MAP_FAILED)
-            fail("out of memory for " + std::to_string(size) + " bytes");
-        m.base_ = p;
-        m.length_ = size;
-        m.size_ = size;
-        return m;
-    }
-    static Mapping of_file(int fd, std::uint64_t at, std::size_t size)
-    {
-        Mapping m;
-        if (size == 0)
-            return m;
-        const std::uint64_t page = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
-        const std::uint64_t start = at / page * page;
-        const std::size_t length = size + static_cast<std::size_t>(at - start);
-        void* p = ::mmap(nullptr, length, PROT_READ, MAP_PRIVATE, fd, static_cast<off_t>(start));
-        if (p == MAP_FAILED)
-            fail(std::string("cannot map the archive: ") + std::strerror(errno));
-        m.base_ = p;
-        m.length_ = length;
-        m.skip_ = static_cast<std::size_t>(at - start);
-        m.size_ = size;
-        return m;
-    }
-    Mapping(Mapping&& o) noexcept { swap(o); }
-    Mapping& operator=(Mapping&& o) noexcept
-    {
-        Mapping(std::move(o)).swap(*this);
-        return *this;
-    }
-    Mapping(const Mapping&) = delete;
-    Mapping& operator=(const Mapping&) = delete;
-    ~Mapping()
-    {
-        if (base_ != nullptr)
-            ::munmap(base_, length_);
-    }
-    std::span<std::uint8_t> bytes() const
-    {
-        return {static_cast<std::uint8_t*>(base_) + skip_, size_};
-    }
-
-private:
-    void swap(Mapping& o) noexcept
-    {
-        std::swap(base_, o.base_);
-        std::swap(length_, o.length_);
-        std::swap(skip_, o.skip_);
-        std::swap(size_, o.size_);
-    }
-    void* base_ = nullptr;
-    std::size_t length_ = 0, skip_ = 0, size_ = 0;
-};
-
-class Input {
-public:
-    explicit Input(const fs::path& path) : path_(path), fd_(::open(path.c_str(), O_RDONLY | O_CLOEXEC))
-    {
-        struct stat st {};
-        if (fd_ < 0 || ::fstat(fd_, &st) != 0)
-            fail(system_message("cannot open", path));
-        size_ = static_cast<std::uint64_t>(st.st_size);
-    }
-    ~Input() { ::close(fd_); }
-    Input(const Input&) = delete;
-    Input& operator=(const Input&) = delete;
-    std::uint64_t size() const { return size_; }
-    // `n` bytes from `at`, mapped: the pages are read as they are used and
-    // given back when the mapping goes.
-    Mapping map(std::uint64_t at, std::uint64_t n) const
-    {
-        if (at > size_ || n > size_ - at)
-            fail(path_.string() + " is truncated");
-        return Mapping::of_file(fd_, at, static_cast<std::size_t>(n));
-    }
-    Bytes read(std::uint64_t at, std::uint64_t n) const
-    {
-        const Mapping m = map(at, n);
-        return Bytes(m.bytes().begin(), m.bytes().end());
-    }
-
-private:
-    fs::path path_;
-    int fd_;
-    std::uint64_t size_ = 0;
-};
-
-struct timespec time_of(const Entry& e)
-{
-    struct timespec t {};
-    t.tv_sec = static_cast<time_t>(e.seconds);
-    t.tv_nsec = static_cast<long>(e.nanoseconds);
-    return t;
-}
-
-void set_times(const fs::path& p, const Entry& e, int flags)
-{
-    struct timespec times[2];
-    times[0].tv_sec = 0;
-    times[0].tv_nsec = UTIME_OMIT;
-    times[1] = time_of(e);
-    if (::utimensat(AT_FDCWD, p.c_str(), times, flags) != 0)
-        fail(system_message("cannot set the time of", p));
-}
+using flz_files::Input;
+using flz_files::Mapping;
 
 // The file being filled from the stream, written as its bytes come. In a
 // file of rewritten 32-bit weights each float run is held until it is whole,
@@ -1199,18 +1062,10 @@ void set_times(const fs::path& p, const Entry& e, int flags)
 class FileSink {
 public:
     FileSink(const fs::path& into, const Entry& entry, const FloatFile* floats)
-        : entry_(entry), floats_(floats), path_(into.empty() ? fs::path() : into / entry.path)
+        : entry_(entry), floats_(floats)
     {
-        if (!path_.empty()) {
-            fd_ = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-            if (fd_ < 0)
-                fail(system_message("cannot create", path_));
-        }
-    }
-    ~FileSink()
-    {
-        if (fd_ >= 0)
-            ::close(fd_);
+        if (!into.empty())
+            file_.emplace(into / path_of(entry.path));
     }
     FileSink(const FileSink&) = delete;
     FileSink& operator=(const FileSink&) = delete;
@@ -1262,39 +1117,22 @@ public:
     {
         if (floats_ != nullptr && (next_run_ != floats_->runs.size() || next_exception_ != floats_->exceptions.size()))
             fail(entry_.path + ": float runs or exceptions left over");
-        if (fd_ >= 0) {
-            if (::fchmod(fd_, static_cast<mode_t>(entry_.mode)) != 0)
-                fail(system_message("cannot set the permissions of", path_));
-            struct timespec times[2];
-            times[0].tv_sec = 0;
-            times[0].tv_nsec = UTIME_OMIT;
-            times[1] = time_of(entry_);
-            if (::futimens(fd_, times) != 0)
-                fail(system_message("cannot set the time of", path_));
-            if (::close(fd_) != 0)
-                fail(system_message("cannot write", path_));
-            fd_ = -1;
+        if (file_) {
+            file_->finish(entry_.mode, entry_.seconds, entry_.nanoseconds);
+            file_.reset();
         }
     }
 
 private:
     void write(std::span<const std::uint8_t> data)
     {
-        while (fd_ >= 0 && !data.empty()) {
-            const ssize_t n = ::write(fd_, data.data(), data.size());
-            if (n <= 0) {
-                if (n < 0 && errno == EINTR)
-                    continue;
-                fail(system_message("cannot write", path_));
-            }
-            data = data.subspan(static_cast<std::size_t>(n));
-        }
+        if (file_)
+            file_->write(data);
     }
 
     const Entry& entry_;
     const FloatFile* floats_;
-    fs::path path_;
-    int fd_ = -1;
+    std::optional<flz_files::NewFile> file_;  // none when only testing
     std::uint64_t received_ = 0;
     std::size_t next_run_ = 0, next_exception_ = 0;
     std::uint64_t run_word_ = 0;  // index of the first word of the next run among all runs' words
@@ -1309,19 +1147,19 @@ void unpack_archive(const fs::path& archive, const fs::path& into, const UnpackO
     const auto& report = options.report;
     Input in(archive);
     if (in.size() < kHeaderSize + kFooterSize)
-        fail(archive.string() + " is not an FLZ archive");
+        fail(text(archive) + " is not an FLZ archive");
     const Bytes header = in.read(0, kHeaderSize);
     const Bytes footer = in.read(in.size() - kFooterSize, kFooterSize);
     if (std::memcmp(header.data(), kMagic, 4) != 0 || std::memcmp(footer.data() + 16, kMagic, 4) != 0)
-        fail(archive.string() + " is not an FLZ archive");
+        fail(text(archive) + " is not an FLZ archive");
     if (header[4] != kVersion)
-        fail(archive.string() + " is an FLZ archive of an unknown version");
+        fail(text(archive) + " is an FLZ archive of an unknown version");
     const std::uint64_t catalog_at = load_u64(footer.data());
     if (catalog_at < kHeaderSize || catalog_at > in.size() - kFooterSize)
-        fail(archive.string() + " is damaged: no catalog");
+        fail(text(archive) + " is damaged: no catalog");
     const Bytes packed_catalog = in.read(catalog_at, in.size() - kFooterSize - catalog_at);
     if (checksum(packed_catalog) != load_u64(footer.data() + 8))
-        fail(archive.string() + " is damaged: its catalog fails its checksum");
+        fail(text(archive) + " is damaged: its catalog fails its checksum");
     const Catalog c = read_catalog(flz::decompress(packed_catalog));
     std::map<std::uint32_t, const FloatFile*> floats;
     for (const FloatFile& f : c.floats)
@@ -1329,11 +1167,21 @@ void unpack_archive(const fs::path& archive, const fs::path& into, const UnpackO
 
     const bool writing = !into.empty();
     if (writing) {
-        if (::mkdir(into.c_str(), 0700) != 0)
-            fail(system_message("cannot create the directory", into));
+        // Every name is checked before anything is made: on Windows some
+        // names are not allowed, and others would be read as separators.
+        for (std::size_t e = 1; e < c.entries.size(); ++e) {
+            const std::string& path = c.entries[e].path;
+            for (std::size_t start = 0; start <= path.size();) {
+                const std::size_t slash = std::min(path.find('/', start), path.size());
+                if (!flz_files::name_allowed(std::string_view(path).substr(start, slash - start)))
+                    fail(text(archive) + " holds a name that cannot be made on this system: " + path);
+                start = slash + 1;
+            }
+        }
+        flz_files::make_directory(into);
         for (std::size_t e = 1; e < c.entries.size(); ++e)
-            if (c.entries[e].type == Type::kDirectory && ::mkdir((into / c.entries[e].path).c_str(), 0700) != 0)
-                fail(system_message("cannot create the directory", into / c.entries[e].path));
+            if (c.entries[e].type == Type::kDirectory)
+                flz_files::make_directory(into / path_of(c.entries[e].path));
     }
 
     // Pieces are decoded in order on threads of their own, ahead of the piece
@@ -1348,12 +1196,12 @@ void unpack_archive(const fs::path& archive, const fs::path& into, const UnpackO
     for (const Stream& s : c.streams)
         for (const Piece& p : s.pieces) {
             if (p.packed > catalog_at - at)
-                fail(archive.string() + " is damaged: pieces run into the catalog");
+                fail(text(archive) + " is damaged: pieces run into the catalog");
             order.push_back({&p, at});
             at += p.packed;
         }
     if (at != catalog_at)
-        fail(archive.string() + " is damaged: bytes between the pieces and the catalog");
+        fail(text(archive) + " is damaged: bytes between the pieces and the catalog");
     std::deque<std::future<Mapping>> decoding;
     std::size_t submitted = 0, consumed = 0;
     std::uint64_t in_flight = 0;
@@ -1390,7 +1238,7 @@ void unpack_archive(const fs::path& archive, const fs::path& into, const UnpackO
         try {
             data = decoding.front().get();
         } catch (const std::exception& e) {
-            fail(archive.string() + " is damaged: " + e.what());
+            fail(text(archive) + " is damaged: " + e.what());
         }
         decoding.pop_front();
         in_flight -= order[consumed++].piece->raw;
@@ -1428,7 +1276,7 @@ void unpack_archive(const fs::path& archive, const fs::path& into, const UnpackO
                         break;  // the file starts in the next piece
                     for (std::uint64_t i = pos; i < aligned; ++i)
                         if (data[static_cast<std::size_t>(i)] != 0)
-                            fail(archive.string() + " is damaged: bytes between files");
+                            fail(text(archive) + " is damaged: bytes between files");
                     pos = aligned;
                     open_next();
                 }
@@ -1443,7 +1291,7 @@ void unpack_archive(const fs::path& archive, const fs::path& into, const UnpackO
                     break;
             }
             if (pos != p.raw)
-                fail(archive.string() + " is damaged: a piece holds more than its files");
+                fail(text(archive) + " is damaged: a piece holds more than its files");
             if (report) {
                 char line[160];
                 std::snprintf(line, sizeof line, "%s, piece %zu of %zu: %llu bytes", kKindNames[static_cast<int>(s.kind)], k + 1,
@@ -1453,7 +1301,7 @@ void unpack_archive(const fs::path& archive, const fs::path& into, const UnpackO
         }
         skip_empty();
         if (sink || next != s.files.size())
-            fail(archive.string() + " is damaged: a stream ends inside its files");
+            fail(text(archive) + " is damaged: a stream ends inside its files");
     }
     if (!writing)
         return;
@@ -1461,10 +1309,9 @@ void unpack_archive(const fs::path& archive, const fs::path& into, const UnpackO
         const Entry& entry = c.entries[e];
         if (entry.type != Type::kLink)
             continue;
-        const fs::path p = into / entry.path;
-        if (::symlink(entry.target.c_str(), p.c_str()) != 0)
-            fail(system_message("cannot create the link", p));
-        set_times(p, entry, AT_SYMLINK_NOFOLLOW);
+        const fs::path p = into / path_of(entry.path);
+        flz_files::make_link(entry.target, p);
+        flz_files::set_time(p, entry.seconds, entry.nanoseconds);
     }
     // Directories last, the deepest first, so that filling them changes no time.
     std::vector<std::size_t> dirs;
@@ -1476,10 +1323,9 @@ void unpack_archive(const fs::path& archive, const fs::path& into, const UnpackO
                std::count(c.entries[b].path.begin(), c.entries[b].path.end(), '/') + !c.entries[b].path.empty();
     });
     for (std::size_t e : dirs) {
-        const fs::path p = c.entries[e].path.empty() ? into : into / c.entries[e].path;
-        if (::chmod(p.c_str(), static_cast<mode_t>(c.entries[e].mode)) != 0)
-            fail(system_message("cannot set the permissions of", p));
-        set_times(p, c.entries[e], 0);
+        const fs::path p = c.entries[e].path.empty() ? into : into / path_of(c.entries[e].path);
+        flz_files::set_mode(p, c.entries[e].mode);
+        flz_files::set_time(p, c.entries[e].seconds, c.entries[e].nanoseconds);
     }
 }
 

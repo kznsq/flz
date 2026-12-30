@@ -808,9 +808,11 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Needs CMake 3.20 and a C++20 compiler; there are no other dependencies. On
-Apple silicon an Intel CMake running under Rosetta is detected and the build
-still targets `arm64`.
+Needs CMake 3.20 and a C++20 compiler; there are no other dependencies. FLZ
+builds for 64-bit targets only: on macOS, on Linux, and on Windows with
+MinGW-w64 and GCC or Clang (as in MSYS2 or llvm-mingw). On Apple silicon an
+Intel CMake running under Rosetta is detected and the build still targets
+`arm64`.
 
 ## Command line
 
@@ -935,6 +937,14 @@ Archives keep folders, symbolic links, permissions and modification times (to
 the nanosecond); owners, hard links and extended attributes are not kept.
 Unpacking never writes into an existing directory, writes no file through a
 link and refuses paths that would leave the target directory.
+
+On Windows an archive keeps what Windows keeps: modification times in steps of
+100 nanoseconds and, of the permissions, whether a file is read-only (a file
+packs as 0444 or 0644, a folder as 0755). Junctions are skipped. Windows makes
+symbolic links only in Developer Mode or for an administrator. An archive
+holding a name that Windows cannot make as it is (with a `\` or a `:`, a
+device name such as `CON` or `NUL`, or a name that ends in a dot or a space)
+is refused before anything is written.
 
 ## Library
 

@@ -1,0 +1,106 @@
+# Builds FLZ and runs its tests on Linux and on Windows (MinGW, with GCC and
+# with Clang), then checks that every machine packs the samples of tests/data
+# to the same bytes.
+name: Build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-gcc
+            name: Linux, GCC
+            os: ubuntu-latest
+            shell: bash
+            cxx: g++
+          - id: windows-gcc
+            name: Windows, MinGW GCC
+            os: windows-latest
+            shell: msys2 {0}
+            msystem: UCRT64
+            cxx: g++
+          - id: windows-clang
+            name: Windows, MinGW Clang
+            os: windows-latest
+            shell: msys2 {0}
+            msystem: CLANG64
+            cxx: clang++
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: false
+          pacboy: cc:p cmake:p ninja:p
+
+      - name: Tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Pack the samples
+        run: |
+          set -euo pipefail
+          mkdir -p packed
+          : > packed.txt
+          for f in tests/data/*; do
+            case "$f" in *.flz) continue ;; esac
+            name=$(basename "$f")
+            for opt in default -x -s; do
+              out="packed/$name.$opt.flz"
+              if [ "$opt" = default ]; then build/flz -f "$f" "$out"; else build/flz "$opt" -f "$f" "$out"; fi
+              build/flz -t "$out" > /dev/null
+              echo "$(sha256sum "$out" | cut -c1-64)  $name $opt" >> packed.txt
+            done
+          done
+          cat packed.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packed-${{ matrix.id }}
+          path: packed.txt
+
+  same-bytes:
+    name: Same bytes everywhere
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packed-*
+
+      - name: Compare
+        run: |
+          set -euo pipefail
+          status=0
+          for f in packed-*/packed.txt; do
+            echo "$f: $(wc -l < "$f") packed files"
+            diff -u packed-linux-gcc/packed.txt "$f" || status=1
+          done
+          exit $status

@@ -131,18 +131,22 @@ run(2 -1 "${WORK}/dir")
 run(0 "${WORK}/dir")
 run(0 -t "${WORK}/dir.flza")
 
-# The version is the project's, and the README shows the usage text as it is.
+# The version is the project's, and the README shows the usage text as it is
+# (line ends compared as LF: on Windows the tool writes CR LF).
 execute_process(COMMAND "${FLZ}" --version RESULT_VARIABLE result OUTPUT_VARIABLE version)
+string(REPLACE "\r\n" "\n" version "${version}")
 if(NOT result EQUAL 0 OR NOT version STREQUAL "FLZ ${VERSION}\n")
   message(FATAL_ERROR "flz --version: exit code ${result}, \"${version}\", expected FLZ ${VERSION}")
 endif()
 execute_process(COMMAND "${FLZ}" --help RESULT_VARIABLE result ERROR_VARIABLE help)
+string(REPLACE "\r\n" "\n" help "${help}")
 string(FIND "${help}" "Usage: " start)
 if(NOT result EQUAL 0 OR start EQUAL -1)
   message(FATAL_ERROR "flz --help: exit code ${result}, or no usage text")
 endif()
 string(SUBSTRING "${help}" ${start} -1 help)
 file(READ "${README}" readme)
+string(REPLACE "\r\n" "\n" readme "${readme}")
 string(FIND "${readme}" "${help}" found)
 if(found EQUAL -1)
   message(FATAL_ERROR "README.md does not show the usage text of flz --help")

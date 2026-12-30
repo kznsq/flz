@@ -1,6 +1,4 @@
 // flz: command-line front end for the FLZ compressor.
-#include <unistd.h>
-
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -14,9 +12,11 @@
 #include <vector>
 
 #include "archive.hpp"
+#include "files.hpp"
 #include "flz/flz.hpp"
 
 namespace fs = std::filesystem;
+using flz_files::text;
 
 namespace {
 
@@ -129,15 +129,15 @@ void usage()
 // Reads a whole file into one buffer of its exact size.
 std::vector<std::uint8_t> read_file(const fs::path& path)
 {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    std::ifstream in(flz_files::openable(path), std::ios::binary | std::ios::ate);
     if (!in)
-        throw flz::Error("cannot open " + path.string());
+        throw flz::Error("cannot open " + text(path));
     const std::streamoff size = in.tellg();
     if (size < 0 || !in.seekg(0))
-        throw flz::Error("cannot read " + path.string());
+        throw flz::Error("cannot read " + text(path));
     std::vector<std::uint8_t> data(static_cast<std::size_t>(size));
     if (size > 0 && !in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(size)))
-        throw flz::Error("cannot read " + path.string());
+        throw flz::Error("cannot read " + text(path));
     return data;
 }
 
@@ -147,15 +147,15 @@ void write_file(const fs::path& path, const std::vector<std::uint8_t>& data)
     fs::path temp = path;
     temp += ".part";
     {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        std::ofstream out(flz_files::openable(temp), std::ios::binary | std::ios::trunc);
         if (!out)
-            throw flz::Error("cannot create " + temp.string());
+            throw flz::Error("cannot create " + text(temp));
         out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
         out.close();
         if (!out) {
             std::error_code ignored;
             fs::remove(temp, ignored);
-            throw flz::Error("cannot write " + temp.string());
+            throw flz::Error("cannot write " + text(temp));
         }
     }
     fs::rename(temp, path);
@@ -168,7 +168,7 @@ double seconds_since(std::chrono::steady_clock::time_point t)
 
 bool has_extension(const fs::path& p, std::string_view wanted)
 {
-    std::string ext = p.extension().string();
+    std::string ext = text(p.extension());
     for (char& c : ext)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return ext == wanted;
@@ -178,11 +178,17 @@ bool has_flz_extension(const fs::path& p) { return has_extension(p, kExtension);
 
 // A directory path without the trailing separators that would make
 // "<input>.flza" land inside it.
-fs::path without_trailing_separator(fs::path p)
+fs::path without_trailing_separator(const fs::path& p)
 {
-    std::string s = p.string();
+    fs::path::string_type s = p.native();
+#if defined(_WIN32)
+    // "C:\" keeps its separator: "C:" names the drive's current directory.
+    while (s.size() > 1 && (s.back() == L'/' || s.back() == L'\\') && !(s.size() == 3 && s[1] == L':'))
+        s.pop_back();
+#else
     while (s.size() > 1 && s.back() == '/')
         s.pop_back();
+#endif
     return s;
 }
 
@@ -205,7 +211,7 @@ int run_archive(ArchiveTask task, const fs::path& input, std::optional<fs::path>
             *output += kArchiveExtension;
         }
         if (!force && fs::exists(*output)) {
-            std::fprintf(stderr, "flz: %s exists; use -f to overwrite\n", output->string().c_str());
+            std::fprintf(stderr, "flz: %s exists; use -f to overwrite\n", text(*output).c_str());
             return 1;
         }
         flz_archive::PackOptions options;
@@ -218,7 +224,7 @@ int run_archive(ArchiveTask task, const fs::path& input, std::optional<fs::path>
         options.report = report;
         flz_archive::pack_directory(dir, *output, options);
         if (verbose)
-            std::printf("%s -> %s: %llu bytes, %.1f s\n", dir.string().c_str(), output->string().c_str(),
+            std::printf("%s -> %s: %llu bytes, %.1f s\n", text(dir).c_str(), text(*output).c_str(),
                         static_cast<unsigned long long>(fs::file_size(*output)), seconds_since(start));
         return 0;
     }
@@ -228,7 +234,7 @@ int run_archive(ArchiveTask task, const fs::path& input, std::optional<fs::path>
         unpacking.decode_ahead = 0;
     if (task == ArchiveTask::kTest) {
         flz_archive::unpack_archive(input, {}, unpacking);
-        std::printf("%s: OK, %.1f s\n", input.string().c_str(), seconds_since(start));
+        std::printf("%s: OK, %.1f s\n", text(input).c_str(), seconds_since(start));
         return 0;
     }
     if (!output) {
@@ -236,12 +242,12 @@ int run_archive(ArchiveTask task, const fs::path& input, std::optional<fs::path>
         output->replace_extension();
     }
     if (fs::exists(fs::symlink_status(*output))) {
-        std::fprintf(stderr, "flz: %s exists; an archive unpacks only into a new directory\n", output->string().c_str());
+        std::fprintf(stderr, "flz: %s exists; an archive unpacks only into a new directory\n", text(*output).c_str());
         return 1;
     }
     flz_archive::unpack_archive(input, *output, unpacking);
     if (verbose)
-        std::printf("%s -> %s, %.1f s\n", input.string().c_str(), output->string().c_str(), seconds_since(start));
+        std::printf("%s -> %s, %.1f s\n", text(input).c_str(), text(*output).c_str(), seconds_since(start));
     return 0;
 }
 
@@ -249,6 +255,26 @@ int run_archive(ArchiveTask task, const fs::path& input, std::optional<fs::path>
 
 int main(int argc, char* argv[])
 {
+    // The arguments as UTF-8: on Windows read again from the system (files.hpp).
+    std::vector<std::string> arguments;
+    try {
+        arguments = flz_files::utf8_arguments(argc, argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "flz: %s\n", e.what());
+        return 1;
+    }
+    std::vector<char*> pointers;
+    for (std::string& a : arguments)
+        pointers.push_back(a.data());
+    pointers.push_back(nullptr);
+    argc = static_cast<int>(arguments.size());
+    argv = pointers.data();
+    // Names print as UTF-8 in a Windows console too, until the program ends.
+    struct TerminalText {
+        unsigned previous = flz_files::prepare_terminal_text();
+        ~TerminalText() { flz_files::restore_terminal_text(previous); }
+    } terminal_text;
+
     enum class Mode { Auto, Compress, Decompress, Test } mode = Mode::Auto;
     int level = flz::kDefaultLevel;
     // How a file is compressed: automatically (words for long text, byte
@@ -340,9 +366,9 @@ int main(int argc, char* argv[])
             std::fprintf(stderr, "flz: unknown option %s\n", argv[i]);
             return 2;
         } else if (!input)
-            input = argv[i];
+            input = flz_files::path_of(argv[i]);
         else if (!output)
-            output = argv[i];
+            output = flz_files::path_of(argv[i]);
         else {
             std::fprintf(stderr, "flz: unexpected argument %s\n", argv[i]);
             return 2;
@@ -407,7 +433,7 @@ int main(int argc, char* argv[])
             options.raw_speed = coding == Coding::RawSpeed;
             options.time_allowed = coding == Coding::XzSpeed ? time_allowed : 100;
             options.memory_allowed = memory_allowed;
-            if (isatty(STDERR_FILENO))
+            if (flz_files::is_terminal(stderr))
                 options.progress = [](double f) { std::fprintf(stderr, "\r%3d%%", static_cast<int>(f * 100)); };
             result = flz::compress(in, options);
             if (options.progress)
@@ -418,7 +444,7 @@ int main(int argc, char* argv[])
         const double elapsed = seconds_since(start);
 
         if (mode == Mode::Test) {
-            std::printf("%s: OK, %zu bytes\n", input->string().c_str(), result.size());
+            std::printf("%s: OK, %zu bytes\n", text(*input).c_str(), result.size());
             return 0;
         }
 
@@ -432,7 +458,7 @@ int main(int argc, char* argv[])
                 *output += ".out";
         }
         if (!force && fs::exists(*output)) {
-            std::fprintf(stderr, "flz: %s exists; use -f to overwrite\n", output->string().c_str());
+            std::fprintf(stderr, "flz: %s exists; use -f to overwrite\n", text(*output).c_str());
             return 1;
         }
         write_file(*output, result);
@@ -440,7 +466,7 @@ int main(int argc, char* argv[])
         if (verbose) {
             const std::size_t original = mode == Mode::Compress ? in.size() : result.size();
             const std::size_t packed = mode == Mode::Compress ? result.size() : in.size();
-            std::printf("%s -> %s\n", input->string().c_str(), output->string().c_str());
+            std::printf("%s -> %s\n", text(*input).c_str(), text(*output).c_str());
             std::printf("%zu -> %zu bytes (%.2f%%), %.3f s, %.1f MB/s\n", in.size(), result.size(),
                         original ? 100.0 * static_cast<double>(packed) / static_cast<double>(original) : 0.0, elapsed,
                         elapsed > 0 ? static_cast<double>(original) / elapsed / 1e6 : 0.0);

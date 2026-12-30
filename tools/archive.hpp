@@ -14,7 +14,8 @@
 // 32-bit network weights whose 16-bit twin is in the archive is rewritten so
 // that it repeats the twin (float_twins.hpp), and the twin is placed just
 // before it. Folders, symbolic links, permissions and modification times are
-// kept; owners and extended attributes are not.
+// kept; owners and extended attributes are not. On Windows they are kept as
+// far as Windows keeps them (files.hpp).
 //
 // Layout (numbers little-endian, varints of 7 bits per byte, low first):
 //   "FLZA", version byte 1, three zero bytes;

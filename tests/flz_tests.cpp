@@ -10,9 +10,11 @@
 // branches, the right side of an assignment before the left) or the order
 // cannot change the result (a sum of draws). No distribution of <random> is
 // used either: their output differs between standard libraries.
-#include <fcntl.h>
-#include <sys/stat.h>
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -36,6 +38,7 @@
 
 #include "archive.hpp"
 #include "code_filter.hpp"
+#include "files.hpp"
 #include "float_twins.hpp"
 #include "flz/flz.hpp"
 #include "fuji_coding.hpp"
@@ -10204,42 +10207,43 @@ void write_bytes(const fs::path& p, const Bytes& data)
     out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
 }
 
+// The id of this process, to name its temporary directories.
+long process_id()
+{
+#if defined(_WIN32)
+    return static_cast<long>(_getpid());
+#else
+    return static_cast<long>(::getpid());
+#endif
+}
+
 // Whether two trees hold the same entries: types, bytes, link targets,
-// permissions and modification times.
+// permissions and modification times, as the system keeps them.
 bool same_tree(const fs::path& a, const fs::path& b)
 {
     std::vector<std::string> left, right;
     for (const auto& e : fs::recursive_directory_iterator(a))
-        left.push_back(fs::relative(e.path(), a).string());
+        left.push_back(flz_files::text(fs::relative(e.path(), a)));
     for (const auto& e : fs::recursive_directory_iterator(b))
-        right.push_back(fs::relative(e.path(), b).string());
+        right.push_back(flz_files::text(fs::relative(e.path(), b)));
     std::sort(left.begin(), left.end());
     std::sort(right.begin(), right.end());
     if (left != right)
         return false;
     left.push_back("");
     for (const std::string& rel : left) {
-        const fs::path pa = rel.empty() ? a : a / rel, pb = rel.empty() ? b : b / rel;
-        struct stat sa {}, sb {};
-        if (::lstat(pa.c_str(), &sa) != 0 || ::lstat(pb.c_str(), &sb) != 0)
+        const fs::path pa = rel.empty() ? a : a / flz_files::path_of(rel), pb = rel.empty() ? b : b / flz_files::path_of(rel);
+        const flz_files::Details da = flz_files::details_of(pa), db = flz_files::details_of(pb);
+        if (da.type != db.type || da.seconds != db.seconds || da.nanoseconds != db.nanoseconds)
             return false;
-        if ((sa.st_mode & S_IFMT) != (sb.st_mode & S_IFMT))
-            return false;
-#if defined(__APPLE__)
-        const auto ta = sa.st_mtimespec, tb = sb.st_mtimespec;
-#else
-        const auto ta = sa.st_mtim, tb = sb.st_mtim;
-#endif
-        if (ta.tv_sec != tb.tv_sec || ta.tv_nsec != tb.tv_nsec)
-            return false;
-        if (S_ISLNK(sa.st_mode)) {
-            if (fs::read_symlink(pa) != fs::read_symlink(pb))
+        if (da.type == flz_files::Type::kLink) {
+            if (flz_files::link_target(pa) != flz_files::link_target(pb))
                 return false;
             continue;
         }
-        if ((sa.st_mode & 07777) != (sb.st_mode & 07777))
+        if (da.mode != db.mode)
             return false;
-        if (S_ISREG(sa.st_mode) && read_file(pa) != read_file(pb))
+        if (da.type == flz_files::Type::kFile && read_file(pa) != read_file(pb))
             return false;
     }
     return true;
@@ -10285,7 +10289,7 @@ Bytes generated_table(std::size_t records, std::uint32_t seed)
 // files of a kind in one, and neither way makes an archive larger.
 void test_archive_parts()
 {
-    const fs::path base = fs::temp_directory_path() / ("flz_archive_parts_" + std::to_string(::getpid()));
+    const fs::path base = fs::temp_directory_path() / ("flz_archive_parts_" + std::to_string(process_id()));
     fs::remove_all(base);
     const fs::path unlike = base / "unlike", alike = base / "alike";
     const Bytes scan = generated_scan(1200, 3), table = generated_table(12000, 5);
@@ -10371,7 +10375,7 @@ bool unpack_fails(const fs::path& archive)
 
 void test_archive()
 {
-    const fs::path base = fs::temp_directory_path() / ("flz_archive_test_" + std::to_string(::getpid()));
+    const fs::path base = fs::temp_directory_path() / ("flz_archive_test_" + std::to_string(process_id()));
     fs::remove_all(base);
     const fs::path src = base / "src";
     fs::create_directories(src / "empty folder");
@@ -10404,8 +10408,8 @@ void test_archive()
         b = static_cast<std::uint8_t>(rng() % 7);
     write_bytes(src / "small.bin", small);
     write_bytes(src / "empty.dat", {});
-    fs::create_symlink("docs/notes.txt", src / "notes link");
-    fs::create_symlink("/nowhere/at/all", src / "dangling");
+    flz_files::make_link("docs/notes.txt", src / "notes link");
+    flz_files::make_link("/nowhere/at/all", src / "dangling");
     // Raw photographs: in small pieces they run on into the next piece and
     // are coded as they are; in whole pieces each one's sensor data is found.
     const Bytes raw_bayer = generated_raw(small_raw()), raw_xtrans = generated_raf(small_raf(), true, false),
@@ -10425,12 +10429,10 @@ void test_archive()
     const Bytes jpeg_b = generated_jpeg(picture);
     write_bytes(src / "photos" / "d.jpg", jpeg_a);
     write_bytes(src / "photos" / "e.jpg", jpeg_b);
-    ::chmod((src / "docs" / "notes.txt").c_str(), 0640);
-    ::chmod((src / "bin").c_str(), 0750);
-    struct timespec times[2] = {{0, UTIME_OMIT}, {1500000000, 123456789}};
-    ::utimensat(AT_FDCWD, (src / "docs" / "notes.txt").c_str(), times, 0);
-    ::utimensat(AT_FDCWD, (src / "notes link").c_str(), times, AT_SYMLINK_NOFOLLOW);
-    ::utimensat(AT_FDCWD, (src / "empty folder").c_str(), times, 0);
+    flz_files::set_mode(src / "docs" / "notes.txt", 0640);
+    flz_files::set_mode(src / "bin", 0750);
+    for (const char* name : {"docs/notes.txt", "notes link", "empty folder"})
+        flz_files::set_time(src / flz_files::path_of(name), 1500000000, 123456789);
 
     // Small pieces: files span pieces and executables are aligned in them.
     // The third round packs to unpack as fast as xz.
