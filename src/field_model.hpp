@@ -53,7 +53,7 @@ struct FieldSettings {
     int first_weight = 2560;            // that every weight starts at, with 13 fractional bits
     bool advised = false;               // the port has votes of its own on some decisions (`advice`), in place of the last two expected values
 
-    bool operator==(const FieldSettings&) const = default;
+    constexpr bool operator==(const FieldSettings&) const = default;
     constexpr std::size_t sets() const { return 4 + (node_fields != 0 ? 1 : 0) + (by_choice ? 1 : 0) + others; }
 };
 
