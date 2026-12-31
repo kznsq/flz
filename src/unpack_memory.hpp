@@ -104,6 +104,16 @@ constexpr std::uint64_t pdf_text(std::uint64_t text, std::uint64_t rest, bool fo
         ++bits;
     return text + rest + (std::uint64_t{4} << bits) + (std::uint64_t{16} << std::clamp(bits - 4, 12, 18)) + (followed ? (std::uint64_t{4} << bits) + 2 * kMiB : 0);
 }
+// Where places are taken out of the rest (pdf_moves.hpp), so many bytes of it
+// are held with them and without, beside the model of the places and what one
+// block of text holds.
+constexpr std::uint64_t pdf_moves(std::uint64_t literals, std::uint64_t rest)
+{
+    int bits = 14;
+    while (bits < 21 && (std::uint64_t{1} << bits) < literals * 16)
+        ++bits;
+    return rest + (std::uint64_t{4} << bits) + 16 * kMiB;
+}
 // ZIP and gzip members, PDF streams and GIF pictures opened to `opened`
 // bytes: the opened data, held whole while the files are written again,
 // and the state of writing their compressed data again (zip_coding.hpp,

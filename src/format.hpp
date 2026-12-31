@@ -207,6 +207,12 @@
 // again the only region, covering the whole unpacked data, under byte 0 =
 // kByteCodes | kCodeRegions; the code follows to the end, and holds no other
 // stream. It stands where a region of kind kRecords may.
+// A region of kind kTarOrder (a tar archive whose files are sorted by kind,
+// tar_coding.hpp) is again the only region, covering the whole unpacked data,
+// under byte 0 = kByteCodes | kCodeRegions; the table with the group of every
+// file follows, then a whole packed stream of the archive in its new order,
+// which may hold any region but one of kind kTarOrder, kVideo or kZip. It
+// stands in a stream inside a region of kind kZip, or in none.
 #pragma once
 
 #include <array>

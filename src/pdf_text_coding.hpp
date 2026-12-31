@@ -84,14 +84,26 @@
 // further: the line starts anew after them. The encoder codes the numbers
 // both ways and keeps the smaller code.
 //
+// The places in the rest (flag kPdfTextMoves). Where a program draws every
+// string on its own and moves from one to the next, the rest is mostly the
+// numbers of these moves. Where they follow from the letters' widths and the
+// dots of a printer (pdf_moves.hpp), they are taken out of the rest, and a
+// code of their own puts them back before the literals are.
+//
 // Table, after a code region table whose one region, of kind kPdfText, covers
 // the whole input: a flags byte (kPdfTextSpaces, kPdfTextOctalHigh,
-// kPdfTextOctalParens, kPdfTextFollowed), the mark byte, a varint with the size of the rest, a varint with the size of the
-// text, a varint with the number of literals, a varint with the size of the
-// code and the code. Then a varint with the size of the packed stream of the
+// kPdfTextOctalParens, kPdfTextFollowed, kPdfTextJoined, kPdfTextMoves), the
+// mark byte, a varint with the size of the rest, a varint with the size of the text, a
+// varint with the number of literals, a varint with the size of the code and
+// the code; with kPdfTextMoves, a varint with the size of the rest without
+// the places, a varint with the size of the code of these and that code.
+// Then a varint with the size of the packed stream of the
 // rest, that stream, and the packed stream of the text to the end, each with
 // its own byte 0; neither holds the table of a transform of the whole input,
-// though either may hold that of numbers, samples or words.
+// though either may hold that of numbers, samples or words. With
+// kPdfTextJoined the first stream is the last and holds the rest and then the
+// text: where the words of a document stand elsewhere in the input too, as in
+// an archive with its source, one coder reads both.
 #pragma once
 
 #include <algorithm>
@@ -111,6 +123,7 @@
 #include "code_filter.hpp"
 #include "decision_coding.hpp"
 #include "model.hpp"
+#include "pdf_moves.hpp"
 #include "pdf_spacing.hpp"
 
 namespace flz::detail {
@@ -119,6 +132,8 @@ inline constexpr std::uint8_t kPdfTextSpaces = 1;       // word spaces are space
 inline constexpr std::uint8_t kPdfTextOctalHigh = 2;    // bytes from 128 are written \ddd
 inline constexpr std::uint8_t kPdfTextOctalParens = 4;  // '(', ')' and '\' are written \050 \051 \134
 inline constexpr std::uint8_t kPdfTextFollowed = 8;     // the numbers follow from the letters' widths and the lines' ends
+inline constexpr std::uint8_t kPdfTextJoined = 16;      // the text is packed at the end of the rest, in one stream
+inline constexpr std::uint8_t kPdfTextMoves = 32;       // the places that the strings are moved to are taken out of the rest
 
 namespace pdf_text_detail {
 
@@ -1929,7 +1944,18 @@ struct PdfTextTransform {
     std::uint64_t literals = 0;                // 0: none taken
     std::uint8_t flags = 0, mark = 0;
     std::vector<std::uint64_t> member_starts;  // those of the input, moved into the rest
+    std::uint64_t whole_rest = 0;              // the size of the rest with the places that kPdfTextMoves takes out of it
+    std::vector<std::uint8_t> moves;           // the code of these
 
+    // Takes the places out of the rest, as `found` has them.
+    void take(PdfMoves found)
+    {
+        whole_rest = rest.size();
+        rest = std::move(found.rest);
+        moves = std::move(found.code);
+        member_starts = std::move(found.member_starts);
+        flags |= kPdfTextMoves;
+    }
     // Takes the numbers coded as they are.
     void unfollow()
     {
@@ -2037,18 +2063,25 @@ inline void write_pdf_text_table(std::vector<std::uint8_t>& out, const PdfTextTr
 {
     out.push_back(t.flags);
     out.push_back(t.mark);
-    write_varint(out, t.rest.size());
+    const bool moves = (t.flags & kPdfTextMoves) != 0;
+    write_varint(out, moves ? t.whole_rest : t.rest.size());
     write_varint(out, t.text.size());
     write_varint(out, t.literals);
     write_varint(out, t.code.size());
     out.insert(out.end(), t.code.begin(), t.code.end());
+    if (moves) {
+        write_varint(out, t.rest.size());
+        write_varint(out, t.moves.size());
+        out.insert(out.end(), t.moves.begin(), t.moves.end());
+    }
 }
 
 // The table of an input whose text was taken out, as read.
 struct PdfTextTable {
     std::uint8_t flags = 0, mark = 0;
     std::uint64_t rest_size = 0, text_size = 0, literals = 0;
-    std::span<const std::uint8_t> code;
+    std::uint64_t packed_rest = 0;  // the size of the rest without the places taken out of it
+    std::span<const std::uint8_t> code, moves;
 };
 
 // Reads the table at `at` of an input of `output_size` bytes and moves `at`
@@ -2062,7 +2095,7 @@ inline bool read_pdf_text_table(std::span<const std::uint8_t> packed, std::size_
         return false;
     t.flags = packed[at++];
     t.mark = packed[at++];
-    if ((t.flags & ~(kPdfTextSpaces | kPdfTextOctalHigh | kPdfTextOctalParens | kPdfTextFollowed)) != 0 || !read_varint(packed, at, t.rest_size) ||
+    if ((t.flags & ~(kPdfTextSpaces | kPdfTextOctalHigh | kPdfTextOctalParens | kPdfTextFollowed | kPdfTextJoined | kPdfTextMoves)) != 0 || !read_varint(packed, at, t.rest_size) ||
         t.rest_size == 0 || t.rest_size > 2 * static_cast<std::uint64_t>(output_size) || !read_varint(packed, at, t.text_size) ||
         t.text_size == 0 || t.text_size > output_size || !read_varint(packed, at, t.literals) ||
         t.literals < pdf_text_detail::kMinLiterals || t.literals > t.text_size || t.literals > t.rest_size ||
@@ -2070,6 +2103,13 @@ inline bool read_pdf_text_table(std::span<const std::uint8_t> packed, std::size_
         return false;
     t.code = packed.subspan(at, static_cast<std::size_t>(code_size));
     at += static_cast<std::size_t>(code_size);
+    t.packed_rest = t.rest_size;
+    if ((t.flags & kPdfTextMoves) != 0) {
+        if (!read_varint(packed, at, t.packed_rest) || t.packed_rest == 0 || t.packed_rest > t.rest_size || !read_varint(packed, at, code_size) || code_size > packed.size() - at)
+            return false;
+        t.moves = packed.subspan(at, static_cast<std::size_t>(code_size));
+        at += static_cast<std::size_t>(code_size);
+    }
     return true;
 }
 

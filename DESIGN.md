@@ -2099,6 +2099,44 @@ repeated. Types that come fewer than four times are rare here. It is written by
 `-smax`, and by `-sN` where the time reaches (5.8 µs a byte); where the word
 coder alone is as small, version 6 or 7 is written.
 
+Versions 14 and 15 are version 10 and version 8 or 13 with a coder of bytes that
+reads the structure of the text: 40 contexts instead of 32, and one more set of
+weights, chosen by the kind of place in source code. Version 15 has the present
+primer and list where flag 16 says that it comes after a primer. What it reads
+it finds in the text before, the same way on both sides, so nothing is written
+for it:
+
+- A text that repeats an earlier one in other markup
+  ([src/text_alignment.hpp](src/text_alignment.hpp)): a manual as SGML, as a web
+  page and as a manual page. Letters and digits outside tags, entities, escapes
+  and requests are a text of their own, in small letters without accents; the
+  last 20 of them, or 12, or 6 near the place where the repeat was lost, find
+  the earlier place, and the letter there is expected. What stood between two
+  letters there, and how that was last written here, says the markup.
+- The structure of source code ([src/code_state.hpp](src/code_state.hpp)):
+  whether the place is code, a comment, a string, a character or a directive;
+  the function whose arguments are written and which of them; and the type of
+  the object whose field comes, by the last declaration of its name.
+- The names in use there ([src/names_in_scope.hpp](src/names_in_scope.hpp)): the
+  last 192 names of the code, or the last 32 fields of a type, each weighed by 14
+  things known of it: what last happened to it (declared, given a value, called,
+  asked for a field, indexed, passed), how long ago, in this function or not,
+  whether its type fits, and how often it came in eight kinds of places like
+  this one and whether it was the last to do so there. A score is 2 to the sum
+  of its weights; after each name every weight moves by how far the shares of
+  the names it speaks for were off. The shares of the names that go on with the
+  letters so far vote on every bit of the next one, against the chance, learned
+  by the place, that the name is none of them. In code they are asked in place
+  of the list of words.
+- Columns in which each hexadecimal number stands once
+  ([src/unused_numbers.hpp](src/unused_numbers.hpp)), as in tables of characters:
+  the next value that has not come yet is expected.
+
+With flag 128 a number may there also be as far from one of the eight numbers
+before it as the last time at its place. `-smax` writes these versions: on 2 MB
+of each, C headers pack 1.0% smaller, XML 3.2%, manual pages 0.4%, an
+encyclopedia 0.2%; a set of manuals with its sources and its web pages 16%.
+
 In versions 8 and 10, flag 128 says that the coder of bytes follows the rules
 between the numbers of the text
 ([src/number_rules.hpp](src/number_rules.hpp)), as a program leaves them that
@@ -3272,6 +3310,25 @@ the star catalogue sao packs with `-x -m4` to 1,866,854 bytes instead of
 instead of 2,065,461; a made-up track of 30,000 positions in degrees with six
 decimals packs to half.
 
+**Files of an archive (kind 37).** Byte 0 is 17 (byte codes and code regions)
+whatever the coding, and the table holds one region of kind 37, the whole
+unpacked data. [src/tar_coding.hpp](src/tar_coding.hpp) is the definition. A tar
+archive of sources holds programs, headers, manuals, web pages, scripts and
+pictures as the folders have them, mixed. A coder that learns as it goes does
+better where files of one kind follow each other. The files, each with its
+headers and its padding, are sorted into groups by the ending of their names;
+endings that are numbers are one, and a group of less than 16 KiB or of one file
+joins the files without an ending. The first group is the one with the most
+words, and each next one shares the most words with the one before. The table:
+a varint with the bytes before the first header, a varint with the number of
+files, a byte with the number of groups (2 to 64), a varint with the size of a
+code and the code, which says for each file in the order of the archive whether
+its group is that of the file before, and if not which one. Then the packed
+stream of the archive in its new order, with its own byte 0, which may hold any
+region but one of kind 19, 20 or 37. The decoder unpacks it, walks the headers,
+and puts each file back. The region stands in a stream inside a region of kind
+20, or in none. `-smax` writes it for archives of 16 files or more.
+
 **Generated strings (kind 35).** Byte 0 is 17 (byte codes and code regions)
 whatever the coding, and the table holds one region of kind 35, the whole
 unpacked data. [src/generated_coding.hpp](src/generated_coding.hpp) is the
@@ -3438,12 +3495,18 @@ replaced by the mark (a byte value the encoder chooses) and every byte of
 the input equal to the mark written twice; no literal is followed by the
 mark in the input, so a lone mark is a literal and two marks one byte. The
 table: a flags byte (1, 2, 4 as above, 8 for numbers that follow from the
-lines, below, the other bits 0), the mark, a
+lines, below, 16 where the text is packed after the rest in one stream, 32 for
+places taken out of the rest, below, the other bits 0), the mark, a
 varint with the size of the rest, a varint with the size of the text, a
 varint with the number of literals (64 or more), a varint with the size of
-the code and the code; then a varint with the size of the packed stream of
+the code and the code; with flag 32 a varint with the size of the rest without
+the places, a varint with the size of the code of these and that code; then a
+varint with the size of the packed stream of
 the rest, that stream, and the packed stream of the text to the end, each
-with its own byte 0. Neither stream holds a region of kind 18, 19, 20 or 24
+with its own byte 0; with flag 16 the first of them is the last, and holds the
+rest and then the text, for a document whose words stand in the rest too, as in
+an archive with its source: the encoder does so with `-smax` where a tenth of
+the text's strings of 14 letters do. Neither stream holds a region of kind 18, 19, 20 or 24
 itself; either may be of kind 21, 22 or 23, and the stream inside a kind 18
 or 20 region may be of kind 24 (and so may the stream inside a kind 25
 region). The code is one stream of the range coder of
@@ -3553,6 +3616,28 @@ of the Silesia corpus, a PDF document set by TeX without compression,
 less than half the time; on 48 PDF files of one Mac (25.8 MB) the automatic
 coding packs 0.95% smaller (11 files smaller, by up to 15.5%) and `-x -m4`
 0.07% smaller, in about a tenth more time to pack.
+
+*Places that follow from the dots of a printer (flag 32).* A program that
+typesets for a printer, and whose pages another one turns into PDF, leaves
+every word and every piece of one as a string of its own, with a move between
+them: `(the)Tj 17.04 0 Td (tide)Tj 21.6 0 Td (w)Tj`. These numbers are then
+most of the rest. Yet every place is a whole number of the printer's dots, the
+move starts where the last string started, so that most of it is that string's
+width, which `/Widths` tells, and what remains is a space or a kern. A kern is
+the same wherever its two letters meet, and the spaces of a line are stretched
+alike. [src/pdf_moves.hpp](src/pdf_moves.hpp) is the definition: both sides
+follow the pen in whole numbers, from the widths, the font, its size, the size
+of a dot and where the dots begin, and only what does not follow is told: where
+a line starts, how many dots a space has where the line does not say, a kern
+that is new, which strings are joined by the same operators, and by how few
+units a place missed its numerals. The operands of these `Td` and `Tm` leave
+the rest, and between joined strings the operators do too. A document takes
+part when 64 places or more are found, four of five of them exact, and when
+their code is less than a tenth of what it takes out; the encoder puts them
+back once and compares. It is rare (documents made with one version of
+Ghostscript; 3 of 1,185 on one Mac), and there it is much: a German course of
+371 KB packs with `-smax` to 68,490 bytes instead of 104,022, an article of 210
+KB to 37,883 instead of 51,943.
 
 **Samples (kind 22).** Byte 0 is 17 (byte codes and code regions) whatever the
 coding, and the table holds one region of kind 22, the whole unpacked data.

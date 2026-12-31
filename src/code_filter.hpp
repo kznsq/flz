@@ -99,6 +99,7 @@ enum class CodeKind : std::uint8_t {
     kDatabases = 34, // an input whose SQLite databases are opened into columns (database_coding.hpp), the only region
     kGenerated = 35, // an input whose strings made by a generator of random numbers are replaced by their seeds (generated_coding.hpp), the only region
     kNumberTables = 36, // tables of numbers, each stretch of the input coded by its own layout and by earlier tables (number_table_coding.hpp), the only region
+    kTarOrder = 37, // a tar archive whose files are sorted by kind (tar_coding.hpp), the only region
 };
 
 // Kinds of regions that come only with each other: parts of photographs and images.
@@ -1123,7 +1124,7 @@ inline bool read_code_regions(std::span<const std::uint8_t> in, std::size_t& at,
             return false;
         const std::uint8_t kind = in[at++];
         std::uint64_t gap = 0, length = 0;
-        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kNumberTables) ||
+        if (kind < static_cast<std::uint8_t>(CodeKind::kArm64) || kind > static_cast<std::uint8_t>(CodeKind::kTarOrder) ||
             !read_varint(in, at, gap) || !read_varint(in, at, length) || length == 0 || gap > size - end ||
             length > size - end - gap)
             return false;

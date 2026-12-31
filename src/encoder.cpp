@@ -50,6 +50,7 @@
 #include "pdf_text_coding.hpp"
 #include "database_coding.hpp"
 #include "generated_coding.hpp"
+#include "tar_coding.hpp"
 #include "gif_coding.hpp"
 #include "number_coding.hpp"
 #include "number_table_coding.hpp"
@@ -4678,7 +4679,7 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
         const ProgressShares told_words(told[0], {alone ? 1 : 0, primed ? 1 : 0});
         // The word code of a version, after the primer or not.
         const auto words_of = [&](std::uint8_t of, bool after, std::vector<std::uint8_t>* without_table = nullptr) {
-            return encode_words(input, kScaleBySize, of, memory, slowest, after, true, true, without_table, told_words[after ? 1 : 0]);
+            return encode_words(input, kScaleBySize, of, memory, slowest, after, true, true, without_table, told_words[after ? 1 : 0], slowest);
         };
         // The word code, the smaller of the two for a text that is coded both
         // ways; empty when no tables are small enough.
@@ -4713,7 +4714,7 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
             using Code = std::vector<std::uint8_t>;
             const auto with_table = [&](bool after, Code& without) {
                 Code code = words_of(word_detail::kTableVersion, after, &without);
-                if (code.empty() || code[0] != word_detail::kTableVersion)
+                if (code.empty() || (code[0] != word_detail::kTableVersion && code[0] != word_detail::kReadTableVersion))
                     code.clear();
                 return code;
             };
@@ -5938,8 +5939,18 @@ std::vector<std::uint8_t> encode_pdf_text(std::span<const std::uint8_t> input, c
         if ((t.flags & kPdfTextFollowed) != 0 && !fits())
             t.unfollow();
         if (t.literals != 0 && fits()) {
-            const std::int64_t time = time_of();
-            const std::uint64_t memory = memory_of();
+            std::int64_t time = time_of();
+            std::uint64_t memory = memory_of();
+            // The places that the strings are moved to, where they follow from the letters' widths.
+            if (PdfMoves moves = take_pdf_moves(t.rest, t.mark, t.text, t.member_starts); moves.taken != 0) {
+                const std::int64_t longer = time + static_cast<std::int64_t>(moves.taken) * unpack_time::kPdfMove;
+                const std::uint64_t larger = memory + unpack_memory::pdf_moves(t.literals, moves.rest.size());
+                if (pace == nullptr || (longer <= pace->left() && pace->memory_fits(larger))) {
+                    t.take(std::move(moves));
+                    time = longer;
+                    memory = larger;
+                }
+            }
             const ProgressShares shares(options.progress, {work_of(options, t.rest.size()), work_of(options, t.text.size()), work_of(options, input.size())});
             // Under a pace, the input as it is gets a copy of it; the text and
             // then the rest share the time that is left after the text's own.
@@ -5966,6 +5977,12 @@ std::vector<std::uint8_t> encode_pdf_text(std::span<const std::uint8_t> input, c
                 }
                 const Holding others(parts, text_share);
                 rest = encode_samples(t.rest, inner, both_ways, parts);
+            } else if (options.time_allowed == kNoTimeLimit && shares_letters(t.text, t.rest)) {
+                // Where other files say what the documents say, one coder reads it all.
+                t.flags |= kPdfTextJoined;
+                std::vector<std::uint8_t> both = t.rest;
+                both.insert(both.end(), t.text.begin(), t.text.end());
+                rest = encode_samples(both, inner, both_ways);
             } else {
                 auto text = std::async(std::launch::async, [&] { return encode_input(t.text, text_options, true); });
                 rest = encode_samples(t.rest, inner, both_ways);
@@ -6748,6 +6765,25 @@ std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, c
     return out;
 }
 
+// A tar archive (tar_coding.hpp): the stream of the archive with its files
+// sorted by kind, after the table that says how they were. For the smallest
+// code only, where nothing limits unpacking.
+std::vector<std::uint8_t> encode_archive(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
+{
+    if (pace == nullptr && options.time_allowed == kNoTimeLimit && options.member_starts.size() <= 1 && may_transform(input, options)) {
+        const TarTransform t = sort_tar(input);
+        if (!t.transformed.empty()) {
+            const std::vector<std::uint8_t> packed = encode_programs(t.transformed, options, both_ways, pace);
+            std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
+            write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kTarOrder}});
+            write_tar_table(out, t.table);
+            out.insert(out.end(), packed.begin(), packed.end());
+            return out;
+        }
+    }
+    return encode_programs(input, options, both_ways, pace);
+}
+
 // ZIP and gzip files (zip_coding.hpp): the stream of the input with the
 // deflate data of its members decompressed in place, after the table that
 // writes them again; the transformed input is coded the same way, looking
@@ -6790,7 +6826,7 @@ std::vector<std::uint8_t> encode_members(std::span<const std::uint8_t> input, co
             return out;
         }
     }
-    return encode_programs(input, options, layer > 0, pace);
+    return encode_archive(input, options, layer > 0, pace);
 }
 
 // The packed stream of `input` with the slices of its H.264 videos coded by

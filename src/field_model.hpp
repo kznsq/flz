@@ -1070,7 +1070,7 @@ private:
     static constexpr int kNoStep = 200;  // errors up to this, of 32768, leave the weights of a model with `runs` as they are
     static_assert((kExpected == 6 || kExpected == 14) && kContexts % 8 == 0);
     static_assert(kSettings.node_fields == 0 || kFields % kSettings.node_fields == 0);
-    static_assert(kSettings.others <= 6 && (kFine || (kSettings.others == 0 && !kSettings.at_once)));
+    static_assert(kSettings.others <= 8 && (kFine || (kSettings.others == 0 && !kSettings.at_once)));
     static_assert(!kSettings.runs || (kFine && kSettings.at_once && !kSettings.advised && !kSettings.counted && kAll <= 64));
     static_assert(!kSettings.made || (kSettings.runs && kContexts >= 16));
     static_assert((kSettings.advised ? 1 : 0) + (kSettings.counted ? 1 : 0) + (kSettings.ranked ? 1 : 0) <= 1 && !(kSettings.advised && kExpected != 6));

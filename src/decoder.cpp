@@ -12,6 +12,7 @@
 #include "pdf_text_coding.hpp"
 #include "database_coding.hpp"
 #include "generated_coding.hpp"
+#include "tar_coding.hpp"
 #include "gif_coding.hpp"
 #include "number_coding.hpp"
 #include "number_table_coding.hpp"
@@ -694,12 +695,20 @@ bool is_object_table(std::span<const std::uint8_t> packed, std::size_t at)
     return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kObjects);
 }
 
+// Whether the region table at `at` is that of an archive whose files are
+// sorted by kind: one region, of kind kTarOrder.
+bool is_tar_table(std::span<const std::uint8_t> packed, std::size_t at)
+{
+    return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kTarOrder);
+}
+
 // Whether `inner`, the packed stream inside a transform, opens with the table
-// of a transform that only a ZIP table may stand before, or no other: of an
-// H.264 video, of ZIP members or of programs.
+// of a transform that only a ZIP table may stand before, that of an archive's
+// files, or no other: of an H.264 video, of ZIP members, of an archive's files
+// or of programs.
 bool holds_outer(std::span<const std::uint8_t> inner)
 {
-    return inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && (is_video_table(inner, 1) || is_zip_table(inner, 1) || is_program_table(inner, 1));
+    return inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && (is_video_table(inner, 1) || is_zip_table(inner, 1) || is_tar_table(inner, 1) || is_program_table(inner, 1));
 }
 
 // Whether `inner` opens with the table of sections sorted by kind.
@@ -1079,10 +1088,11 @@ void decode_databases(std::span<const std::uint8_t> packed, std::size_t at, std:
 
 // Unpacks into `output` an input whose PDF text was taken out of its drawing
 // operators (pdf_text_coding.hpp): the region table at `at` (its one region
-// must cover the whole output), the table with the code of the numbers, then
-// the packed streams of the rest and of the text, side by side, which may
-// hold the tables of samples, numbers or words but never that of a transform
-// of the whole input.
+// must cover the whole output), the table with the code of the numbers and
+// that of the places taken out of the rest, if there is one, then
+// the packed streams of the rest and of the text, side by side, or that of
+// both in one, which may hold the tables of samples, numbers or words but
+// never that of a transform of the whole input.
 void decode_pdf_text(std::span<const std::uint8_t> packed, std::size_t at, std::span<std::uint8_t> output)
 {
     std::vector<CodeRegion> regions;
@@ -1090,19 +1100,36 @@ void decode_pdf_text(std::span<const std::uint8_t> packed, std::size_t at, std::
     std::uint64_t rest_packed = 0;
     if (!read_code_regions(packed, at, output.size(), regions) || regions.size() != 1 || regions[0].kind != CodeKind::kPdfText ||
         regions[0].offset != 0 || regions[0].size != output.size() || !read_pdf_text_table(packed, at, output.size(), table) ||
-        !read_varint(packed, at, rest_packed) || rest_packed == 0 || rest_packed >= packed.size() - at)
+        !read_varint(packed, at, rest_packed) || rest_packed == 0 || rest_packed > packed.size() - at ||
+        ((table.flags & kPdfTextJoined) != 0) != (rest_packed == packed.size() - at))
         corrupt("bad PDF text table");
     const std::span<const std::uint8_t> rest_stream = packed.subspan(at, static_cast<std::size_t>(rest_packed));
     const std::span<const std::uint8_t> text_stream = packed.subspan(at + static_cast<std::size_t>(rest_packed));
     for (const auto& inner : {rest_stream, text_stream})
         if (holds_transform(inner) || holds_pdf_text(inner) || holds_gifs(inner) || holds_bitmaps(inner) || holds_generated(inner))
             corrupt("bad PDF text table");
-    std::vector<std::uint8_t> rest(static_cast<std::size_t>(table.rest_size)), text(static_cast<std::size_t>(table.text_size));
+    const auto put_back = [&](std::span<const std::uint8_t> rest, std::span<const std::uint8_t> text) {
+        std::vector<std::uint8_t> whole;
+        if ((table.flags & kPdfTextMoves) != 0) {
+            if (!put_back_pdf_moves(table.moves, rest, table.mark, text, static_cast<std::size_t>(table.rest_size), whole))
+                corrupt("PDF text does not fit the input");
+            rest = whole;
+        }
+        if (!restore_pdf_text(table, rest, text, output))
+            corrupt("PDF text does not fit the input");
+    };
+    if ((table.flags & kPdfTextJoined) != 0) {
+        std::vector<std::uint8_t> both(static_cast<std::size_t>(table.packed_rest + table.text_size));
+        decode_stream(rest_stream, both);
+        const std::span<const std::uint8_t> all(both);
+        put_back(all.first(static_cast<std::size_t>(table.packed_rest)), all.subspan(static_cast<std::size_t>(table.packed_rest)));
+        return;
+    }
+    std::vector<std::uint8_t> rest(static_cast<std::size_t>(table.packed_rest)), text(static_cast<std::size_t>(table.text_size));
     auto side = std::async(std::launch::async, [&] { decode_stream(text_stream, text); });
     decode_stream(rest_stream, rest);
     side.get();
-    if (!restore_pdf_text(table, rest, text, output))
-        corrupt("PDF text does not fit the input");
+    put_back(rest, text);
 }
 
 // Unpacks into `output` an input whose PDF zlib streams were decompressed in
@@ -1256,6 +1283,27 @@ void decode_programs(std::span<const std::uint8_t> packed, std::size_t at, std::
         corrupt("tables do not fit the input");
 }
 
+// Unpacks into `output` a tar archive whose files were sorted by kind
+// (tar_coding.hpp): the region table at `at` (its one region must cover the
+// whole output), the table of the groups, then the packed stream of the
+// archive in its new order, which never holds the table of an H.264 video, of
+// ZIP members or of another archive.
+void decode_tar(std::span<const std::uint8_t> packed, std::size_t at, std::span<std::uint8_t> output)
+{
+    std::vector<CodeRegion> regions;
+    TarTable table;
+    if (!read_code_regions(packed, at, output.size(), regions) || regions.size() != 1 || regions[0].kind != CodeKind::kTarOrder || regions[0].offset != 0 ||
+        regions[0].size != output.size() || !read_tar_table(packed, at, output.size(), table))
+        corrupt("bad table of an archive");
+    const std::span<const std::uint8_t> inner = packed.subspan(at);
+    if (inner.size() >= 3 && inner[0] == (kByteCodes | kCodeRegions) && (is_video_table(inner, 1) || is_zip_table(inner, 1) || is_tar_table(inner, 1)))
+        corrupt("bad table of an archive");
+    std::vector<std::uint8_t> sorted(output.size());
+    decode_stream(inner, sorted);
+    if (!restore_tar(table, sorted, output))
+        corrupt("the files do not fit the archive");
+}
+
 // Unpacks into `output` an input whose ZIP and gzip deflate members were
 // decompressed in place (zip_coding.hpp): the region table at `at` (its one
 // region must cover the whole output), the table of the members, then the
@@ -1350,6 +1398,12 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                 if (header_flags != (kByteCodes | kCodeRegions))
                     corrupt("bad ZIP table");
                 decode_zip(packed, start, output, 0);
+                return;
+            }
+            if (is_tar_table(packed, start)) {
+                if (header_flags != (kByteCodes | kCodeRegions))
+                    corrupt("bad table of an archive");
+                decode_tar(packed, start, output);
                 return;
             }
             if (is_video_table(packed, start)) {
@@ -1891,6 +1945,7 @@ const char* kind_name(CodeKind k)
     case CodeKind::kRules: return "numbers by rules";
     case CodeKind::kBitmaps: return "black-and-white pictures";
     case CodeKind::kGenerated: return "generated strings";
+    case CodeKind::kTarOrder: return "files sorted";
     case CodeKind::kNumberTables: return "tables of numbers";
     }
     return "regions";
@@ -1953,6 +2008,12 @@ std::string describe_stream(std::span<const std::uint8_t> s, std::uint64_t size,
                 return with_count(kind_name(k), entries.size()) + " > " + inner(transformed);
             break;
         }
+        case CodeKind::kTarOrder: {
+            TarTable t;
+            if (read_tar_table(s, at, size, t))
+                return with_count(kind_name(k), t.groups.size()) + " in " + std::to_string(t.count) + " groups > " + inner(size);
+            break;
+        }
         case CodeKind::kDatabases: {
             std::vector<DatabaseEntry> entries;
             if (read_database_table(s, at, size, transformed, entries))
@@ -2011,14 +2072,18 @@ std::string describe_stream(std::span<const std::uint8_t> s, std::uint64_t size,
             PdfTextTable t;
             std::uint64_t rest_packed = 0;
             if (read_pdf_text_table(s, at, static_cast<std::size_t>(size), t) && read_varint(s, at, rest_packed) && rest_packed <= s.size() - at) {
-                const std::string rest = describe_stream(s.subspan(at, static_cast<std::size_t>(rest_packed)), t.rest_size, depth + 1);
+                const bool joined = (t.flags & kPdfTextJoined) != 0;
+                const std::string head = with_count(kind_name(k), t.literals) + ((t.flags & kPdfTextFollowed) != 0 ? ", letter spacing followed" : "") + ((t.flags & kPdfTextMoves) != 0 ? ", places followed" : "");
+                const std::string rest = describe_stream(s.subspan(at, static_cast<std::size_t>(rest_packed)), t.packed_rest + (joined ? t.text_size : 0), depth + 1);
+                if (joined)
+                    return head + " > rest and text: " + rest;
                 const std::string text = describe_stream(s.subspan(at + static_cast<std::size_t>(rest_packed)), t.text_size, depth + 1);
-                return with_count(kind_name(k), t.literals) + ((t.flags & kPdfTextFollowed) != 0 ? ", letter spacing followed" : "") + " > rest: " + rest + "; text: " + text;
+                return head + " > rest: " + rest + "; text: " + text;
             }
             break;
         }
         case CodeKind::kWords:
-            return at < s.size() ? "words, version " + std::to_string(s[at]) + (s[at] == word_detail::kTableVersion ? ", with the books table" : "") : "words";
+            return at < s.size() ? "words, version " + std::to_string(s[at]) + (s[at] == word_detail::kTableVersion || s[at] == word_detail::kReadTableVersion ? ", with the books table" : "") : "words";
         case CodeKind::kTextApart: {
             TextTable t;
             if (read_text_table(s, at, static_cast<std::size_t>(size), t)) {

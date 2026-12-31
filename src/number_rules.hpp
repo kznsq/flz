@@ -36,6 +36,7 @@ namespace flz::detail::number_rules {
 
 using Real = SoftDouble;
 
+inline constexpr std::size_t kApartBack = 8;  // and that it may be a fixed distance from
 inline constexpr std::size_t kPast = 28;       // numbers back that a rule may take
 inline constexpr std::size_t kFar = 6000;      // bytes back that they may stand
 inline constexpr std::size_t kLongest = 32;    // bytes of a numeral that is followed
@@ -125,7 +126,7 @@ struct Number {
     Real e() const { return decimals == 0 ? Real() : Real(5) / power_of_ten(decimals + 1); }
 };
 
-enum Op : std::uint8_t { kTimes, kQuotient, kShare, kRest, kProduct, kSum, kDifference, kLeft, kSixty };
+enum Op : std::uint8_t { kTimes, kQuotient, kShare, kRest, kProduct, kSum, kDifference, kLeft, kSixty, kApart };
 
 struct Rule {
     Op op = kTimes;
@@ -152,12 +153,16 @@ struct Place {
     std::int32_t seen = 0, searched = 0, decimals = 0, strength = 0;
     std::vector<Rule> rules;
     std::vector<Near> near;
+    // Of the last whole number here: how far it was from each of the numbers before it, and where these stood.
+    std::array<std::int64_t, kApartBack> apart{};
+    std::array<std::uint64_t, kApartBack> apart_key{};
 };
 
 class Rules {
 public:
     // A table of 2^bits places; 0: nothing is followed.
-    explicit Rules(int bits) : shift_(64 - bits), places_(bits != 0 ? std::size_t{1} << bits : 0) {}
+    // With `apart`, a number may also be a fixed distance from one before it.
+    explicit Rules(int bits, bool apart = false) : shift_(64 - bits), apart_(apart), places_(bits != 0 ? std::size_t{1} << bits : 0) {}
     // The bits of the table for a text of `size` bytes, and the most bytes that the table takes.
     static int table_bits(std::size_t size) { return std::clamp(static_cast<int>(std::bit_width(size)) - 12, 8, 14); }
     static std::uint64_t bytes(int bits) { return bits != 0 ? (sizeof(Place) + kMostRules * sizeof(Rule) + kNears * sizeof(Near)) << bits : 0; }
@@ -432,6 +437,8 @@ private:
             return {};
         if (r.op == kTimes)
             return {a->v * (r.lo + r.hi).scaled(-1), a->v * (r.hi - r.lo).scaled(-1) + a->e() * r.hi, true};
+        if (r.op == kApart)
+            return {a->v + r.lo, Real(), true};
         const Number* const b = find(r.back[1], r.key[1]);
         if (b == nullptr)
             return {};
@@ -616,6 +623,9 @@ private:
                     r.lo = lo;
                     r.hi = hi;
                 }
+            } else if (r.op == kApart) {
+                if (!ok)
+                    r.lo = n.v - find(r.back[0], r.key[0])->v;
             } else if (r.op == kLeft) {
                 Real sum;
                 int count = 0;
@@ -630,6 +640,8 @@ private:
                 }
             }
         }
+        if (apart_ && n.decimals == 0 && n.whole != 0 && n.whole < std::uint64_t{1} << 40)
+            keep_apart(*p, n);
         std::erase_if(p->rules, [](const Rule& r) { return r.failed >= 2 && r.rate < 13107; });
         if (p->rules.size() > kKeptRules + (kMostRules - kKeptRules) / 2) {
             std::stable_sort(p->rules.begin(), p->rules.end(), [](const Rule& a, const Rule& b) { return a.rate > b.rate; });
@@ -639,6 +651,26 @@ private:
             return;
         ++p->searched;
         search(*p, n, half);
+    }
+    // Where the number is as far from one before it as the last time, that is a rule.
+    void keep_apart(Place& p, const Number& n) const
+    {
+        for (std::size_t b = 1; b <= kApartBack; ++b) {
+            const Number* const a = past(b);
+            const bool whole = a != nullptr && a->decimals == 0 && a->whole != 0 && a->whole < std::uint64_t{1} << 40;
+            const std::int64_t d = whole ? static_cast<std::int64_t>(n.whole) - static_cast<std::int64_t>(a->whole) : 0;
+            if (whole && p.apart_key[b - 1] == a->key && p.apart[b - 1] == d && d != 0 && p.rules.size() < kMostRules &&
+                std::none_of(p.rules.begin(), p.rules.end(), [&](const Rule& r) { return r.op == kApart && r.key[0] == a->key && r.back[0] == b; })) {
+                Rule r;
+                r.op = kApart;
+                r.back = {static_cast<std::uint8_t>(b)};
+                r.key = {a->key};
+                r.lo = n.v - a->v;
+                p.rules.push_back(r);
+            }
+            p.apart_key[b - 1] = whole ? a->key : 0;
+            p.apart[b - 1] = d;
+        }
     }
     // Looks among the numbers before `n` for rules that give it, and adds them to `p`.
     void search(Place& p, const Number& n, Real half) const
@@ -737,6 +769,7 @@ private:
     }
 
     int shift_;
+    bool apart_;
     std::vector<Place> places_;
     std::vector<Number> past_;
     std::vector<Guess> guesses_;

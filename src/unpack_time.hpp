@@ -42,6 +42,7 @@ inline constexpr std::int64_t kVideoByte = 570;      // a byte of slice data (vi
 inline constexpr std::int64_t kPngByte = 3;          // a byte of a PNG file's rows, for its filters and checks
 inline constexpr std::int64_t kPdfText = 82;         // a byte of the text of a PDF document taken out, put back with byte codes (pdf_text_coding.hpp)
 inline constexpr std::int64_t kPdfTextFollowed = 145;  // the same where the numbers follow from the lines (pdf_spacing.hpp)
+inline constexpr std::int64_t kPdfMove = 1000;       // a place that a string is moved to (pdf_moves.hpp)
 inline constexpr std::int64_t kDatabaseByte = 2;      // a byte of a database put together again (database_coding.hpp)
 inline constexpr std::int64_t kDatabaseValue = 20;    // and a value or a row of its tables,
 inline constexpr std::int64_t kSortedValue = 120;     // or of an index sorted again

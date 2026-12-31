@@ -41,11 +41,16 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <vector>
 
+#include "code_state.hpp"
 #include "decision_coding.hpp"
 #include "field_model.hpp"
 #include "number_rules.hpp"
+#include "names_in_scope.hpp"
+#include "text_alignment.hpp"
+#include "unused_numbers.hpp"
 #include "word_list.hpp"
 
 namespace flz::detail {
@@ -288,8 +293,20 @@ template <class... T> constexpr std::uint64_t mixed(T... values)
 
 inline constexpr std::size_t kMaxTokenBytes = 32;  // of a word or a separator
 inline constexpr int kClassBits = 9;               // of the class of a type that comes first
-inline constexpr field_detail::FieldSettings kTokenSettings{
-    .contexts = 32, .last_pace = 6, .first_pace = 200, .node_fields = 32, .by_choice = true, .field_in_contexts = false, .refiner_bits = 16, .fine = true, .others = 6, .first_weight = 800, .advised = true};
+// The size of the tables of the coder of bytes (TokenBytes) for a text of
+// `size` bytes. Four times the tables make 40 MB of a dictionary 0.6% smaller,
+// but do little for less text.
+inline int table_bits(std::size_t size, int scale)
+{
+    const int width = static_cast<int>(std::bit_width(size));
+    return std::clamp(width - 1, 10, 18 + std::clamp((width - 22) / 2, 0, 2) + std::min(scale, 0));
+}
+
+// `reads`: with what a reader of the text's structure knows (TokenBytes).
+constexpr field_detail::FieldSettings token_settings(bool reads)
+{
+    return {.contexts = reads ? std::size_t{40} : std::size_t{32}, .last_pace = 6, .first_pace = 200, .node_fields = 32, .by_choice = true, .field_in_contexts = false, .refiner_bits = 16, .fine = true, .others = reads ? std::size_t{7} : std::size_t{6}, .first_weight = 800, .advised = true};
+}
 
 // The fields of a text and what stood in each the last time: in markup what
 // follows a tag, by the tag's name; elsewhere, a line's cells, by how many of
@@ -372,29 +389,27 @@ private:
 
 // The coder of the bytes of tokens. Its text is that of the tokens as they
 // are coded: where a space may stand for a line break, the space.
-class TokenBytes {
+// With `kReads`, it also follows a repeat of the words alone past markup that
+// differs (text_alignment.hpp), the structure of source code (code_state.hpp),
+// the names in use there (names_in_scope.hpp), and columns in which each
+// number stands once (unused_numbers.hpp).
+template <bool kReads> class TokenBytes {
 public:
     // `is_word`: whether a byte may stand in a word, else in a separator.
     // `split`: a capital after a small letter starts a word.
     // Tables of 2^bits buckets per context, for a text of `size` bytes. With
     // `numbers`, the rules between the numbers are followed.
     TokenBytes(std::size_t size, int bits, const std::array<bool, 256>& is_word, bool split, Port& port, bool numbers = false)
-        : is_word_(is_word), split_(split), model_(bits, Handle{&port, &unseen_}), far_(20, place_bits(size)), middle_(9, place_bits(size)), near_(5, place_bits(size)),
-          rules_(numbers ? number_rules::Rules::table_bits(size) : 0)
+        : is_word_(is_word), split_(split), reader_(size), model_(bits, Handle{&port, &unseen_, names()}), far_(20, place_bits(size)), middle_(9, place_bits(size)), near_(5, place_bits(size)),
+          rules_(numbers ? number_rules::Rules::table_bits(size) : 0, kReads)
     {
         text_.reserve(size);
     }
 
-    // Four times the tables make 40 MB of a dictionary 0.6% smaller, but do little for less text.
-    static int table_bits(std::size_t size, int scale)
-    {
-        const int width = static_cast<int>(std::bit_width(size));
-        return std::clamp(width - 1, 10, 18 + std::clamp((width - 22) / 2, 0, 2) + std::min(scale, 0));
-    }
     static std::uint64_t bytes(std::size_t size, int bits, bool numbers = false)
     {
-        return field_detail::FieldModel<false, kTokenSettings, Handle>::bytes(bits) + (std::uint64_t{12} << place_bits(size)) + size +
-               number_rules::Rules::bytes(numbers ? number_rules::Rules::table_bits(size) : 0);
+        return Model::bytes(bits) + (std::uint64_t{12} << place_bits(size)) + size +
+               number_rules::Rules::bytes(numbers ? number_rules::Rules::table_bits(size) : 0) + (kReads ? Reader::bytes(size) : 0);
     }
 
     // From here on, before the first token: asks the list `words` (word_list.hpp) what comes next in a word.
@@ -487,16 +502,55 @@ private:
     struct Handle {
         Port* port;
         word_list::Unseen* unseen;
+        NamesInScope* names;
         int code(int bit, int chance)
         {
             bit = port->code(bit, chance);
             if (unseen->asked())
                 unseen->learn(bit, chance);
+            else if (kReads && names->asked())
+                names->learn(bit, chance);
             return bit;
         }
-        word_list::Unseen::Votes advice(std::uint32_t node, int left) { return unseen->asked() ? unseen->votes(node, left) : word_list::Unseen::Votes{}; }
+        word_list::Unseen::Votes advice(std::uint32_t node, int left) 
+        {
+            if (unseen->asked())
+                return unseen->votes(node, left);
+            if (kReads && names->asked()) {
+                const NamesInScope::Votes v = names->votes(node, left);
+                return {v.learned, v.counted, v.level};
+            }
+            return {};
+        }
         void finish() {}
     };
+    using Model = field_detail::FieldModel<false, token_settings(kReads), Handle>;
+    struct Reader {
+        explicit Reader(std::size_t size) : aligned(size) {}
+        static std::uint64_t bytes(std::size_t size) { return AlignedText::bytes(size) + CodeState::kBytes + NamesInScope::kBytes + sizeof(UnusedNumbers); }
+        void follow(std::uint8_t c, const std::vector<std::uint8_t>& text)
+        {
+            aligned.follow(c);
+            code.follow(c);
+            unused.follow(c);
+            names.follow(c, code, text);
+        }
+
+        AlignedText aligned;
+        CodeState code;
+        UnusedNumbers unused;
+        NamesInScope names;
+    };
+    struct NoReader {
+        explicit NoReader(std::size_t) {}
+    };
+    NamesInScope* names()
+    {
+        if constexpr (kReads)
+            return &reader_.names;
+        else
+            return nullptr;
+    }
     static constexpr int kEnd = 256;
     static constexpr std::size_t kNumberContexts = 28;  // the first of the four contexts that a number takes
     static constexpr std::uint32_t kEndValue = 128, kHighValue = 127;  // of a decision: the token ends; a byte of 127 and more in a word
@@ -598,15 +652,20 @@ private:
                     first = model_.expected[3].value + 1;
             }
         }
+        std::size_t mode = 0;
+        if constexpr (kReads)
+            mode = ask_reader(word, part, c1, state, first);
         model_.kind = (longest == 0 ? 0u : std::min(15u, 1 + std::min(longest, 32u) / 3)) * 4 + std::min<std::size_t>(part, 3);
         model_.choice = static_cast<std::size_t>(c1);
         const std::size_t starts = part == 0 ? 1 : 0, of_word = word ? 1 : 0;
-        model_.others = {static_cast<std::size_t>(c2) + 256 * starts + 512 * of_word,
+        const std::array<std::size_t, 7> others{static_cast<std::size_t>(c2) + 256 * starts + 512 * of_word,
                          first * std::size_t{4} + std::min(longest / 8, 3u) + 1024 * starts,
                          static_cast<std::size_t>(kinds_ & 0x7FF),
                          std::min<std::size_t>(column, 127) * 8 + std::min<std::size_t>(part, 7),
                          classes_[0] & 2047,
-                         static_cast<std::size_t>(up) * 2 + of_word};
+                         static_cast<std::size_t>(up) * 2 + of_word,
+                         (mode * 2 + of_word) * 4 + std::min<std::size_t>(part, 3)};
+        std::copy_n(others.begin(), model_.others.size(), model_.others.begin());
         const std::size_t field = (word ? 16u : 0u) + field_detail::class_of(c1) * 2 + (part > 1 ? 1u : 0u);
         std::uint32_t c = model_.template code<true>(field, 8, now == kEnd ? kEndValue : std::min(static_cast<std::uint32_t>(now), kHighValue));
         if (c == kEndValue)
@@ -616,10 +675,57 @@ private:
                 h = mixed(h, 77);
             model_.expected = {};
             unseen_.pass();
+            if constexpr (kReads)
+                reader_.names.pass();
             c = 128 | model_.code(field, 7, static_cast<std::uint32_t>(now) & 127);
         }
         follow_byte(static_cast<std::uint8_t>(c));
         return static_cast<int>(c);
+    }
+    // Before a byte, gives the model what the reader knows: eight contexts and
+    // up to two expected values, of which `first` tells the surest. Returns
+    // the kind of place in source code, below 256.
+    std::size_t ask_reader(bool word, std::size_t part, std::uint64_t c1, std::uint64_t state, std::uint32_t& first)
+    {
+        constexpr std::size_t k = 32;  // the first of the eight
+        Reader& r = reader_;
+        const auto goes_on = [&](std::uint8_t b) { return is_word_[b] == word && !(split_ && word && part > 0 && b >= 'A' && b <= 'Z' && c1 >= 'a' && c1 <= 'z'); };
+        const AlignedText::Says likely = r.aligned.says();
+        const std::uint64_t own = r.aligned.found() ? r.aligned.own_gap() : 0, byte = static_cast<std::uint64_t>(likely.byte + 1), gap = r.aligned.gap();
+        model_.context[k] = mixed(200, gap, own, state);
+        model_.context[k + 1] = mixed(201, byte, static_cast<std::uint64_t>(likely.trust + 1), state);
+        model_.context[k + 2] = mixed(202, byte, word_, state);
+        model_.context[k + 3] = mixed(203, byte, gap, own, state);
+        model_.context[k + 4] = mixed(204, byte, c1, own, state);
+        if (likely.trust >= 0)
+            if (const std::size_t slot = model_.expected[4].trust < 0 ? 4 : 3; model_.expected[slot].trust < 0) {
+                const auto b = static_cast<std::uint8_t>(likely.byte);
+                model_.expected[slot] = {goes_on(b) ? std::min<std::uint32_t>(b, kHighValue) : kEndValue, likely.trust};
+            }
+        const auto in = static_cast<std::uint64_t>(r.code.mode());
+        if (in != 0) {
+            model_.context[k + 5] = mixed(210, in, word_, words_[0]);
+            model_.context[k + 6] = mixed(213, in, word_, c1);
+            model_.context[k + 7] = mixed(215, in, word_, separator_);
+        } else {
+            model_.context[k + 5] = r.code.in_field() ? mixed(211, r.code.object(), word_) : mixed(212, r.code.call(), r.code.before(), word_);
+            model_.context[k + 6] = mixed(214, r.code.call(), c1, word_, words_[0]);
+            model_.context[k + 7] = mixed(216, r.code.statement(), r.code.before(), word_);
+        }
+        // Inside code the names in use are asked before the list of words.
+        r.names.ask(word, part, kEndValue, [&](std::uint8_t b) { return is_word_[b] && !(split_ && part > 0 && b >= 'A' && b <= 'Z' && c1 >= 'a' && c1 <= 'z'); }, r.code, text_);
+        if (r.names.asked()) {
+            unseen_.pass();
+            model_.context[k + 6] = mixed(231, r.names.likely(), word_, state);
+            model_.context[k + 7] = mixed(230, r.names.likely(), state);
+        }
+        if (const UnusedNumbers::Says next = r.unused.says(); word && next.trust >= 0) {
+            model_.expected[4] = {static_cast<std::uint32_t>(next.byte), next.trust};
+            first = model_.expected[4].value + 1;
+            model_.context[k + 6] = mixed(221, r.unused.context(), word_);
+            model_.context[k + 7] = mixed(220, r.unused.context());
+        }
+        return static_cast<std::size_t>(in) * 32 + (in == 0 ? r.code.depth() * 8 + r.code.before() : 0);
     }
     // Letters small and large, digits, spaces, line ends, brackets, marks of a sentence, all others.
     static std::uint64_t kind_of(std::uint8_t c)
@@ -665,6 +771,8 @@ private:
         }
         text_.push_back(c);
         rules_.follow(c);
+        if constexpr (kReads)
+            reader_.follow(c, text_);
         fields_.follow(text_, c);
         const std::size_t here = text_.size();
         if (c == '\n') {
@@ -686,7 +794,8 @@ private:
     word_list::Unseen unseen_;
     std::uint32_t new_word_ = 3277;                        // the chance, of 65536, that a word is one of the list that has not come
     std::array<std::uint32_t, 2> capital_{13107, 52429};  // that such a word starts with a capital letter: inside a sentence, at its start
-    field_detail::FieldModel<false, kTokenSettings, Handle> model_;
+    [[no_unique_address]] std::conditional_t<kReads, Reader, NoReader> reader_;
+    Model model_;
     std::vector<std::uint8_t> text_;
     field_detail::Match far_, middle_, near_;
     std::uint64_t word_ = 0, letters_ = 0;      // of the word so far, and with its letters all small
@@ -704,6 +813,31 @@ private:
     bool leading_ = true;
     std::array<std::uint32_t, 4> classes_{0xffff, 0xffff, 0xffff, 0xffff};  // of the tokens before
     std::array<std::uint32_t, 2> last_told_{};
+};
+
+// The one of the two coders of bytes that a code is made with.
+class BytesCoder {
+public:
+    BytesCoder(std::size_t size, int bits, const std::array<bool, 256>& is_word, bool split, Port& port, bool numbers, bool reads)
+    {
+        if (reads)
+            reading_ = std::make_unique<TokenBytes<true>>(size, bits, is_word, split, port, numbers);
+        else
+            plain_ = std::make_unique<TokenBytes<false>>(size, bits, is_word, split, port, numbers);
+    }
+    static std::uint64_t bytes(std::size_t size, int bits, bool numbers, bool reads)
+    {
+        return reads ? TokenBytes<true>::bytes(size, bits, numbers) : TokenBytes<false>::bytes(size, bits, numbers);
+    }
+    void ask_word_list(const word_list::List& words) { reading_ ? reading_->ask_word_list(words) : plain_->ask_word_list(words); }
+    std::size_t matched(bool word) { return reading_ ? reading_->matched(word) : plain_->matched(word); }
+    void code(bool word, std::string& token, bool reading) { reading_ ? reading_->code(word, token, reading) : plain_->code(word, token, reading); }
+    std::uint32_t code_class(bool word, std::uint32_t cls) { return reading_ ? reading_->code_class(word, cls) : plain_->code_class(word, cls); }
+    void follow(std::uint32_t cls) { reading_ ? reading_->follow(cls) : plain_->follow(cls); }
+
+private:
+    std::unique_ptr<TokenBytes<false>> plain_;
+    std::unique_ptr<TokenBytes<true>> reading_;
 };
 
 // A new block starts at the first token after this many bytes of text.
