@@ -14435,6 +14435,99 @@ void test_number_tables(const fs::path& dir)
     }
 }
 
+// Maps of the parts of data coded by records: parts with rows of their own
+// are found and make the code smaller; any map comes back, whatever it says of
+// whatever data, and damaged ones are refused or give other data.
+void test_record_maps()
+{
+    namespace d = flz::detail;
+    using d::LayoutKind;
+    using d::RecordLayout;
+    using d::RecordMap;
+    using d::RecordPart;
+    std::mt19937 rng(83);
+    // Tables with records of different lengths, one behind the other, and a picture with long rows.
+    Bytes mixed = table_of_records(1500, 24, 1);
+    const std::size_t second = mixed.size();
+    for (const Bytes& part : {table_of_records(4000, 7, 2), table_of_records(1200, 24, 3)})
+        mixed.insert(mixed.end(), part.begin(), part.end());
+    const std::size_t picture = mixed.size();
+    Bytes above(300);  // a picture that only its rows foresee
+    for (std::uint8_t& v : above)
+        v = static_cast<std::uint8_t>(rng());
+    for (std::uint32_t y = 0; y < 100; ++y)
+        for (std::uint8_t& v : above)
+            mixed.push_back(v = static_cast<std::uint8_t>(v + rng() % 2));
+    const std::size_t words = mixed.size();
+    const Bytes text = generated_text(20000, 9);
+    mixed.insert(mixed.end(), text.begin(), text.end());
+    const int bits = d::record_detail::table_bits(mixed.size());
+    const RecordLayout base{LayoutKind::kFixed, 24, 0};
+    const d::record_detail::RowCosts costs = d::record_detail::row_costs(mixed, 24);
+    const RecordMap rows = d::record_detail::cheapest_rows(costs), some_plain = d::record_detail::with_plain_parts(rows, costs, 24);
+    const auto part_at = [](const RecordMap& map, std::size_t place) {
+        const auto after = std::find_if(map.begin(), map.end(), [&](const RecordPart& p) { return p.begin > place; });
+        return after == map.begin() ? RecordPart{} : *(after - 1);
+    };
+    CHECK(part_at(rows, second / 2).row % 24 == 0 && part_at(rows, second + 14000).row % 7 == 0 && part_at(rows, picture + 15000).row % 300 == 0);
+    CHECK(!part_at(some_plain, second / 2).plain && part_at(some_plain, words + 10000).plain);
+    const Bytes without = d::encode_records(mixed, base, bits, false), with = d::encode_records(mixed, base, bits, false, rows);
+    CHECK(with.size() * 100 < without.size() * 97);
+    CHECK(d::describe_records(without) == "records of 24 bytes" && d::describe_records(with) == "records of 24 bytes, in parts");
+    const auto comes_back = [](const Bytes& input, const Bytes& code) {
+        Bytes back(input.size(), 0x55);
+        return d::decode_records(code, back) && back == input;
+    };
+    // What the encoder does not find, too: any parts over any data.
+    Bytes sparse(mixed.begin(), mixed.begin() + 9000);
+    sparse.insert(sparse.begin() + 5000, 3000, 0);
+    for (const Bytes& input : {Bytes(1, 7), Bytes(3, 0), Bytes(sparse), generated_text(9000, 5)})
+        for (int trial = 0; trial < 12; ++trial) {
+            RecordMap map;
+            for (std::size_t at = trial % 3 == 0 ? 0 : rng() % input.size(); at < input.size(); at += 1 + rng() % (trial % 2 == 0 ? 2000 : 40)) {
+                constexpr std::array<std::uint32_t, 8> kRows{0, 0, 1, 2, 7, 300, 5000, d::record_detail::kMaxRow};
+                map.push_back({.begin = at, .row = kRows[rng() % 8], .kind = trial == 5 ? d::record_detail::kMaxKinds - 1 : rng() % 4, .picture = rng() % 2 == 0, .block = rng() % 2 == 0, .plain = rng() % 2 == 0});
+            }
+            const Bytes written = d::encode_map(map);
+            RecordMap read;
+            std::size_t at = 0;
+            CHECK(d::decode_map(written, at, input.size(), read) && at == written.size() && read == map);
+            const RecordLayout layout = trial % 4 == 0 ? RecordLayout{} : trial % 4 == 1 ? RecordLayout{LayoutKind::kAfterByte, 0, 10} : base;
+            const Bytes code = d::encode_records(input, layout, d::record_detail::kMinTableBits, trial % 2 == 0, map);
+            CHECK(comes_back(input, code));
+            for (int damage = 0; damage < 6; ++damage) {
+                Bytes bad = code;
+                bad[rng() % std::min<std::size_t>(bad.size(), damage < 4 ? 40 : bad.size())] ^= static_cast<std::uint8_t>(1u << rng() % 8);
+                if (damage == 5)
+                    bad.resize(rng() % bad.size());
+                Bytes back(input.size());
+                (void)d::decode_records(bad, back);
+            }
+        }
+    for (std::size_t at = 0; at < with.size(); at += at < 80 ? 1 : 2003) {
+        Bytes bad(with.begin(), with.begin() + static_cast<std::ptrdiff_t>(at)), back(mixed.size());
+        CHECK(!d::decode_records(bad, back) || back != mixed);
+    }
+    // No map within a map.
+    {
+        const Bytes list = d::encode_map(rows);
+        Bytes nested = d::encode_records(list, {}, d::record_detail::kMinTableBits, false, {RecordPart{.begin = 0, .row = 2, .kind = 1}}), out;
+        d::write_varint(out, list.size());
+        d::write_varint(out, nested.size());
+        out.insert(out.end(), nested.begin(), nested.end());
+        RecordMap read;
+        std::size_t at = 0;
+        CHECK(!d::decode_map(out, at, mixed.size(), read));
+    }
+    flz::CompressOptions smallest;
+    smallest.xz_speed = true;
+    smallest.time_allowed = flz::kNoTimeLimit;
+    const Bytes packed = flz::compress(mixed, smallest);
+    CHECK(flz::decompress(packed) == mixed && flz::compress(mixed, smallest) == packed);
+    CHECK(flz::describe(packed).ends_with("in parts") || flz::describe(packed) == "tables of numbers");
+    check_damage(packed, mixed, 60, 43);
+}
+
 // Data coded by its place in records: the layouts found, every layout over
 // inputs of any size and kind, runs of zeros left out, and tables of records
 // through the slowest coding, whole and damaged.
@@ -14495,7 +14588,7 @@ void test_record_coding(const fs::path& dir)
     // As tables of numbers, records of one length may take less.
     const auto as_records = [](const Bytes& packed, const std::string& name) {
         const std::string how = flz::describe(packed);
-        if (how != name && how != "tables of numbers") {
+        if (how != name && how != name + ", in parts" && how != "tables of numbers") {
             std::fprintf(stderr, "a table is packed as \"%s\", not \"%s\"\n", how.c_str(), name.c_str());
             return false;
         }
@@ -15393,8 +15486,9 @@ void test_archive_parts()
     slowest.xz_speed = true;
     slowest.time_allowed = flz::kNoTimeLimit;
     fast.xz_speed = true;
-    // The coders that follow one length of records gain by the cuts, byte
-    // codes lose by them on these files; the smaller is kept.
+    // The coders that follow one length of records gain by the cuts, unless a
+    // map tells them of the parts; byte codes lose by them on these files. The
+    // smaller is kept.
     Bytes joined = scan;
     joined.insert(joined.end(), {1, 2, 3, 0, 0, 7});
     joined.insert(joined.end(), table.begin(), table.end());
@@ -15886,6 +15980,7 @@ int main(int argc, char* argv[])
         {"token cells", test_token_cells},
         {"tree search", [](const fs::path&) { test_tree_search(); }},
         {"far matches", [](const fs::path&) { test_far_matches(); }},
+        {"record maps", [](const fs::path&) { test_record_maps(); }},
         {"long repeats only", [](const fs::path&) { test_long_only(); }},
         {"empty command table", [](const fs::path&) { test_empty_command_table(); }},
         {"code filter", [](const fs::path&) { test_code_filter(); }},
