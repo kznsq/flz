@@ -31,7 +31,7 @@ it was made:
 
 * the *last step*: the instruction that wrote the register, with its number;
 * the *chain*: that instruction together with the origins of the registers it
-  read, one step back for Arm, and for x86 and Alpha as far back as it goes. The
+  read, one step back for Arm and Alpha, and for x86 as far back as it goes. The
   chains start anew after the return at the end of a function. A call ends
   those of the general registers that it may change; the register with its
   result starts from the function called.
@@ -43,7 +43,7 @@ from the chain of the register written last. The decoder keeps the same books on
 instructions it has decoded, so it knows every origin too, and nothing about
 them is stored.
 
-On x86 and Arm the origin also follows a value through memory: one that is stored
+The origin also follows a value through memory: one that is stored
 at a place of the stack and read again keeps its origin. A copy from one
 register to another keeps it as well. In Alpha code, a value loaded
 through the table of addresses is known by the name of its symbol, which is the
@@ -72,6 +72,9 @@ field, a mixer that learns as it codes joins:
 A call is coded as the place it leads to and not as a distance, so all calls of
 one function are the same number.
 
+* **the candidates**: for registers, places of the stack and the like, how likely
+  each one is, which the next section explains.
+
 **What to trust is known from the start**, for Arm and x86. A mixer begins with
 equal weights and has to find out which contexts are worth listening to, which
 costs the most where there is little code to learn from. That knowledge differs
@@ -80,10 +83,74 @@ learned after coding other programs, all free software compiled for this. They
 hold no piece of those programs: only how far to trust each context, in each
 field. The same weights serve 32-bit and 64-bit x86 code.
 
+## Which register, by what was done with it
+
+The origin tells what goes with a register. Which register an instruction names
+is a question of its own, and in code whose operations are known it is the
+largest one: the names of registers take a third of the packed code. A
+model that learns which *numbers* follow which learns little here. The compiler
+chose the number by what was free, and in the next function the same value lies
+elsewhere:
+
+```
+ldr  x8, [x0, #24]
+ldr  w9, [x0, #32]
+add  x?, x?, x?     ; which three?
+```
+
+Asked by what was done with them, the registers are easy to tell apart: `x8` and
+`w9` were written and nobody has read them yet, so they are what the sum is for;
+`x0` has been read twice already. So FLZ does not ask "which number comes after
+these?", but about each register in turn "is it this one?". What it knows of one
+is a list of facts: how the value in it came to be, how long ago it was
+written, how often it was read since and by what, which place it had when this
+operation chose last. For every fact it has learned how often a register of which
+that is true was the one. All facts together give each of the 32 registers its
+share of the chance, and these shares go to the mixer, bit by bit, beside all else
+that it hears.
+
+The same question works wherever a number is a name:
+
+| the number | the candidates | what is known of each |
+|---|---|---|
+| a register | all of its bank | what made its value, who read it, and when |
+| a place of the stack | those that the function used, and the ones next to them | what lies there, who put it there or took it, and when |
+| a distance from another pointer | those that came with pointers of the same origin | after which contexts it came, and how lately |
+| a function, a page, a constant, an address | those that came after the same contexts before | who named it, how long ago, and what was named before it |
+| an operation | all of Alpha's 64; for Arm, those that came after the same contexts | what the values that wait to be read were for the last time |
+| an entry of the table of addresses (Alpha) | the last ones, those after the same contexts in any program, and the first not used yet | its name, the kind of its value, and when it was used |
+
+What code names is thus known by its history and not by its number, as people do
+who read code: "the pointer that was just loaded", "the string after the last
+one".
+
+This page measured each of the parts below when it was built; the ranking came
+after all of them. The code alone, by the narrow models of `-x -m4` and by the
+wide ones of `-smax`, without the ranking and with it, and with the tables that
+hold several times as many contexts in the same memory:
+
+| code | bytes | `-x -m4` without | with | | `-smax` without | with | |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| Arm, 14 programs | 10,984,232 | 1,944,654 | 1,659,170 | -14.7% | 1,909,203 | 1,650,207 | -13.6% |
+| x86, 20 programs | 38,688,141 | 6,566,365 | 5,863,469 | -10.7% | 6,462,353 | 5,845,064 | -9.6% |
+| Alpha, 134 programs | 24,230,128 | 2,471,887 | 1,919,448 | -22.3% | 2,270,907 | 1,909,517 | -15.9% |
+
+The programs were not chosen for this: 14 for Arm in C, C++, Objective-C, Swift,
+Go and Rust (the first million bytes of code of each), 20 for x86 from Mac, Linux
+and Windows, whole. About two thirds of them were used to choose facts and
+contexts by trial, the others were not looked at until the end; those gained
+about a tenth less. For Alpha there is only one collection of programs at
+hand, the 134 in Mozilla's tar file, and parts of it served for the choice.
+
+It costs time: unpacking takes 1.6 to 1.9 times as long as without it, about 9 µs
+for an Arm instruction, 8 µs for an Alpha instruction and 3 µs for a byte of x86.
+So with `-sN`, which limits the time, FLZ may code a program without it.
+
 ## What else foresees code
 
-These things are known of 64-bit Arm code and of x86 code of 32 and 64 bits.
-Most of them follow what the code does, and some ask the program itself.
+These things are known of 64-bit Arm code and of x86 code of 32 and 64 bits, and
+the first three of Alpha code as well. Most of them follow what the code does,
+and some ask the program itself.
 
 * **The same with other registers.** A compiler writes the same piece of code
   many times and gives it other registers each time. The model looks for the last
@@ -144,7 +211,96 @@ Most of them follow what the code does, and some ask the program itself.
   distances; and the gap between two functions is filled up to a round address.
 
 For the strings and the tables, the rest of the program is unpacked before its
-code. Alpha code has none of these.
+code.
+
+## What programs for Alpha processors say of their code
+
+The programs of Tru64 UNIX have tables of their own kind, and these say more
+than most:
+
+* **What every function does with the stack.** So that an exception can leave a
+  function, the program has a record of 8 bytes for it: how much room it makes on
+  the stack and with which of its instructions, where it saves the return
+  address, which other registers it saves behind that, and with which instruction
+  this is done. With that the start of a function is all but known, as the
+  record leaves open only what the compiler moved in between; and so is its end,
+  which loads the same registers again in the same order. FLZ expects these
+  steps one after the other.
+* **Where a call leads.** Calls go through a register, which was loaded from a
+  table of addresses. The instruction also holds a hint, 14 bits that tell the
+  processor early where the call will probably lead. The linker made these from
+  the address in the table, so FLZ makes them again. Where the linker could not
+  know, as for a pointer to a function, it took the next multiple of 16 bytes,
+  and that is as easy to foresee.
+* **What a load is for.** The same table holds the addresses of data. FLZ codes
+  a load through it by the name of the symbol, which is the same in every library.
+
+## The tables that a linker made
+
+Beside its code, a library of Tru64 UNIX is mostly tables: names, symbols,
+addresses, relocations, descriptions of classes. The linker and the compiler
+made them from each other, by rules. Whoever knows the rules can make most of them
+again, and has to store only what the rules leave open:
+
+* **The order of the relocations** looks like noise. But the linker first wrote
+  them down in the order of the object files, and then sorted them by symbol,
+  with the quicksort of Version 7 Unix from 1979. This sort does not keep the
+  order of equal entries. It leaves them in an order that looks random and is
+  not: from the same list it always makes the same table. So FLZ makes the list
+  and sorts it with the same sort. To find that list when packing is a
+  puzzle, which FLZ solves by trying.
+* **Which words are relocated** is seen from the words: those that hold an
+  address.
+* **Tables of virtual functions** repeat the table of the base class, but with
+  functions of the new class where it has its own. The names say which: for
+  `Draw` of the class `Shape` stands `Draw` of the class `Circle`.
+* **The value of a symbol** is mostly the start of the next function or the next
+  address in its section. A symbol of another library has the address that this
+  library, unpacked before, gives it.
+* **The table of functions** says where each function starts, which is where the one
+  before it ends.
+
+What this saves on the 134 programs in Mozilla's tar file, in bytes:
+
+| Table | Unpacked | As bytes | From the rules |
+|---|---:|---:|---:|
+| names of the symbols | 3,915,136 | 273,747 | 218,834 |
+| functions, and what they do with the stack | 1,275,136 | 118,962 | 86,946 |
+| symbols and addresses | 2,992,624 | 156,161 | 24,535 |
+| data: classes, pointers, numbers | 4,059,744 | 495,264 | 318,347 |
+| relocations | 3,843,728 | 340,393 | 7,859 |
+| second table of symbols | 384,392 | 7,678 | 0 |
+
+## Tables of numbers that say the same thing twice
+
+What is left of the data is mostly numbers, and of these the largest part are
+tables that turn the characters of one set into those of another, say from a
+Japanese or Korean set to Unicode. They look like noise, but they are related:
+
+* **There and back.** Where a program can turn *a* into *b*, it mostly has a second
+  table that turns *b* into *a*. The first says that place 1,000 holds the number
+  21,335; so in the second, place 21,335 holds 1,000. FLZ finds such a pair by
+  itself, and foresees the second table from the first.
+* **Two tables with the same order.** Two sets of characters often list the same
+  characters in nearly the same order. What stands next to each other in one table
+  stands next to each other in the other.
+* **Lists of ranges.** To save room, a table leaves out what it has nothing for, and
+  a list says which characters it does have: from here to there, then from here
+  to there. Each range says where the next one begins in the table, and the
+  other table of the pair says which characters to expect.
+* **Every number once.** In such a table no number comes twice. The more of them
+  are gone, the fewer are left for the next place.
+
+The rest are records, and each stretch of the data has records of its own length:
+here pairs of numbers, there rows of 28 bytes. FLZ finds out where one stretch ends
+and the next begins. And it codes the highest byte of a number first, although Intel,
+Arm and Alpha processors store the lowest first: from the high part the
+low part is easier to foresee, not the other way round.
+
+None of this is about Alpha programs alone. The same tables are in the C library,
+in Python and in browsers, and data of other kinds, such as fonts, gains from the
+stretches alone. FLZ looks for both in all data that is packed with `-x -m4`,
+`-smax` or a high enough `-sN`.
 
 ## The other way round: function addresses in the data
 

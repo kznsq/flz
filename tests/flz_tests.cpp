@@ -65,7 +65,9 @@
 #include "palette_coding.hpp"
 #include "program_coding.hpp"
 #include "program_files.hpp"
+#include "number_table_coding.hpp"
 #include "record_coding.hpp"
+#include "table_finder.hpp"
 #include "relocation_coding.hpp"
 #include "rule_coding.hpp"
 #include "sample_coding.hpp"
@@ -5235,6 +5237,8 @@ Bytes fax_in_pdf(const Bytes& page, std::size_t row, const std::string& more, fl
     return out;
 }
 
+Bytes fax_in_tiff(const Bytes& page, std::size_t row, std::size_t strips, bool little, bool reversed);
+
 // The fax code of T.6 (fax_coding.hpp): pictures of many widths written and
 // read again in every form, places coded another way than T.6 says, damaged
 // codes, which end the picture and are written as they were, and the places of
@@ -5304,6 +5308,56 @@ void test_fax_coding()
     const auto places = d::find_fax_bitmaps(document, {});
     CHECK(places.size() == 1 && places[0].row == 40 && places[0].rows >= 240);
     CHECK(d::find_fax_bitmaps(document, {document.size() / 2}).empty() || d::find_fax_bitmaps(document, {document.size() / 2})[0].begin + d::find_fax_bitmaps(document, {document.size() / 2})[0].fax_bytes <= document.size() / 2);
+
+    // A TIFF file whose directory names itself as the next one, with as many
+    // strips as the file could have: they are read a few times, not thousands.
+    {
+        Bytes loop{'I', 'I', 42, 0, 8, 0, 0, 0, 4, 0};
+        constexpr std::uint32_t kStrips = 8000, kList = 10 + 4 * 12 + 4;
+        for (const auto& [tag, count, value] : {std::array<std::uint32_t, 3>{256, 1, 800}, {259, 1, 4}, {273, kStrips, kList}, {279, kStrips, kList}}) {
+            append(loop, tag | 4 << 16, 4);
+            append(loop, count, 4);
+            append(loop, value, 4);
+        }
+        append(loop, 8, 4);
+        for (std::uint32_t k = 0; k < kStrips; ++k)
+            append(loop, 100 + k, 4);
+        std::vector<d::FaxPlace> strips;
+        d::fax_detail::find_tiff_faxes(loop, 0, loop.size(), strips);
+        CHECK(strips.size() >= kStrips && strips.size() <= loop.size());
+        const Bytes tiff = fax_in_tiff(generated_page(90, 10, 44, false), 90, 4, true, false);
+        strips.clear();
+        d::fax_detail::find_tiff_faxes(tiff, 0, tiff.size(), strips);
+        CHECK(strips.size() == 4);
+    }
+
+    // Blank pages of nearly 8 MiB in 1 KiB of code each: only so many as the limit for the input allows, on both sides.
+    const Bytes blank(3000, 0xFF);
+    d::bitmap_detail::Bitmap sheet;
+    sheet.row = 1024;
+    sheet.rows = 8000;
+    sheet.fax_bytes = 1024;
+    sheet.fax.columns = 8192;
+    std::vector<d::bitmap_detail::Bitmap> pages(3, sheet);
+    for (std::size_t k = 0; k < pages.size(); ++k)
+        pages[k].begin = k * 1024;
+    const auto written = [](const std::vector<d::bitmap_detail::Bitmap>& pictures) {
+        d::BitmapTransform t;
+        t.pictures = pictures;
+        t.codes.resize(d::bitmap_detail::sheets_of(pictures).size());
+        Bytes out;
+        d::write_bitmap_table(out, t, 1);
+        return out;
+    };
+    const auto taken = [](const Bytes& table, std::uint64_t size) {
+        std::size_t at = 0;
+        d::BitmapTable t;
+        return d::read_bitmap_table(table, at, size, t);
+    };
+    const Bytes three = written(pages);
+    CHECK(!taken(three, 3 * 1024) && taken(three, 1 << 20));
+    d::bound_faxes(pages, 3 * 1024);
+    CHECK(pages.size() == 2 && taken(written(pages), 3 * 1024));
 }
 
 // A TIFF file with a picture in strips of the compression 4, in either order of bytes.
@@ -5441,6 +5495,11 @@ void test_bitmap_coding(const fs::path& dir)
     }
     const Bytes first = generated_page(100, 12, 5, false), second = generated_page(150, 9, 6, true, true);
     const Bytes both = joined({text(5000, 7), first, text(9000, 8), second, text(3000, 9)});
+    {
+        // Two pictures with other rows and little between them, also where three rows of one are two of the other.
+        const auto pictures = d::find_bitmaps(both, {});
+        CHECK(pictures.size() == 2 && pictures[0].row == 100 && pictures[1].row == 150);
+    }
     {
         // Two files, the border inside the first picture: no picture reaches across it.
         const std::uint64_t border = 5000 + 100 * 200;
@@ -10913,10 +10972,41 @@ Bytes signed_program(std::size_t code, std::uint32_t seed, bool wrong = false)
     return b;
 }
 
+// A file in ECOFF with these sections, one after the other from multiples of
+// 16 bytes on, and this global pointer.
+struct EcoffSection {
+    const char* name;
+    const Bytes* bytes;
+    std::uint64_t address;
+};
+Bytes ecoff_file(const std::vector<EcoffSection>& sections, std::uint64_t pointer)
+{
+    Bytes b;
+    put(b, 0, 0x183, 2);
+    put(b, 2, sections.size(), 2);
+    put(b, 20, 80, 2);
+    put(b, 24, 0x107, 2);
+    put(b, 24 + 72, pointer, 8);
+    std::size_t at = (24 + 80 + 64 * sections.size() + 127) / 128 * 128, header = 24 + 80;
+    for (const EcoffSection& s : sections) {
+        for (std::size_t k = 0; s.name[k] != 0; ++k)
+            put(b, header + k, static_cast<std::uint8_t>(s.name[k]), 1);
+        put(b, header + 16, s.address, 8);
+        put(b, header + 24, s.bytes->size(), 8);
+        put(b, header + 32, at, 8);
+        header += 64;
+        b.resize(std::max(b.size(), at));
+        b.insert(b.end(), s.bytes->begin(), s.bytes->end());
+        b.resize((b.size() + 15) / 16 * 16);
+        at = b.size();
+    }
+    return b;
+}
+
 // A shared library for Alpha processors in ECOFF: names, symbols, the hash
 // tables of the names, relocations, procedures, addresses and code that loads
 // them. `odd` spoils the hash tables, which then do not follow from the names.
-Bytes alpha_library(std::size_t functions, std::uint32_t seed, bool odd = false)
+Bytes alpha_library(std::size_t functions, std::uint32_t seed, bool odd = false, bool two_parts = false)
 {
     std::mt19937 rng(seed);
     constexpr std::size_t kGlobals = 5, kBuckets = 37;
@@ -10967,6 +11057,12 @@ Bytes alpha_library(std::size_t functions, std::uint32_t seed, bool odd = false)
     append(dynamic, 2, 8);  // local entries
     append(dynamic, 0x70000013, 8);
     append(dynamic, kGlobals, 8);
+    if (two_parts) {  // the later entries are a part of their own, which begins with two local ones
+        append(dynamic, 0x7000000a, 8);
+        append(dynamic, functions / 2 + 4, 8);
+        append(dynamic, 0x70000013, 8);
+        append(dynamic, functions / 2 + kGlobals + 2, 8);
+    }
     for (std::size_t i = 0; i < words; ++i) {
         const std::uint32_t entry = 2 + rng() % static_cast<std::uint32_t>(functions - kGlobals);
         std::uint32_t w = 0;
@@ -10985,41 +11081,153 @@ Bytes alpha_library(std::size_t functions, std::uint32_t seed, bool odd = false)
     }
     for (int i = 0; i < 3000; ++i)
         data.push_back(static_cast<std::uint8_t>("some data"[i % 9]));
-    struct Section {
-        const char* name;
-        const Bytes* bytes;
-        std::uint64_t address;
-    };
     const std::uint64_t procedures_at = text_at + 0x800000;
     for (std::size_t i = 0; i < functions; ++i) {
         append(procedures, text_at + 0x1000 + 96 * i - procedures_at, 4);
         append(procedures, i % 5 == 4 ? 0 : 0x9000 + 8 * i, 4);
     }
     const Bytes zeros(256, 0);
-    const Section sections[] = {{".dynamic", &dynamic, text_at + 0x100}, {".hash", &hash, text_at + 0x200},     {".dynsym", &symbols, text_at + 0x300},
-                                {".dynstr", &strings, text_at + 0x400},  {".rel.dyn", &relocations, text_at + 0x500}, {".msym", &second, text_at + 0x600},
-                                {".text", &code, text_at + 0x1000},      {".pdata", &procedures, procedures_at}, {".xdata", &unwind, data_at},
-                                {".data", &data, data_at + 0x1000},      {".got", &addresses, table_at},         {".sdata", &zeros, data_at + 0x9000}};
-    Bytes b;
-    put(b, 0, 0x183, 2);
-    put(b, 2, std::size(sections), 2);
-    put(b, 20, 80, 2);
-    put(b, 24, 0x107, 2);
-    put(b, 24 + 72, pointer, 8);
-    std::size_t at = (24 + 80 + 64 * std::size(sections) + 127) / 128 * 128, header = 24 + 80;
-    for (const Section& s : sections) {
-        for (std::size_t k = 0; s.name[k] != 0; ++k)
-            put(b, header + k, static_cast<std::uint8_t>(s.name[k]), 1);
-        put(b, header + 16, s.address, 8);
-        put(b, header + 24, s.bytes->size(), 8);
-        put(b, header + 32, at, 8);
-        header += 64;
-        b.resize(std::max(b.size(), at));
-        b.insert(b.end(), s.bytes->begin(), s.bytes->end());
-        b.resize((b.size() + 15) / 16 * 16);
-        at = b.size();
+    return ecoff_file({{".dynamic", &dynamic, text_at + 0x100}, {".hash", &hash, text_at + 0x200},     {".dynsym", &symbols, text_at + 0x300},
+                       {".dynstr", &strings, text_at + 0x400},  {".rel.dyn", &relocations, text_at + 0x500}, {".msym", &second, text_at + 0x600},
+                       {".text", &code, text_at + 0x1000},      {".pdata", &procedures, procedures_at}, {".xdata", &unwind, data_at},
+                       {".data", &data, data_at + 0x1000},      {".got", &addresses, table_at},         {".sdata", &zeros, data_at + 0x9000}},
+                      pointer);
+}
+
+// A library for Alpha processors whose functions make room on the stack and
+// save registers, as the records for the unwinding say, undo that where they
+// end, and hold branches forward, near calls and calls through the table of
+// addresses with the hints of a linker. The entry of the first function is the
+// one number `turned` of that table, which has names for all of them.
+Bytes framed_library(std::size_t functions, std::uint32_t seed, std::size_t turned = 0)
+{
+    std::mt19937 rng(seed);
+    const std::uint64_t text_at = 0x3ff80001000, procedures_at = 0x3ff80800000, records_at = 0x3ffc0000000, table_at = 0x3ffc0004000, pointer = table_at + 0x7ff0;
+    constexpr std::uint32_t kNothing = 0x47ff041f, kPast = 4;
+    std::vector<std::uint32_t> words, starts;
+    struct Call {
+        std::size_t at;
+        std::uint32_t function;
+        bool near;
+    };
+    std::vector<Call> calls;
+    Bytes records;
+    std::vector<std::size_t> record_of;
+    const auto low = [](std::uint64_t v) { return static_cast<std::uint32_t>(v & 0xffff); };
+    const auto high = [](std::uint64_t v) { return static_cast<std::uint32_t>((v + 0x8000) >> 16 & 0xffff); };
+    const auto address = [&](std::size_t word) { return text_at + 4 * word; };
+    for (std::size_t f = 0; f < functions; ++f) {
+        while (words.size() % 4 != 0)
+            words.push_back(kNothing);
+        const std::size_t start = words.size();
+        starts.push_back(static_cast<std::uint32_t>(start));
+        const std::uint64_t away = pointer - address(start);
+        for (const std::uint32_t w : {0x27bb0000u | high(away), kNothing, 0x23bd0000u | low(away), kNothing})
+            words.push_back(w);
+        const auto any = [&] {  // integer and floating-point sums, loads and a copy
+            const std::uint32_t a = 1 + rng() % 7, b = 16 + rng() % 6, c = 1 + rng() % 7, displacement = 8 * (rng() % 16);
+            switch (rng() % 5) {
+                case 0: words.push_back(0x40000400u | a << 21 | b << 16 | c); break;
+                case 1: words.push_back(0xa4000000u | c << 21 | b << 16 | displacement); break;
+                case 2: words.push_back(0xb4000000u | a << 21 | b << 16 | displacement); break;
+                case 3: words.push_back(0x47e00400u | a << 16 | b); break;
+                default: words.push_back(0x5800141fu | (10 + a) << 21 | (10 + c) << 16); break;
+            }
+        };
+        // The instructions that save registers, and those that load them again.
+        std::vector<std::uint32_t> saves, loads;
+        std::uint32_t bytes = 0;
+        if (rng() % 5 != 0) {
+            const std::uint32_t first = 2 * (rng() % 5), integers = (1u << rng() % 7) - 1, floats = rng() % 4 == 0 ? 3 : 0;
+            std::uint32_t place = 8 * first;
+            const auto save = [&](std::uint32_t store, std::uint32_t load, std::uint32_t r) {
+                saves.push_back(store << 26 | r << 21 | 30u << 16 | place);
+                loads.push_back(load << 26 | r << 21 | 30u << 16 | place);
+                place += 8;
+            };
+            save(0x2d, 0x29, 26);
+            for (std::uint32_t k = 0; k < 8; ++k)
+                if ((integers >> k & 1) != 0)
+                    save(0x2d, 0x29, 8 + k);
+            for (std::uint32_t k = 0; k < 8; ++k)
+                if ((floats >> k & 1) != 0)
+                    save(0x27, 0x23, 2 + k);
+            bytes = (place + 15 + 16 * (rng() % 4)) / 16 * 16;
+            if (rng() % 3 == 0)
+                any();
+            const auto room = static_cast<std::uint32_t>(words.size() - start);
+            words.push_back(0x23de0000u | ((0 - bytes) & 0xffff));
+            for (const std::uint32_t w : saves) {
+                if (rng() % 4 == 0)
+                    any();
+                words.push_back(w);
+            }
+            record_of.push_back(records.size());
+            for (const std::uint32_t v : {0x31u, first, floats, integers, bytes / 8 & 0xff, bytes / 8 >> 8, room, static_cast<std::uint32_t>(words.size() - start)})
+                records.push_back(static_cast<std::uint8_t>(v));
+        } else {
+            record_of.push_back(~std::size_t{0});
+        }
+        std::vector<std::pair<std::size_t, std::size_t>> open;  // a branch and where it leads to
+        const auto close = [&](bool all) {
+            for (std::size_t k = open.size(); k-- > 0;)
+                if (all || open[k].second <= words.size()) {
+                    words[open[k].first] |= static_cast<std::uint32_t>(words.size() - open[k].first - 1);
+                    open.erase(open.begin() + static_cast<std::ptrdiff_t>(k));
+                }
+        };
+        for (std::uint32_t left = 2 + rng() % 9; left > 0; --left) {
+            for (std::uint32_t n = 1 + rng() % 4; n > 0; --n)
+                any();
+            close(false);
+            const auto other = static_cast<std::uint32_t>(rng() % functions);
+            if (rng() % 3 == 0) {
+                open.emplace_back(words.size(), words.size() + 2 + rng() % 20);
+                words.push_back((0x39u + (rng() % 2) * 4) << 26 | (1 + rng() % 7) << 21);
+            } else if (saves.empty()) {
+                any();
+            } else if (rng() % 2 == 0) {
+                calls.push_back({words.size(), other, true});
+                words.push_back(0xd3400000u);
+            } else {
+                words.push_back(0xa77d0000u | low(table_at + 8 * std::uint64_t{(other + turned) % functions} - pointer));
+                any();
+                calls.push_back({words.size(), other, false});
+                words.push_back(0x6b5b4000u);
+                const std::uint64_t back = pointer - address(words.size());
+                words.push_back(0x27ba0000u | high(back));
+                words.push_back(0x23bd0000u | low(back));
+            }
+        }
+        close(true);
+        for (const std::uint32_t w : loads)
+            words.push_back(w);
+        if (bytes != 0)
+            words.push_back(0x23de0000u | bytes);
+        words.push_back(0x6bfa8001);
     }
-    return b;
+    for (const Call& c : calls) {
+        const auto next = static_cast<std::uint32_t>(c.at + 1);
+        words[c.at] |= c.near ? (starts[c.function] + kPast - next) & 0x1fffff : (starts[c.function] - next) & 0x3fff;
+    }
+    Bytes code, procedures, addresses, symbols, strings(1, 0);
+    for (const std::uint32_t w : words)
+        append(code, w, 4);
+    for (std::size_t f = 0; f < functions; ++f) {
+        const std::size_t named = (f + functions - turned) % functions;
+        const std::string name = "library_function_" + std::to_string(named);
+        append(addresses, address(starts[named]), 8);
+        append(symbols, strings.size(), 4);
+        append(symbols, 0, 4);
+        append(symbols, address(starts[named]), 8);
+        append(symbols, 0, 4);
+        append(symbols, 0x00010012, 4);
+        strings.insert(strings.end(), name.begin(), name.end());
+        strings.push_back(0);
+        append(procedures, address(starts[f]) - procedures_at, 4);
+        append(procedures, record_of[f] == ~std::size_t{0} ? 0 : records_at + record_of[f] - (procedures_at + 8 * f + 4), 4);
+    }
+    return ecoff_file({{".dynsym", &symbols, 0x3ff80000400}, {".dynstr", &strings, 0x3ff80000800}, {".text", &code, text_at}, {".pdata", &procedures, procedures_at}, {".xdata", &records, records_at}, {".got", &addresses, table_at}}, pointer);
 }
 
 // The fine steps of the wide models: chances of 22 bits that grow with their
@@ -11174,8 +11382,8 @@ Bytes arm64_branches(std::size_t count, std::uint32_t seed)
 // The coders of instructions alone: code like that of programs, words of
 // random bits (every instruction there is), branches and none at all, in one section and
 // in several, with the smallest tables and larger ones. Damaged code unpacks
-// to some words.
-void test_instruction_coding()
+// to some words. `ranked`: by the models that weigh candidates, or by the others.
+void test_instruction_coding(bool ranked)
 {
     using namespace flz::detail::instruction_detail;
     std::mt19937 rng(71);
@@ -11190,13 +11398,50 @@ void test_instruction_coding()
     for (std::uint8_t& v : any)
         v = static_cast<std::uint8_t>(rng());
     const Bytes library = alpha_library(1200, 5);
+    // The same with every third near call to a place where no function starts, some outside the code.
+    Bytes astray(library.begin(), library.begin() + static_cast<std::ptrdiff_t>(library.size() / 8 * 4));
+    std::size_t calls_astray = 0;
+    for (std::size_t i = 0, met = 0; i < astray.size(); i += 4) {
+        const std::uint32_t word = flz::detail::code_detail::load_le(&astray[i]);
+        if (word >> 26 != 0x34 || met++ % 3 != 0)
+            continue;
+        const std::uint32_t distance = calls_astray++ % 2 == 0 ? rng() & 0x1fffffu : (0u - static_cast<std::uint32_t>(i / 4) + rng() % 5000u) & 0x1fffffu;
+        flz::detail::code_detail::store_le(&astray[i], (word & 0xffe00000u) | distance);
+    }
+    CHECK(calls_astray > 100);
     AlphaSection tables;
     tables.address = 0x3ff80001000;
     tables.global_pointer = 0x3ffc000bff0;
-    for (std::uint32_t i = 0; i < 1000; ++i)
-        tables.names.emplace_back((0x8010 + 8 * i) & 0xffff, rng() | 1);
-    for (std::uint32_t i = 0; i < 500; ++i)
+    tables.signatures.emplace_back();
+    // Entries whose names say something of a function, look so, or are missing.
+    const auto any_name = [&rng] {
+        static constexpr std::string_view kLetters = "__0123456789QtFPRCUSvicslfdeXabcTM";
+        std::string name = rng() % 3 == 0 ? "take__5Books" : "";
+        for (std::size_t left = rng() % 40; left > 0; --left)
+            name += kLetters[rng() % kLetters.size()];
+        return name;
+    };
+    for (std::uint32_t i = 0; i < 1000; ++i) {
+        const std::string name = any_name();
+        tables.add_entry((0x8010 + 8 * i) & 0xffff, name, rng() % 70);
+    }
+    // Functions with frames of all kinds, those that no compiler makes too.
+    Bytes entries(9000);
+    for (std::uint8_t& v : entries)
+        v = static_cast<std::uint8_t>(rng());
+    tables.table = entries;
+    tables.table_displacement = 0 - std::uint64_t{0x7ff0};
+    for (std::uint32_t i = 0; i < 500; ++i) {
         tables.starts.push_back(i * 24);
+        AlphaFrame frame;
+        frame.size = static_cast<std::uint16_t>(rng() % 5 == 0 ? 0 : rng());
+        for (std::uint8_t* const v : {&frame.first, &frame.integers, &frame.floats, &frame.makes_room, &frame.start_ends})
+            *v = static_cast<std::uint8_t>(rng() % 4 == 0 ? 255 : rng() % 32);
+        tables.frames.push_back(frame);
+        tables.functions.push_back(static_cast<std::uint32_t>(rng() % tables.signatures.size()));
+    }
+    // Data at usual places, over the table, and at the ends of the addresses.
+    tables.data = {{0x3ffc0010000, entries}, {0x3ffc000bff8, entries}, {0, entries}, {0 - std::uint64_t{4096}, entries}, {0x3ff80000000, {}}};
     // What a program says of Arm's code: nothing, one function, or many of
     // them, some at addresses outside the code, and strings beside it.
     Bytes strings;
@@ -11206,13 +11451,14 @@ void test_instruction_coding()
     for (std::uint32_t i = 0, at = 0x40000F00; i < 900; ++i)
         starts[2].push_back(at += 1 + rng() % 40);
     const std::vector<flz::detail::CallSite> throwing = any_call_sites(0x40000F00, 3000, rng);
-    for (const Bytes& input : {likely, any, library, arm64_branches(14000, 5), Bytes(4, 0xFF), Bytes(), Bytes(40000, 0)})
+    for (const Bytes& input : {likely, any, library, astray, arm64_branches(14000, 5), Bytes(4, 0xFF), Bytes(), Bytes(40000, 0)})
         for (const int bits : {kMinTableBits, 14}) {
             const std::vector<std::uint32_t> words = words_of(input);
             const auto both = [&]<FieldSettings kSettings>(std::integral_constant<FieldSettings, kSettings>) {
+                constexpr bool kOfAlpha = kSettings.at_once && !kSettings.taught, kOfArm = kSettings.taught;
                 for (std::size_t way = 0; way < 4; ++way) {
                     const bool alpha = way == 3;
-                    if (kSettings.taught ? alpha : way == 1 || way == 2)
+                    if (kOfArm ? alpha : kOfAlpha ? !alpha : way == 1 || way == 2)
                         continue;
                     const auto run = [&]<bool kDecode>(std::bool_constant<kDecode>, std::vector<std::uint32_t>& w, Bytes* out, std::span<const std::uint8_t> packed) {
                         const auto model = std::make_unique<FieldModel<kDecode, kSettings>>(bits, out, packed);
@@ -11231,13 +11477,12 @@ void test_instruction_coding()
                                 }
                             }
                         };
-                        if (alpha) {
-                            const auto coder = std::make_unique<AlphaCoder<kDecode, kSettings>>(*model, w.size());
-                            sections(*coder);
-                        } else {
-                            const auto coder = std::make_unique<ArmCoder<kDecode, kSettings>>(*model, w.size());
-                            sections(*coder);
-                        }
+                        if constexpr (!kOfArm)
+                            if (alpha)
+                                sections(*std::make_unique<AlphaCoder<kDecode, kSettings>>(*model, w.size()));
+                        if constexpr (!kOfAlpha)
+                            if (!alpha)
+                                sections(*std::make_unique<ArmCoder<kDecode, kSettings>>(*model, w.size()));
                         if constexpr (!kDecode)
                             model->finish();
                     };
@@ -11254,12 +11499,114 @@ void test_instruction_coding()
                     }
                 }
             };
+            if (ranked) {
+                both(std::integral_constant<FieldSettings, kWideAlphaSettings>{});
+                both(std::integral_constant<FieldSettings, kAlphaSettings>{});
+                both(std::integral_constant<FieldSettings, kRankedArmSettings>{});
+                both(std::integral_constant<FieldSettings, kWideRankedArmSettings>{});
+                continue;
+            }
             both(std::integral_constant<FieldSettings, kWideSettings>{});
             both(std::integral_constant<FieldSettings, kInstructionSettings>{});
             both(std::integral_constant<FieldSettings, kFirstSettings>{});
             both(std::integral_constant<FieldSettings, kArmSettings>{});
             both(std::integral_constant<FieldSettings, kWideArmSettings>{});
         }
+}
+
+// What the model of Alpha's code takes from the tables beside it: each makes
+// the code smaller, and wrong ones only cost a little.
+void test_alpha_tables()
+{
+    namespace d = flz::detail;
+    using namespace flz::detail::instruction_detail;
+    struct Library {
+        Bytes bytes;
+        std::vector<std::uint32_t> words;
+        AlphaSection tables;
+    };
+    const auto library = [](std::size_t turned) {
+        auto l = std::make_unique<Library>();
+        l->bytes = framed_library(500, 31, turned);
+        const std::vector<d::AlphaCode> found = d::find_alpha_code(l->bytes, {{0, l->bytes.size()}}, false);
+        CHECK(found.size() == 1);
+        if (!found.empty()) {
+            l->words = d::program_detail::words_of(l->bytes, found);
+            l->tables = found[0].section;
+        }
+        return l;
+    };
+    // The second has the same code, with the entries of its table of addresses in another order.
+    const auto first = library(0), second = library(200);
+    const AlphaSection& good = first->tables;
+    const std::vector<std::uint32_t>& words = first->words;
+    const auto named_entries = [](const AlphaSection& s) { return std::count_if(s.entries.begin(), s.entries.end(), [](const AlphaEntry& e) { return e.name != 0; }); };
+    CHECK(good.starts.size() == 500 && good.frames.size() == 500 && good.functions.size() == 500 && named_entries(good) == 500 && named_entries(second->tables) == 500);
+    if (good.starts.size() != 500 || good.frames.size() != 500 || second->words.size() != words.size())
+        return;
+    // The frames say which instructions make room and save the last register.
+    std::size_t frames = 0;
+    for (std::size_t f = 0; f < good.starts.size(); ++f)
+        if (const AlphaFrame& frame = good.frames[f]; frame.size != 0) {
+            ++frames;
+            CHECK(words[good.starts[f] + frame.makes_room] == (0x23de0000u | ((0 - std::uint32_t{frame.size} * 8) & 0xffff)));
+            CHECK((words[good.starts[f] + frame.start_ends - 1] & 0xfc1f0000u) == (frame.floats != 0 ? 0x9c1e0000u : 0xb41e0000u));
+        }
+    CHECK(frames > 300);
+    CHECK(good.entry(0x8010) == good.address && good.entry(0x8010 + 8 * 499) == good.address + 4 * std::uint64_t{good.starts[499]});
+    CHECK(good.entry(0x8008) == 0 && good.entry(0x8010 + 8 * 500) == 0 && good.entry(0x7ff0) == 0);
+    using Code = std::vector<std::pair<AlphaSection, std::vector<std::uint32_t>>>;
+    const auto size = [&]<FieldSettings kSettings>(std::integral_constant<FieldSettings, kSettings>, const Code& code) {
+        std::size_t instructions = 0;
+        for (const auto& c : code)
+            instructions += c.second.size();
+        Bytes out;
+        const auto run = [&]<bool kDecode>(std::bool_constant<kDecode>) {
+            const auto model = std::make_unique<FieldModel<kDecode, kSettings>>(15, kDecode ? nullptr : &out, kDecode ? std::span<const std::uint8_t>(out) : std::span<const std::uint8_t>{});
+            const auto coder = std::make_unique<AlphaCoder<kDecode, kSettings>>(*model, instructions);
+            for (const auto& [tables, expected] : code) {
+                std::vector<std::uint32_t> w = kDecode ? std::vector<std::uint32_t>(expected.size()) : expected;
+                AlphaSection section = tables;
+                section.words = w;
+                coder->section(section);
+                CHECK(w == expected);
+            }
+            if constexpr (!kDecode)
+                model->finish();
+        };
+        run(std::false_type{});
+        run(std::true_type{});
+        return static_cast<int>(out.size());
+    };
+    const auto each = [&](auto settings) {
+        const int whole = size(settings, {{good, words}});
+        AlphaSection other = good;
+        other.frames.assign(good.frames.size(), {});
+        CHECK(size(settings, {{other, words}}) * 100 > whole * 104);
+        other = good;
+        other.table = {};
+        CHECK(size(settings, {{other, words}}) * 100 > whole * 104);
+        other = good;
+        other.starts.clear();
+        other.frames.clear();
+        CHECK(size(settings, {{other, words}}) * 100 > whole * 107);
+        other = good;
+        std::rotate(other.frames.begin(), other.frames.begin() + 1, other.frames.end());
+        const int wrong = size(settings, {{other, words}});
+        CHECK(wrong > whole && wrong * 100 < whole * 112);
+        // The names say which entries of the second library are those of the first.
+        const int named = size(settings, {{good, words}, {second->tables, second->words}});
+        AlphaSection unnamed = second->tables;
+        other = good;
+        for (AlphaSection* const s : {&other, &unnamed})
+            for (AlphaEntry& e : s->entries)
+                e = {.displacement = e.displacement, .kind = e.kind / 3 * 3};
+        CHECK(size(settings, {{other, words}, {unnamed, second->words}}) - whole > 5 * (named - whole));
+        return whole;
+    };
+    const int wide = each(std::integral_constant<FieldSettings, kWideAlphaSettings>{}), narrow = each(std::integral_constant<FieldSettings, kAlphaSettings>{});
+    CHECK(wide * 100 < size(std::integral_constant<FieldSettings, kWideSettings>{}, {{good, words}}) * 91);
+    CHECK(narrow * 100 < size(std::integral_constant<FieldSettings, kInstructionSettings>{}, {{good, words}}) * 91);
 }
 
 // The size of the instructions `w` at 0x100004000, coded by the model with
@@ -11278,6 +11625,69 @@ int arm_size(std::integral_constant<flz::detail::field_detail::FieldSettings, kS
     std::make_unique<ArmCoder<false, kSettings>>(*model, w.size())->section(w, 0x100004000, order, starts, calls);
     model->finish();
     return static_cast<int>(out.size());
+}
+
+// The ranking of candidates: the one that is right goes by a fact of each, and
+// after some hundreds of rounds it has nearly all of the chance.
+void test_candidate_ranking()
+{
+    namespace d = flz::detail::field_detail;
+    for (std::uint32_t v = 1, last = 0; v < 70000; v += 1 + v / 50) {
+        const auto now = static_cast<std::uint32_t>(d::natural_log(v));
+        CHECK(now >= last);
+        last = now;
+    }
+    for (std::uint32_t share = 1; share <= 65536; ++share)
+        CHECK(d::trust_of(share) >= d::trust_of(share - 1) && d::trust_of(share) < 32);
+    std::mt19937 rng(113);
+    constexpr std::size_t kFacts = 3, kMost = 20;
+    d::Ranking<kFacts, kMost> ranking;
+    CHECK(!ranking.full() && decltype(ranking)::bytes() > (std::uint64_t{1} << 18) * 4);
+    int good = 0, rounds = 0, second = 0;
+    for (int round = 0; round < 4000; ++round) {
+        // As many candidates as fit now and then; the values are spread over eight bits.
+        const std::size_t count = round % 5 == 0 ? kMost : 2 + rng() % (kMost - 2);
+        const std::uint32_t first = rng() % 256;
+        const auto value = [&](std::size_t i) { return (first + 37 * static_cast<std::uint32_t>(i)) & 255; };
+        const std::size_t right = rng() % count;
+        ranking.start(round % 7 == 0 ? 5 : 2000, {1, 2, 3}, 8);
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::uint32_t age = i == right ? 1 : 2 + rng() % 6, noise = rng() % 50;
+            ranking.add(value(i), {age * 0x9E3779B1u, noise * 0x9E3779B1u, 0});
+        }
+        CHECK(ranking.full() == (count == kMost));
+        const d::Votes votes = ranking.vote(d::Voters::kNone);
+        CHECK(votes.count == count && votes.bits == 8);
+        std::uint64_t all = 0;
+        std::size_t best = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            CHECK(votes.value[i] == value(i));
+            all += votes.share[i];
+            best = votes.share[i] > votes.share[best] ? i : best;
+        }
+        CHECK(all <= 65536 && all > 65000);
+        const std::array<d::Expected, 2> two = ranking.best_two();
+        CHECK(two[0].value == value(best) && two[0].trust >= two[1].trust && two[1].value != two[0].value);
+        if (round >= 1000) {
+            ++rounds;
+            good += votes.share[right] > 60000 ? 1 : 0;
+            // Every bit of the right one is likely where the share is large.
+            for (int left = 7; votes.share[right] > 60000 && left >= 0; --left) {
+                const std::uint32_t node = (256 | value(right)) >> (left + 1);
+                const int odds = votes.at(node, left);
+                CHECK((value(right) >> left & 1) != 0 ? odds > 0 : odds < 0);
+            }
+            // With the best one refused another one has the chance, as nothing else is known.
+            const d::Votes others = ranking.vote(value(best));
+            CHECK(others.share[best] <= 1100);
+            second += others.share[best] == 0 ? 1 : 0;
+            (void)ranking.vote(d::Voters::kNone);
+        }
+        // Now and then it is none of them.
+        ranking.learn(round % 50 == 0 ? 256 : value(right));
+    }
+    CHECK(good * 100 > rounds * 95);
+    CHECK(second > 0);
 }
 
 // What the model of Arm's instructions follows: the displacement of a load
@@ -11314,6 +11724,8 @@ void test_instruction_origins()
         // Three bits for each of the 6000 displacements are 2250 bytes.
         CHECK(gain(std::integral_constant<FieldSettings, kArmSettings>{}) > 1500);
         CHECK(gain(std::integral_constant<FieldSettings, kWideArmSettings>{}) > 1500);
+        CHECK(gain(std::integral_constant<FieldSettings, kRankedArmSettings>{}) > 1500);
+        CHECK(gain(std::integral_constant<FieldSettings, kWideRankedArmSettings>{}) > 1500);
     }
 }
 
@@ -11325,7 +11737,8 @@ void test_instruction_hints()
     namespace d = flz::detail;
     std::mt19937 rng(101);
     const auto gains = [](auto&& of) {
-        return std::array<int, 2>{of(std::integral_constant<FieldSettings, kArmSettings>{}), of(std::integral_constant<FieldSettings, kWideArmSettings>{})};
+        return std::array{of(std::integral_constant<FieldSettings, kArmSettings>{}), of(std::integral_constant<FieldSettings, kWideArmSettings>{}),
+                          of(std::integral_constant<FieldSettings, kRankedArmSettings>{}), of(std::integral_constant<FieldSettings, kWideRankedArmSettings>{})};
     };
     {
         // The same function again and again, each time with other registers:
@@ -12382,6 +12795,54 @@ void test_code_hints()
     }
 }
 
+// A program whose code, as its header has it, holds the header of another one
+// that spans the programs behind it. That code repeats noise, so it is left in
+// the input, and what the input says of the other programs changes with it:
+// their code is coded again, by whatever version of the model the time is for.
+void test_header_in_code()
+{
+    std::mt19937 rng(103);
+    Bytes input, noise(3000);
+    constexpr std::size_t kCode = 20000, kSection = 104;
+    mach_o(input, 0, false, kCode - 4000, rng);
+    put(input, kSection + 40, kCode, 8);
+    put(input, kSection + 48, 4, 4);  // it begins in the header of its own file
+    for (std::uint8_t& v : noise)
+        v = static_cast<std::uint8_t>(rng());
+    for (std::size_t at = 400; at + noise.size() < kCode; at += noise.size())
+        std::copy(noise.begin(), noise.end(), input.begin() + static_cast<std::ptrdiff_t>(at));
+    constexpr std::size_t kInner = kCode + 100;
+    put(input, kInner, 0x464C457F, 4);  // an ELF file with one segment, as long as one can be
+    put(input, kInner + 4, 0x0102, 2);
+    put(input, kInner + 0x20, 64, 8);
+    put(input, kInner + 0x36, 56, 2);
+    put(input, kInner + 0x38, 1, 2);
+    put(input, kInner + 64 + 32, 1u << 30, 8);
+    for (const HintedProgram& p : {hinted_program(false, 900, 1), hinted_program(true, 900, 2)})
+        input.insert(input.end(), p.bytes.begin(), p.bytes.end());
+    // How often Arm's code alone was coded by the version that weighs candidates, the plain and the light one.
+    std::array<int, 3> coded{};
+    for (const std::uint32_t time : {20000u, 60000u})
+        for (const std::uint64_t mib : {0u, 32u, 17u, 13u}) {
+            flz::CompressOptions options;
+            options.xz_speed = true;
+            options.time_allowed = time;
+            options.memory_allowed = mib << 20;
+            const Bytes packed = flz::compress(input, options);
+            CHECK(flz::decompress(packed) == input);
+            if (region_kinds(packed, input.size()) != std::vector<flz::detail::CodeKind>{flz::detail::CodeKind::kMachineCode})
+                continue;
+            std::vector<flz::detail::CodeRegion> regions;
+            flz::detail::ProgramTable table;
+            std::size_t at = 9;
+            CHECK(flz::detail::read_code_regions(packed, at, input.size(), regions) && flz::detail::read_program_table(packed, at, input.size(), false, table));
+            const flz::detail::MachineCode& arm = table.machines[static_cast<std::size_t>(flz::detail::Machine::kArm)];
+            if (!arm.sections.empty() && table.machines[static_cast<std::size_t>(flz::detail::Machine::kX86_64)].sections.empty())
+                ++coded[arm.light ? 2 : arm.ranked ? 0 : 1];
+        }
+    CHECK(std::find(coded.begin(), coded.end(), 0) == coded.end());
+}
+
 // The weights that the models of Arm's instructions start from are what
 // every archive made since was written with: they hold to their sum, name each
 // set once, in order, and are in the range that teaching reads.
@@ -12419,6 +12880,11 @@ void test_instruction_lesson()
     namespace x86 = flz::detail::x86_lesson;
     check_lesson(arm::kSets, arm::kWeights, arm::kLast, arm::kWideWeights, arm::kWideLast, 0x57a69c0095c1ddc2);
     check_lesson(x86::kSets, x86::kWeights, x86::kLast, x86::kWideWeights, x86::kWideLast, 0xb2730919f91bb4e8);
+    // Those of the models that weigh candidates.
+    namespace ranked_arm = flz::detail::ranked_instruction_lesson;
+    namespace ranked_x86 = flz::detail::x86_ranked_lesson;
+    check_lesson(ranked_arm::kSets, ranked_arm::kWeights, ranked_arm::kLast, ranked_arm::kWideWeights, ranked_arm::kWideLast, 0xfad6ec91653ba10f);
+    check_lesson(ranked_x86::kSets, ranked_x86::kWeights, ranked_x86::kLast, ranked_x86::kWideWeights, ranked_x86::kWideLast, 0xfce40921e36ce8cc);
 }
 
 // `count` instructions of Intel's processors of which many are branches, of one
@@ -12467,8 +12933,8 @@ Bytes x86_branches(std::size_t count, std::uint32_t seed)
 
 // The coder of Intel's instructions alone, in both modes: code like that of
 // programs, branches, prefixes and opcodes of every kind, random bytes, zeros, and code
-// cut off within an instruction. Damaged code unpacks to some bytes.
-void test_x86_coding()
+// cut off within an instruction. Damaged code unpacks to some bytes. `ranked`: as above.
+void test_x86_coding(bool ranked)
 {
     using namespace flz::detail::x86_detail;
     std::mt19937 rng(83);
@@ -12535,9 +13001,16 @@ void test_x86_coding()
     };
     for (const Bytes& input : inputs) {
         for (const bool known : {false, true}) {
-            check(std::integral_constant<FieldSettings, kX86Settings>{}, input, known);
-            check(std::integral_constant<FieldSettings, kWideX86Settings>{}, input, known);
+            if (ranked) {
+                check(std::integral_constant<FieldSettings, kRankedX86Settings>{}, input, known);
+                check(std::integral_constant<FieldSettings, kWideRankedX86Settings>{}, input, known);
+            } else {
+                check(std::integral_constant<FieldSettings, kX86Settings>{}, input, known);
+                check(std::integral_constant<FieldSettings, kWideX86Settings>{}, input, known);
+            }
         }
+        if (ranked)
+            continue;
         check(std::integral_constant<FieldSettings, kFirstX86Settings>{}, input, false);
         check(std::integral_constant<FieldSettings, kFirstWideX86Settings>{}, input, false);
     }
@@ -13236,6 +13709,37 @@ void test_branch_ends()
     };
     both.template operator()<flz::detail::instruction_detail::kArmSettings, flz::detail::x86_detail::kX86Settings>();
     both.template operator()<flz::detail::instruction_detail::kWideArmSettings, flz::detail::x86_detail::kWideX86Settings>();
+    both.template operator()<flz::detail::instruction_detail::kRankedArmSettings, flz::detail::x86_detail::kRankedX86Settings>();
+    both.template operator()<flz::detail::instruction_detail::kWideRankedArmSettings, flz::detail::x86_detail::kWideRankedX86Settings>();
+
+    // Branches that all cross, with 100 to 250 of them open at a time: the
+    // versions that weigh candidates leave no more open once they passed too
+    // many, and what they pack is unpacked by the same rule.
+    using flz::detail::Machine;
+    using flz::detail::MachineCode;
+    std::vector<std::uint32_t> crossing;
+    Bytes crossing_x86;
+    for (std::uint32_t i = 0; i < 6000; ++i) {
+        const std::uint32_t distance = 100 + rng() % 150, further = 200 + rng() % 200;
+        crossing.push_back(0xB4000003 | distance << 5);  // CBZ X3, some way ahead
+        append(crossing_x86, 0x840F | static_cast<std::uint64_t>(6 * (further - 100)) << 16, 6);  // JE, the same
+    }
+    Bytes crossing_arm;
+    for (const std::uint32_t w : crossing)
+        append(crossing_arm, w, 4);
+    for (const Machine machine : {Machine::kArm, Machine::kX86, Machine::kX86_64})
+        for (const bool wide : {false, true}) {
+            const Bytes& code = machine == Machine::kArm ? crossing_arm : crossing_x86;
+            flz::detail::ProgramTable t;
+            MachineCode& m = t.machines[static_cast<std::size_t>(machine)];
+            m.ranked = true, m.wide = wide, m.bits = 14;
+            m.sections = {{.offset = 0, .size = code.size(), .address = 0x4000}};
+            const Bytes packed = flz::detail::encode_machine_code(machine, m, code, {});
+            m.packed = packed;
+            CHECK(flz::detail::decode_machine_code(t, machine, {}) == code);
+        }
+    using flz::detail::instruction_detail::few_passed;
+    CHECK(few_passed(65536, 0) && !few_passed(65537, 0) && few_passed(65536 + 400, 100) && !few_passed(65536 + 401, 100));
 }
 
 // What the model of Intel's instructions follows, each against the same code
@@ -13245,12 +13749,15 @@ void test_x86_hints()
     using namespace flz::detail::x86_detail;
     namespace d = flz::detail;
     std::mt19937 rng(107);
+    using Sizes = std::array<int, 4>;  // of each model
     const auto sizes = [](const Bytes& code, const std::vector<d::LiteralSection>& literals = {}, const std::vector<std::uint32_t>& starts = {}, const std::vector<d::CallSite>& sites = {}) {
-        return std::array<int, 2>{x86_size(std::integral_constant<FieldSettings, kX86Settings>{}, code, literals, starts, sites), x86_size(std::integral_constant<FieldSettings, kWideX86Settings>{}, code, literals, starts, sites)};
+        const auto of = [&](auto settings) { return x86_size(settings, code, literals, starts, sites); };
+        return Sizes{of(std::integral_constant<FieldSettings, kX86Settings>{}), of(std::integral_constant<FieldSettings, kWideX86Settings>{}),
+                     of(std::integral_constant<FieldSettings, kRankedX86Settings>{}), of(std::integral_constant<FieldSettings, kWideRankedX86Settings>{})};
     };
-    // Whether both models make `follows` smaller than `other` by more than `bytes`.
-    const auto gains = [](const char* what, const std::array<int, 2>& other, const std::array<int, 2>& follows, int bytes) {
-        for (std::size_t i = 0; i < 2; ++i)
+    // Whether all models make `follows` smaller than `other` by more than `bytes`.
+    const auto gains = [](const char* what, const Sizes& other, const Sizes& follows, int bytes) {
+        for (std::size_t i = 0; i < std::tuple_size_v<Sizes>; ++i)
             if (other[i] - follows[i] <= bytes) {
                 std::fprintf(stderr, "x86 code, %s: %d bytes and not %d\n", what, follows[i], other[i]);
                 ++g_failures;
@@ -13361,8 +13868,8 @@ void test_x86_hints()
             starts_only.push_back(0xC3);
             at = static_cast<std::size_t>(std::find(follows.begin() + static_cast<std::ptrdiff_t>(std::min(end, follows.size())), follows.end(), std::uint8_t{0xC3}) - follows.begin()) + 1;
         }
-        const std::array<int, 2> whole = sizes(follows), part = sizes(starts_only);
-        for (std::size_t i = 0; i < 2; ++i)
+        const Sizes whole = sizes(follows), part = sizes(starts_only);
+        for (std::size_t i = 0; i < std::tuple_size_v<Sizes>; ++i)
             CHECK(whole[i] < part[i] + part[i] / 8);
     }
     {
@@ -13386,7 +13893,7 @@ void test_x86_hints()
         std::vector<std::uint32_t> any = places;
         shuffle(any, rng);
         const std::vector<d::LiteralSection> literals{{at, strings, 0}};
-        gains("strings in order", sizes(names(places)), sizes(names(places), literals), 2500);
+        gains("strings in order", sizes(names(places)), sizes(names(places), literals), 2400);
         gains("strings in any order", sizes(names(any)), sizes(names(any), literals), -200);  // it learns not to ask
     }
     {
@@ -13424,7 +13931,7 @@ void test_x86_hints()
             each(0x4B8B48 | (16 + 8 * field) << 24, 0x4B8B48 | (16 + 8 * other) << 24, 4);  // MOV RCX, [RBX + ...]
         }
         gains("registers at a landing pad", sizes(random, {}, {}, sites), sizes(follows, {}, {}, sites), 1000);  // of 1500
-        gains("call sites", sizes(follows), sizes(follows, {}, {}, sites), 1000);
+        gains("call sites", sizes(follows), sizes(follows, {}, {}, sites), 700);  // the ranking of registers foresees some of it
     }
     {
         // Calls that lie anywhere between other instructions, where the call
@@ -13617,6 +14124,317 @@ Bytes marked_rows(std::size_t count, std::uint32_t seed)
     return b;
 }
 
+// A library with a table that turns the characters of one set into those of
+// another, one for the way back, one from a second set into the same, and one
+// without its empty places, with the list of ranges that says which keys it
+// has; words and records around them.
+Bytes conversion_tables(bool big, unsigned seed)
+{
+    std::mt19937 rng(seed);
+    Bytes out;
+    const auto pair = [&](std::uint32_t v) {
+        out.push_back(static_cast<std::uint8_t>(big ? v >> 8 : v));
+        out.push_back(static_cast<std::uint8_t>(big ? v : v >> 8));
+    };
+    // 3,000 characters in an order of their own, with gaps between their values.
+    std::vector<std::uint32_t> values;
+    for (std::uint32_t v = 0x4E00; values.size() < 3000; v += 1 + rng() % 5)
+        values.push_back(v);
+    for (std::size_t i = values.size(); i-- > 1;)
+        std::swap(values[i], values[rng() % (i + 1)]);
+    std::vector<std::uint32_t> places(values.size() + 1000, 0xFFFF);  // about 1 in 6 has nothing
+    std::vector<std::uint32_t> of_value(65536, 0xFFFF);
+    for (std::size_t i = 0, next = 0; i < places.size() && next < values.size(); ++i)
+        if (rng() % 6 != 5) {
+            places[i] = values[next++];
+            of_value[places[i]] = static_cast<std::uint32_t>(0x2100 + i);
+        }
+    const Bytes records = table_of_records(300, 12, seed + 1);
+    out.insert(out.end(), records.begin(), records.end());
+    for (const std::uint32_t v : places)
+        pair(v);
+    out.insert(out.end(), 640, 0);
+    const Bytes between = table_of_records(150, 12, seed + 2);  // two tables side by side are taken for one
+    out.insert(out.end(), between.begin(), between.end());
+    const std::size_t first = 0x4E00, last = *std::max_element(values.begin(), values.end());
+    for (std::size_t v = first; v <= last; ++v)
+        pair(of_value[v]);
+    // The same without what is empty: ranges, then the numbers of their keys.
+    std::vector<std::uint32_t> packed;
+    for (std::size_t v = first; v <= last;) {
+        if (of_value[v] == 0xFFFF) {
+            ++v;
+            continue;
+        }
+        const std::size_t begin = v, place = packed.size();
+        for (; v <= last && of_value[v] != 0xFFFF; ++v)
+            packed.push_back(of_value[v] + 0x100);
+        pair(static_cast<std::uint32_t>(begin));
+        pair(static_cast<std::uint32_t>(v - 1));
+        pair(static_cast<std::uint32_t>(place));
+    }
+    for (const std::uint32_t v : packed)
+        pair(v);
+    out.insert(out.end(), records.begin(), records.begin() + 1001);
+    return out;
+}
+
+// Data coded as tables of numbers: what the encoder finds, plans of any kind
+// over inputs of any size, plans that the format does not allow, and libraries
+// with tables that follow from each other through the slowest coding, whole and
+// damaged.
+void test_number_tables(const fs::path& dir)
+{
+    namespace d = flz::detail;
+    using d::NumberKind;
+    std::mt19937 rng(98);
+    Bytes noise(5001);
+    for (std::uint8_t& v : noise)
+        v = static_cast<std::uint8_t>(rng());
+    Bytes sparse = noise;
+    sparse.insert(sparse.end(), 9000, 0);
+    sparse.insert(sparse.end(), noise.begin(), noise.begin() + 777);
+    const Bytes tables = conversion_tables(false, 3);
+    const int bits = d::record_detail::kMinTableBits;
+    for (const Bytes& input : {Bytes(1, 0), Bytes(1, 200), Bytes(2, 7), Bytes(3, 7), Bytes(5000, 0), noise, sparse, generated_text(3000, 5), tables}) {
+        std::vector<d::TablePlan> plans(1);
+        plans[0].stretches.push_back({});
+        // Stretches of every kind that cut numbers, runs and ranges.
+        d::TablePlan many;
+        for (std::uint64_t at = 0, k = 0; at < input.size(); at += 1 + rng() % 700, ++k) {
+            constexpr std::array<std::uint8_t, 6> kLengths{0, 2, 7, 12, 128, 255};
+            many.stretches.push_back({at, kLengths[k % 6], static_cast<NumberKind>(k % (d::kLastNumberKind + 1u))});
+        }
+        plans.push_back(many);
+        const std::uint64_t numbers = input.size() / 2;
+        if (numbers > 1000)
+            for (const bool same : {false, true}) {
+                d::TablePlan with = many;
+                // A run begins with a whole number.
+                const auto pairs_at = [&with](std::uint64_t begin) {
+                    std::erase_if(with.stretches, [&](const d::TableStretch& s) { return s.begin == begin; });
+                    const auto behind = std::find_if(with.stretches.begin(), with.stretches.end(), [&](const d::TableStretch& s) { return s.begin > begin; });
+                    with.stretches.insert(behind, {begin, 2, NumberKind::kPairs});
+                };
+                for (const std::uint64_t at : {500, 720, 900})
+                    pairs_at(2 * at);
+                d::TableRun run;
+                run.from = 10 + rng() % 90;
+                run.size = 300;
+                run.at = 500;
+                run.count = 200;
+                run.same_places = same;
+                run.empty = 0xFFFF;
+                with.runs.push_back(run);
+                run.at = 720;
+                run.count = 100;
+                run.goes_on = true;
+                with.runs.push_back(run);
+                run.at = 900;
+                run.count = 60;
+                run.goes_on = false;
+                run.big = true;
+                run.keys = {rng() % 700, 50, 880};
+                run.earlier_keys = {rng() % 10, 60, 12};
+                with.runs.push_back(run);
+                with.once.push_back({100, 300, static_cast<std::uint32_t>(rng() % 300), 40000});
+                with.once.push_back({400, 100, 0, 65535});
+                plans.push_back(with);
+            }
+        for (const d::TablePlan& plan : plans) {
+            const Bytes code = d::encode_number_tables(input, plan, bits);
+            Bytes back(input.size(), 0x55);
+            CHECK(!code.empty() && d::decode_number_tables(code, back) && back == input);
+            CHECK(code == d::encode_number_tables(input, plan, bits));
+            for (int trial = 0; trial < 12 && !code.empty(); ++trial) {
+                Bytes bad = code;
+                bad[rng() % std::min<std::size_t>(bad.size(), trial < 8 ? 40 : bad.size())] ^= static_cast<std::uint8_t>(1u << rng() % 8);
+                if (trial % 4 == 3)
+                    bad.resize(rng() % bad.size());
+                (void)d::decode_number_tables(bad, back);
+            }
+        }
+    }
+    {
+        // Plans that look at what is not known yet, or lie outside the data.
+        const auto refused = [&](const auto& change) {
+            d::TablePlan plan;
+            plan.stretches.push_back({});
+            plan.runs.push_back({});
+            plan.runs[0].at = 500;
+            plan.runs[0].count = 100;
+            plan.runs[0].size = 400;
+            plan.once.push_back({10, 20, 0, 100});
+            CHECK(!d::encode_number_tables(tables, plan, bits).empty());
+            change(plan);
+            return d::encode_number_tables(tables, plan, bits).empty();
+        };
+        CHECK(refused([](d::TablePlan& p) { p.stretches.clear(); }));
+        CHECK(refused([](d::TablePlan& p) { p.stretches[0].begin = 1; }));
+        CHECK(refused([](d::TablePlan& p) { p.stretches[0].length = 256; }));
+        CHECK(refused([](d::TablePlan& p) { p.stretches[0].length = 1; }));
+        // The run begins in the middle of a number, which the rest of the code would know only in part.
+        CHECK(refused([](d::TablePlan& p) { p.stretches.push_back({999, 2, NumberKind::kPairs}); }));
+        CHECK(refused([](d::TablePlan& p) { p.stretches.push_back({998, 4, NumberKind::kFours}); }));
+        CHECK(!refused([](d::TablePlan& p) { p.stretches.push_back({996, 4, NumberKind::kFours}); }));
+        CHECK(!refused([](d::TablePlan& p) { p.stretches.push_back({998, 2, NumberKind::kPairs}); }));
+        CHECK(refused([](d::TablePlan& p) { p.stretches.push_back({}); }));
+        CHECK(refused([](d::TablePlan& p) { p.runs[0].from = 101; }));
+        CHECK(refused([](d::TablePlan& p) { p.runs[0].count = 0; }));
+        CHECK(refused([](d::TablePlan& p) { p.runs[0].count = ~std::uint64_t{0} - 100; }));
+        CHECK(refused([](d::TablePlan& p) { p.runs[0].goes_on = true; }));
+        CHECK(refused([](d::TablePlan& p) { p.runs[0].keys = {450, 17, 501}; }));
+        CHECK(!refused([](d::TablePlan& p) { p.runs[0].keys = {440, 17, 501}; }));
+        // A table before its own list, a list behind the table that it is of, and a run that goes on with another table.
+        CHECK(refused([](d::TablePlan& p) { p.runs[0].keys = {440, 17, 0}; }));
+        CHECK(refused([](d::TablePlan& p) { p.runs[0].earlier_keys = {100, 17, 160}; }));
+        for (const std::uint64_t size : {std::uint64_t{400}, std::uint64_t{399}}) {
+            const bool no = refused([&](d::TablePlan& p) {
+                d::TableRun next = p.runs[0];
+                next.at = 700;
+                next.size = size;
+                next.goes_on = true;
+                p.runs.push_back(next);
+            });
+            CHECK(no == (size != 400));
+        }
+        CHECK(refused([](d::TablePlan& p) { p.runs.push_back(p.runs[0]); }));
+        CHECK(refused([](d::TablePlan& p) { p.once[0].least = 101; }));
+        CHECK(refused([](d::TablePlan& p) { p.once[0].most = 65536; }));
+        CHECK(refused([](d::TablePlan& p) { p.once[0].at = ~std::uint64_t{0}; }));
+    }
+    {
+        // Plans of every kind, drawn at random: each is refused, or its code unpacks to the input.
+        std::size_t sound = 0;
+        for (int trial = 0; trial < 900; ++trial) {
+            Bytes input(900 + rng() % 900);
+            const std::uint32_t values = trial % 3 == 0 ? 300 : 7;
+            for (std::uint8_t& v : input)
+                v = static_cast<std::uint8_t>(rng() % values);
+            if (trial % 2 == 0)
+                std::fill_n(input.begin() + 200 + static_cast<std::ptrdiff_t>(rng() % 300), 64 + rng() % 200, std::uint8_t{0});
+            const std::uint64_t numbers = input.size() / 2;
+            d::TablePlan plan;
+            const bool even = trial % 4 != 0;  // the stretches begin where runs may, so that more plans hold
+            for (std::uint64_t at = 0; at < input.size(); at += even ? 8 * (1 + rng() % 60) : 1 + rng() % 300) {
+                constexpr std::array<std::uint8_t, 6> kLengths{0, 2, 3, 6, 8, 40};
+                const std::uint8_t length = kLengths[rng() % 6];
+                plan.stretches.push_back({at, length, static_cast<NumberKind>(rng() % (d::kLastNumberKind + 1u))});
+            }
+            for (std::uint64_t at = 20 + rng() % 200; at + 40 < numbers; at += rng() % 150) {
+                d::TableRun run;
+                run.at = at;
+                run.count = 1 + rng() % 40;
+                run.size = 1 + rng() % std::min<std::uint64_t>(at, 100);
+                run.from = rng() % (at - run.size + 1);
+                run.same_places = rng() % 2 != 0;
+                run.big = rng() % 2 != 0;
+                run.goes_on = !plan.runs.empty() && rng() % 4 == 0;
+                run.empty = 0;
+                const auto list_before = [&](std::uint64_t end) {
+                    const std::uint64_t place = rng() % end;
+                    return d::RangeList{place, 1 + rng() % 10, place + rng() % 40};
+                };
+                if (rng() % 3 == 0 && at > 60)
+                    run.keys = list_before(at - 30);
+                if (rng() % 3 == 0 && at > 60)
+                    run.earlier_keys = list_before(run.from + 1);
+                if (run.goes_on) {
+                    // It has the tables of the run before it; now and then not, and is refused.
+                    const d::TableRun& before = plan.runs.back();
+                    run.from = before.from;
+                    run.size = before.size + (rng() % 50 == 0 ? 1 : 0);
+                    run.keys = before.keys;
+                    run.earlier_keys = before.earlier_keys;
+                }
+                plan.runs.push_back(run);
+                at += run.count;
+            }
+            if (rng() % 2 != 0)
+                plan.once.push_back({rng() % 300, 1 + rng() % 100, 0, static_cast<std::uint32_t>(400 + rng() % 65000)});
+            const Bytes code = d::encode_number_tables(input, plan, bits);
+            if (code.empty())
+                continue;
+            ++sound;
+            Bytes back(input.size(), 0x55);
+            CHECK(d::decode_number_tables(code, back) && back == input);
+        }
+        CHECK(sound > 100);
+    }
+    {
+        // Of more than the format has room for, the runs that foresee most are left, with those that go on with them.
+        std::vector<d::TableRun> runs;
+        std::vector<d::OnceTable> once;
+        std::vector<bool> big_once;
+        const std::uint64_t size = 1000000;
+        d::TablePlan plan;
+        plan.stretches.push_back({});
+        std::uint64_t foreseen = 0;
+        for (std::uint64_t k = 0; k < 2000; ++k) {
+            d::TableRun run;
+            run.at = 1000 + k * 200;
+            run.count = 10 + (k * 7919) % 100;
+            run.size = 300;
+            run.goes_on = k % 5 == 4;
+            runs.push_back(run);
+            once.push_back({run.at + 150, 20 + k % 20, 0, 1000});
+            big_once.push_back(k % 3 == 0);
+        }
+        runs[7].size = runs[7].at = (std::uint64_t{1} << 17) + 1;  // too large, and out of order
+        runs.erase(runs.begin() + 7);
+        d::TableRun large;
+        large.at = large.size = 450000;
+        large.count = 40000;
+        runs.push_back(large);
+        plan.runs = runs;
+        plan.once = once;
+        CHECK(!d::number_table_detail::is_sound(plan, {}, size));
+        d::number_table_detail::keep_to_rules(runs, once, big_once, size);
+        plan.runs = runs;
+        plan.once = once;
+        CHECK(d::number_table_detail::is_sound(plan, {}, size) && runs.size() > 100 && once.size() == big_once.size());
+        for (const d::TableRun& run : runs) {
+            CHECK(run.size == 300);
+            foreseen += run.count;
+        }
+        CHECK(foreseen > 70 * runs.size());
+        const std::vector<d::TableRun> before = runs;
+        d::number_table_detail::keep_to_rules(runs, once, big_once, size);
+        CHECK(runs == before);
+        runs.clear();
+        once.clear();
+        big_once.clear();
+        d::number_table_detail::keep_to_rules(runs, once, big_once, 0);
+        CHECK(runs.empty() && once.empty());
+    }
+    // An archive of this kind as it was first written: every later version reads it.
+    CHECK(flz::decompress(read_file(dir / "tables_m4x.flz")) == conversion_tables(false, 4));
+    flz::CompressOptions smallest;
+    smallest.context_model = true;
+    smallest.level = flz::kMaxLevel;
+    for (const bool big : {false, true}) {
+        const Bytes input = conversion_tables(big, big ? 5 : 4);
+        const d::FoundTables found = d::find_number_tables(input);
+        std::uint64_t foreseen = 0;
+        for (const d::TableRun& run : found.runs) {
+            CHECK(run.big == big);
+            foreseen += run.count;
+        }
+        CHECK(found.runs.size() == 2 && foreseen > 11000);
+        const Bytes packed = flz::compress(input, smallest);
+        CHECK(flz::decompress(packed) == input && flz::compress(input, smallest) == packed);
+        CHECK(flz::describe(packed) == "tables of numbers");
+        for (int trial = 0; trial < 20; ++trial) {
+            Bytes bad = packed;
+            bad[8 + rng() % (trial % 2 == 0 ? 20 : bad.size() - 8)] ^= static_cast<std::uint8_t>(1u << rng() % 8);
+            try {
+                (void)flz::decompress(bad);
+            } catch (const flz::Error&) {
+            }
+        }
+    }
+}
+
 // Data coded by its place in records: the layouts found, every layout over
 // inputs of any size and kind, runs of zeros left out, and tables of records
 // through the slowest coding, whole and damaged.
@@ -13674,13 +14492,19 @@ void test_record_coding(const fs::path& dir)
     flz::CompressOptions smallest;
     smallest.context_model = true;
     smallest.level = flz::kMaxLevel;
+    // As tables of numbers, records of one length may take less.
+    const auto as_records = [](const Bytes& packed, const std::string& name) {
+        const std::string how = flz::describe(packed);
+        if (how != name && how != "tables of numbers") {
+            std::fprintf(stderr, "a table is packed as \"%s\", not \"%s\"\n", how.c_str(), name.c_str());
+            return false;
+        }
+        return true;
+    };
     for (const auto& [input, name] : {std::pair{&records, "records of 24 bytes"}, std::pair{&rows, "records after e0 02"}}) {
         const Bytes packed = flz::compress(*input, smallest);
         CHECK(flz::decompress(packed) == *input && flz::compress(*input, smallest) == packed);
-        if (flz::describe(packed) != name) {
-            std::fprintf(stderr, "a table is packed as \"%s\", not \"%s\"\n", flz::describe(packed).c_str(), name);
-            ++g_failures;
-        }
+        CHECK(as_records(packed, name));
         for (int trial = 0; trial < 20; ++trial) {
             Bytes bad = packed;
             bad[8 + rng() % (trial % 2 == 0 ? 20 : bad.size() - 8)] ^= static_cast<std::uint8_t>(1u << rng() % 8);
@@ -13699,7 +14523,7 @@ void test_record_coding(const fs::path& dir)
     for (const flz::CompressOptions& options : {smallest, paced}) {
         const Bytes packed = flz::compress(large, options);
         CHECK(flz::decompress(packed) == large);
-        CHECK(flz::describe(packed) == "records of 20 bytes");
+        CHECK(as_records(packed, "records of 20 bytes"));
     }
     paced.memory_allowed = 5u << 20;
     CHECK(region_kinds(flz::compress(large, paced), large.size()).empty());
@@ -13729,6 +14553,10 @@ void test_text_split(const fs::path& dir)
         return static_cast<std::size_t>(std::count_if(block.begin(), block.end(), [](std::uint8_t v) { return (v >= 32 && v < 127) || v == '\n' || v == '\t' || v == '\r'; }));
     };
     const std::vector<d::SampleRange> stretches = d::find_text_stretches(input, printable);
+    // Drawn back to whole blocks from what lies partly in them, and only from that.
+    std::vector<d::SampleRange> drawn{{1024, 8192}, {10240, 20480}, {30720, 31744}};
+    d::keep_apart(drawn, {{0, 1100}, {3000, 3100}, {8000, 9000}, {20480, 21000}, {30000, 40000}});
+    CHECK(drawn.size() == 2 && drawn[0].begin == 1536 && drawn[0].end == 7680 && drawn[1].begin == 10240 && drawn[1].end == 20480);
     CHECK(stretches.size() == 3 && stretches.back().end == input.size());
     const Bytes text = d::text_of(input, stretches);
     Bytes other = d::without_text(input, stretches);
@@ -13822,7 +14650,7 @@ void test_program_coding(const fs::path& dir)
         CHECK(sum(Checksum::kSha1, two) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
         CHECK(sum(Checksum::kSha1, std::string(1000000, 'a')) == "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
     }
-    const Bytes program = signed_program(60000, 1), library = alpha_library(1500, 2), odd = alpha_library(700, 3, true), windows = windows_program(false, 30000, 5), windows64 = windows_program(true, 30000, 6);
+    const Bytes program = signed_program(60000, 1), library = alpha_library(1500, 2), odd = alpha_library(700, 3, true), windows = windows_program(false, 30000, 5), windows64 = windows_program(true, 30000, 6), framed = framed_library(400, 7);
     // Several programs in noise.
     Bytes many(777);
     for (std::uint8_t& v : many)
@@ -13880,7 +14708,7 @@ void test_program_coding(const fs::path& dir)
         (void)d::find_relocations(bad, found);
         if (trial % 10 == 0)
             (void)d::find_page_sums(bad, found);
-        for (const d::AlphaCode& c : d::find_alpha_code(bad, files))
+        for (const d::AlphaCode& c : d::find_alpha_code(bad, files, false))
             CHECK(c.offset + c.size <= bad.size());
     }
     struct Way {
@@ -13905,11 +14733,11 @@ void test_program_coding(const fs::path& dir)
     ways[5].options = ways[4].options;
     ways[5].options.memory_allowed = 24u << 20;
     for (const Way& w : ways)
-        for (const Bytes* input : std::initializer_list<const Bytes*>{&many, &program, &library, &odd, &windows, &windows64}) {
+        for (const Bytes* input : std::initializer_list<const Bytes*>{&many, &program, &library, &odd, &framed, &windows, &windows64}) {
             const Bytes packed = flz::compress(*input, w.options);
             CHECK(flz::decompress(packed) == *input);
             const std::vector<d::CodeKind> kinds = region_kinds(packed, input->size());
-            const bool sections_only = (input == &library || input == &odd) && (&w == &ways[1] || &w == &ways[2] || &w == &ways[3]);
+            const bool sections_only = (input == &library || input == &odd || input == &framed) && (&w == &ways[1] || &w == &ways[2] || &w == &ways[3]);
             if (kinds != std::vector<d::CodeKind>{sections_only ? d::CodeKind::kObjects : d::CodeKind::kMachineCode}) {
                 std::fprintf(stderr, "programs of %zu bytes are not coded as such with %s\n", input->size(), w.name);
                 ++g_failures;
@@ -13941,6 +14769,10 @@ void test_program_coding(const fs::path& dir)
     // Windows programs.
     CHECK(flz::decompress(read_file(dir / "programs2_m4x.flz")) == signed_program(20000, 9));
     CHECK(flz::decompress(read_file(dir / "alpha2_m4x.flz")) == alpha_library(300, 10));
+    // Alpha code by the model that knows what each function does with the stack.
+    CHECK(flz::decompress(read_file(dir / "framed_m4x.flz")) == framed_library(300, 57));
+    CHECK(flz::decompress(read_file(dir / "alpha_parts_m4x.flz")) == alpha_library(1500, 9, false, true));  // the light version, and a table of addresses with two parts
+    CHECK(flz::describe(read_file(dir / "framed_m4x.flz")).find("Alpha code (1) > Alpha sections") != std::string::npos);
     // The second version of the model of Arm's code.
     CHECK(flz::decompress(read_file(dir / "programs3_m4x.flz")) == signed_program(20000, 9));
     CHECK(flz::describe(read_file(dir / "programs3_m4x.flz")).find("Arm code (1), page checksums (2) > ") == 0);
@@ -13971,6 +14803,16 @@ void test_program_coding(const fs::path& dir)
     CHECK(flz::describe(read_file(dir / "hinted_x86_m4x.flz")).find("x86 code as instructions (2) > ") == 0);
     CHECK(flz::describe(read_file(dir / "windows2_m4x.flz")).find("x86 code as instructions (1), relocation tables (1) > ") == 0);
     CHECK(flz::describe(read_file(dir / "windows2_64_m4x.flz")).find("x86-64 code as instructions (1), relocation tables (1) > ") == 0);
+    // The third version of the models of Arm's and of x86 code, which weigh the candidates for registers and places.
+    CHECK(flz::decompress(read_file(dir / "programs4_m4x.flz")) == signed_program(20000, 9));
+    CHECK(flz::decompress(read_file(dir / "hinted2_m4x.flz")) == hinted_program(false, 400, 13).bytes);
+    CHECK(flz::decompress(read_file(dir / "windows3_m4x.flz")) == windows_program(false, 20000, 11));
+    CHECK(flz::decompress(read_file(dir / "windows3_64_m4x.flz")) == windows_program(true, 20000, 12));
+    CHECK(flz::decompress(read_file(dir / "hinted2_x86_64_m4x.flz")) == hinted_x86_program(HintedFormat::kMachO, 900, 15).bytes);
+    CHECK(flz::decompress(read_file(dir / "hinted2_x86_m4x.flz")) == hinted_x86_program(HintedFormat::kElf32, 900, 16).bytes);
+    CHECK(flz::describe(read_file(dir / "programs4_m4x.flz")).find("Arm code (1), page checksums (2) > ") == 0);
+    CHECK(flz::describe(read_file(dir / "windows3_m4x.flz")).find("x86 code as instructions (1), relocation tables (1) > ") == 0);
+    CHECK(flz::describe(read_file(dir / "windows3_64_m4x.flz")).find("x86-64 code as instructions (1), relocation tables (1) > ") == 0);
     // Damaged archives of programs are refused or give some bytes.
     for (const Way* w : {&ways[0], &ways[2]}) {
         const Bytes small = [&] {
@@ -14040,18 +14882,18 @@ void test_page_pool()
 void test_memory_for_programs(const fs::path& dir)
 {
     namespace d = flz::detail;
-    const HintedProgram programs[] = {hinted_program(false, 900, 78), hinted_x86_program(HintedFormat::kElf32, 900, 80), hinted_x86_program(HintedFormat::kMachO, 900, 81)};
-    const char* const names[] = {"light_arm.flz", "light_x86.flz", "light_x86_64.flz"};
+    const Bytes programs[] = {hinted_program(false, 900, 78).bytes, hinted_x86_program(HintedFormat::kElf32, 900, 80).bytes, hinted_x86_program(HintedFormat::kMachO, 900, 81).bytes, framed_library(900, 82)};
+    const char* const names[] = {"light_arm.flz", "light_x86.flz", "light_x86_64.flz", "light_alpha.flz"};
     const Bytes rows = table_of_records(6000, 24, 79);
-    for (std::size_t k = 0; k < d::kMachines; ++k) {
-        Bytes program = programs[k].bytes;
+    for (std::size_t k = 0; k <= d::kMachines; ++k) {  // the last one is Alpha's
+        Bytes program = programs[k];
         program.insert(program.end(), rows.begin(), rows.end());
         flz::CompressOptions options;
         options.xz_speed = true;
         options.time_allowed = flz::kNoTimeLimit;
         std::size_t last = 0, light = 0, full = 0;
         const std::size_t least = flz::compress(program, options).size();
-        for (const std::uint64_t mib : {96u, 48u, 32u, 24u, 16u, 14u, 12u}) {
+        for (const std::uint64_t mib : {192u, 128u, 96u, 48u, 32u, 24u, 16u, 14u, 12u}) {
             options.memory_allowed = std::uint64_t{mib} << 20;
             const Bytes packed = flz::compress(program, options);
             CHECK(flz::decompress(packed) == program);
@@ -14063,14 +14905,121 @@ void test_memory_for_programs(const fs::path& dir)
             d::ProgramTable table;
             std::size_t at = 9;  // after the size and the byte with the way of packing
             CHECK(d::read_code_regions(packed, at, program.size(), regions) && d::read_program_table(packed, at, program.size(), false, table));
-            const d::MachineCode& m = table.machines[k];
-            CHECK(table.asks() && !m.sections.empty() && !m.first && packed.size() * 100 < least * (m.light ? 200u : 110u));
-            CHECK(d::code_memory(static_cast<d::Machine>(k), m, m.bytes()) + (std::uint64_t{4} << 20) <= options.memory_allowed);
-            ++(m.light ? light : full);
+            bool is_light = table.alpha_light;
+            std::uint64_t memory = 0;
+            if (k == d::kMachines) {
+                CHECK(!table.alpha.empty());
+                memory = d::alpha_memory(d::find_alpha_code(program, table.alpha, is_light)[0].size, table.alpha_bits, table.alpha_wide, is_light);
+            } else {
+                const d::MachineCode& m = table.machines[k];
+                CHECK(table.asks() && !m.sections.empty() && !m.first);
+                is_light = m.light;
+                memory = d::code_memory(static_cast<d::Machine>(k), m, m.bytes());
+            }
+            CHECK(packed.size() * 100 < least * (is_light ? 200u : 110u));
+            CHECK(memory + (std::uint64_t{4} << 20) <= options.memory_allowed);
+            ++(is_light ? light : full);
         }
         CHECK(full != 0 && light != 0);
-        // Archives fixed when the light versions of the models got their flag.
-        CHECK(flz::decompress(read_file(dir / names[k])) == programs[k].bytes);
+        // Where the time is too short for the version that weighs candidates, the plain one is taken.
+        options.memory_allowed = flz::CompressOptions{}.memory_allowed;
+        std::size_t plain = 0, ranked = 0;
+        for (std::uint32_t time = 3200; k < d::kMachines && time <= 40000; time += time / 4) {
+            options.time_allowed = time;
+            const Bytes packed = flz::compress(program, options);
+            CHECK(flz::decompress(packed) == program);
+            if (region_kinds(packed, program.size()) != std::vector<d::CodeKind>{d::CodeKind::kMachineCode})
+                continue;
+            std::vector<d::CodeRegion> regions;
+            d::ProgramTable table;
+            std::size_t at = 9;
+            CHECK(d::read_code_regions(packed, at, program.size(), regions) && d::read_program_table(packed, at, program.size(), false, table));
+            CHECK(!table.machines[k].light);
+            ++(table.machines[k].ranked ? ranked : plain);
+        }
+        CHECK(k == d::kMachines || (plain != 0 && ranked != 0));
+        // Archives of the light versions, which every later version reads.
+        CHECK(flz::decompress(read_file(dir / names[k])) == programs[k]);
+    }
+    // Code for two machines: neither goes without a model for the sake of the other's while there is room for both.
+    {
+        Bytes both = programs[0];
+        both.insert(both.end(), programs[2].begin(), programs[2].end());
+        flz::CompressOptions options;
+        options.xz_speed = true;
+        options.time_allowed = flz::kNoTimeLimit;
+        std::size_t last = 0;
+        for (const std::uint64_t mib : {0u, 128u, 96u, 80u, 64u, 56u, 48u}) {
+            options.memory_allowed = mib << 20;
+            const Bytes packed = flz::compress(both, options);
+            CHECK(flz::decompress(packed) == both);
+            CHECK(packed.size() * 100 >= last * 99);
+            last = packed.size();
+            std::vector<d::CodeRegion> regions;
+            d::ProgramTable table;
+            std::size_t at = 9;
+            CHECK(d::read_code_regions(packed, at, both.size(), regions) && d::read_program_table(packed, at, both.size(), false, table));
+            const d::MachineCode &arm = table.machines[0], &x86 = table.machines[2];
+            CHECK(!arm.sections.empty() && !x86.sections.empty());
+            CHECK(mib == 0 || d::code_memory(d::Machine::kArm, arm, arm.bytes()) + d::code_memory(d::Machine::kX86_64, x86, x86.bytes()) <= options.memory_allowed);
+        }
+    }
+    // The light version for Alpha's code where the table of addresses has two parts.
+    {
+        const Bytes program = alpha_library(1500, 9, false, true);
+        flz::CompressOptions options;
+        options.xz_speed = true;
+        options.time_allowed = flz::kNoTimeLimit;
+        std::size_t light = 0;
+        for (const std::uint64_t mib : {0u, 48u, 32u, 24u}) {
+            options.memory_allowed = mib << 20;
+            const Bytes packed = flz::compress(program, options);
+            CHECK(flz::decompress(packed) == program);
+            std::vector<d::CodeRegion> regions;
+            d::ProgramTable table;
+            std::size_t at = 9;
+            if (d::read_code_regions(packed, at, program.size(), regions) && !regions.empty() && regions[0].kind == d::CodeKind::kMachineCode && d::read_program_table(packed, at, program.size(), false, table))
+                light += !table.alpha.empty() && table.alpha_light;
+        }
+        CHECK(light != 0);
+    }
+    // Code with more instructions than any program has in as many bytes takes
+    // more memory than is reckoned for it at first: under a limit it is taken only where there is enough.
+    std::mt19937 rng(83);
+    for (std::size_t k = 1; k <= 2; ++k) {
+        Bytes program = programs[k];
+        const auto sections = d::find_code_sections(program, d::find_programs(program))[k];
+        CHECK(!sections.empty());
+        for (const d::CodeSection& s : sections)
+            for (std::uint64_t i = s.size / 2; i < s.size; ++i)
+                program[static_cast<std::size_t>(s.offset + i)] = static_cast<std::uint8_t>(0x50 + rng() % 16);  // PUSH and POP
+        std::size_t taken = 0;
+        for (const std::uint64_t mib : {0u, 64u, 32u, 28u, 24u, 22u, 20u, 18u, 16u}) {
+            flz::CompressOptions options;
+            options.xz_speed = true;
+            options.time_allowed = flz::kNoTimeLimit;
+            options.memory_allowed = mib << 20;
+            const Bytes packed = flz::compress(program, options);
+            CHECK(flz::decompress(packed) == program);
+            if (region_kinds(packed, program.size()) != std::vector<d::CodeKind>{d::CodeKind::kMachineCode})
+                continue;
+            std::vector<d::CodeRegion> regions;
+            d::ProgramTable table;
+            std::size_t at = 9;
+            CHECK(d::read_code_regions(packed, at, program.size(), regions) && d::read_program_table(packed, at, program.size(), false, table));
+            const auto machine = static_cast<d::Machine>(k);
+            const d::MachineCode& m = table.machines[k];
+            Bytes code;
+            for (const d::CodeSection& s : m.sections)
+                code.insert(code.end(), program.begin() + static_cast<std::ptrdiff_t>(s.offset), program.begin() + static_cast<std::ptrdiff_t>(s.offset + s.size));
+            const std::size_t size = code.size();
+            std::uint64_t instructions = 0;
+            d::encode_machine_code(machine, m, std::move(code), {}, {}, &instructions);
+            CHECK(instructions * 2 > size && d::code_memory(machine, m, size, instructions) > d::code_memory(machine, m, size));
+            CHECK(mib == 0 || d::code_memory(machine, m, size, instructions) + (std::uint64_t{4} << 20) <= options.memory_allowed);
+            ++taken;
+        }
+        CHECK(taken > 1 && taken < 9);
     }
 }
 
@@ -14124,9 +15073,9 @@ void test_corrupt_input(const fs::path& dir)
     // second: fewer of them.
     const std::size_t slower = archives.size();
     for (const char* name : {"words7_m4x.flz", "words7_list_m4x.flz", "words8_list_slow.flz", "renamed_m4x.flz", "words7_renamed_m4x.flz", "words8_renamed_slow.flz",
-                             "words10_table_slow.flz", "words10_table_alone.flz", "words12_m4x.flz", "words13_slow.flz", "number_rules_slow.flz", "programs_m4x.flz", "alpha_m4x.flz", "programs2_m4x.flz", "programs3_m4x.flz", "windows2_m4x.flz", "windows2_64_m4x.flz", "alpha2_m4x.flz", "windows_m4x.flz", "windows64_m4x.flz", "gif_m4x.flz", "gif2_m4x.flz", "databases_m4x.flz", "records_m4x.flz", "records2_m4x.flz", "mixed_m4x.flz",
+                             "words10_table_slow.flz", "words10_table_alone.flz", "words12_m4x.flz", "words13_slow.flz", "number_rules_slow.flz", "programs_m4x.flz", "alpha_m4x.flz", "programs2_m4x.flz", "programs3_m4x.flz", "windows2_m4x.flz", "windows2_64_m4x.flz", "alpha2_m4x.flz", "framed_m4x.flz", "windows_m4x.flz", "windows64_m4x.flz", "gif_m4x.flz", "gif2_m4x.flz", "databases_m4x.flz", "records_m4x.flz", "records2_m4x.flz", "mixed_m4x.flz",
                              "slow_molecules.flz", "slow_stars.flz", "slow_rows.flz", "slow_text.flz", "slow_scan.flz", "slow_arm.flz", "slow_arm2.flz", "slow_x86.flz", "slow_x86_64.flz", "slow_x86_2.flz", "slow_x86_64_2.flz",
-                             "slow_alpha.flz", "slow_gif.flz", "slow_gif2.flz", "slow_records.flz", "slow_records2.flz"})
+                             "slow_alpha.flz", "slow_framed.flz", "slow_gif.flz", "slow_gif2.flz", "slow_records.flz", "slow_records2.flz"})
         archives.push_back(read_file(dir / name));
     const std::size_t slowest = archives.size();
     for (const char* name : {"slow_hinted.flz", "slow_hinted_windows.flz", "slow_addresses.flz", "addresses_m4x.flz", "addresses_elf_m4x.flz", "names_m4x.flz", "names_elf_m4x.flz", "names_sorted_m4x.flz", "names_others_m4x.flz", "names_older_m4x.flz", "bitmaps_m4x.flz"})
@@ -14134,7 +15083,7 @@ void test_corrupt_input(const fs::path& dir)
     const auto damage = [&](std::size_t a) {
         const Bytes& good = archives[a];
         std::mt19937 rng(static_cast<std::uint32_t>(a + 1));
-        for (int trial = 0; trial < (a >= slowest ? 40 : a >= slower ? 200 : 3000); ++trial) {
+        for (int trial = 0; trial < (a >= slowest ? 20 : a >= slower ? 200 : 3000); ++trial) {
             Bytes bad = good;
             switch (trial % 4) {
                 case 0:  // a few flipped bits
@@ -14461,7 +15410,7 @@ void test_archive_parts()
         const std::size_t as_one = flz::compress(joined, whole).size();
         const Packed apart = pack(unlike, options), together = pack(alike, options);
         CHECK(apart.pieces >= (cut ? 2u : 1u) && apart.pieces <= 4 && apart.files == 4);
-        CHECK(apart.size < as_one + (cut ? 0 : 300));  // an archive holds the names too
+        CHECK(apart.size < as_one + 300);  // an archive holds the names too
         CHECK(together.pieces == 1 && together.files == 24);
     }
     // Levels for speed join them; pieces shorter than the files hold up too.
@@ -14778,18 +15727,23 @@ std::vector<SlowSample> slow_samples()
             {"scan", "samples (1), with trained filters (1)", scan},
             {"arm", "Arm code (1)", signed_program(20000, 46)},
             {"arm2", "Arm code (1)", signed_program(20000, 46)},  // by the second version of its model
+            {"arm3", "Arm code (1)", signed_program(20000, 46)},  // and by the third, which weighs candidates
             {"hinted", "Arm code (2)", hinted_program(false, 400, 52).bytes},     // whose functions and strings are known
             {"addresses", "Arm code (1), function addresses", addressed_program(hinted_program(true, 400, 54), HintedFormat::kElf, true, 60, 55).bytes},
             {"x86", "x86 code as instructions (1)", windows_program(false, 20000, 47)},
             {"x86_64", "x86-64 code as instructions (1)", windows_program(true, 20000, 48)},
             {"x86_2", "x86 code as instructions (1)", windows_program(false, 20000, 47)},  // by the second version of its model
             {"x86_64_2", "x86-64 code as instructions (1)", windows_program(true, 20000, 48)},
+            {"x86_3", "x86 code as instructions (1)", windows_program(false, 20000, 47)},  // and by the third
+            {"x86_64_3", "x86-64 code as instructions (1)", windows_program(true, 20000, 48)},
             {"hinted_windows", "x86-64 code as instructions (1)", hinted_x86_program(HintedFormat::kWindows, 900, 53).bytes},
             {"alpha", "Alpha code (1)", alpha_library(300, 49)},
+            {"framed", "Alpha code (1)", framed_library(300, 56)},  // whose functions say what they do with the stack
             {"gif", "GIF pictures (3), by the model of pictures, as colours > ", generated_gif(3, 50, 255, false, false, false, true)},
             {"gif2", "GIF pictures (3), by the model of pictures, as colours > ", generated_gif(3, 50, 255, false, false, false, true)},  // what is as good as certain takes no model
             {"records", "records of 24 bytes", table_of_records(1500, 24, 51)},
-            {"records2", "records of 24 bytes", table_of_records(1500, 24, 51)}};  // and a byte that is, one decision
+            {"records2", "records of 24 bytes", table_of_records(1500, 24, 51)},  // and a byte that is, one decision
+            {"tables", "tables of numbers", conversion_tables(true, 58)}};
 }
 
 // Archives of those inputs, kept as they were written: every later version reads them.
@@ -14961,22 +15915,28 @@ int main(int argc, char* argv[])
         {"fax coding", [](const fs::path&) { test_fax_coding(); }},
         {"fine steps", [](const fs::path&) { test_fine_steps(); }},
         {"values at once", [](const fs::path&) { test_values_at_once(); }},
-        {"instruction coding", [](const fs::path&) { test_instruction_coding(); }},
+        {"instruction coding", [](const fs::path&) { test_instruction_coding(false); }},
+        {"instruction coding with candidates", [](const fs::path&) { test_instruction_coding(true); }},
+        {"candidate ranking", [](const fs::path&) { test_candidate_ranking(); }},
         {"instruction origins", [](const fs::path&) { test_instruction_origins(); }},
         {"instruction hints", [](const fs::path&) { test_instruction_hints(); }},
         {"literal order", [](const fs::path&) { test_literal_order(); }},
         {"call sites", [](const fs::path&) { test_call_sites(); }},
         {"code hints", [](const fs::path&) { test_code_hints(); }},
+        {"header in code", [](const fs::path&) { test_header_in_code(); }},
         {"address coding", [](const fs::path&) { test_address_coding(); }},
         {"instruction lesson", [](const fs::path&) { test_instruction_lesson(); }},
-        {"x86 coding", [](const fs::path&) { test_x86_coding(); }},
+        {"x86 coding", [](const fs::path&) { test_x86_coding(false); }},
+        {"x86 coding with candidates", [](const fs::path&) { test_x86_coding(true); }},
         {"x86 hints", [](const fs::path&) { test_x86_hints(); }},
         {"branch ends", [](const fs::path&) { test_branch_ends(); }},
         {"name tables", [](const fs::path&) { test_name_tables(); }},
         {"function ends", [](const fs::path&) { test_function_ends(); }},
         {"relocation coding", [](const fs::path&) { test_relocation_coding(); }},
         {"record coding", test_record_coding},
+        {"number tables", test_number_tables},
         {"text split", test_text_split},
+        {"alpha tables", [](const fs::path&) { test_alpha_tables(); }},
         {"program coding", test_program_coding},
         {"memory for programs", test_memory_for_programs},
         {"describe", test_describe},

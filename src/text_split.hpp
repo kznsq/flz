@@ -24,6 +24,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <span>
 #include <vector>
 
@@ -55,6 +56,22 @@ template <class TextBytes> std::vector<SampleRange> find_text_stretches(std::spa
     }
     std::erase_if(found, [](const SampleRange& r) { return r.end - r.begin < kMinText; });
     return found;
+}
+
+// Draws the ends of the stretches back from the places in `whole` that lie
+// partly in them, such as pictures, which have coders of their own and can
+// only be coded whole. `whole` is in order, and no two places of it overlap.
+inline void keep_apart(std::vector<SampleRange>& stretches, const std::vector<SampleRange>& whole)
+{
+    for (SampleRange& r : stretches) {
+        const auto first = std::partition_point(whole.begin(), whole.end(), [&](const SampleRange& w) { return w.end <= r.begin; });
+        if (first != whole.end() && first->begin < r.begin)
+            r.begin = (first->end + kTextBlock - 1) / kTextBlock * kTextBlock;
+        const auto after = std::partition_point(whole.begin(), whole.end(), [&](const SampleRange& w) { return w.begin < r.end; });
+        if (after != whole.begin() && std::prev(after)->end > r.end)
+            r.end = std::prev(after)->begin / kTextBlock * kTextBlock;
+    }
+    std::erase_if(stretches, [](const SampleRange& r) { return r.end <= r.begin; });
 }
 
 inline std::vector<std::uint8_t> text_of(std::span<const std::uint8_t> input, const std::vector<SampleRange>& stretches)

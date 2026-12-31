@@ -220,7 +220,9 @@ relocation table of a Windows program, are left out in every coding but the
 classic one and computed again. So are, where the instructions are coded, the
 tables by which a program finds a function by its name. Programs for Alpha processors in the ECOFF
 format have their sections sorted by kind (kind 27, below), and their code goes
-through the same model as Arm's.
+through a model like Arm's, which reads from their tables what each function
+does at its start and its end and where a call leads. The tables themselves,
+of names, symbols, functions, classes and relocations, are foreseen from each other.
 
 In the same modes, other binary data (tables of records, databases, the data
 of programs) is coded byte by byte by its place in the records that the
@@ -641,15 +643,21 @@ at the high end of what was measured:
   the context models only where both fit;
 * the models of instructions, which take their memory only after everything
   else is unpacked, their tables exactly: 64 bytes per slot bucket of each
-  context (16, or 24 for x86, and twice as many in the wide ones), 1 MiB to
-  1 GiB by the size of the code; and what the coder notes of the instructions,
-  with the lists of the places where the same was done: for code of 0.2 to 8 MB
-  17 to 27 bytes per byte of Arm's, 28 to 44 of x86's, and less per byte for
-  more; the relocation tables 10 MiB and 8 bytes per byte of the largest, the
+  context (16 for Arm and Alpha, 32 for x86, and 8 more made of these; 40, 24 and
+  56 in the wide ones), 30 MiB to 3 GiB by the size of the code; and what the
+  coder notes of the instructions, with the slots of the rankings and the lists of
+  the places where the same was done: 21 to 66 MiB for 0.2 MB of code, 81 to 134
+  MiB for 1 MB, 0.3 to 0.4 GiB for 8 MB and 0.5 to 0.8 GiB for 24 MB; the light
+  versions take a third to two thirds of all that; the relocation tables 10 MiB
+  and 8 bytes per byte of the largest, the
   names 192 bytes per symbol of the program with most;
 * the record coder the same per slot bucket of 24 contexts, 1.5 to 384 MiB,
-  and its lists of places; the model of pictures of 16 contexts, 1 to 256 MiB
-  and 14 MiB, of which it takes at most an eighth of the memory left;
+  and its lists of places; that of tables of numbers the same of 48 contexts, and
+  the tables that others follow from; the model of pictures of 16 contexts, 1 to
+  256 MiB and 14 MiB, of which it takes at most an eighth of the memory left;
+  black-and-white pictures the model of 32 contexts, one for each of up to four
+  sheets at a time, and the rows of those that a fax code stands for;
+* the seeds of generated strings 32 bytes per string;
 * the word code's coder of bytes the same per slot bucket of its contexts, its
   lists of places, and a block of text; pictures with trained filters the misses
   of the rows that their bands need and the tables of each band;
@@ -662,9 +670,10 @@ unpack side by side, as the text and the rest of a PDF document do, each
 gets a share of the memory left, after their sizes. Token cells take fewer
 slots and a shorter window as far as they must, and the word code a lower
 scale, down to −6; the models of instructions, records and pictures take fewer
-buckets, down to 2^10 per context. Code for whose models even that is too much
-goes to their light versions, which follow less and take 8 to 17 bytes per byte
-for their notes. Where the streams of machine code do not fit, 32-bit code
+buckets, down to 2^10 per context, and those of instructions halve the tables of
+their candidates as often. Code for whose models even that is too much goes to
+their plain versions, and then to their light ones, which follow less and take 8
+to 17 bytes per byte for their notes. Where the streams of machine code do not fit, 32-bit code
 is filtered in place and 64-bit code keeps its fields where they are; a
 source text that does not fit transformed is coded as it is.
 
@@ -2135,7 +2144,7 @@ reaches); where a limit on the memory gave the table's pass a lower scale
 than that version takes by itself, its code is made apart.
 
 Only the context models at level 4 and those two settings write this kind. The word code holds no other stream; the stream inside a region of
-kind 18 to 22, 24, 25, 28, 30, 34 or 35 may be of kind 23.
+kind 18 to 22, 24, 25, 27, 28 or 30 to 35 may be of kind 23.
 
 **GIF images (kind 25).** Byte 0 is 17 (byte codes and code regions) whatever
 the coding, and the table holds one region of kind 25, the whole unpacked
@@ -2366,13 +2375,15 @@ of its code; per section, in order, a varint with its distance from the end of
 the one before (or the start), a varint with its number of bytes (one or more)
 and a varint with the address of the first one, both divided by 4 for Arm;
 then, unless there are none, a byte with *t*, the binary logarithm of the
-buckets per context of the model, plus 64 for the wide model, 32 for the light
-version (below) and 128, and a varint with the size of the sections' code
-(without the 128, which is read but not written, the code is of the light
-version too, see there); a varint
+buckets per context of the model, plus 11, plus 64 for the wide model and 128;
+for the light version (below) it has 32 in place of the 11; and a varint with the
+size of the sections' code. With neither the 11 nor the 32 the code is of the
+plain version, which does not weigh candidates (below), and without the 128,
+which is read but not written, of the light version, too, see there. A varint
 with the number of Alpha files; per file, in order, a varint
 with its distance from the end of the one before (or the start) and a varint
-with its size; then, unless there are none, the same byte and varint; a varint
+with its size; then, unless there are none, the same byte and varint, where the
+byte of the light version is the one without the 128, and none has the 11 or the 32; a varint
 with the number of files whose relocation table is left out, per file the same
 two varints, and, unless there are none, a varint with the size of the code of
 their tables; where the byte of a machine has the 128, a varint with the size of
@@ -2424,13 +2435,13 @@ operation, by the bits of the field before) learn as fast as 512 / (512 + *n*)
 of the way from their first pace to their last after *n* decisions; a last
 mixer, with weights by the place and by which expected value still agrees, joins
 them, and two maps correct the result (kind 26 has no set by the bits before,
-one last mixer per place and a slower first pace). The contexts follow the
+one last mixer per place and a slower first pace). The models that weigh
+candidates mix more, see below. The contexts follow the
 registers: for each register the model keeps a hash of the instruction that
 wrote it alone, and one of that and of how the values it read came to be, so
 that a displacement is foreseen from where its pointer came from
 ([docs/machine-code.md](docs/machine-code.md) says what that saves). The second
-hash goes back two steps for Arm, and as far as the last call or the start of
-the function for Alpha. In Arm code, a copy of a register and a register stored
+hash goes back two steps. A copy of a register and a register stored
 at a place of the stack and loaded from there again keep their hashes. The
 others are made of the operations and whole instructions before, the registers
 written and not read yet, the argument registers set since the last call, the
@@ -2439,7 +2450,7 @@ expected values are what the instructions after the last places like this one
 hold (after the same 20, 3 and 8 instructions, compared without calls'
 distances), the nearest target of the branches before, the last target, what was
 called or addressed after the same calls or instructions, and the low half of an
-address last used with the page in a register. What Arm code has beyond that is
+address last used with the page in a register. What the models have beyond that is
 described next. An Alpha load through the table
 of addresses beside the global pointer has the name of its entry as context, a
 hash of the name that the file's symbol table gives, and the two instructions
@@ -2447,7 +2458,10 @@ that set the global pointer again after a call are foreseen from their place.
 The exact contexts, and the fields of every operation, are in the source; all of
 it is computed in whole numbers.
 
-*What else the models of Arm and x86 code foresee.*
+*What else the models foresee.* This holds for Arm and x86, and for Alpha what
+is said of other registers, of the part that a register plays, of where forward
+branches end, of the nearest place ahead, of the length of a function, of even
+steps, and the last point.
 
 * The same done with other registers. An instruction without the numbers of its
   registers (but for those of the stack and frame pointers) is its *shape*. Two
@@ -2466,7 +2480,7 @@ it is computed in whole numbers.
   time, and expects the register that has that place now.
 * Where forward branches end. For a branch inside a function one bit says
   whether it leads forward: at least one instruction (or byte of x86) and at
-  most 3,000 instructions of Arm or 12,000 bytes of x86 ahead, to a place before
+  most 3,000 instructions of Arm or Alpha or 12,000 bytes of x86 ahead, to a place before
   the next known start of a function and inside the section, for x86 more than
   32 bytes before the end of the section. If so, its displacement is not coded
   there, and counts as 0 wherever later code looks back at it. The branch is
@@ -2478,9 +2492,12 @@ it is computed in whole numbers.
   until the answer is no. On x86 a further bit says whether the branch leads
   into the instruction before, and then 5 bits how many bytes back. While 255
   branches are open, all others have their displacements coded, as do those
-  that lead back. The contexts are the instructions before, how long ago the
-  branch left, how many are open, and what stood at the branches; expected is
-  what happened at the last places like this one.
+  that lead back. Where candidates are weighed, so do all while more than 65,536
+  bits and 4 for each instruction before were spent on which branch ends: programs
+  need less than half a bit an instruction, but code whose branches all cross
+  would need up to 254, and as much more time. The contexts are the instructions
+  before, how long ago the branch left, how many are open, and what stood at the
+  branches; expected is what happened at the last places like this one.
 * What is known at a branch. A forward branch notes how the values in the
   registers came to be, and the instructions before. After a jump or a return,
   the code goes on from the branch that leads there, of several the last one,
@@ -2537,9 +2554,32 @@ it is computed in whole numbers.
   instruction agrees with it, with a trust that says whether the one before was
   such a step and whether a branch leads here. After an instruction that never
   leads on, all of them are open again: a function may have several ends.
-* Only for x86: a displacement as far from the last one with the same register
-  as that was from the one before; and the bytes that fill the gap between two
-  functions, by the address modulo 16.
+* Not for Arm: a displacement as far from the last one with the same register
+  as that was from the one before. Only for x86: the bytes that fill the gap
+  between two functions, by the address modulo 16.
+* Only for Alpha: what each function does with the stack. The table of functions
+  (`.pdata`) names for each that makes room there a record of 8 bytes (in
+  `.xdata`): where in the room the return address is saved, which registers are
+  saved behind it, how much room is made and by which instruction, and with
+  which instruction the last register is saved. So the next of these steps is
+  expected, field by field, while the function starts, and after that what undoes
+  them: the loads, in the order in which the registers were saved, the
+  instruction that gives the room back, and the return. The trust says how many
+  steps and other instructions are left, whether the one before was such a step,
+  and whether a branch leads here. After an instruction that never leads on, all
+  steps of the end are open again.
+* Only for Alpha: where calls lead. A call through a register holds a hint for
+  the processor, the lowest 14 bits of the distance to where it will lead. While
+  the register holds an address known from the table of addresses, that distance
+  is expected; and in any case the one to the next multiple of 16 bytes, which
+  linkers write where they do not know better. A near call (BSR) leads to the
+  start of a function, or past its first four instructions, where those only set
+  the global pointer: 2 bits say which, or that it is neither, and the number of
+  the function follows in the bits that their count needs, or else the place.
+* Only for Alpha: compilers put places that branches lead to at multiples of 16
+  bytes, so where the instruction stands from one is a context of whether a
+  branch ends there. And of a load or a store the register with the address is
+  coded before the other one, as it says more of that than the other way round.
 
 The tables and strings are read from the unpacked rest of the program, in which
 all code is zeros, with the limits in the source. A table of function starts is
@@ -2549,9 +2589,78 @@ program was unpacked in its place (kind 20), what follows it has moved; the
 tables and the strings are then looked for as much further as the input is
 longer than its headers say. A program without tables or strings is coded without them.
 
+*Which register, which place.* The bits of a number say little where the number
+is a name: a register, a place of the stack, an entry of a table. What says much
+is what was done with each of those that could be meant. So before such a field
+is coded bit by bit, the models weigh the *candidates* for it against each other
+([src/candidate_ranking.hpp](src/candidate_ranking.hpp)). What is known of a
+candidate is a list of facts. For a register there are 14, and among them are:
+how its value came to be, how long ago it was read, how often since it was
+written and what for, who named it the last two times, how far its number is from
+the register written last, and whether this instruction named it already. Each
+fact, together with the operation and the place in it that is being coded, has a
+slot that has learned two things: how often such a candidate was the one, of all
+the times that it could have been, and by how much all the facts together were
+wrong about such candidates. The logarithms of the former, weighted, and the
+latter are added up, and the exponentials of the sums, each divided by all of
+them together, are the shares of the candidates. Bit by bit, the shares of those
+that the bits before still leave give the chance of a 1, which is one more number
+for the model to mix; and the two candidates with the largest shares are values
+to expect. All of it is computed in whole numbers. The candidates are weighed
+only where the bits are coded, and the slots learn only there. So are chosen:
+
+* the registers, for all processors;
+* the places of the stack that the function used, by who used each last, how and
+  how long ago, and what lies there, and the places next to them that would be
+  new: 8 and 16 bytes on, or more ([src/memory_ranking.hpp](src/memory_ranking.hpp),
+  [src/number_ranking.hpp](src/number_ranking.hpp),
+  [src/x86_ranking.hpp](src/x86_ranking.hpp)). For x86 the coder follows the
+  depth of the stack through every instruction that changes it, so that a place
+  is the same one by whatever register it is named, and in 32-bit code it learns
+  whether a function takes its arguments away itself;
+* the distances from other pointers that came before from pointers of the same
+  origin;
+* what a program names by its place: functions called, pages, constants,
+  addresses of data, by what followed the same contexts before and by how long
+  ago and by whom each was named;
+* the operation, for Arm and Alpha: for Alpha all 64, for Arm whole operations
+  that came after the same contexts, of which each field gets the shares of those
+  that begin like it. What the values that wait in registers were read by the last
+  time says much here;
+* only for Alpha: the entries of the table of addresses
+  ([src/alpha_entries.hpp](src/alpha_entries.hpp)): those used last in this
+  program, those that came after the same contexts in any program of the input,
+  known by their names, and those not used yet, as compilers number the entries
+  in the order in which the code needs them; and the places in the data
+  ([src/alpha_data.hpp](src/alpha_data.hpp)), which are known by what lies there,
+  the same text or number in another program.
+
+With that come three smaller things. Of what an instruction reads and what it
+writes, the former is coded first. A third way to tell where a value came from
+keeps the operations and numbers alone, back to the start of the function. And a
+further search follows a stretch of code in which instructions were moved, left
+out or added: of the instructions that followed there, it keeps which came here
+already, in whatever order, and expects the first that did not. For Alpha, the
+names of C++ functions say of what class they are and of what type their
+arguments ([src/alpha_signature.hpp](src/alpha_signature.hpp)), so what lies in
+the argument registers where a function begins is known by that.
+
+*What a context keeps.* Most contexts are always followed by the same bits. For
+those a bucket of 16 words is a waste, as four bits and how often they came say
+the same: a *run*, one word. So these models divide their tables into stations of
+128 bytes, with 16 runs, which any contexts that lead there may have, and one bucket for one
+that different bits followed; a second such context may take the bucket of the
+station beside it. A run becomes a bucket when other bits come. The tables hold
+several times as many contexts so. The models also make eight more contexts,
+whatever the field: of the last two values that the field had under each of
+eight others, so that what is learned after one context serves all others under
+which the same values came. In all they mix, for each of 16 contexts, the three
+numbers named above, for each of the eight the first two, and 16 more: up to 14
+expected values, a constant, and the shares of the candidates.
+
 *A value at once.* About half the fields have an expected value that comes true
 nearly always, and bit by bit each would still take a decision per bit. So the
-models of Arm and x86 code first pick one of the expected values, the *favourite*,
+models first pick one of the expected values, the *favourite*,
 by how often the values of its class of trust came true in this field, and
 estimate the chance that it is right: a set of weights of its own mixes that,
 the same for the other classes that expect this value, and what 8 of the
@@ -2666,24 +2775,47 @@ place, by the expected values, by the operation and, for every fourth part of
 all contexts, by how many are known, and the last mixer; for Arm only the sets
 that were used 1,000 times or more, for x86 those that were used most and those
 by the known contexts. One byte a weight, that is
-74 KB for the narrow model of Arm code and 132 KB for the wide one, 91 KB and
-165 KB for x86 ([src/instruction_lesson.hpp](src/instruction_lesson.hpp) and
-[src/x86_lesson.hpp](src/x86_lesson.hpp); a test holds them to their sums). They
-count as sets that saw 300 decisions; the slots start empty, so nothing of those
-programs is in FLZ. Eleven programs and libraries for Arm of 0.1 to 1.5 MB that
-took no part pack 1.0% to 4.2% smaller so with `-x -m4`, the small ones the
-most. These models work in the finer steps described next, the wide and the
-narrow ones.
+105 KB for the narrow model of Arm code and 199 KB for the wide one, 138 KB and
+215 KB for x86
+([src/ranked_instruction_lesson.hpp](src/ranked_instruction_lesson.hpp) and
+[src/x86_ranked_lesson.hpp](src/x86_ranked_lesson.hpp); a test holds them to
+their sums). The plain versions below have lessons of their own, of 74 KB to 165
+KB ([src/instruction_lesson.hpp](src/instruction_lesson.hpp) and
+[src/x86_lesson.hpp](src/x86_lesson.hpp)). All count as sets that saw 300
+decisions; the slots start empty, so nothing of those programs is in FLZ. Eleven
+programs and libraries for Arm of 0.1 to 1.5 MB that took no part packed 1.0% to
+4.2% smaller with such weights and `-x -m4`, the small ones the most. These models
+work in the finer steps described next, the wide and the narrow ones. So does the
+model of Alpha code, but it starts from equal weights.
 
-*The light versions* of these models, for code that is too large for a memory
-limit otherwise, start from equal weights, and the narrow ones keep to the
-coarser steps. For Arm, the narrow one also lacks the sixth set of weights, by
+*Smaller tables.* The usual number of buckets per context, the 2^*t* above, is
+half the largest power of two that is no more than the number of instructions,
+for x86 a sixteenth of the largest that is no more than that of bytes, but at
+least 2^10 and at most 2^20 or, for x86, 2^18. Where *t* is less than that, by
+*n*, the candidates that are weighed have smaller tables too: those whose size
+goes by the number of instructions get the one for that number divided by 2^*n*,
+and the others, for Alpha, 2^*n* times fewer places, at least 2^12. With *n* = 2
+the model of the code of ooffice takes 469 MiB instead of 991, and that code is
+0.9% larger; with *n* = 4 it is 277 MiB and 3.3%.
+
+*The plain versions* of the models of Arm and x86 code weigh no candidates and
+keep a bucket for every context, 16 or, in the wide ones, 32, and 24 or 48 for
+x86. They take half the time, and their code is 17% larger for Arm and 12% for
+x86. Where the time of `-sN` is not enough for the others, they are written.
+
+*The light versions* of all models, for code that would take too much memory
+otherwise, start from equal weights, weigh no candidates either, and the narrow
+ones keep to the coarser steps. For Arm, the narrow one also lacks the sixth set of weights, by
 the instruction before, and both keep the whole history of a value and take bits
 26 to 28 of an instruction for what tells loads and stores apart, where bits 25
 and 27 do: they code plain loads and stores with the fields of operations on
 registers and the other way round. They foresee nothing of the list above, and
-so keep no notes for it. With tables of the same size their code was 12% to 17%
-larger on a program for Arm and 19% to 29% on one for x86. FLZ wrote these
+so keep no notes for it. The light version for Alpha is the same: it keeps the
+whole history of a value and knows neither what the functions do with the stack
+nor the addresses in the table, but only the names there, for which it takes the
+table for one part, the last that the dynamic section tells of. With tables of the
+same size their code is 32% to 37% larger on two programs for Arm, 27% to 32% on
+the same for x86-64 and 57% to 63% on programs for Alpha. FLZ wrote these
 versions before it had the others, then without the 128 in their byte: that code
 is unpacked beside the rest, and with it, for x86, the values expected of fields of
 32 bits count only where they are 0, unless the byte has 32 added.
@@ -2693,20 +2825,22 @@ instead of 16 and votes up to a chance of 1 in 60,000 instead of 1 in 3,000;
 only the slot's count and the nearer of the two places in a refining table learn
 from a bit; a set of weights that is used for the first time starts as the
 general one stands then; and the two refining tables are chosen by the expected
-values as well. They have more contexts, among them what the expected values
-foresee: 32 for Arm and Alpha, 48 for x86. The model of Alpha also has the names
-of the functions from the symbol table, and the fields that a load of an address
-makes foreseeable. They code instructions 1% to 3% smaller for Arm and x86
-and 3% to 7% for Alpha, in about one and a half to two times the time, and are
-taken by `-smax` and by `-sN` where the time allows, not by `-x -m4`.
+values as well. All full versions do so; what makes a full one wide is the number
+of its contexts: 40 instead of 16 for Arm, 24 instead of 16 for Alpha and 56
+instead of 32 for x86. The contexts of every kind of field stand in the order of
+their worth, so the narrow model has the best of them. The wide ones code
+instructions 0.1% to 0.7% smaller, in 1.1 to 1.5 times the time, and are taken by
+`-smax` and by `-sN` where the time allows, not by `-x -m4`.
 
-*The code of x86* goes the same way, with 24 contexts and a sixth set of
+*The code of x86* goes the same way, with 32 contexts and a sixth set of
 weights, by the opcode or by the field and the operands before it. An
 instruction has 1 to 15 bytes. It is coded as its prefixes, one by one, and
 its opcode, with a byte for each escape (0F, 0F 38, 0F 3A, VEX, EVEX); the REX
 prefix as whether there is one and whether it widens the operands, its other
 bits as the highest of the register numbers; the way of addressing, the
-registers and the scale; then the displacement and the immediate. Calls, jumps
+registers and the scale; then the displacement and the immediate. The full
+version codes the way of addressing first and then each register by itself, also
+one that is part of the opcode. Calls, jumps
 to other functions and operands relative to the instruction pointer are coded
 as the address they lead to, counted from the image's own addresses. Beside
 the registers, the model follows the stack: a value stored at a distance from
@@ -2731,24 +2865,34 @@ and ZIP archives, disk images and universal binaries
 (SHA-256 or SHA-1, in each code directory of a signature) when every checksum in
 it is that of its page. It codes the instructions of an input with 16 KiB or
 more of code for one processor, with context models at level 4 and, with `-sN`
-and `-smax`, where the time allows 7 µs an instruction of Arm or Alpha, or 2.3
-µs a byte of x86 (11.5 µs and 4 µs for the wide models, which are asked first),
-and the context models for the rest, and the memory at least the smallest
-tables (the code is unpacked after the rest, so each may take all the memory
-allowed); addresses in the data take another 4 µs each; and it keeps them only
+and `-smax`, where the time allows 14 µs an instruction of Arm, 10 µs one of
+Alpha, or 4.2 µs a byte of x86 (20 µs, 11.5 µs and 6 µs for the wide models; 7 µs, or
+2.3 µs a byte, for the plain and the light versions), and the context models for
+the rest, and the memory at least the smallest tables. Under such limits the code
+of every processor first gets the light version, where that fits; then each in
+turn the plain one, then the one that weighs candidates, then the wide model of
+the one it has; and at the end the largest tables that fit, halved as often for
+each processor: no code gets the best while another is left to the context
+models. When these turn out to be better for the code of one processor, or when
+code has more instructions than its size lets expect, the encoder chooses again
+for what is left. The code is unpacked after the rest, so each of the two may
+take all the memory allowed; addresses in the data take another 4 µs each; and it keeps them only
 when they are smaller than what the context models make of the same code. On
-142 programs of macOS (every ninth of the 1,270 in its folders of commands and
-system programs, 72.1 MB, all of them for Arm and x86 both) `-x -m4` packs
-31.1% smaller so (8,559,994 bytes against 12,424,325); none is larger. The Arm
-halves of ten larger ones, 22.9 MB, pack 30.5% smaller (3,466,946 bytes against
-4,985,899), the x86 halves, 23.2 MB, 31.4% (3,765,353 against 5,486,684).
-Unpacking takes 3.5 to 5.5 µs an instruction, and the code waits for the rest of
-the program: 3.8 s for a program of 4.2 MB, and 8.4 s with `-smax`.
+139 programs of macOS (every ninth of the 1,251 in its folders of commands and
+system programs, 71.9 MB, all of them for Arm and x86 both) `-x -m4` packs
+37.5% smaller so (7,187,288 bytes against 11,504,394); none is larger. The Arm
+halves of ten larger ones, 22.9 MB, pack 35.6% smaller (3,067,313 bytes against
+4,763,543), the x86 halves, 23.2 MB, 38.3% (3,377,555 against 5,469,752).
+Unpacking takes 1.7 to 1.9 times as long as with the plain version, which needs
+3.5 to 5.5 µs an instruction, and the code waits for the rest of the data.
 
-With `-x -m4`, x86 libraries for Linux of 2.1 to 5.3 MB (the C library, the C++
-library and a cryptographic one) pack 27% to 32% smaller than without the model,
-and three programs and libraries for Windows of 0.2 to 6.2 MB 20% to 31%.
-Unpacking takes 1.3 to 1.9 µs a byte of code: 10.4 s for the largest of these.
+With `-x -m4`, three x86 libraries for Linux of 2.1 to 5.3 MB (the C library, the
+C++ library and a cryptographic one) and a Python library of 9.1 MB pack 28% to
+35% smaller than without the model, seven Arm libraries for Android of 0.1 to 1.5
+MB 23% to 44%, and five programs and libraries for Windows of 0.2 to 9.0 MB, two
+of them for processors of 32 bits, 28% to 40%.
+Unpacking takes 1.6 to 1.8 times as long as with the plain version, which needs
+1.3 to 1.9 µs a byte of code.
 
 **Sections by kind (kind 27).** Byte 0 is 17 (byte codes and code regions)
 whatever the coding, and the table holds one region of kind 27, the whole
@@ -2757,10 +2901,13 @@ sections of wholly different data. The sections of all such files in the input
 are sorted by kind into streams, and each stream is packed as an input of its
 own; what follows from other sections is left out.
 [src/object_coding.hpp](src/object_coding.hpp) is the definition. The table: a
-byte with the number of streams the decoder may unpack at once (1 to 4); for
-each of 15 streams a varint with its size and, unless it is 0, a varint with
-the size of its packed stream (sizes in all at most 5/4 of the unpacked data
-and 16 bytes); then the packed streams, each with its own byte 0. They never
+byte with the number of streams the decoder may unpack at once (1 to 4), plus
+128 where tables are coded by coders of their own (below); for
+each of 15 streams, or of 24 with the 128, a varint with its size and, unless it
+is 0, a varint with the size of its packed stream (sizes in all at most 5/4 of
+the unpacked data and 16 bytes); then the packed streams, each with its own byte
+0. The last 5 of the 24 are the code of a coder: they have no second varint and
+stand as they are. The packed streams never
 hold a region of kind 19, 20, 26, 27 or 28 themselves, while the streams inside
 a kind 20, 26 or 28 region may be of kind 27. The streams, in order: the bytes
 outside the sections; the layout; `.dynstr`; `.dynsym`; `.rel.dyn`; `.msym`;
@@ -2768,8 +2915,9 @@ outside the sections; the layout; `.dynstr`; `.dynsym`; `.rel.dyn`; `.msym`;
 `.dynamic`, `.liblist`, `.sdata`, `.init`, `.fini` and `.conflic` together. The
 layout has 11 bytes for each section, in the order of the input, stored as
 11 columns: its kind (0 to 17, in the order above); its form (0 as it is, 1
-changed, 2 nothing but zeros, which no stream holds); 1 for the first section
-of a file, else 0; the number of bytes between it and the section before (or
+changed, 2 nothing but zeros, which no stream holds, 3 coded by a coder of
+tables); 1 for the first section of a file, else 0; the number of bytes between
+it and the section before (or
 the start), taken from the first stream, in 4 bytes, the lowest first; its
 size in 4 bytes. The changed forms, used when they give the same bytes back:
 
@@ -2789,11 +2937,71 @@ size in 4 bytes. The changed forms, used when they give the same bytes back:
   before, the second plus 1, or 0 as it is; 8 columns.
 
 Bytes after the last whole record stay at the end. All codings but the
-classic one take the files apart, whatever it gains. Mozilla's tar file in
-the Silesia corpus holds 134 such files beside its ZIP archives. With `-x -m4`
-it packs to 6,379,262 bytes, against 11,468,380 without kinds 27 to 30: the
-24,230,128 bytes of Alpha code take 3.09 MB of it. With `-y`, which has kind 27
-alone, it packs to 11,158,981 bytes, against 12,663,920.
+classic one take the files apart, whatever it gains.
+
+*Tables coded from each other.* With `-x -m4`, `-smax` and, where the time and
+the memory allow, `-sN`, the sections of form 3 take no bytes in the 15 streams.
+A linker made them from each other and from the code, so most of what they hold
+follows from the rest, and what does not is coded as a decision.
+[src/object_tables.hpp](src/object_tables.hpp) puts them in an order in which
+each needs only what is unpacked by then, and runs each coder over all files of
+the input before the next one:
+
+1. `.dynstr`, the names, byte by byte
+   ([src/alpha_names.hpp](src/alpha_names.hpp)): the model of machine code
+   (kind 28) with contexts of the parts of a C++ name, `method__5ClassXarguments`.
+   Expected are the class of the name before, the arguments that the method had
+   last, the method that followed the last one before, and three searches.
+2. `.pdata` and `.xdata`, the functions and their records of what they do with the
+   stack ([src/alpha_unwind.hpp](src/alpha_unwind.hpp)). The records stand in
+   the order of the functions, and each function starts where the one before
+   ends, so places and distances follow. Left are whether a function has a
+   record, the 8 bytes of it, and the length of the function.
+3. `.dynsym` and `.got`, the symbols and the table of addresses
+   ([src/alpha_symbols.hpp](src/alpha_symbols.hpp)), a library before those that
+   need it. A value is told by its place in a list: the next function without a
+   symbol, the next address in its section, or what the library that has the name
+   says. Most of `.got` repeats the values of the symbols.
+4. The words of 8 bytes of `.rdata`, `.data` and `.sdata`
+   ([src/alpha_words.hpp](src/alpha_words.hpp)). The C++ compiler writes the
+   tables of virtual functions and the descriptions of classes by rules. So a word
+   is told by the rule that finds it: the same class in an earlier program, the
+   table of a base with the class exchanged in the names of its functions, the next
+   function. Words that no rule finds, and numbers in `.data`, go to two streams
+   as they are.
+5. `.rel.dyn`, the relocations. Which words of the data are relocated, and by
+   which symbol, follows from their contents but for few of them
+   ([src/alpha_relocations.hpp](src/alpha_relocations.hpp)). Their order
+   ([src/alpha_relocation_order.hpp](src/alpha_relocation_order.hpp)) looks
+   random, but is what the quicksort of Version 7 Unix leaves when it sorts the
+   linker's list by symbol, as that sort is not stable. The decoder makes the list
+   and sorts it the same way. Of the list it must know only between which words
+   of `.rdata` those of the other sections stood, object file by object file. The
+   encoder has to search for these places: it tries changes at random and keeps
+   those with which more of the sorted table comes out right, for up to about 25
+   seconds a table. Where none is found that gives the whole table, corrections
+   follow.
+6. `.msym` follows from the names, the symbols and the relocations.
+
+The streams from the 16th on: for each file with such sections, 4 bytes with
+how far its first section is from its start; the words of `.rdata` and `.sdata`
+that nothing foretells; the constants of `.rconst`, moved here from their
+stream of the 15, and after them the numbers of `.data`, as the tables of one
+follow from those of the other; the order of the relocations;
+then the code of the names, of the functions, of the symbols, of the words of
+the data, and of the relocations. The last two are coded by a small coder of
+decisions ([src/decision_stream.hpp](src/decision_stream.hpp)), the others by the
+model of kind 28. A file takes part when its headers name every kind of section
+once, at most 30 in all. The encoder unpacks the tables again, all but the names,
+and codes them the old way when a byte differs.
+
+Mozilla's tar file in the Silesia corpus holds 134 such files beside its ZIP
+archives. With `-x -m4` it packs to 4,290,235 bytes, against 11,468,380 without
+kinds 27 to 30. The 24,230,128 bytes of Alpha code take about 1.9 MB of it, and the
+16,470,760 bytes of the tables less than half of the 1,392,205 that they are as
+streams alone.
+With `-y`, which has the 15 streams of kind 27 and nothing else, it packs to
+11,158,981 bytes, against 12,663,920.
 
 **Records (kind 29).** Byte 0 is 17 (byte codes and code regions) whatever the
 coding, and the table holds one region of kind 29, the whole unpacked data: a
@@ -2865,6 +3073,89 @@ models, and the database osdb to 2,065,461 as records that start after the bytes
 60 02, against 2,354,006, each unpacked in 15 to 19 s instead of 3 to 6 s. Of five databases and tables of macOS of
 0.9 to 6 MB, four pack 17% to 48% smaller, and one stays with the context models.
 
+**Tables of numbers (kind 36).** Byte 0 is 17 (byte codes and code regions)
+whatever the coding, and the table holds one region of kind 36, the whole
+unpacked data: the data sections of programs, libraries that turn one character
+set into another, time zone data.
+[src/number_table_coding.hpp](src/number_table_coding.hpp) is the definition. It
+is the coding of records (kind 29) with three things more:
+
+* *A layout for every stretch.* The data is divided into stretches, each with a
+  record length of its own (0 to 255; 0 stands for none) and with the kind of its
+  numbers: bytes, numbers of 2, 4 or 8 bytes with the lowest byte first, of 2
+  bytes with the highest first, or lists of ranges.
+* *The highest byte first.* The bytes of a number are coded from the highest to
+  the lowest, in whatever order the data has them: the high ones repeat, and
+  with them known the low ones are easier to foresee.
+* *Tables that follow from others*
+  ([src/number_tables.hpp](src/number_tables.hpp)). A program that turns the
+  characters of one set into those of another has a table for it, and mostly
+  one for the way back. The second says nothing new: where the first has the
+  number *y* at place *x*, the second has *x* at place *y*. Or two tables turn
+  the characters of one set into those of two others, whose order is much the
+  same. In both cases the numbers of the later table go up where the partners in
+  the earlier one do, so that what stands for one key says what stands for the
+  next. Up to three numbers are foreseen so. Tables with few numbers leave out
+  what they have nothing for, and a list of ranges beside them (the first key,
+  the last, the place in the table) says which keys they have. A range follows
+  from the one before it but for the gap between them, which is what is coded,
+  and the keys of the earlier table say which gaps to expect. Last, in a table
+  that holds every number of a range once, the numbers that are left foretell the
+  next.
+
+After the table: a byte with *t*, as for kind 29 without its flags; then the
+stream of the range coder, to the end. It begins with the plan, a list of
+numbers coded seven bits at a time by the model that codes the data after it:
+the stretches (the distance from the one before, the length, the kind); the runs
+of zeros that are left out; the tables that hold every number once (where, how
+many, the least and the most); and the runs of numbers that follow from an
+earlier table (where, how many, a byte of flags, the number that stands for
+nothing, the key before the run; then, unless the run goes on with what the one
+before it has learned, how far back the earlier table is, its size, its number
+for nothing, and where the lists of ranges of both are). At most 1,048,576 of
+each; an earlier table lies wholly before the run that follows from it and has
+at most 131,072 numbers. Places of tables are counted in numbers of 2 bytes from
+the start of the data. A plan is refused when anything in it lies outside the data or
+looks at what is not unpacked by then: a run begins with a whole number of its
+stretch, and no zeros are left out inside it.
+
+The engine is that of kind 28 with 48 contexts: those of the wide model of kind
+29, with the bytes of the number at hand, the numbers before it, up to four of
+the ones above it, bytes at even distances, the last number with the same high
+byte, and what stood after the last text or number between zeros. The expected values are those of kind 29 and what
+the rules above foresee, each with its own measure of trust, and one input of the
+mixer is the share of the numbers left that go on with a 1.
+
+The encoder first looks for tables
+([src/table_finder.hpp](src/table_finder.hpp)): stretches of numbers of 2 bytes
+that hardly ever repeat, but for one that stands for nothing. Three numbers in a
+row in one table that are as far apart as the places of three numbers in
+another are a sign that one follows from the other. Signs that agree are followed
+up by foreseeing the numbers as the decoder will. Then it divides the rest into
+stretches ([src/stretch_choice.hpp](src/stretch_choice.hpp)).
+
+Whether a rule saves anything shows only in what the coder makes of it, as its
+contexts often know as much. So the encoder codes the data four times side by
+side: with all that was found, with all but the tables that hold every number
+once, with layouts alone, and as one stretch without a layout; and it notes for
+every 16 bytes how much code there is. It keeps the runs and the tables that took
+less than the same bytes did without them. Each part of the data then takes the
+layout of the trial that made the least of it: going from part to part, the
+encoder adds up for every trial what the data takes up to there when the last
+part has the layout of that trial, with 3 bytes for each change of layout, and at
+the end goes back along the least of these sums. The plan so made is tried in
+turn, and so are up to two more that follow from its own trial, as long as each
+saves a thousandth. The smallest of all is kept. Of large data, the trials are
+made with smaller tables of contexts and serve for comparison only. As the rules
+foresee numbers from numbers before them, the encoder unpacks the code once and
+compares before it writes it.
+
+Kind 36 is tried where kind 29 is, beside it, with `-sN` where there is time for
+4 µs a byte, and the smallest stream is kept. Of more than 1 MiB of data the
+encoder codes the whole only where runs that follow from others make up a 32nd of
+it, or where four parts of 128 KiB come within a hundredth of the best of the
+other codings.
+
 **Text apart (kind 30).** Byte 0 is 17 (byte codes and code regions) whatever
 the coding, and the table holds one region of kind 30, the whole unpacked data:
 an archive of programs with their documents, a disk image.
@@ -2875,7 +3166,7 @@ before (or the start) and a varint with its length, both in blocks; a varint
 with the size of the packed stream of the text. Then that stream, which holds
 the stretches one after the other, and the packed stream of the input with
 zeros in their place, each with its own byte 0. They may hold a region of kind
-21, 23 or 29 but none of the kinds that stand before this one (18 to 20, 22, 24
+21, 23, 29 or 36 but none of the kinds that stand before this one (18 to 20, 22, 24
 to 28 and 30). The decoder unpacks both side by side. So the words of all the
 text of an archive teach the word code together, and the rest reaches the
 coder of records without it.
@@ -2890,11 +3181,11 @@ more: the different strings of 16 bytes that stand in both are fewer than 1/31
 of the bytes of the other data that are not in runs of zeros. The rule comes
 from 13 archives of programs and libraries, packed both ways: of the six it
 splits, five are 0.6% to 1.8% smaller for it and one 0.4% larger; of the seven
-it leaves, none would be smaller, and one would be 12% larger. That holds
-where both parts have 64 KiB or more. Where either has less, but 8 KiB at least,
-and both together no more than 2 MiB, the input is packed both ways and the
-smaller stream is kept: of small programs, whose code is coded apart, some get
-10% smaller split and others 9% larger, and no rule told them apart.
+it leaves, none would be smaller, and one would be 12% larger. For large inputs
+that is all, and both parts need 64 KiB or more. Where both together have no
+more than 4 MiB, and either has 8 KiB at least, the input is packed both ways and
+the smaller stream is kept: of small programs, whose code is coded apart, some
+get 10% smaller split and others 9% larger, and no rule told them apart.
 
 **Molecules (kind 31).** Byte 0 is 17 (byte codes and code regions) whatever
 the coding, and the table holds one region of kind 31, the whole unpacked data:
@@ -3074,7 +3365,9 @@ themselves at one distance, the length of a row, than at others. Where a
 pattern repeats after several rows, the row is the shortest part of that length
 that is a minimum of its own. So it finds bare pictures, those of PBM, BMP and
 TIFF files, and those of PDF documents whose zlib streams are decompressed. It
-takes 8 KiB or more in rows of 8 bytes or more, and none across the border of
+takes 8 KiB or more in rows of 8 bytes or more; where a gap follows, what lies
+before it tells the length of its rows, as another picture may come after. It
+takes none across the border of
 two joined files, nor from a program or a raw photograph. This comes right after
 the zlib streams of PDF documents are decompressed, before their text is taken
 out. A part of 128 KiB from
@@ -3094,7 +3387,10 @@ two runs where T.6 passes over many changes; the places where they do are listed
 in the table, a byte or two each. The encoder writes every row again as it reads
 it, and ends the picture before the first one that would come out differently;
 what follows stays in the rest. The code of T.4 ("Group 3") and JBIG2 stay as
-they are.
+they are. A few bytes of code can stand for a large blank page, so the rows of
+all the fax codes of an input, with 40 bytes more for each row, may take no more
+than 128 times its size and 16 MiB: the encoder leaves out what goes past that,
+and the decoder refuses it, as it does a code that ends before its picture.
 
 Pictures that follow each other with rows of the same length, the pages of a
 document or the strips of a page, are joined into sheets of up to 8 MiB of rows
@@ -3612,7 +3908,9 @@ by [src/program_coding.hpp](src/program_coding.hpp),
 [src/gif_coding.hpp](src/gif_coding.hpp) and
 [src/palette_coding.hpp](src/palette_coding.hpp), the databases of kind 34 by
 [src/database_coding.hpp](src/database_coding.hpp), the records of kind 29 by
-[src/record_coding.hpp](src/record_coding.hpp), the split of kind 30 by
+[src/record_coding.hpp](src/record_coding.hpp), the tables of numbers of kind 36
+by [src/number_table_coding.hpp](src/number_table_coding.hpp) and
+[src/number_tables.hpp](src/number_tables.hpp), the split of kind 30 by
 [src/text_split.hpp](src/text_split.hpp), the molecules of kind 31 by
 [src/molecule_coding.hpp](src/molecule_coding.hpp), the pictures of kind 33 by
 [src/bitmap_coding.hpp](src/bitmap_coding.hpp), the numbers of kind 32 by

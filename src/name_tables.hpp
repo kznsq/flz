@@ -807,7 +807,7 @@ inline std::optional<std::vector<NameTree::Name>> exported_names(std::span<const
     }
     if (others) {
         const auto before = [](const NameTree::Name& x, const NameTree::Name& y) { return std::lexicographical_compare(x.name.begin(), x.name.end(), y.name.begin(), y.name.end()); };
-        std::sort(undefined.begin(), undefined.end(), before);
+        std::stable_sort(undefined.begin(), undefined.end(), before);
         for (NameTree::Name& n : names)
             if ((n.flags & NameTree::kOther) != 0)
                 if (const auto found = std::lower_bound(undefined.begin(), undefined.end(), n, before); found != undefined.end() && !before(n, *found)) {

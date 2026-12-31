@@ -145,7 +145,8 @@
 // A region of kind kObjects (an input whose Alpha ECOFF files have their
 // sections sorted by kind, object_coding.hpp) is again the only region,
 // covering the whole unpacked data, under byte 0 = kByteCodes | kCodeRegions;
-// the sizes of the streams follow, then the packed streams, which may hold
+// the sizes of the streams follow, then the packed streams and the code of
+// tables that is no stream of its own (object_tables.hpp). The streams may hold
 // any region but one of kind kObjects, kMachineCode, kPrograms, kVideo or
 // kZip. The packed stream inside a kZip region may hold any of the three, any
 // other none.
@@ -201,6 +202,11 @@
 // kSamples, kNumbers, kWords, kRecords or kTextApart but none of any other of
 // these kinds. It stands in a stream inside a region of kind kZip,
 // kMachineCode, kObjects, kDatabases, kGif, kPdf or kBitmaps, or in none.
+// A region of kind kNumberTables (tables of numbers, each stretch of the input
+// coded by its own layout and by earlier tables, number_table_coding.hpp) is
+// again the only region, covering the whole unpacked data, under byte 0 =
+// kByteCodes | kCodeRegions; the code follows to the end, and holds no other
+// stream. It stands where a region of kind kRecords may.
 #pragma once
 
 #include <array>

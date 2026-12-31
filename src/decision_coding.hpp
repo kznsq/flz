@@ -284,9 +284,18 @@ public:
         }
         return bit;
     }
+    // Whether it asked for more than there was; it never does for a whole code of BitEncoder.
+    bool past_end() const { return past_end_; }
 
 private:
-    std::uint32_t next() { return at_ < in_.size() ? in_[at_++] : std::uint32_t{0}; }
+    bool past_end_ = false;
+    std::uint32_t next()
+    {
+        if (at_ < in_.size())
+            return in_[at_++];
+        past_end_ = true;
+        return 0;
+    }
 
     std::span<const std::uint8_t> in_;
     std::size_t at_ = 0;

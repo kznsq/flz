@@ -99,8 +99,8 @@ inline constexpr std::array<std::array<std::uint8_t, std::size_t{1} << kRunBits>
 
 // The codes of a change's distance from the one above, from three to the left
 // (-3) to three to the right, and of the other two ways.
-inline constexpr std::array<Code, 7> kVertical{Code{0b0000010, 7}, Code{0b000010, 6}, Code{0b010, 3}, Code{0b1, 1}, Code{0b011, 3}, Code{0b000011, 6}, Code{0b0000011, 7}};
-inline constexpr Code kPass{0b0001, 4}, kHorizontal{0b001, 3};
+inline constexpr std::array<Code, 7> kVerticalCodes{Code{0b0000010, 7}, Code{0b000010, 6}, Code{0b010, 3}, Code{0b1, 1}, Code{0b011, 3}, Code{0b000011, 6}, Code{0b0000011, 7}};
+inline constexpr Code kPassCode{0b0001, 4}, kHorizontalCode{0b001, 3};
 inline constexpr std::uint32_t kEndMark = 0x001001;  // 24 bits
 
 enum class Way : std::uint8_t { kPass, kVertical, kHorizontal };
@@ -230,15 +230,15 @@ bool put_row(BitWriter& out, const Changes& above, const Changes& now, std::uint
         if (way == Way::kPass) {
             if (!passes)
                 return false;
-            out.put(kPass);
+            out.put(kPassCode);
             at = above[b + 1];
         } else if (way == Way::kVertical) {
             if (!near)
                 return false;
-            out.put(kVertical[now[a] + 3 - above[b]]);
+            out.put(kVerticalCodes[now[a] + 3 - above[b]]);
             at = now[a++];
         } else {
-            out.put(kHorizontal);
+            out.put(kHorizontalCode);
             put_run(out, a & 1, now[a] - at);
             put_run(out, (a & 1) ^ 1, now[a + 1] - now[a]);
             at = now[a + 1];
@@ -285,14 +285,14 @@ inline bool get_row(BitReader& in, const Changes& above, Changes& now, std::uint
         while (above[b] < columns && (above[b] < at || (above[b] == at && !start) || (b & 1) != colour))
             ++b;
         const std::uint32_t bits = in.peek(7);
-        if (bits >> 3 == kPass.bits) {
-            in.skip(kPass.length);
+        if (bits >> 3 == kPassCode.bits) {
+            in.skip(kPassCode.length);
             ways.push_back(Way::kPass);
             at = above[b + 1];
             continue;
         }
-        if (bits >> 4 == kHorizontal.bits) {
-            in.skip(kHorizontal.length);
+        if (bits >> 4 == kHorizontalCode.bits) {
+            in.skip(kHorizontalCode.length);
             ways.push_back(Way::kHorizontal);
             for (std::size_t k = 0; k < 2; ++k) {
                 std::uint32_t length = 0;
@@ -304,11 +304,11 @@ inline bool get_row(BitReader& in, const Changes& above, Changes& now, std::uint
             continue;
         }
         std::size_t v = 0;
-        while (v < kVertical.size() && bits >> (7 - kVertical[v].length) != kVertical[v].bits)
+        while (v < kVerticalCodes.size() && bits >> (7 - kVerticalCodes[v].length) != kVerticalCodes[v].bits)
             ++v;
-        if (v == kVertical.size())
+        if (v == kVerticalCodes.size())
             return false;
-        in.skip(kVertical[v].length);
+        in.skip(kVerticalCodes[v].length);
         ways.push_back(Way::kVertical);
         const std::uint32_t place = above[b] + static_cast<std::uint32_t>(v);
         if (place < at + 3 || place > columns + 3)
@@ -508,6 +508,7 @@ inline long number_after(std::span<const std::uint8_t> dictionary, std::string_v
 inline void find_pdf_faxes(std::span<const std::uint8_t> in, std::size_t from, std::size_t to, std::vector<FaxPlace>& places)
 {
     constexpr std::size_t kNear = 2048;  // the most bytes of a dictionary at either side of the filter
+    std::size_t end = 0;                 // of the stream: looked for again only once a stream begins behind it
     for (std::size_t at = from; (at = find_text(in, "/CCITTFaxDecode", at, to)) != SIZE_MAX;) {
         const std::size_t name = at;
         at += 15;
@@ -529,7 +530,9 @@ inline void find_pdf_faxes(std::span<const std::uint8_t> in, std::size_t from, s
             continue;
         FaxPlace p;
         p.begin = begin;
-        p.limit = std::min(to, find_text(in, "endstream", begin, to));
+        if (end < begin)
+            end = find_text(in, "endstream", begin, to);
+        p.limit = std::min(to, end);
         p.form.columns = static_cast<std::uint32_t>(columns);
         p.form.aligned = find_text(dictionary, "/EncodedByteAlign true", 0, dictionary.size()) != SIZE_MAX;
         places.push_back(p);
@@ -540,6 +543,15 @@ inline void find_pdf_faxes(std::span<const std::uint8_t> in, std::size_t from, s
 // The strips of TIFF files in [from, to) with the compression 4, that of T.6.
 inline void find_tiff_faxes(std::span<const std::uint8_t> in, std::size_t from, std::size_t to, std::vector<FaxPlace>& places)
 {
+    // The directories and lists of strips of a file lie apart, so all together
+    // are no longer than the input. More is read only where they name each
+    // other or lie over each other, and that has an end here.
+    std::uint64_t left = 4 * std::uint64_t{to - from};  // bytes that may still be read
+    const auto may_read = [&](std::uint64_t bytes) {
+        const bool enough = bytes <= left;
+        left -= enough ? bytes : 0;
+        return enough;
+    };
     for (std::size_t file = from; file + 8 <= to; ++file) {
         const bool little = in[file] == 'I' && in[file + 1] == 'I' && in[file + 2] == 42 && in[file + 3] == 0;
         if (!little && !(in[file] == 'M' && in[file + 1] == 'M' && in[file + 2] == 0 && in[file + 3] == 42))
@@ -554,6 +566,8 @@ inline void find_tiff_faxes(std::span<const std::uint8_t> in, std::size_t from, 
         std::uint64_t directory = number(4, 4);
         for (std::size_t pages = 0; directory >= 8 && directory + 2 <= size && pages < 4096; ++pages) {
             const std::uint32_t entries = number(directory, 2);
+            if (!may_read(6 + 12 * std::uint64_t{entries}))
+                break;
             // The value of the tag at an entry, or the k-th of several.
             const auto value = [&](std::uint64_t entry, std::uint32_t k) {
                 const std::size_t bytes = number(entry + 2, 2) == 3 ? 2 : 4;
@@ -575,8 +589,10 @@ inline void find_tiff_faxes(std::span<const std::uint8_t> in, std::size_t from, 
                 }
             }
             if (fax && offsets != 0 && counts != 0) {
-                const std::uint32_t strips = std::min(number(offsets + 4, 4), number(counts + 4, 4));
-                for (std::uint32_t k = 0; k < strips && k < size / 8; ++k) {
+                const std::uint64_t strips = std::min<std::uint64_t>({number(offsets + 4, 4), number(counts + 4, 4), size / 8});
+                if (!may_read(4 * strips))
+                    break;
+                for (std::uint32_t k = 0; k < strips; ++k) {
                     const std::uint64_t begin = value(offsets, k), bytes = value(counts, k);
                     if (begin >= 8 && bytes != 0 && bytes <= size && begin <= size - bytes)
                         places.push_back({file + static_cast<std::size_t>(begin), file + static_cast<std::size_t>(begin + bytes), form});

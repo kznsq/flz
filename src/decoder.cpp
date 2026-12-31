@@ -14,6 +14,7 @@
 #include "generated_coding.hpp"
 #include "gif_coding.hpp"
 #include "number_coding.hpp"
+#include "number_table_coding.hpp"
 #include "object_coding.hpp"
 #include "program_coding.hpp"
 #include "record_coding.hpp"
@@ -936,6 +937,26 @@ void decode_record_data(std::span<const std::uint8_t> packed, std::size_t at, st
         corrupt("bad record table");
 }
 
+// Whether the region table at `at` is that of tables of numbers coded by
+// their layouts and by earlier tables: one region, of kind kNumberTables.
+bool is_layout_table(std::span<const std::uint8_t> packed, std::size_t at)
+{
+    return packed.size() - at >= 2 && packed[at] == 1 && packed[at + 1] == static_cast<std::uint8_t>(CodeKind::kNumberTables);
+}
+
+// Unpacks into `output` tables of numbers (number_table_coding.hpp): the
+// region table at `at` (its one region must cover the whole output), then
+// their code to the end.
+void decode_layouts(std::span<const std::uint8_t> packed, std::size_t at, std::span<std::uint8_t> output)
+{
+    std::vector<CodeRegion> regions;
+    if (!read_code_regions(packed, at, output.size(), regions) || regions.size() != 1 || regions[0].kind != CodeKind::kNumberTables ||
+        regions[0].offset != 0 || regions[0].size != output.size())
+        corrupt("bad table of layouts");
+    if (!decode_number_tables(packed.subspan(at), output))
+        corrupt("bad table of layouts");
+}
+
 // Unpacks into `output` an input whose arrays of binary samples were taken
 // out and coded as samples (sample_coding.hpp): the region table at `at` (its
 // one region must cover the whole output), the table with the stretches and
@@ -1138,26 +1159,36 @@ void decode_objects(std::span<const std::uint8_t> packed, std::size_t at, std::s
 {
     std::vector<CodeRegion> regions;
     if (!read_code_regions(packed, at, output.size(), regions) || regions.size() != 1 || regions[0].kind != CodeKind::kObjects ||
-        regions[0].offset != 0 || regions[0].size != output.size() || at >= packed.size() || packed[at] < 1 || packed[at] > kMaxObjectThreads)
+        regions[0].offset != 0 || regions[0].size != output.size() || at >= packed.size())
         corrupt("bad section table");
-    const std::size_t threads = packed[at++];
+    const std::size_t threads = packed[at] & (kTableStreams - 1), all = (packed[at] & kTableStreams) != 0 ? kObjectStreams : kPlainObjectStreams;
+    ++at;
+    if (threads < 1 || threads > kMaxObjectThreads)
+        corrupt("bad section table");
     ObjectStreams streams;
-    std::array<std::span<const std::uint8_t>, kObjectStreams> inner;
+    std::array<std::span<const std::uint8_t>, kPackedObjectStreams> inner;
     std::array<std::uint64_t, kObjectStreams> sizes{};
     std::uint64_t total = 0;
-    for (std::size_t k = 0; k < kObjectStreams; ++k) {
+    for (std::size_t k = 0; k < all; ++k) {
         std::uint64_t size = 0;
         if (!read_varint(packed, at, size) || size > max_object_stream(k, output.size()) || size > max_object_streams(output.size()) - total ||
-            (size != 0 && !read_varint(packed, at, sizes[k])))
+            (size != 0 && k < kPackedObjectStreams && !read_varint(packed, at, sizes[k])))
             corrupt("bad section table");
+        if (k >= kPackedObjectStreams)
+            sizes[k] = size;
         total += size;
         streams[k].resize(static_cast<std::size_t>(size));
     }
-    for (std::size_t k = 0; k < kObjectStreams; ++k) {
+    for (std::size_t k = 0; k < all; ++k) {
         if (sizes[k] > packed.size() - at)
             corrupt("bad section table");
-        inner[k] = packed.subspan(at, static_cast<std::size_t>(sizes[k]));
+        const std::span<const std::uint8_t> stream = packed.subspan(at, static_cast<std::size_t>(sizes[k]));
         at += static_cast<std::size_t>(sizes[k]);
+        if (k >= kPackedObjectStreams) {
+            std::copy(stream.begin(), stream.end(), streams[k].begin());
+            continue;
+        }
+        inner[k] = stream;
         if (holds_outer(inner[k]) || holds_objects(inner[k]))
             corrupt("bad section table");
     }
@@ -1165,8 +1196,9 @@ void decode_objects(std::span<const std::uint8_t> packed, std::size_t at, std::s
         corrupt("bad section table");
     std::atomic<std::size_t> next{0};
     const auto work = [&] {
-        for (std::size_t k; (k = next++) < kObjectStreams;)
-            decode_stream(inner[object_detail::kStreamOrder[k]], streams[object_detail::kStreamOrder[k]]);
+        for (std::size_t n; (n = next++) < kPackedObjectStreams;)
+            if (const std::size_t k = object_detail::kStreamOrder[n]; k < all)
+                decode_stream(inner[k], streams[k]);
     };
     std::vector<std::future<void>> others;
     for (std::size_t t = 1; t < threads; ++t)
@@ -1174,7 +1206,7 @@ void decode_objects(std::span<const std::uint8_t> packed, std::size_t at, std::s
     work();
     for (std::future<void>& f : others)
         f.get();
-    if (!join_objects(streams, output))
+    if (!join_objects(streams, output, threads))
         corrupt("sections do not fit the input");
 }
 
@@ -1408,6 +1440,12 @@ void decode_stream(std::span<const std::uint8_t> packed, std::span<std::uint8_t>
                 if (header_flags != (kByteCodes | kCodeRegions))
                     corrupt("bad record table");
                 decode_record_data(packed, start, output);
+                return;
+            }
+            if (is_layout_table(packed, start)) {
+                if (header_flags != (kByteCodes | kCodeRegions))
+                    corrupt("bad table of layouts");
+                decode_layouts(packed, start, output);
                 return;
             }
             if (is_number_table(packed, start)) {
@@ -1853,6 +1891,7 @@ const char* kind_name(CodeKind k)
     case CodeKind::kRules: return "numbers by rules";
     case CodeKind::kBitmaps: return "black-and-white pictures";
     case CodeKind::kGenerated: return "generated strings";
+    case CodeKind::kNumberTables: return "tables of numbers";
     }
     return "regions";
 }
@@ -2016,6 +2055,8 @@ std::string describe_stream(std::span<const std::uint8_t> s, std::uint64_t size,
         }
         case CodeKind::kRecords:
             return at < s.size() ? describe_records(s.subspan(at)) : "records";
+        case CodeKind::kNumberTables:
+            return kind_name(k);
         case CodeKind::kXml:
         case CodeKind::kSource:
             return coding_name(static_cast<std::uint8_t>(flags & ~kCodeRegions)) + "; " + kind_name(k);

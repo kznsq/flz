@@ -47,6 +47,7 @@
 #include <map>
 #include <numeric>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -205,8 +206,8 @@ inline void write_record(std::uint8_t* out, std::span<const Field> fields)
     }
 }
 // The record that `in` is, or with `end` the one it starts with, whose end that
-// says.
-inline bool read_record(View in, std::vector<Field>& fields, std::uint64_t* end = nullptr)
+// says. False, too, for one of more than `most` fields.
+inline bool read_record(View in, std::vector<Field>& fields, std::uint64_t* end = nullptr, std::uint64_t most = ~std::uint64_t{0})
 {
     std::size_t at = 0;
     std::uint64_t header = 0, type = 0;
@@ -214,7 +215,7 @@ inline bool read_record(View in, std::vector<Field>& fields, std::uint64_t* end 
         return false;
     std::uint64_t data = header;
     while (at < header) {
-        if (!read_big(in, at, type) || type == 10 || type == 11 || length_of(type) > in.size() - data)
+        if (most-- == 0 || !read_big(in, at, type) || type == 10 || type == 11 || length_of(type) > in.size() - data)
             return false;
         fields.push_back({type, in.data() + data});
         data += length_of(type);
@@ -651,7 +652,7 @@ bool get_rows(Readers& in, std::size_t count, std::uint64_t limit, const Sink& s
         for (std::size_t r = 0; r < count; ++r) {
             std::uint64_t size = 0;
             row.clear();
-            if (!read_record(in.raw.rest(), row, &size) || row.size() > limit - values || !sink(std::span<const Field>(row)))
+            if (!read_record(in.raw.rest(), row, &size, std::min(limit - values, kMaxColumns)) || !sink(std::span<const Field>(row)))
                 return false;
             values += row.size();
             in.raw.take(size);
@@ -1371,7 +1372,7 @@ public:
         // Each table with its indexes after it, then the trees of no table.
         std::vector<std::vector<std::size_t>> groups;
         std::vector<std::size_t> alone;
-        std::map<Bytes, std::size_t> by_name;  // the tables' groups
+        std::map<std::string, std::size_t> by_name;  // the tables' groups
         std::size_t count = 1;
         for (const bool tables : {true, false})
             for (std::size_t k = 0; k < listed.size(); ++k) {
@@ -1458,11 +1459,11 @@ private:
     };
 
     // The name of a table as SQLite compares it: capitals are small letters.
-    static Bytes name_of(const Field& f)
+    static std::string name_of(const Field& f)
     {
-        Bytes name(f.data, f.data + length_of(f.type));
-        for (std::uint8_t& c : name)
-            c = static_cast<std::uint8_t>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+        std::string name(f.data, f.data + length_of(f.type));
+        for (char& c : name)
+            c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
         return name;
     }
 
@@ -2024,7 +2025,8 @@ inline DatabaseTransform transform_databases(std::span<const std::uint8_t> data,
                     if (const auto [size_mixed, size_alike] = sizes_of(size_of, o.streams, columns.streams); size_alike <= size_mixed)
                         o = columns;
             }
-            if ((o.packed = sizes_of(size_of, file, o.streams))[1] > o.packed[0]) {
+            o.packed = sizes_of(size_of, file, o.streams);
+            if (o.packed[1] > o.packed[0]) {
                 in_vain += size;
                 continue;
             }

@@ -47,22 +47,52 @@
 //     pads where the code goes on then.
 //   - The gap after the end of a function, filled up to a round address.
 //
+// The third version weighs the candidates for a field against each other
+// (candidate_ranking.hpp, x86_ranking.hpp), by what is known of each: their
+// shares are a further input of the model, and the two best of them are values
+// to expect.
+//
+//   - The registers, by what made their values, how long ago each was read
+//     and named, how often it was read since it was written and what for, how
+//     far its number is from those written and chosen last, and whether this
+//     instruction named it already (Registers). Here the registers of the
+//     operands are fields of their own, behind one that says how the memory
+//     is addressed. Where an instruction changes a register it was both read
+//     and written.
+//   - The places of the stack that the function used, and those beside them,
+//     for displacements from the stack pointer and from any register that is
+//     known to point into the stack (StackPlaces). The depth of the stack is
+//     followed over PUSH, POP, ADD, SUB, LEA and LEAVE, and in 32-bit code
+//     over the arguments that a function takes away or leaves there
+//     (PushedArguments).
+//   - The displacements that came from pointers made in the same way (PointerOffsets).
+//   - The data and the functions that the program named before, for calls,
+//     jumps, addresses and wide immediates (ProgramPlaces).
+//
+// It also follows a second way to tell how a value came to be, by the
+// operation alone (`type`), of the registers and of the places of the stack;
+// and repeats go on over instructions that were moved, left out or added
+// (LooseRepeats).
+//
 // Any bytes are code to this coder: what is no instruction is taken for one,
 // and an instruction cut off by the end of its section is coded as if zeros
 // followed. The models know from other programs which contexts to trust
-// (x86_lesson.hpp), and compute in whole numbers only.
+// (x86_ranked_lesson.hpp, x86_lesson.hpp), and compute in whole numbers only.
 #pragma once
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 #include "code_filter.hpp"
 #include "field_model.hpp"
 #include "instruction_coding.hpp"
+#include "x86_ranking.hpp"
 
 namespace flz::detail {
 namespace x86_detail {
@@ -72,14 +102,22 @@ using field_detail::FieldSettings;
 using instruction_detail::Ahead;
 using instruction_detail::Ending;
 using instruction_detail::Followers;
+using instruction_detail::LooseRepeats;
 using instruction_detail::Order;
 using instruction_detail::RenamedRepeats;
+using instruction_detail::Renaming;
 using instruction_detail::Repeats;
 using instruction_detail::Shape;
 using instruction_detail::Unread;
 using word_detail::hash;
 
-// The model of the instructions: a wide one, and one that takes two thirds of its time.
+// The model of the instructions: a wide one, and one that takes two thirds of
+// its time. They weigh candidates against each other.
+inline constexpr FieldSettings kWideRankedX86Settings{.contexts = 56, .by_choice = true, .refiner_bits = 16, .fine = true, .first_weight = 250, .taught = true, .at_once = true,
+                                                     .expects = 14, .ranked = true, .runs = true, .made = true};
+inline constexpr FieldSettings kRankedX86Settings{.contexts = 32, .by_choice = true, .refiner_bits = 16, .fine = true, .first_weight = 400, .taught = true, .at_once = true,
+                                                 .expects = 14, .ranked = true, .runs = true, .made = true};
+// The plain ones, which do not, and take half the time.
 inline constexpr FieldSettings kWideX86Settings{.contexts = 48, .by_choice = true, .refiner_bits = 16, .fine = true, .first_weight = 800, .taught = true, .at_once = true};
 inline constexpr FieldSettings kX86Settings{.contexts = 24, .by_choice = true, .refiner_bits = 16, .fine = true, .first_weight = 1200, .taught = true, .at_once = true};
 // Those of the light version, which starts from equal weights, follows less
@@ -96,9 +134,10 @@ template <bool kDecode, bool kLong, FieldSettings kSettings> class X86Coder {
 public:
     using Model = FieldModel<kDecode, kSettings>;
 
-    // For sections of `bytes` bytes together.
-    X86Coder(Model& model, std::size_t bytes)
-        : model_(model), repeats_(bytes / 3 + 16, most_instructions(bytes)), short_way_(bytes / 3), long_way_(bytes / 3), alike_{RenamedRepeats(followed(bytes / 3), 2, &Shape::shape), RenamedRepeats(followed(bytes / 3), 5, &Shape::rough)}, roles_(followed(bytes / 3) * 4)
+    // For sections of `bytes` bytes together. `halvings`: how often the tables of the rankings are halved.
+    X86Coder(Model& model, std::size_t bytes, int halvings = 0)
+        : model_(model), repeats_(bytes / 3 + 16, most_instructions(bytes)), short_way_(bytes / 3), long_way_(bytes / 3),
+          alike_{RenamedRepeats(followed(bytes / 3), 2, &Shape::shape), RenamedRepeats(followed(bytes / 3), 5, &Shape::rough)}, roles_(followed(bytes / 3) * 4), weighed_(bytes / 3, halvings)
     {
         const std::size_t most = most_instructions(bytes);
         history_.reserve(most_fields(bytes));
@@ -106,15 +145,22 @@ public:
         shapes_.reserve(followed(most));
         operations_.reserve(followed(most));
         ended_.reserve(followed(most));
+        if constexpr (kRanks)
+            weighed_.heads.reserve(most);
     }
-    // The bytes that one for sections of `bytes` bytes together takes. Only
-    // small programs have as many instructions of 32-bit code as there is room for.
-    static constexpr u64 memory(u64 bytes)
+    // The bytes that one for sections of `bytes` bytes together takes, which
+    // have so many instructions; 0: as many as programs have at most.
+    static constexpr u64 memory(u64 bytes, int halvings, u64 instructions)
     {
-        const u64 n = followed(bytes / 3), most = kLong ? most_instructions(bytes) : bytes / 5 * 2;
-        return sizeof(X86Coder) + most_fields(bytes) + most * sizeof(u32) + Repeats::bytes(bytes / 3 + 16, most) + 2 * Followers::bytes(bytes / 3) +
-               followed(most) * (sizeof(Shape) + sizeof(Operation) + sizeof(Ended)) + 2 * RenamedRepeats::bytes(n) + Followers::bytes(n * 4);
+        const u64 n = followed(bytes / 3), most = instructions != 0 ? instructions : most_expected(bytes), room = most_instructions(bytes);
+        return (most > room ? room * sizeof(u64) : 0) +  // a list that grows is there twice for a while
+               sizeof(X86Coder) + most_fields(bytes) + most * sizeof(u32) + Repeats::bytes(bytes / 3 + 16, most) + 2 * Followers::bytes(bytes / 3) +
+               followed(most) * (sizeof(Shape) + sizeof(Operation) + sizeof(Ended)) + 2 * RenamedRepeats::bytes(n) + Followers::bytes(n * 4) +
+               (kRanks ? Weighed::bytes(n, halvings) + most * sizeof(u64) : 0);
     }
+
+    // How many the sections had.
+    u64 instructions() const { return starts_.size(); }
 
     // The section `code`, whose first byte runs at `address`, of a program with
     // the constants `literals`, whose functions and stubs start at `starts` (CodeHints).
@@ -141,10 +187,13 @@ public:
     }
 
 private:
-    static constexpr std::size_t kContexts = Model::kContexts, kOwnContexts = 24;  // the latter: those of each field by itself
+    static constexpr std::size_t kContexts = Model::kContexts, kOwnContexts = 24;  // the latter: those of each field by itself,
+    static constexpr std::size_t kWithMore = kSettings.ranked ? 32 : 24;           // and with those that only the ranked settings have
     enum Field : std::size_t {
         kOpcode, kSecond, kRegister, kOperand, kIndex, kDisplacement8, kFrame8, kStack8, kDisplacement32, kAddress, kImmediate8, kImmediate16, kImmediate32, kPushed,
-        kShort, kCall, kJump, kConditional, kWide, kVector, kSpare, kHigh, kOwn, kRegisterMore, kOperandMore, kIndexMore, kNumbered, kToFunction, kForward, kEnds, kWhich, kInside
+        kShort, kCall, kJump, kConditional, kWide, kVector, kSpare, kHigh, kOwn, kRegisterMore, kOperandMore, kIndexMore, kNumbered, kToFunction, kForward, kEnds, kWhich, kInside,
+        // Where registers are ranked: the operands field by field, and no register of an opcode in it.
+        kForm = kRegisterMore, kDigit = kOperandMore, kScale = kIndexMore
     };
     // Beyond the registers: no register, and what immediates of 8, 16 and 32 bits go by.
     static constexpr u32 kVectors = 16, kNone = 32, kByte = 33, kHalf = 34, kWord = 35;  // kNone: also no operand
@@ -152,12 +201,18 @@ private:
 
     // The light version is the one of the settings that are not `taught`.
     static constexpr bool kLight = !kSettings.taught;
+    static constexpr bool kRanks = kSettings.ranked;  // whether candidates are weighed against each other
+    // The registers of a bank; those of vectors follow the general ones, as kVectors says.
+    using Ranks = Registers;
+    static_assert(Ranks::kBank == kVectors);
     // How many instructions what the light version does not follow is kept for.
     static constexpr std::size_t followed(std::size_t instructions) { return kLight ? 0 : instructions; }
     // The most instructions that programs have in `bytes` bytes of code, and
     // the most bytes of their fields. Those of 32 bits are shorter.
     static constexpr std::size_t most_instructions(std::size_t bytes) { return bytes / (kLong ? 3 : 2) + 16; }
     static constexpr std::size_t most_fields(std::size_t bytes) { return bytes + bytes / (kLong ? 2 : 4) + 64; }
+    // Only small programs have as many instructions of 32-bit code as there is room for.
+    static constexpr u64 most_expected(u64 bytes) { return kLong ? most_instructions(bytes) : bytes / 5 * 2 + 16; }
     static constexpr u32 kNear = 16, kFar = 1000, kFarthestSeen = 24;  // the most bytes to a start of a function, and to a place that a branch leads to, told apart
     static constexpr u32 kSomewhere = 30;        // stands for the way to a place that is not known: branches are open
     static constexpr std::size_t kMostArrivals = 64, kMostOpen = 255;
@@ -174,6 +229,13 @@ private:
     {
         for (std::size_t r = 0; r < deep_.size(); ++r)
             deep_[r] = flat_[r] = r + 1;
+        if constexpr (kRanks) {
+            for (std::size_t r = 0; r < weighed_.known.type.size(); ++r)
+                weighed_.known.type[r] = r + 1;
+            weighed_.known.points.fill(kNowhere);
+            weighed_.registers.start_function();
+            weighed_.stack.start_function(kPushSize);
+        }
         unread_.clear();
         ahead_.clear();
         in_function_ = depth_ = 0;
@@ -190,6 +252,7 @@ private:
         u32 displacement = 0, immediate_at = 0;  // the latter: where in history_
         std::uint8_t mod = 3, scale = 0;
         std::uint8_t digit = 0, low = 0;         // the reg and rm fields, where they name no register
+        std::uint8_t form = 3;                   // Form
         std::uint8_t state = 0;                  // 0: no REX prefix, 1: one, 2: one that makes the operands wide
         bool high = false;                       // a register needs that prefix
     };
@@ -223,7 +286,7 @@ private:
             from_[q] += bytes;
             model_.expected[q] = {guess[q], trust_[q]};
         }
-        for (std::size_t k = 0; k < alike_.size(); ++k)
+        for (std::size_t k = 0; k < kAlike; ++k)
             if (told_[k] && model_.expected[4 + k].trust < 0)
                 model_.expected[4 + k] = {there_[k], alike_trust_[k]};
         if constexpr (kContexts > kOwnContexts)
@@ -232,7 +295,8 @@ private:
             model_.context[k] = H(base_[k], current_ + k);
         model_.choice = (f == kOpcode ? opcodes_[0] : head_ ^ f * 37) & 255;
         const u32 v = model_.code(f, bits, value);
-        model_.expected[3].trust = model_.expected[4].trust = model_.expected[5].trust = -1;
+        for (std::size_t e = Repeats::kSearches; e < model_.expected.size(); ++e)
+            model_.expected[e].trust = -1;
         for (std::size_t q = 0; q < Repeats::kSearches; ++q)
             if (trust_[q] >= 0 && guess[q] != v)
                 trust_[q] = -1;
@@ -247,7 +311,7 @@ private:
     // other difference that something else is done.
     void settle(u32 v)
     {
-        for (std::size_t k = 0; k < alike_.size(); ++k)
+        for (std::size_t k = 0; k < kAlike; ++k)
             if (told_[k]) {
                 if (there_[k] != v)
                     alike_trust_[k] = of_register_ ? alike_trust_[k] | 3 : -1;
@@ -260,7 +324,7 @@ private:
     {
         of_register_ = of_register;
         if constexpr (!kLight)
-            for (std::size_t k = 0; k < alike_.size(); ++k)
+            for (std::size_t k = 0; k < kAlike; ++k)
                 if ((told_[k] = alike_trust_[k] >= 0))
                     there_[k] = of(k);
     }
@@ -285,7 +349,7 @@ private:
     u32 end_opcode() const
     {
         const Step* const step = ending_.next();
-        return step == nullptr ? 0xC3 : step->pops ? 0x58 | (step->value & 7) : step->value < 128 ? 0x83 : 0x81;
+        return step == nullptr ? 0xC3 : step->pops ? 0x58 | (kRanks ? 0 : step->value & 7) : step->value < 128 ? 0x83 : 0x81;
     }
     int end_trust() const
     {
@@ -325,14 +389,40 @@ private:
             ending_.again();
     }
 
+    // The places where the same was done: those of RenamedRepeats, and where
+    // registers are ranked, those of LooseRepeats after them.
+    static constexpr std::size_t kAlike = kRanks ? 2 + LooseRepeats::kWays : 2;
+    const Renaming& renaming([[maybe_unused]] std::size_t k) const
+    {
+        if constexpr (kRanks)
+            if (k >= alike_.size())
+                return weighed_.loose;
+        return alike_[k];
+    }
+    std::size_t place_of(std::size_t k) const
+    {
+        if constexpr (kRanks)
+            if (k >= alike_.size())
+                return weighed_.loose.place(k - alike_.size());
+        return alike_[k].place();
+    }
+    // How far to trust in the k-th; -1: there is none.
+    int trust_of(std::size_t k) const
+    {
+        if constexpr (kRanks)
+            if (k >= alike_.size())
+                return weighed_.loose.found(k - alike_.size()) ? weighed_.loose.trust(k - alike_.size()) : -1;
+        return alike_[k].found() ? alike_[k].trust() : -1;
+    }
+
     // The register that stands here for the one in the place `i` of the
     // instruction there; kNone where it has none.
     u32 stands(std::size_t k, std::size_t i) const
     {
-        const Shape& s = shapes_[alike_[k].place()];
-        return (s.registers >> i & 1) != 0 ? alike_[k].here(s.floating >> i & 1, s.word >> instruction_detail::kRegisterShifts[i] & 31) : kNone;
+        const Shape& s = shapes_[place_of(k)];
+        return (s.registers >> i & 1) != 0 ? renaming(k).here(s.floating >> i & 1, s.word >> instruction_detail::kRegisterShifts[i] & 31) : kNone;
     }
-    const Operation& there(std::size_t k) const { return operations_[alike_[k].place()]; }
+    const Operation& there(std::size_t k) const { return operations_[place_of(k)]; }
     // The places of registers in Shape: those of the ModRM and SIB bytes, and of the opcode.
     static constexpr std::size_t kReg = 0, kRm = 1, kIndexed = 2, kInOpcode = 3;
 
@@ -404,7 +494,7 @@ private:
             from_[q] += 4;
             places[q] = {guess[q], trust_[q]};
         }
-        for (std::size_t k = 0; k < alike_.size(); ++k)
+        for (std::size_t k = 0; k < kAlike; ++k)
             if (told_[k] && places[4 + k].trust < 0)
                 places[4 + k] = {there_[k], alike_trust_[k]};
         for (auto& e : model_.expected)
@@ -418,7 +508,8 @@ private:
                 if (places[k].trust >= 0)
                     if (const std::size_t i = number_of(places[k].value); i < all)
                         model_.expected[k] = {static_cast<u32>(i), places[k].trust};
-            to = function_starts_[std::min<std::size_t>(aside(kNumbered, static_cast<int>(std::bit_width(all - 1)), static_cast<u32>(n)), all - 1)];
+            const int bits = static_cast<int>(std::bit_width(all - 1));
+            to = function_starts_[std::min<std::size_t>(place_named(true, 0, bits, [&] { return aside(kNumbered, bits, static_cast<u32>(n)); }), all - 1)];
         }
         for (std::size_t q = 0; q < Repeats::kSearches; ++q)
             if (trust_[q] >= 0 && guess[q] != to)
@@ -430,6 +521,18 @@ private:
         return to;
     }
 
+    // What is known of the registers only where they are ranked.
+    struct Known {
+        std::array<u64, 2 * kVectors> type{};         // by which operation the value in each was made
+        std::array<std::int32_t, kVectors> points{};  // where on the stack the general ones point to, from where the stack pointer was when the function was entered; kNowhere: it is not known
+    };
+    static constexpr std::int32_t kNowhere = StackPlaces::kNowhere;
+    // Stands for what is not there.
+    struct None {
+        None() = default;
+        None(std::size_t, int) {}
+    };
+
     // What is known where a branch leaves, for where it leads to.
     struct State {
         std::array<u64, 48> deep, flat;
@@ -438,10 +541,14 @@ private:
         u64 arguments;
         u32 since_call, call, depth, depth_then;
         std::array<u64, 2> heads, plains, opcodes;
+        [[no_unique_address]] std::conditional_t<kRanks, Known, None> known;
     };
     State state() const
     {
-        return {deep_, flat_, written_, unread_, arguments_, since_call_, call_, depth_, depth_then_, {heads_[0], heads_[1]}, {plains_[0], plains_[1]}, {opcodes_[0], opcodes_[1]}};
+        State s{deep_, flat_, written_, unread_, arguments_, since_call_, call_, depth_, depth_then_, {heads_[0], heads_[1]}, {plains_[0], plains_[1]}, {opcodes_[0], opcodes_[1]}, {}};
+        if constexpr (kRanks)
+            s.known = weighed_.known;
+        return s;
     }
     void go_on_from(const State& from)
     {
@@ -454,6 +561,8 @@ private:
         call_ = from.call;
         depth_ = from.depth;
         depth_then_ = from.depth_then;
+        if constexpr (kRanks)
+            weighed_.known = from.known;
         for (std::size_t k = 0; k < from.heads.size(); ++k) {
             heads_[1 + k] = from.heads[k];
             plains_[1 + k] = from.plains[k];
@@ -544,6 +653,13 @@ private:
     // of those before.
     void widen()
     {
+        if constexpr (kRanks)
+            std::copy(more_.begin(), more_.end(), base_.begin() + kOwnContexts);
+        if constexpr (kContexts > kWithMore)
+            widen_further();
+    }
+    void widen_further()
+    {
         const auto guess = [&](std::size_t q) { return model_.expected[q].trust >= 0 ? u64{model_.expected[q].value} + 1 : 0; };
         const u64 first = guess(0), second = guess(1), part = guess(3);
         const std::array<u64, 24> more{H(1, first),
@@ -570,8 +686,8 @@ private:
                                        H(22, plain_, heads_[0], call_),
                                        H(23, plain_, written_[0], written_[1], opcodes_[0]),
                                        kLight ? H(24, plain_, plains_[2]) : H(24, plain_, to_near(), heads_[0])};
-        static_assert(kContexts == kOwnContexts || kContexts == kOwnContexts + more.size());
-        std::copy(more.begin(), more.end(), base_.begin() + kOwnContexts);
+        static_assert(kContexts == kWithMore || kContexts == kWithMore + more.size());
+        std::copy(more.begin(), more.end(), base_.begin() + kWithMore);
     }
     // A field that is `bytes` whole bytes of the section, as they are.
     u32 whole(std::size_t f, std::size_t bytes)
@@ -620,7 +736,27 @@ private:
                  H(25, deep_[written], deep_[before]),
                  H(26, opcodes_[0], opcodes_[1], arguments_),
                  kLight ? H(27, plains_[0], plains_[1], plains_[2], plains_[3]) : length_ != 0 && in_function_ < kStart ? H(32, length_, heads_[0], heads_[1], heads_[2]) : H(27, before_[0], before_[1], before_[2])};
+        more_of_shape();
         current_ = H(head_, more);
+    }
+    // The contexts that every field has only where registers are ranked: of an
+    // opcode, a register or a branch.
+    void more_of_shape()
+    {
+        if constexpr (kRanks)
+            more_ = {H(33, function_), H(34, weighed_.works[0], weighed_.works[1], heads_[0]), H(35, function_, plains_[0]), H(36, calls_[0], heads_[0], heads_[1]), H(37, waits(0, deep_), waits(1, deep_)),
+                     H(38, flat_[written_[0]], flat_[written_[1]]), H(39, function_, opcodes_[0], opcodes_[1]), H(40, alike_trust_[0] >= 0 ? weighed_.heads[place_of(0)] : 1, loose_head(), static_cast<u64>(alike_trust_[2] + 1))};
+    }
+    // The operation, without its numbers, of the instruction that the first way of the loose repeats says is this one.
+    u64 loose_head() const { return alike_trust_[alike_.size()] >= 0 ? weighed_.heads[place_of(alike_.size())] : 0; }
+    // What `values` holds of the register that was written as the k-th from the last of those not read yet.
+    template <class Values> u64 waits(std::size_t k, const Values& values) const { return k < unread_.count() ? values[unread_.at(k)] : 0; }
+    u64 type_of([[maybe_unused]] std::size_t r) const
+    {
+        if constexpr (kRanks)
+            return r < kNone ? weighed_.known.type[r] : r;
+        else
+            return 0;
     }
     u32 shape(std::size_t f, int bits, u64 more, u32 value)
     {
@@ -667,6 +803,9 @@ private:
                  kLight ? H(22, plains_[1], from) : H(25, near),
                  H(23, unread_.last(), from),
                  H(24, heads_[0], heads_[1], from, to)};
+        if constexpr (kRanks)
+            more_ = {H(33, function_, flat_[from]), H(34, calls_[0], from), H(35, function_, from), H(36, function_, plains_[0]), H(37, plains_[0], near), H(38, heads_[0], type_of(from)),
+                     H(39, type_of(from), near), H(40, waits(0, weighed_.known.type), from)};
         current_ = head_;
         number_of_ = from;
     }
@@ -675,6 +814,77 @@ private:
         pair_[pair_row_] = v;
         based2_[number_of_] = based_[number_of_];
         based_[number_of_] = v;
+    }
+
+    // Codes a field with `code`; where its bits have to be coded, `voters` weighs its candidates.
+    template <class Code> u32 by_voters(field_detail::Voters& voters, const Code& code)
+    {
+        model_.voters = &voters;
+        const u32 v = code();
+        model_.voters = nullptr;
+        return v;
+    }
+    // Codes with `code` a field of `bits` bits that names a place in the
+    // program, or for a call the number of a function where these are known:
+    // after the places that it may name were weighed. `with`: the register that
+    // the place is for.
+    template <class Code> u32 place_named([[maybe_unused]] bool call, [[maybe_unused]] u32 with, [[maybe_unused]] int bits, const Code& code)
+    {
+        if constexpr (kRanks) {
+            const u64 what = H(head_, call ? 1 : 0), first = deep_[first_argument()];
+            ProgramPlaces::Asked a{.what = what, .before = plains_[0], .with = call ? first : opcodes_[0], .function = function_, .now = now_, .last = places_[0], .before_last = places_[1], .bits = bits};
+            if (call) {
+                a.contexts = {H(calls_[0], 1), H(calls_[0], calls_[1], 2), H(plains_[0], 3), H(plains_[0], plains_[1], 4), H(function_, 5), H(first, arguments_, 6), H(places_[0], 7),
+                              H(weighed_.known.type[first_argument()], 8)};
+                if (function_starts_.empty()) {
+                    a.last = calls_[0];
+                    a.before_last = calls_[1];
+                    a.near = {places_[0], a.last + 16, a.last + 32, a.last - 16, a.last + 48, a.last + 6, a.last + 5, address_ + static_cast<u32>(at_)};
+                } else {
+                    const u32 own = static_cast<u32>(next_start_);
+                    a.last = static_cast<u32>(number_of(calls_[0]));
+                    a.before_last = static_cast<u32>(number_of(calls_[1]));
+                    a.near = {own, own - 1, own - 2, own + 1, a.last + 1, a.last - 1, a.last + 2, own - 3};
+                }
+            } else {
+                const u32 step = std::max(width(), u32{4});
+                const auto [literal, known] = literals_->next();
+                a.contexts = {H(places_[0], 11), H(places_[0], places_[1], 12), H(what, plains_[0], 13), H(what, H(plains_[0], plains_[1]), 14), H(function_, 15), H(what, calls_[0], 16),
+                              H(what, H(heads_[0], heads_[1]), 17), H(what, with, call_, 18)};
+                a.near = {known ? literal : a.last, a.last + step, a.last - step, a.last + 8, a.last + 16, a.before_last + step, 2 * a.last - a.before_last, a.last + 1};
+            }
+            weighed_.program.ask(a);
+            const u32 v = by_voters(weighed_.program, code);
+            weighed_.program.came(v);
+            return v;
+        } else {
+            return code();
+        }
+    }
+
+    // How the value in the register `r` came to be, or what this instruction stores beside registers.
+    Made made(u32 r) const { return r == kNone ? Made{head_, head_} : Made{flat_[r], weighed_.known.type[r]}; }
+    // Where the register `r` points to on the stack, by the distance from where
+    // the stack pointer was when the function was entered; kNowhere: it is not known to.
+    std::int32_t position(u32 r) const { return r == kStack ? static_cast<std::int32_t>(0 - depth_) : r < kVectors ? weighed_.known.points[r] : kNowhere; }
+    // Codes with `code` the displacement from the register `base` alone, of
+    // `bytes` bytes, after the places that it may name were weighed; `a`: what is done there.
+    template <class Code> u32 displacement_from([[maybe_unused]] u32 base, [[maybe_unused]] std::size_t bytes, [[maybe_unused]] const Access& a, const Code& code)
+    {
+        if constexpr (kRanks) {
+            const Reach reach{static_cast<int>(8 * bytes), (base & 7) == kFrame};
+            if (const std::int32_t from = position(base); from != kNowhere) {
+                weighed_.stack.ask({.access = a, .made = made(a.reg), .before = plains_[0], .heads = H(heads_[0], heads_[1]), .from = from, .on_pointer = base == kStack, .reach = reach});
+                return by_voters(weighed_.stack, code);
+            }
+            weighed_.offsets.ask({.access = a, .head = head_, .before = plains_[0], .function = function_, .pointer = base, .made = made(base), .deep = deep_[base], .last = based_[base],
+                                  .before_last = based2_[base], .reach = reach});
+            const u32 v = by_voters(weighed_.offsets, code);
+            weighed_.offsets.came(bytes == 1 ? static_cast<u32>(static_cast<std::int32_t>(static_cast<std::int8_t>(v))) : v);
+            return v;
+        } else {
+            return code();
+        }
     }
 
     // A place in the program, `size` bytes of displacement from `next`, coded by its address.
@@ -705,6 +915,9 @@ private:
                  H(21, calls_[0], heads_[0]),
                  H(22, plains_[0], plains_[1], plains_[2], plains_[3]),
                  H(23, deep_[0])};
+        if constexpr (kRanks)
+            more_ = {H(33, weighed_.works[0], heads_[0]), H(34, type_of(first_argument()), arguments_), H(35, function_), H(36, waits(0, weighed_.known.type), waits(1, weighed_.known.type)),
+                     H(37, places_[0], heads_[0]), H(38, opcodes_[0], opcodes_[1], opcodes_[2], opcodes_[3]), H(39, call_, heads_[0], heads_[1]), H(40, places_[0], calls_[0])};
         current_ = head_;
         if (const u32 v = short_way_.value(by_calls))
             model_.expected[3] = {v, 8 + short_way_.times(by_calls)};
@@ -725,7 +938,7 @@ private:
         const u64 here = whole_address_ + at_;
         const u32 given = kDecode ? 0 : number(at_, 4) + next;
         const bool numbered = !kLight && (f == kCall || f == kJump) && !function_starts_.empty();
-        const u32 v = numbered ? function_place(given, f == kJump) : field(f, 32, given);
+        const u32 v = numbered ? function_place(given, f == kJump) : place_named(f != kAddress, 0, 32, [&] { return field(f, 32, given); });
         if constexpr (!kLight)
             if (f == kAddress)  // one relative to the instruction is within 2 GiB of it, whatever its high bits are
                 literals_->named(next != 0 ? here + static_cast<u64>(std::int64_t{static_cast<std::int32_t>(v - static_cast<u32>(here))}) : u64{v});
@@ -772,11 +985,12 @@ private:
             } else {
                 model_.expected[q].trust = -1;
             }
-        for (std::size_t k = 0; k < alike_.size(); ++k)
+        for (std::size_t k = 0; k < kAlike; ++k)
             if (told_[k])
                 model_.expected[4 + k] = {there_[k] == 0 ? 1u : 0u, alike_trust_[k]};
         const std::size_t open = std::min<std::size_t>(open_.size(), 6);
         const u32 since = open_.empty() ? 0 : std::min(end - open_.back().end, 60u), last = std::min(last_target_ - end + 128, 256u);
+        more_of_shape();
         base_ = {0,
                  H(1, plains_[0]),
                  H(2, plains_[0], plains_[1]),
@@ -822,8 +1036,8 @@ private:
     {
         for (std::size_t q = 0; q < Repeats::kSearches; ++q)
             model_.expected[q] = {trust_[q] >= 0 && of(ended_[repeats_.place(q)]) ? 1u : 0u, trust_[q]};
-        for (std::size_t k = 0; k < alike_.size(); ++k)
-            model_.expected[4 + k] = {alike_trust_[k] >= 0 && of(ended_[alike_[k].place()]) ? 1u : 0u, alike_trust_[k]};
+        for (std::size_t k = 0; k < kAlike; ++k)
+            model_.expected[4 + k] = {alike_trust_[k] >= 0 && of(ended_[place_of(k)]) ? 1u : 0u, alike_trust_[k]};
     }
     // Codes whether one of the first `among` open branches ends at the
     // instruction `here`, where `ended` others did; `with` as for decide().
@@ -833,6 +1047,7 @@ private:
         const u32 since = std::min(here - last.end, 140u), left = std::min(to_start_, 40u);
         const std::size_t open = std::min<std::size_t>(among, 7);
         expect_of_ended([&](const Ended& e) { return e.count > ended; });
+        more_of_shape();
         base_ = {0,
                  H(1, plains_[0]),
                  H(2, plains_[0], plains_[1]),
@@ -867,12 +1082,14 @@ private:
     {
         const u32 left = std::min(to_start_, 40u);
         for (std::size_t k = among - 1; k > 0; --k) {
+            ++passed_;
             const OpenBranch& b = open_[k];
             const OpenBranch& before = open_[k - 1];
             const std::size_t back = among - 1 - k, step = std::min<std::size_t>(back, 6), less = std::min<std::size_t>(k, 6);
             const u32 since = std::min(here - b.end, 200u), apart = std::min(b.end - before.end, 60u);
             if (ended == 0)
                 expect_of_ended([&](const Ended& e) { return e.first == back; });
+            more_of_shape();
             base_ = {0,
                      H(1, step),
                      H(2, step, less),
@@ -918,6 +1135,7 @@ private:
             const std::size_t k = which_ends(here, among, ended, with, head);
             const OpenBranch& b = open_[k];
             base_ = {};
+            more_ = {};
             u32 inside = 0;
             if (decide(kInside, !kDecode && b.target != here, 0, 0)) {
                 current_ = 1;
@@ -942,10 +1160,11 @@ private:
     void branch(std::size_t f, std::size_t bytes)
     {
         if constexpr (!kLight)
-            if (open_.size() < kMostOpen && goes_forward(bytes))
+            if (open_.size() < kMostOpen && (!kRanks || instruction_detail::few_passed(passed_, starts_.size())) && goes_forward(bytes))
                 return;
         const u32 end = static_cast<u32>(at_ + bytes), nearest = ahead_.nearest();
         const u32 near = nearest == Ahead::kNone ? 0 : nearest - end, last = last_target_ - end;
+        more_of_shape();
         base_ = {0,
                  H(1, heads_[1]),
                  H(2, plains_[0]),
@@ -989,6 +1208,11 @@ private:
     {
         plain_ = 0;
         head_ = 0;
+        if constexpr (kRanks) {
+            named_ = 0;
+            weighed_.registers.next();
+            ++now_;
+        }
         const std::size_t start = history_.size();
         if constexpr (!kLight) {
             const u32 here = address_ + static_cast<u32>(at_);
@@ -1002,9 +1226,9 @@ private:
             played_ = 0;
             operation_ = {};
             shape_ = {};
-            for (std::size_t k = 0; k < alike_.size(); ++k) {
-                alike_trust_[k] = alike_[k].found() ? alike_[k].trust() : -1;
-                alike_at_[k] = alike_[k].found() ? starts_[alike_[k].place()] : 0;
+            for (std::size_t k = 0; k < kAlike; ++k) {
+                alike_trust_[k] = trust_of(k);
+                alike_at_[k] = alike_trust_[k] >= 0 ? starts_[place_of(k)] : 0;
             }
         }
         led_here_ = ahead_.reach(static_cast<u32>(at_));
@@ -1040,11 +1264,21 @@ private:
         before_ = {shape_.shape, before_[0], before_[1]};
         shapes_.push_back(shape_);
         operations_.push_back(operation_);
+        if constexpr (kRanks) {
+            weighed_.heads.push_back(head_);
+            const bool moves = map_ == 0 && ((op_ >= 0x50 && op_ < 0x60) || (op_ >= 0x88 && op_ < 0x8E) || (op_ >= 0xB0 && op_ < 0xC0) || op_ == 0xC6 || op_ == 0xC7);  // MOV, PUSH, POP, LEA
+            if (!moves)
+                weighed_.works = {head_, weighed_.works[0]};
+        }
         for (RenamedRepeats& a : alike_)
             a.next(shapes_);
+        if constexpr (kRanks)
+            weighed_.loose.next(shapes_);
     }
     // Whether the lowest bits of the one-byte opcode `op` name a register.
     static constexpr bool in_opcode(u32 op) { return (op >= 0x50 && op < 0x60) || (op >= 0x90 && op < 0x98) || (op >= 0xB0 && op < 0xC0) || (!kLong && op >= 0x40 && op < 0x50); }
+    // Whether that register is a field of its own where registers are ranked.
+    static constexpr bool splits(u32 op) { return in_opcode(op) && (op < 0x90 || op >= 0xB0); }
     // Whether the reg field of the ModRM byte names a register.
     bool names_register() const
     {
@@ -1052,6 +1286,271 @@ private:
             return !is_group(op_);
         return map_ != 1 || !(op_ < 2 || op_ == 0x0D || (op_ >= 0x18 && op_ < 0x20) || (op_ >= 0x71 && op_ < 0x74) || (op_ >= 0x90 && op_ < 0xA0) || op_ == 0xAE || op_ == 0xBA || op_ == 0xC7);
     }
+    // Whether the rm field of an instruction without a place in memory names one of the old floating-point registers.
+    bool on_stack_of_floats() const { return map_ == 0 && op_ >= 0xD8 && op_ < 0xE0; }
+    // Whether the register of the reg field is one of vectors, and that of the rm field.
+    bool vector_reg() const
+    {
+        if (!on_vectors())
+            return false;
+        if (space_ == 1)
+            return !(op_ == 0x2C || op_ == 0x2D || op_ == 0x50 || op_ == 0xC5 || op_ == 0xD7);
+        return !on_general();
+    }
+    bool vector_rm() const
+    {
+        if (!on_vectors())
+            return false;
+        if (space_ == 1)
+            return !(op_ == 0x2A || op_ == 0x6E || (op_ == 0x7E && !repeated_) || op_ == 0xC4);
+        return !on_general() && !(space_ == 3 && ((op_ >= 0x14 && op_ < 0x18) || op_ == 0x20 || op_ == 0x22));
+    }
+    // Whether one of the opcodes of three bytes works on general registers only.
+    bool on_general() const { return space_ == 2 ? op_ >= 0xF0 && op_ < 0xF8 : space_ == 3 && op_ == 0xF0; }
+    // Whether the instruction writes the register in the place `i`, or the memory, without reading it.
+    bool only_writes(std::size_t i) const
+    {
+        if (map_ == 0)
+            return i == kReg ? op_ == 0x8A || op_ == 0x8B || op_ == 0x8D || (kLong && op_ == 0x63) || op_ == 0x69 || op_ == 0x6B
+                 : i == kRm  ? op_ == 0x88 || op_ == 0x89 || op_ == 0xC6 || op_ == 0xC7 || op_ == 0x8F
+                             : op_ >= 0x58;
+        if (map_ != 1)
+            return false;
+        const bool stores = op_ == 0x11 || op_ == 0x13 || op_ == 0x17 || op_ == 0x29 || op_ == 0x2B || op_ == 0x7F || op_ == 0xD6 || op_ == 0xE7 || (op_ == 0x7E && !repeated_);
+        if (i == kRm)
+            return stores || (op_ >= 0x90 && op_ < 0xA0);
+        return !stores && (op_ == 0x10 || op_ == 0x28 || op_ == 0x2A || op_ == 0x2C || op_ == 0x2D || op_ == 0x50 || op_ == 0x5A || op_ == 0x5B || op_ == 0x6E || op_ == 0x6F || op_ == 0x70 ||
+                           op_ == 0x7E || (op_ >= 0xB6 && op_ < 0xC0) || op_ == 0xC5 || op_ == 0xD7 || op_ == 0xE6);
+    }
+
+    // How the rm operand is named: by a register (3); in memory, by a base and
+    // a displacement of the size that the mod field says (0 to 2); the same
+    // with an index (4 to 6); by a displacement alone, relative to the
+    // instruction in 64-bit code (7); or by an index and a displacement (8).
+    // A SIB byte that names a base and nothing else belongs to 0 to 2.
+    enum Form : u32 { kOnRegister = 3, kIndexed0 = 4, kAlone = 7, kIndexAlone = 8 };
+    static constexpr u32 kPlainSib = 0x24;
+    static constexpr u32 form_of(u32 mod, u32 rm, u32 sib, bool high_index)
+    {
+        if (mod == 3)
+            return kOnRegister;
+        if (rm != 4)
+            return mod == 0 && rm == 5 ? kAlone : mod;
+        return sib == kPlainSib && !high_index ? mod : mod == 0 && (sib & 7) == 5 ? kIndexAlone : kIndexed0 + mod;
+    }
+    // The one that the place `k` where the same was done asks for here.
+    u32 form_there(std::size_t k) const
+    {
+        const Operation& o = there(k);
+        const u32 base = stands(k, kRm);
+        if (o.form >= kOnRegister || base == kNone)
+            return o.form;
+        if (o.form == 0 && (base & 7) == 5)
+            return 1;
+        const u32 was = shapes_[place_of(k)].word >> 5 & 31;
+        return o.form == 1 && o.displacement == 0 && (was & 7) == 5 && (base & 7) != 5 ? 0 : o.form;
+    }
+    // Codes the register in the place `i` of the instruction, one of vectors
+    // for `bank` 1, as the field `f`, after the registers that it may be are
+    // weighed against each other. `whole`: with its high bit, else that is
+    // `high`. `expect` may expect one, by the number that it is given.
+    template <class Expect> u32 ranked_register(std::size_t f, std::size_t i, u32 bank, bool whole, u32 high, u64 more, u32 given, const Expect& expect)
+    {
+        const u32 count = whole ? 16 : 8, first = whole ? 0 : high * 8;
+        const auto number = [&](u32 r) { return r - first < count ? r - first : kNever; };
+        foresee(true, [&](std::size_t k) { return stands(k, i) & (count - 1); });
+        const auto keys = role_keys(f);
+        expect_role(keys, [&](u32 role) { return number(used_[bank].at(role & 31)); });
+        expect(number);
+        const u64 what = head_ * 8 + i;
+        const auto known = [](const auto& a) { return std::span<const u64, Ranks::kAll>(a.data(), Ranks::kAll); };
+        const Ranks::Values values{known(flat_), known(deep_), known(weighed_.known.type)};
+        Ranks& registers = weighed_.registers;
+        registers.ask({.what = what, .before = heads_[0], .earlier = heads_[1], .call = arguments_, .place = static_cast<u32>(i)}, values, bank * kVectors + first, count);
+        const u32 v = by_voters(registers, [&] { return shape(f, whole ? 4 : 3, H(more, named_), given & (count - 1)); });
+        const u32 r = v + first;
+        registers.named(bank * kVectors + r, what, flat_[bank * kVectors + r], !only_writes(i) || (i != kReg && f != kOwn && operation_.form != kOnRegister));
+        played(keys, used_[bank].rank(r));
+        named_ = H(named_, r);
+        return r;
+    }
+    u32 ranked_register(std::size_t f, std::size_t i, u32 bank, bool whole, u32 high, u64 more, u32 given)
+    {
+        return ranked_register(f, i, bank, whole, high, more, given, [](const auto&) {});
+    }
+    // A field of the operands that is no register, which `there` tells of the places where the same was done.
+    template <class There> u32 ranked_part(std::size_t f, int bits, u64 more, u32 given, const There& there)
+    {
+        foresee(false, there);
+        const auto keys = role_keys(f);
+        expect_role(keys, [&](u32 role) { return role; });
+        const u32 v = shape(f, bits, more, given);
+        played(keys, v);
+        return v;
+    }
+
+    // What the instruction does with the memory that it names; `digit`: its reg field.
+    Does does(u32 digit) const
+    {
+        if (only_writes(kRm))
+            return kWrites;
+        if (map_ == 0) {
+            if (op_ == 0x8D)
+                return kPoints;
+            if (op_ < 0x40)
+                return (op_ & 7) < 2 && op_ < 0x38 ? kChanges : kReads;
+            if (op_ >= 0x80 && op_ < 0x84)
+                return digit == 7 ? kReads : kChanges;
+            if (op_ == 0xF6 || op_ == 0xF7)
+                return digit == 2 || digit == 3 ? kChanges : kReads;
+            if (op_ == 0xFE || op_ == 0xFF)
+                return digit < 2 ? kChanges : kReads;
+            if (op_ >= 0xD8 && op_ < 0xE0)
+                return (op_ & 1) != 0 && (digit == 2 || digit == 3 || digit == 7) ? kWrites : kReads;
+            return op_ == 0x86 || op_ == 0x87 || (op_ >= 0xC0 && op_ < 0xC2) || (op_ >= 0xD0 && op_ < 0xD4) ? kChanges : kReads;
+        }
+        return map_ == 1 && ((op_ >= 0xB0 && op_ < 0xB2) || op_ == 0xC0 || op_ == 0xC1) ? kChanges : kReads;
+    }
+    // The bytes of the operand in memory, as far as the opcode tells.
+    u32 width() const
+    {
+        const u32 whole = operation_.state >= 2 ? 8 : half_ ? 2 : 4;
+        if (map_ == 0) {
+            if (op_ >= 0xD8 && op_ < 0xE0)
+                return op_ == 0xDC || op_ == 0xDD ? 8 : 4;
+            return op_ < 0x40 || (op_ >= 0x80 && op_ < 0x8C) || op_ >= 0xC0 ? ((op_ & 1) == 0 || op_ == 0x83 ? (op_ == 0x82 || (op_ & 1) == 0 ? 1 : whole) : whole) : whole;
+        }
+        if (!on_vectors())
+            return op_ == 0xB6 || op_ == 0xBE || (op_ >= 0x90 && op_ < 0xA0) ? 1 : op_ == 0xB7 || op_ == 0xBF ? 2 : whole;
+        if (op_ == 0x2A || op_ == 0x6E || (op_ == 0x7E && !repeated_))
+            return whole;
+        return repeated_ && op_ != 0x6F && op_ != 0x7F ? (op_ == 0x7E ? 8 : 4) : doubled_ || op_ == 0xD6 || op_ == 0x13 || op_ == 0x17 ? 8 : 16;
+    }
+
+    struct Operands {
+        u32 mod = 3, reg = kNone, rm = kNone, base = kNone, index = kNone;
+        std::size_t displacement_bytes = 0;
+        bool relative = false;
+    };
+    // The operands that the ModRM and SIB bytes name, field by field; the
+    // former is `modrm` where it is known. `with_rex`: `high` tells the
+    // encoder the high bits of the registers, and is told them; else it holds
+    // them. `unused`: those that belong to no register. `pairs`: of the
+    // addressing of 16-bit code, which is by pairs of registers.
+    Operands operands(u32 modrm, bool with_rex, bool vector, bool pairs, u32& high, u32& unused)
+    {
+        Operands o;
+        const bool known = modrm != kNoByte;
+        const std::size_t modrm_at = known ? at_ - 1 : at_;
+        if (!known) {
+            modrm = kDecode ? 0 : byte(at_);
+            ++at_;
+        }
+        const u32 sib_given = kDecode ? 0 : byte(at_);
+        const u32 given = high, none_used = unused;
+        named_ = 0;
+        if (known) {
+            o.mod = modrm >> 6;
+            o.reg = modrm >> 3 & 7;
+            o.rm = modrm & 7;
+            head_ |= u64{o.mod} << 10;
+            if (o.mod != 3) {
+                o.base = o.rm;
+                o.displacement_bytes = o.mod == 1 ? 1 : o.mod == 2 ? 4 : 0;
+                if (pairs) {
+                    o.displacement_bytes = (o.mod == 0 && o.rm == 6) || o.mod == 2 ? 2 : o.mod;
+                    o.base = kNone;
+                } else if (o.rm == 4) {
+                    foresee(false, [&](std::size_t k) { return u32{there(k).low}; });
+                    const u32 sib = shape_byte(kVector, 450);
+                    o.base = sib & 7;
+                    o.index = (sib >> 3 & 7) == 4 ? kNone : sib >> 3 & 7;
+                }
+                if (o.mod == 0 && o.base == 5) {
+                    o.base = kNone;
+                    o.displacement_bytes = 4;
+                }
+            }
+            return o;
+        }
+        const bool names = names_register();
+        const auto coded = [&](u32 r) { return with_rex ? r & 15 : r & 7; };
+        const auto taken = [&](u32 bit, u32 r) {  // a register was coded with its high bit
+            if (with_rex)
+                high = (high & ~bit) | (r >> 3 & 1) * bit;
+        };
+        const u32 reg_given = (modrm >> 3 & 7) | (given & 4) << 1;
+        if (!names) {
+            o.reg = ranked_part(kDigit, with_rex ? 4 : 3, 600, coded(reg_given), [&](std::size_t k) { return u32{there(k).digit}; });
+            taken(4, o.reg);
+            head_ |= u64{(o.reg & 7) + 1} << 14;
+        }
+        const u32 form = pairs ? ranked_part(kForm, 4, 601, modrm >> 6, [&](std::size_t k) { return u32{there(k).form}; })
+                               : ranked_part(kForm, 4, 602, form_of(modrm >> 6, modrm & 7, sib_given, (given & 2) != 0), [&](std::size_t k) { return form_there(k); });
+        operation_.form = static_cast<std::uint8_t>(form);
+        head_ |= u64{form} << 10;
+        o.mod = form <= kOnRegister ? form : form < kAlone ? form - kIndexed0 : 0;
+        if (names) {
+            o.reg = ranked_register(kRegister, kReg, vector_reg(), with_rex, high >> 2 & 1, 610, reg_given);
+            taken(4, o.reg);
+        }
+        const u32 rm_given = (modrm & 7) | (given & 1) << 3;
+        u32 sib = 0;
+        bool has_sib = false;
+        if (pairs && form != kOnRegister) {
+            o.rm = shape(kOperand, 3, 620, modrm & 7);
+            o.displacement_bytes = (o.mod == 0 && o.rm == 6) || o.mod == 2 ? 2 : o.mod;
+        } else if (form == kOnRegister) {
+            if (on_stack_of_floats()) {
+                foresee(false, [&](std::size_t k) { return u32{there(k).low}; });
+                o.rm = shape(kOperand, with_rex ? 4 : 3, 621, coded(rm_given));
+            } else {
+                o.rm = ranked_register(kOperand, kRm, vector_rm(), with_rex, high & 1, 622, rm_given);
+            }
+            taken(1, o.rm);
+            unused = 2;
+        } else if (form < kOnRegister) {
+            o.base = ranked_register(kOperand, kRm, 0, with_rex, high & 1, 623, rm_given == 4 || rm_given == 12 ? (sib_given & 7) | (given & 1) << 3 : rm_given);
+            taken(1, o.base);
+            o.rm = o.base;
+            has_sib = (o.base & 7) == 4;
+            sib = kPlainSib;
+            unused = has_sib ? 0 : 2;
+        } else if (form == kAlone) {
+            o.rm = 5;
+            o.relative = kLong;
+            unused = 3;
+        } else {
+            o.rm = 4;
+            has_sib = true;
+            const u32 scale = ranked_part(kScale, 2, 630, sib_given >> 6, [&](std::size_t k) { return u32{there(k).scale}; });
+            operation_.scale = static_cast<std::uint8_t>(scale);
+            head_ |= u64{scale + 1} << 18;
+            if (form != kIndexAlone) {
+                o.base = ranked_register(kOperand, kRm, 0, with_rex, high & 1, 631, (sib_given & 7) | (given & 1) << 3);
+                taken(1, o.base);
+            }
+            const u32 index = ranked_register(kIndex, kIndexed, 0, with_rex, high >> 1 & 1, 632, (sib_given >> 3 & 7) | (given & 2) << 2);
+            taken(2, index);
+            sib = scale << 6 | (index & 7) << 3 | (form == kIndexAlone ? 5 : o.base & 7);
+            o.index = index == 4 ? kNone : index;
+            unused = form == kIndexAlone ? 1 : 0;
+        }
+        if (!with_rex)
+            unused = none_used;
+        if (!pairs && o.mod != 3)
+            o.displacement_bytes = o.mod == 1 ? 1 : o.mod == 2 || form >= kAlone ? 4 : 0;
+        put(modrm_at, o.mod << 6 | (o.reg & 7) << 3 | (o.rm & 7), 1);
+        if (has_sib)
+            put(at_++, sib, 1);
+        if (vector) {
+            o.rm |= (high & 1) << 3;
+            if (!names)
+                o.reg |= (high & 4) << 1;
+        }
+        return o;
+    }
+
     // The way of addressing that the place `k` where the same was done asks for here.
     u32 mod_there(std::size_t k) const
     {
@@ -1061,7 +1560,7 @@ private:
             return o.mod;
         if (o.mod == 0 && (base & 7) == 5)
             return 1;
-        const u32 was = shapes_[alike_[k].place()].word >> 5 & 31;
+        const u32 was = shapes_[place_of(k)].word >> 5 & 31;
         return o.mod == 1 && o.displacement == 0 && (was & 7) == 5 && (base & 7) != 5 ? 0 : o.mod;
     }
 
@@ -1085,6 +1584,7 @@ private:
         bool half = false, short_address = false;
         std::uint64_t prefixes = 0;
         std::size_t skipped = 0;
+        u32 own_given = 0;  // the lowest bits of a register in the opcode
         for (int n = 0;; ++n) {
             u32 v = kDecode ? 0 : byte(at_);
             if constexpr (kLong && !kDecode)
@@ -1093,10 +1593,15 @@ private:
                     skipped = 1;
                     v = after;
                 }
+            if constexpr (kRanks)
+                if (splits(v)) {
+                    own_given = v & 7;
+                    v &= ~7u;
+                }
             model_.kind = kLight ? 0 : to_near() * 2 + (led_here_ ? 1 : 0);
             foresee(false, [&](std::size_t k) {
                 const u32 t = history_[alike_at_[k]++], own = stands(k, kInOpcode);
-                return in_opcode(t) && own != kNone ? (t & ~7u) | (own & 7) : t;
+                return in_opcode(t) && !(kRanks && splits(t)) && own != kNone ? (t & ~7u) | (own & 7) : t;
             });
             const auto said = there_;
             const auto trusted = alike_trust_;
@@ -1105,7 +1610,7 @@ private:
                 model_.expected[3] = {end, end_trust()};
             op_ = shape(kOpcode, 8, prefixes, v);
             may_end_ = !kLight && n == 0 && op_ == end;
-            for (std::size_t k = 0; k < alike_.size(); ++k)  // another register in the opcode is no other opcode
+            for (std::size_t k = 0; k < kAlike; ++k)  // another register in the opcode is no other opcode
                 if (trusted[k] >= 0 && alike_trust_[k] < 0 && in_opcode(said[k]) && (said[k] ^ op_) < 8)
                     alike_trust_[k] = trusted[k] | 3;
             if (!is_prefix(op_) || n == 14)
@@ -1115,6 +1620,8 @@ private:
             short_address = short_address || op_ == 0x67;
             prefixes = (prefixes * 16 + (op_ & 15) + 1) & 0xFFFFFFFF;
         }
+        repeated_ = (prefixes & 15) == 4;  // the one before the opcode is F3
+        doubled_ = (prefixes & 15) == 3;
         std::array<u32, 3> opcode{op_, 0, 0};
         std::size_t opcodes = 1;
         head_ = op_ | prefixes << 24;
@@ -1126,12 +1633,13 @@ private:
                 opcode[opcodes++] = op_;
             };
             next(1);
-            map_ = 1;
+            map_ = space_ = 1;
             form = code_detail::kTwoByte[op_];
             if (op_ == 0x38 || op_ == 0x3A) {
                 const u32 lead = op_;
                 next(lead);
                 map_ = 2;
+                space_ = lead == 0x3A ? 3 : 2;
                 form = {true, lead == 0x3A ? code_detail::kImm8 : code_detail::kImmNone};
                 prefixes += lead == 0x3A ? 7 : 0;
             }
@@ -1161,11 +1669,23 @@ private:
                 if constexpr (kDecode)
                     rex_ = state == 0 ? 0 : wide ? 0x48 : 0x40;
                 at_ += state != 0 ? 1 : 0;
-                head_ |= std::uint64_t{state} << 19;
+                head_ |= std::uint64_t{state} << (kRanks ? 21 : 19);
                 half = half && !wide;
                 operation_.state = static_cast<std::uint8_t>(state);
             }
+        half_ = half;
         const bool rex = rex_ != 0;
+        u32 own = 0;  // the register in the opcode
+        const bool ranked_own = kRanks && map_ == 0 && splits(op_);
+        if constexpr (kRanks)
+            if (ranked_own) {
+                own = ranked_register(kOwn, kInOpcode, 0, rex, 0, 700, own_given | (rex_ & 1) << 3, [&](const auto& number) {
+                    if (const Step* const step = ending_.next(); step != nullptr)
+                        expect_end(true, number(step->value));
+                });
+                op_ |= own & 7;
+                opcode[0] = op_;
+            }
         for (std::size_t k = 0; k < opcodes; ++k)
             put(at_++, opcode[k], 1);
 
@@ -1197,6 +1717,9 @@ private:
                 head_ = lead | 3u << 8 | std::uint64_t{space | (last & 3) << 5} << 24;
                 op_ = next(kSecond, 2);
                 map_ = 3;
+                space_ = space;
+                repeated_ = (last & 3) == 2;
+                doubled_ = (last & 3) == 3;
                 head_ = op_ | 3u << 8 | std::uint64_t{space | (last & 3) << 5} << 24;
                 form.modrm = !(lead != 0x62 && space == 1 && op_ == 0x77);
                 const bool number = space == 3 || (space == 1 && (op_ == 0x70 || op_ == 0x71 || op_ == 0x72 || op_ == 0x73 || op_ == 0xC2 || op_ == 0xC4 || op_ == 0xC5 || op_ == 0xC6));
@@ -1212,7 +1735,16 @@ private:
         u32 mod = 3, reg = kNone, rm = kNone, base = kNone, index = kNone, displacement = 0, unused = rex ? 7 : 0;
         std::size_t displacement_bytes = 0;
         bool relative = false;
-        if (form.modrm) {
+        if constexpr (kRanks) {
+            if (ranked_own)
+                unused &= 6;
+            if (form.modrm) {
+                const Operands o = operands(modrm, rex && !vector, vector, !kLong && short_address, high, unused);
+                mod = o.mod, reg = o.reg, rm = o.rm, base = o.base, index = o.index;
+                displacement_bytes = o.displacement_bytes;
+                relative = o.relative;
+            }
+        } else if (form.modrm) {
             if (modrm == kNoByte) {
                 modrm = kDecode ? 0 : byte(at_);
                 const bool with_rex = rex && !vector;
@@ -1314,7 +1846,21 @@ private:
             reg |= (high & 4) << 1;
             rm |= (high & 1) << 3;
         }
-        if constexpr (kLong)
+        if constexpr (kLong && kRanks) {
+            if (rex) {
+                if (unused != 0) {
+                    const u32 v = shape(kSpare, 3, 500 + unused, rex_ & unused);
+                    if (!vector)
+                        high = (high & ~unused) | (v & unused) | (ranked_own ? own >> 3 : 0);
+                    else if constexpr (kDecode)
+                        rex_ |= v & unused;
+                }
+                if constexpr (kDecode)
+                    if (!vector)
+                        rex_ = (rex_ & 0x48) | (high & 7);
+                put(rex_at, rex_, 1);
+            }
+        } else if constexpr (kLong)
             if (rex) {
                 if (unused != 0) {
                     const int bits = unused == 7 ? 3 : 1;
@@ -1331,11 +1877,12 @@ private:
                         rex_ = (rex_ & 0x48) | (high & 7);
                 put(rex_at, rex_, 1);
             }
-        const u32 own = !form.modrm && !vector ? (op_ & 7) | (high & 1) << 3 : 0;  // the register in the opcode
+        if (!ranked_own)
+            own = !form.modrm && !vector ? (op_ & 7) | (high & 1) << 3 : 0;
         const auto foresee_displacement = [&](std::size_t bytes) {
             foresee(false, [&](std::size_t k) {
-                const bool on_stack = shapes_[alike_[k].place()].on_stack && (base == kStack || base == kFrame);
-                const u32 d = there(k).displacement + (on_stack ? static_cast<u32>(alike_[k].moved()) : 0);
+                const bool on_stack = shapes_[place_of(k)].on_stack && (base == kStack || base == kFrame);
+                const u32 d = there(k).displacement + (on_stack ? static_cast<u32>(renaming(k).moved()) : 0);
                 return bytes == 4 ? d : d & ((1u << (8 * bytes)) - 1);
             });
         };
@@ -1345,6 +1892,12 @@ private:
                 model_.expected[3] = {(2 * based_[r] - based2_[r]) & mask, 2 + (based_[r] == based2_[r] ? 1 : 0)};
         };
 
+        [[maybe_unused]] Access access;  // to what the operands name in memory
+        if constexpr (kRanks) {
+            access = {.does = does(reg & 7), .width = width(), .reg = form.modrm && names_register() ? reg + (vector_reg() ? kVectors : 0) : kNone, .now = now_};
+            if (!kLong && mod != 3)
+                depth_ += weighed_.arguments.settle(0);
+        }
         const std::size_t immediate_bytes = size_of(form.immediate, reg & 7, half, wide, short_address);
         if (base != kNone)
             unread_.read(base);
@@ -1360,7 +1913,7 @@ private:
             foresee_displacement(1);
             if (base != kStack)
                 expect_step(base, 255);
-            displacement = whole(base == kFrame ? kFrame8 : base == kStack ? kStack8 : kDisplacement8, 1);
+            displacement = displacement_from(base, 1, access, [&] { return whole(base == kFrame ? kFrame8 : base == kStack ? kStack8 : kDisplacement8, 1); });
             number_was(displacement);
             displacement = static_cast<u32>(static_cast<std::int32_t>(static_cast<std::int8_t>(displacement)));
         } else if (displacement_bytes == 2) {
@@ -1376,14 +1929,18 @@ private:
                 number_contexts(reg, base == kNone ? index : base);
                 foresee_displacement(4);
                 expect_step(base == kNone ? index : base, ~u32{0});
-                displacement = whole(kDisplacement32, 4);
+                const auto code = [&] { return whole(kDisplacement32, 4); };
+                displacement = base != kNone && index == kNone ? displacement_from(base, 4, access, code) : code();
                 number_was(displacement);
             }
         }
+        if constexpr (kRanks)
+            if (base != kNone && index == kNone && position(base) != kNowhere)
+                weighed_.stack.used(access, static_cast<std::int32_t>(static_cast<u32>(position(base)) + displacement), made(access.reg));
         const u64 origin = mod == 3 ? (rm != kNone ? deep_[operand_register(rm)] : 0)
                                     : H(base != kNone ? deep_[base] : 99, displacement, index != kNone ? deep_[index] : 7, 3);
         operation_.immediate_at = static_cast<u32>(history_.size());
-        for (std::size_t k = 0; k < alike_.size(); ++k)
+        for (std::size_t k = 0; k < kAlike; ++k)
             if (alike_trust_[k] >= 0)
                 alike_at_[k] = there(k).immediate_at;
         const u32 v = immediate(form.immediate, immediate_bytes, mod, reg, rm, own, base, displacement, origin);
@@ -1397,11 +1954,13 @@ private:
                 operation_.high = operation_.high || r >= 8;
             };
             if (names)
-                add(kReg, reg, vectors);
-            if (form.modrm && mod == 3)
-                add(kRm, rm, vectors);
-            else if (base != kNone)
+                add(kReg, reg, kRanks ? vector_reg() : vectors);
+            if (form.modrm && mod == 3) {
+                if (!kRanks || !on_stack_of_floats())
+                    add(kRm, rm, kRanks ? vector_rm() : vectors);
+            } else if (base != kNone) {
                 add(kRm, base, false);
+            }
             if (index != kNone)
                 add(kIndexed, index, false);
             if (names_own)
@@ -1417,9 +1976,40 @@ private:
             shape_.shape = static_cast<u32>(H(what, prefixes, shape_.on_stack ? 0 : displacement, v, vex) >> 32);
             shape_.rough = static_cast<u32>(H(what, prefixes, vex) >> 32);
             away_ = leads_away(reg);
+            if constexpr (kRanks && !kLong)
+                take_arguments(reg, rm, own, v, form.modrm && mod == 3);
             follow_stack(reg, rm, own, v, form.modrm && mod == 3);
         }
-        effects(mod, reg, rm, own, base, displacement, v, origin, form.modrm);
+        if constexpr (kRanks) {
+            const std::pair<u32, std::int32_t> pointer = form.modrm ? pointer_made(mod, reg, rm, base, index, displacement, v) : std::pair{kNone, kNowhere};
+            const std::int32_t frame = position(kFrame);
+            effects(mod, reg, rm, own, base, displacement, v, origin, form.modrm);
+            if (pointer.first == kStack)
+                depth_ = pointer.second != kNowhere ? 0 - static_cast<u32>(pointer.second) : depth_;
+            else if (pointer.first != kNone)
+                weighed_.known.points[pointer.first] = pointer.second;
+            if (map_ == 0 && op_ == 0xC9 && frame != kNowhere)  // LEAVE
+                depth_ = 0 - static_cast<u32>(frame) - kPushSize;
+        } else {
+            effects(mod, reg, rm, own, base, displacement, v, origin, form.modrm);
+        }
+    }
+
+    // The register that the instruction makes a pointer, and where on the stack
+    // that points: MOV, LEA, and ADD and SUB of a number, but to the stack
+    // pointer itself. kNone: there is none.
+    std::pair<u32, std::int32_t> pointer_made(u32 mod, u32 reg, u32 rm, u32 base, u32 index, u32 displacement, u32 number) const
+    {
+        const auto moved = [this](u32 r, u32 by) { return static_cast<std::int32_t>(static_cast<u32>(position(r)) + by); };
+        if (map_ != 0)
+            return {kNone, kNowhere};
+        if ((op_ == 0x89 || op_ == 0x8B) && mod == 3)
+            return op_ == 0x89 ? std::pair{rm, position(reg)} : std::pair{reg, position(rm)};
+        if (op_ == 0x8D && base != kNone && index == kNone && position(base) != kNowhere)
+            return {reg, moved(base, displacement)};
+        if ((op_ == 0x81 || op_ == 0x83) && mod == 3 && rm != kStack && position(rm) != kNowhere && ((reg & 7) == 0 || (reg & 7) == 5))
+            return {rm, moved(rm, (reg & 7) == 0 ? number : 0 - number)};
+        return {kNone, kNowhere};
     }
 
     // Whether the instruction never leads to the one after it: JMP, RET, INT3,
@@ -1518,7 +2108,9 @@ private:
             }
             if (on_pointer)
                 expect_end(false, ending_.next() != nullptr ? ending_.next()->value : 0);
-            v = whole(op_ == 0x68 && map_ == 0 ? kPushed : kImmediate32, 4);
+            const auto code = [&] { return whole(op_ == 0x68 && map_ == 0 ? kPushed : kImmediate32, 4); };
+            const bool may_be_place = map_ == 0 && ((op_ >= 0xB8 && op_ < 0xC0) || op_ == 0xC7 || op_ == 0x68 || op_ == 0x81 || op_ == 0x3D);
+            v = may_be_place ? place_named(false, with, 32, code) : code();
             long_way_.learn(by_code, v);
             number_was(v);
             if (v >> 16 != 0)
@@ -1558,12 +2150,19 @@ private:
     {
         return map_ >= 2 || (map_ == 1 && ((op_ >= 0x10 && op_ < 0x18) || (op_ >= 0x28 && op_ < 0x30) || (op_ >= 0x50 && op_ < 0x80) || op_ == 0xC2 || op_ == 0xC6 || op_ >= 0xD0));
     }
-    std::size_t operand_register(u32 rm) const { return on_vectors() ? kVectors + rm : rm; }
+    std::size_t operand_register(u32 rm) const { return (kRanks ? vector_rm() : on_vectors()) ? kVectors + rm : rm; }
 
-    void write(std::size_t r, u64 deep, u64 flat)
+    void write(std::size_t r, u64 deep, u64 flat) { write(r, deep, flat, head_); }
+    void write(std::size_t r, u64 deep, u64 flat, [[maybe_unused]] u64 type)
     {
         deep_[r] = deep;
         flat_[r] = flat;
+        if constexpr (kRanks) {
+            weighed_.known.type[r] = type;
+            weighed_.registers.wrote(static_cast<u32>(r));
+            if (r < kVectors)
+                weighed_.known.points[r] = kNowhere;
+        }
         latest_ = {static_cast<u32>(r), latest_[0] == r ? latest_[1] : latest_[0], latest_[0] == r || latest_[1] == r ? latest_[2] : latest_[1]};
         written_ = {static_cast<u32>(r), written_[0]};
         unread_.wrote(static_cast<u32>(r));
@@ -1572,11 +2171,25 @@ private:
                 arguments_ |= u64{1} << r;
     }
     // A place of the stack, by the register it is addressed with and the distance from the frame.
-    u64& slot(u32 base, u32 displacement) { return slots_[(H(base, displacement) ^ function_) >> 32 & (slots_.size() - 1)]; }
+    std::size_t slot(u32 base, u32 displacement) const { return (H(base, displacement) ^ function_) >> 32 & (slots_.size() - 1); }
+    // The value of the register `r` is put there.
+    void set_slot(u32 base, u32 displacement, u32 r)
+    {
+        const std::size_t k = slot(base, displacement);
+        slots_[k] = deep_[r];
+        if constexpr (kRanks)
+            weighed_.slot_types[k] = weighed_.known.type[r];
+    }
 
     void called(u32 target)
     {
         just_called_ = true;
+        if constexpr (kRanks && !kLong) {
+            if (target == address_ + static_cast<u32>(at_))  // to have the place of the next instruction
+                depth_ += kPushSize;
+            else
+                weighed_.arguments.called(target);
+        }
         calls_ = {target, calls_[0]};
         call_ = target;
         since_call_ = 0;
@@ -1586,7 +2199,19 @@ private:
             deep_[r] = H(r, 555);
             flat_[r] = H(r, 556);
         }
+        if constexpr (kRanks) {
+            for (const std::size_t r : std::span(kLost).first(kLong ? 8 : 2)) {
+                weighed_.known.type[r] = r + 100;
+                weighed_.registers.forget(static_cast<u32>(r), 2);
+            }
+            for (std::size_t r = kVectors; r < 2 * kVectors; ++r) {
+                deep_[r] = flat_[r] = weighed_.known.type[r] = r + 200;
+                weighed_.registers.forget(static_cast<u32>(r), 2);
+            }
+        }
         write(0, H(target, 444), H(target, 445));
+        if constexpr (kRanks)
+            weighed_.registers.forget(0, 1);
         unread_.clear();
         unread_.wrote(0);
         arguments_ = 0;
@@ -1597,8 +2222,16 @@ private:
     {
         const u64 what = H(head_, number);
         const bool in_register = mod == 3 && operands, on_stack = operands && mod != 3 && (base == kFrame || base == kStack);
-        const u32 stack_place = base == kStack ? displacement - depth_ : displacement;
-        const u64 from = on_stack ? slot(base, stack_place) : origin;
+        u32 stack_place = base == kStack ? displacement - depth_ : displacement;
+        if constexpr (kRanks)
+            if (on_stack && position(base) != kNowhere) {
+                stack_place = static_cast<u32>(position(base)) + displacement;
+                base = kStack;
+            }
+        const u64 from = on_stack ? slots_[slot(base, stack_place)] : origin;
+        u64 stored = 0;  // the type of what lies there; 0: not known
+        if constexpr (kRanks)
+            stored = on_stack ? weighed_.slot_types[slot(base, stack_place)] : 0;
         if (map_ != 0) {
             if (!operands) {
                 if (map_ == 1 && op_ >= 0xC8 && op_ < 0xD0)  // BSWAP
@@ -1613,9 +2246,9 @@ private:
                 if (in_register)
                     unread_.read(kVectors + rm);
                 if (stores && on_stack)
-                    slot(base, stack_place) = deep_[kVectors + reg];
+                    set_slot(base, stack_place, kVectors + reg);
                 if (!stores && !compares)
-                    write(to_general ? reg : kVectors + reg, H(what, from), H(what, displacement));
+                    write(to_general ? reg : kVectors + reg, H(what, from), H(what, displacement), to_general ? 0 : stored);
                 return;
             }
             const bool sets = op_ >= 0x90 && op_ < 0xA0;  // SETcc
@@ -1654,10 +2287,15 @@ private:
             write(low, H(op_ & 8, deep_[low], 40), op_);
         } else if (op_ >= 0x50 && op_ < 0x58) {  // PUSH
             unread_.read(own);
+            if constexpr (kRanks && !kLong)
+                if (!((own == 3 || own >= 5) && deep_[own] == own + 1))  // not to save it
+                    weighed_.arguments.push(kPushSize);
             if (!kLong)
                 arguments_ = H(arguments_, 50);
             depth_ += kPushSize;
         } else if (op_ == 0x68 || op_ == 0x6A) {
+            if constexpr (kRanks && !kLong)
+                weighed_.arguments.push(kPushSize);
             if (!kLong)
                 arguments_ = H(arguments_, op_);
             depth_ += kPushSize;
@@ -1687,15 +2325,15 @@ private:
         } else if (op_ == 0x88 || op_ == 0x89) {  // MOV
             unread_.read(reg);
             if (in_register)
-                write(rm, deep_[reg], flat_[reg]);
+                write(rm, deep_[reg], flat_[reg], type_of(reg));
             else if (on_stack)
-                slot(base, stack_place) = deep_[reg];
+                set_slot(base, stack_place, reg);
         } else if (op_ == 0x8A || op_ == 0x8B) {
             if (in_register) {
                 unread_.read(rm);
-                write(reg, deep_[rm], flat_[rm]);
+                write(reg, deep_[rm], flat_[rm], type_of(rm));
             } else {
-                write(reg, on_stack ? from : H(op_, 1, origin), H(op_, displacement, base));
+                write(reg, on_stack ? from : H(op_, 1, origin), H(op_, displacement, base), stored);
             }
         } else if (op_ == 0x8D) {  // LEA
             write(reg, H(what, origin), H(op_, displacement, base));
@@ -1719,6 +2357,8 @@ private:
                 if (!kLong)
                     arguments_ = H(arguments_, 0xFF);
                 depth_ += kPushSize;
+                if constexpr (kRanks && !kLong)
+                    weighed_.arguments.push(kPushSize);
                 if (in_register)
                     unread_.read(rm);
             } else if (does < 2 && in_register) {
@@ -1727,11 +2367,25 @@ private:
         } else if (op_ == 0xC2 || op_ == 0xC3 || op_ == 0xCC) {  // RET, INT3
             if (kLight || (ahead_.count() == 0 && open_.empty()))
                 fresh_function();
+            if constexpr (kRanks && !kLong)
+                weighed_.arguments.clear();
         } else if (op_ == 0xC9) {  // LEAVE
             depth_ = 0;
         } else if (op_ == 0x99) {  // CDQ
             write(2, H(0x99, deep_[0]), 0x99);
         }
+    }
+
+    // 32-bit code: what the instruction says of the arguments of the calls
+    // before; its registers and number as in follow_stack, before that.
+    void take_arguments(u32 reg, u32 rm, u32 own, u32 number, bool direct)
+    {
+        const bool sums = map_ == 0 && (op_ == 0x81 || op_ == 0x83) && direct && rm == kStack, pops = map_ == 0 && op_ >= 0x58 && op_ < 0x60 && own < 3;
+        const u32 added = sums && (reg & 7) == 0 ? number : pops ? kPushSize : 0;
+        const Step* const step = ending_.next();
+        depth_ += weighed_.arguments.settle(step != nullptr && *step == Step{false, added} ? 0 : added);  // not what gives back the room for variables
+        if (sums && (reg & 7) == 5)
+            weighed_.arguments.clear_pushed();
     }
 
     static constexpr u32 kNoByte = 256;
@@ -1745,6 +2399,8 @@ private:
     // prefix (0: none), its hash and what is known of it without registers
     // and numbers.
     u32 op_ = 0, map_ = 0, rex_ = 0;
+    u32 space_ = 0;          // the map of one of two or three bytes, whatever its prefix: 1 to 3
+    bool repeated_ = false;  // F3 is one of its prefixes, or VEX says so
     u64 plain_ = 0, head_ = 0;
 
     PageVector<std::uint8_t> history_;   // the fields of all instructions, each as whole bytes
@@ -1755,6 +2411,7 @@ private:
     std::array<std::size_t, Repeats::kSearches> from_{};
 
     std::array<u64, kContexts> base_{};
+    std::array<u64, kRanks ? 8 : 0> more_{};    // those of them that only the ranked settings have
     u64 current_ = 0;
     std::array<u64, 48> deep_{}, flat_{};       // how the value in each register came to be
     std::array<u32, 48> based_{}, based2_{};    // the last two numbers that went with each
@@ -1784,6 +2441,7 @@ private:
     u32 to_start_ = 0;                          // how many bytes before it, up to kFar; 0: not known
     std::vector<Arrival> arrivals_;             // of the branches ahead
     std::vector<OpenBranch> open_;              // in the order they left
+    u64 passed_ = 0;                            // of these, those that which_ends went by
     PageVector<Ended> ended_;                   // by instruction
     bool away_ = false;                         // the instruction before never leads to this one
     bool gap_ = false;                          // nothing but NOPs came since one that never leads on
@@ -1798,13 +2456,39 @@ private:
     Operation operation_;
     std::array<u64, 3> before_{};               // the last shapes
     std::array<RenamedRepeats, 2> alike_;       // the places where the same was done
-    std::array<int, 2> alike_trust_{-1, -1};    // in what they say of this instruction; -1: nothing any more
-    std::array<std::size_t, 2> alike_at_{};     // their next field in history_
-    std::array<u32, 2> there_{};                // what they say of the next field,
-    std::array<bool, 2> told_{};                // where they do
+    std::array<int, kAlike> alike_trust_{-1, -1};  // in what they say of this instruction; -1: nothing any more
+    std::array<std::size_t, kAlike> alike_at_{};   // their next field in history_
+    std::array<u32, kAlike> there_{};              // what they say of the next field,
+    std::array<bool, kAlike> told_{};              // where they do
     bool of_register_ = false;                  // that is a register
     std::array<Order, 2> used_;                 // the general registers and those of vectors
     Followers roles_;                           // the parts that registers played
+    // Where registers are ranked.
+    struct Weighed {
+        Weighed(std::size_t instructions, int halvings)
+            : registers(instructions >> halvings), stack(instructions >> halvings), offsets(instructions >> halvings), program(instructions >> halvings), loose(instructions)
+        {
+        }
+        static constexpr u64 bytes(u64 instructions, int halvings)
+        {
+            const u64 ranked = instructions >> halvings;
+            return Ranks::bytes(ranked) + StackPlaces::bytes(ranked) + PointerOffsets::bytes(ranked) + ProgramPlaces::bytes(ranked) + LooseRepeats::bytes(instructions);
+        }
+        Known known;
+        Ranks registers;
+        StackPlaces stack;
+        PointerOffsets offsets;
+        ProgramPlaces program;
+        LooseRepeats loose;
+        PushedArguments arguments;
+        PageVector<u64> heads;         // the operations, without their numbers, of the instructions before
+        std::array<u64, 2> works{};    // the last two that did more than to move a value
+        std::array<u64, 1024> slot_types{};  // the types of what lies in slots_
+    };
+    [[no_unique_address]] std::conditional_t<kRanks, Weighed, None> weighed_;
+    u64 named_ = 0;                             // the registers that this instruction named so far
+    u32 now_ = 1000;                            // counts the instructions
+    bool half_ = false, doubled_ = false;       // of this instruction: its operands have 16 bits; F2 is one of its prefixes, or VEX says so
     u64 played_ = 0;                            // by those of this instruction
 };
 

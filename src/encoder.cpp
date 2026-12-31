@@ -52,6 +52,9 @@
 #include "generated_coding.hpp"
 #include "gif_coding.hpp"
 #include "number_coding.hpp"
+#include "number_table_coding.hpp"
+#include "stretch_choice.hpp"
+#include "table_finder.hpp"
 #include "object_coding.hpp"
 #include "program_coding.hpp"
 #include "record_coding.hpp"
@@ -5157,21 +5160,263 @@ std::vector<SampleRange> spread_parts(std::span<const std::uint8_t> input, const
     return parts;
 }
 
+// Where PNG and JPEG images lie in `input`, in order.
+std::vector<SampleRange> pictures_of(std::span<const std::uint8_t> input)
+{
+    std::vector<JpegRegion> taken;
+    for (const PngRegion& r : find_png_regions(input, {}))
+        taken.push_back({r.offset, r.size});
+    const std::vector<JpegRegion> jpegs = find_jpeg_regions(input, taken);
+    taken.insert(taken.end(), jpegs.begin(), jpegs.end());
+    std::sort(taken.begin(), taken.end(), [](const JpegRegion& a, const JpegRegion& b) { return a.offset < b.offset; });
+    std::vector<SampleRange> places;
+    places.reserve(taken.size());
+    for (const JpegRegion& r : taken)
+        places.push_back({static_cast<std::size_t>(r.offset), static_cast<std::size_t>(r.offset + r.size)});
+    return places;
+}
+
 // Whether photographs or images with coders of their own fill much of `input`.
 bool holds_pictures(std::span<const std::uint8_t> input, const CompressOptions& options)
 {
     if (!sensor_regions_of(input, options.member_starts).empty())
         return true;
     std::uint64_t bytes = 0;
-    const std::vector<PngRegion> pngs = find_png_regions(input, {});
-    std::vector<JpegRegion> taken;
-    for (const PngRegion& r : pngs) {
-        taken.push_back({r.offset, r.size});
-        bytes += r.size;
-    }
-    for (const JpegRegion& r : find_jpeg_regions(input, taken))
-        bytes += r.size;
+    for (const SampleRange& r : pictures_of(input))
+        bytes += r.end - r.begin;
     return bytes * 8 >= input.size();
+}
+
+// How `input` is coded as tables of numbers (number_table_coding.hpp) with the
+// tables `found` in it, which say how the data they lie in is laid out; the
+// layout of the rest is chosen.
+TablePlan table_plan(std::span<const std::uint8_t> input, FoundTables found)
+{
+    constexpr std::size_t kThreads = 4;
+    std::vector<FixedStretch> parts, fixed;
+    const auto add = [&](std::uint64_t at, std::uint64_t count, std::uint8_t length, NumberKind numbers) {
+        parts.push_back({{2 * at, length, numbers}, 2 * (at + count)});
+    };
+    for (std::size_t k = 0; k < found.ranges.size(); ++k)
+        add(found.ranges[k].at, 3 * found.ranges[k].count, 6, found.big_ranges[k] ? NumberKind::kBigRanges : NumberKind::kRanges);
+    for (const TableRun& run : found.runs)
+        add(run.at, run.count, 2, run.big ? NumberKind::kBigPairs : NumberKind::kPairs);
+    for (std::size_t k = 0; k < found.once.size(); ++k)
+        add(found.once[k].at, found.once[k].count, 2, found.big_once[k] ? NumberKind::kBigPairs : NumberKind::kPairs);
+    std::stable_sort(parts.begin(), parts.end(), [](const FixedStretch& a, const FixedStretch& b) { return a.layout.begin < b.layout.begin; });
+    // Where two parts lie over each other, the first one has it.
+    std::uint64_t end = 0;
+    for (FixedStretch part : parts) {
+        part.layout.begin = std::max(part.layout.begin, end);
+        if (part.layout.begin >= part.end)
+            continue;
+        end = part.end;
+        if (!fixed.empty() && fixed.back().end == part.layout.begin && in_pairs(part.layout.numbers) && fixed.back().layout.numbers == part.layout.numbers)
+            fixed.back().end = end;
+        else
+            fixed.push_back(part);
+    }
+    TablePlan plan;
+    plan.stretches = choose_stretches(input, fixed, kThreads);
+    plan.runs = std::move(found.runs);
+    plan.once = std::move(found.once);
+    return plan;
+}
+
+// A plan for tables of numbers, and what the coder made of it.
+struct PlanTrial {
+    TablePlan plan;
+    TableCosts costs;
+    std::vector<std::uint8_t> code;
+};
+
+// The stretches of a new plan for `size` bytes with the rules of `kept`: each
+// part of the data takes the layout of the trial that made the least of it,
+// and a change of layout pays for itself. What a trial says of bytes that it
+// had another rule for than `kept` has does not count.
+std::vector<TableStretch> cheapest_stretches(const std::vector<const PlanTrial*>& trials, const TablePlan& kept, std::uint64_t size)
+{
+    constexpr std::int64_t kStretchBytes = 3;                                  // what it takes to state one
+    constexpr std::int64_t kNever = std::numeric_limits<std::int64_t>::max() / 4;
+    std::vector<std::vector<SampleRange>> other(trials.size());                // the bytes that a trial has another rule for
+    std::vector<std::uint64_t> begins;
+    for (std::size_t t = 0; t < trials.size(); ++t) {
+        const TablePlan& plan = trials[t]->plan;
+        const auto compare = [&](const auto& mine, const auto& theirs) {
+            const auto add = [&](const auto& from, const auto& in) {
+                std::size_t next = 0;
+                for (const auto& rule : from) {
+                    while (next < in.size() && in[next].at < rule.at)
+                        ++next;
+                    if (next == in.size() || in[next].at != rule.at || in[next].count != rule.count)
+                        other[t].push_back({static_cast<std::size_t>(2 * rule.at), static_cast<std::size_t>(2 * (rule.at + rule.count))});
+                }
+            };
+            add(mine, theirs);
+            add(theirs, mine);
+        };
+        compare(plan.runs, kept.runs);
+        compare(plan.once, kept.once);
+        std::sort(other[t].begin(), other[t].end(), [](const SampleRange& x, const SampleRange& y) { return x.begin < y.begin; });
+        for (const TableStretch& x : plan.stretches)
+            begins.push_back(x.begin);
+        for (const SampleRange& r : other[t])
+            for (const std::uint64_t border : {r.begin, r.end})
+                if (border < size)
+                    begins.push_back(border);
+    }
+    std::sort(begins.begin(), begins.end());
+    begins.erase(std::unique(begins.begin(), begins.end()), begins.end());
+    // The least that the data takes up to a part when that has the layout of
+    // each trial, and which trial the part before had then.
+    struct Place {
+        std::size_t stretch = 0, range = 0;
+    };
+    std::vector<Place> places(trials.size());
+    std::vector<std::int64_t> sums(trials.size(), 0), sums_before;
+    std::vector<TableStretch> layouts(trials.size()), layouts_before;
+    std::vector<std::vector<std::uint8_t>> from(begins.size(), std::vector<std::uint8_t>(trials.size()));
+    std::vector<std::vector<TableStretch>> all_layouts;
+    // Layouts are the same only where their numbers begin at the same places.
+    const auto width = [](const TableStretch& x) { return std::uint64_t{in_ranges(x.numbers) ? 6u : number_table_detail::width_of(x.numbers)}; };
+    const auto same = [&](const TableStretch& x, const TableStretch& y) { return x.length == y.length && x.numbers == y.numbers && x.begin % width(x) == y.begin % width(y); };
+    for (std::size_t k = 0; k < begins.size(); ++k) {
+        const std::uint64_t begin = begins[k], end = k + 1 < begins.size() ? begins[k + 1] : size;
+        sums_before = sums;
+        layouts_before = layouts;
+        for (std::size_t t = 0; t < trials.size(); ++t) {
+            const std::vector<TableStretch>& stretches = trials[t]->plan.stretches;
+            Place& at = places[t];
+            while (at.stretch + 1 < stretches.size() && stretches[at.stretch + 1].begin <= begin)
+                ++at.stretch;
+            while (at.range < other[t].size() && other[t][at.range].end <= begin)
+                ++at.range;
+            // From its first whole number on.
+            const TableStretch& whole = stretches[at.stretch];
+            layouts[t] = {begin + (width(whole) - (begin - whole.begin) % width(whole)) % width(whole), whole.length, whole.numbers};
+            const bool counts = at.range == other[t].size() || other[t][at.range].begin >= end;
+            std::size_t best = t;
+            std::int64_t least = sums_before[t] + (k != 0 && !same(layouts_before[t], layouts[t]) ? kStretchBytes : 0);
+            for (std::size_t o = 0; k != 0 && o < trials.size(); ++o)
+                if (const std::int64_t sum = sums_before[o] + (same(layouts_before[o], layouts[t]) ? 0 : kStretchBytes); sum < least) {
+                    least = sum;
+                    best = o;
+                }
+            from[k][t] = static_cast<std::uint8_t>(best);
+            sums[t] = std::min(kNever, least + (counts ? trials[t]->costs.of(begin, end) : kNever));
+        }
+        all_layouts.push_back(layouts);
+    }
+    std::vector<TableStretch> chosen(begins.size());
+    std::size_t t = static_cast<std::size_t>(std::min_element(sums.begin(), sums.end()) - sums.begin());
+    for (std::size_t k = begins.size(); k-- > 0;) {
+        chosen[k] = all_layouts[k][t];
+        t = from[k][t];
+    }
+    std::vector<TableStretch> out;
+    for (const TableStretch& x : chosen) {
+        if (!out.empty() && same(out.back(), x))
+            continue;
+        while (!out.empty() && out.back().begin >= x.begin)
+            out.pop_back();
+        if (x.begin < size && (out.empty() || !same(out.back(), x)))
+            out.push_back(x);
+    }
+    return out;
+}
+
+// Packs `input` as tables of numbers, with 2^bits buckets per context at most.
+// What a rule or a layout saves shows only in what the coder makes of it. So
+// the input is coded with all that was found, with all but the tables that hold
+// each number once, with layouts alone and with neither, side by side. A run or
+// a table is kept when it takes less than the same bytes took without it, and
+// the parts of the input then take the layouts of the trials that made the
+// least of them. That plan is tried in turn, and so are up to two more that
+// its trial leads to, as long as each saves a thousandth. The plan with the
+// smallest code of all is taken. The trials of a large input have smaller tables.
+std::vector<std::uint8_t> encode_tables(std::span<const std::uint8_t> input, FoundTables found, int bits, const Progress& progress)
+{
+    constexpr int kTrialBits = 16;
+    constexpr std::size_t kRounds = 3;
+    // What it takes to state a run, one that goes on with the same table, and a table that holds each number once.
+    constexpr std::int64_t kRunBytes = 14, kGoingOnBytes = 6, kOnceBytes = 6;
+    const int trial_bits = std::min(bits, kTrialBits);
+    const auto start = [&](PlanTrial& trial, const Progress& how_far) {
+        return std::async(std::launch::async, [&input, &trial, trial_bits, how_far] { trial.code = encode_number_tables(input, trial.plan, trial_bits, how_far, &trial.costs); });
+    };
+    PlanTrial none, free, all, related;  // `related`: all but the tables that hold each number once
+    none.plan.stretches.push_back({});
+    number_table_detail::keep_to_rules(found.runs, found.once, found.big_once, input.size());
+    std::vector<std::future<void>> trials;
+    trials.push_back(start(none, progress.part(0, 1, 2)));
+    free.plan = table_plan(input, {});
+    trials.push_back(start(free, {}));
+    if (!found.runs.empty() || !found.once.empty() || !found.ranges.empty()) {
+        all.plan = table_plan(input, found);
+        trials.push_back(start(all, {}));
+        if (!found.once.empty() && (!found.runs.empty() || !found.ranges.empty())) {
+            FoundTables most = found;
+            most.once.clear();
+            most.big_once.clear();
+            related.plan = table_plan(input, std::move(most));
+            trials.push_back(start(related, {}));
+        }
+    }
+    for (std::future<void>& t : trials)
+        t.get();
+
+    // The trials that count: the format has no room for a plan of too many stretches.
+    std::vector<const PlanTrial*> done;
+    for (const PlanTrial* const trial : {&none, &free, &all, &related})
+        if (!trial->code.empty())
+            done.push_back(trial);
+    if (done.empty())  // too many runs of zeros
+        return {};
+    TablePlan kept;
+    if (!all.code.empty()) {
+        const auto pays = [&](std::uint64_t at, std::uint64_t count, std::int64_t stated, bool once) {
+            const std::uint64_t begin = 2 * at, end = 2 * (at + count);
+            for (const PlanTrial* const trial : done)
+                if (trial != &all && (once || trial != &related) && all.costs.of(begin, end) + stated >= trial->costs.of(begin, end))
+                    return false;
+            return true;
+        };
+        // A run goes on with what the one before it knows of the same earlier table: where that one is left out, it starts anew.
+        bool known = false;
+        for (TableRun run : found.runs) {
+            known = known && run.goes_on;
+            if (!pays(run.at, run.count, run.goes_on ? kGoingOnBytes : kRunBytes, false))
+                continue;
+            run.goes_on = known;
+            known = true;
+            kept.runs.push_back(run);
+        }
+        for (const OnceTable& table : found.once)
+            if (pays(table.at, table.count, kOnceBytes, true))
+                kept.once.push_back(table);
+        std::vector<bool> big_once(kept.once.size());
+        number_table_detail::keep_to_rules(kept.runs, kept.once, big_once, input.size());
+    }
+    const auto by_size = [](const PlanTrial* x, const PlanTrial* y) { return x->code.size() < y->code.size(); };
+    const auto least = [&] { return std::uint64_t{(*std::min_element(done.begin(), done.end(), by_size))->code.size()}; };
+    std::array<PlanTrial, kRounds> rounds;
+    for (PlanTrial& next : rounds) {
+        const std::uint64_t before = least();
+        next.plan = kept;
+        next.plan.stretches = cheapest_stretches(done, kept, input.size());
+        if (std::any_of(done.begin(), done.end(), [&](const PlanTrial* trial) {
+                return trial->plan.stretches == next.plan.stretches && trial->plan.runs == next.plan.runs && trial->plan.once == next.plan.once;
+            }))
+            break;
+        start(next, {}).get();
+        if (next.code.empty())
+            break;
+        done.push_back(&next);
+        if (least() * 1000 > before * 999)
+            break;
+    }
+    const PlanTrial* const best = *std::min_element(done.begin(), done.end(), by_size);
+    return trial_bits == bits ? best->code : encode_number_tables(input, best->plan, bits, progress.part(1, 1, 2));
 }
 
 // The packed stream of `input`, as encode_stream makes it once its arrays of
@@ -5180,7 +5425,9 @@ bool holds_pictures(std::span<const std::uint8_t> input, const CompressOptions& 
 // coder too (record_coding.hpp), beside the other coding, and the smaller
 // stream is kept. A large input is coded so only when a sample of it says that
 // this may be the smaller: the layouts that its bytes suggest (find_layouts)
-// are tried on the sample, as are the context models.
+// are tried on the sample, as are the context models. Beside one layout for
+// all of it, the input is coded with one for each of its stretches, and with
+// the tables that follow from earlier ones (number_table_coding.hpp).
 std::vector<std::uint8_t> encode_binary(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
 {
     constexpr std::size_t kMinRecords = 1024, kMaxRecords = std::size_t{1} << 30;
@@ -5218,10 +5465,25 @@ std::vector<std::uint8_t> encode_binary(std::span<const std::uint8_t> input, con
     if (live < kMinRecords || (!(may_go_wide(options, pace) && fits(true)) && !fits(false)) || holds_pictures(input, options))
         return otherwise(pace);
 
+    // As tables of numbers, where the time and the memory allow that.
+    const std::int64_t table_time = static_cast<std::int64_t>(live) * unpack_time::kNumberTableByte;
+    int table_bits = record_detail::table_bits(live);
+    bool as_tables = true;
+    if (pace != nullptr) {
+        const auto memory_fits = [&] { return pace->memory_fits(number_table_detail::memory(input.size(), table_bits)); };
+        while (table_bits > record_detail::kMinTableBits && !memory_fits())
+            --table_bits;
+        as_tables = leaves_enough(*pace, input, table_time) && memory_fits();
+    }
+
     const ProgressShares shares(options.progress, {work_of(options, input.size()), static_cast<std::int64_t>(live) * (wide ? 2 * kFieldWork : kFieldWork)});
     // Of the records, only the model that takes the longest tells how far it is.
     const Progress told = Progress(shares[1]).part(1, 5, 5);
-    const auto records = [&]() -> std::vector<std::uint8_t> {
+    struct Coded {
+        std::vector<std::uint8_t> code;
+        bool tables = false;
+    };
+    const auto records = [&]() -> Coded {
         std::vector<std::span<const std::uint8_t>> parts;
         for (const SampleRange& p : spread_parts(input, zeros, live, kParts, kLayoutPart))
             parts.push_back(input.subspan(p.begin, p.end - p.begin));
@@ -5270,13 +5532,41 @@ std::vector<std::uint8_t> encode_binary(std::span<const std::uint8_t> input, con
             if (wide)
                 by_wide = std::async(std::launch::async, [&] { return encode_records(input, layouts[best], bits, true, told); });
         };
-        const auto smaller_of = [&](std::vector<std::uint8_t> narrow) {
-            std::vector<std::uint8_t> other = by_wide.valid() ? by_wide.get() : std::vector<std::uint8_t>{};
-            return other.empty() || narrow.size() <= other.size() ? narrow : other;
+        std::future<std::vector<std::uint8_t>> by_tables;
+        // Data that repeats itself may take less as one stretch without a layout
+        // than by its plan. `most`: what the tried parts of a large input may
+        // take, the size that the best of the other coders makes of them and a
+        // hundredth. Tables that follow from each other lie all over the input,
+        // so where there are enough of them, no part of it shows what they save.
+        const auto start_tables = [&](std::uint64_t most, const Progress& progress) {
+            by_tables = std::async(std::launch::async, [&, most, progress]() -> std::vector<std::uint8_t> {
+                FoundTables found = find_number_tables(input);
+                if (!whole) {
+                    std::uint64_t foreseen = 0;
+                    for (const TableRun& run : found.runs)
+                        foreseen += 2 * run.count;
+                    if (foreseen * 32 < live) {
+                        const std::vector<std::uint8_t> sample = sample_for({});
+                        if (encode_tables(sample, {}, std::min(table_bits, record_detail::table_bits(sample.size())), {}).size() * std::uint64_t{100} >= most * 101)
+                            return {};
+                    }
+                }
+                return encode_tables(input, std::move(found), table_bits, progress);
+            });
+        };
+        const auto smallest_of = [&](std::vector<std::uint8_t> narrow) {
+            Coded least{std::move(narrow)};
+            for (auto* const other : {&by_wide, &by_tables})
+                if (other->valid())
+                    if (std::vector<std::uint8_t> code = other->get(); !code.empty() && (least.code.empty() || code.size() < least.code.size()))
+                        least = {std::move(code), other == &by_tables};
+            return least;
         };
         if (whole) {
             start_wide();
-            return smaller_of(std::move(done[best].code));
+            if (as_tables)
+                start_tables(0, {});
+            return smallest_of(std::move(done[best].code));
         }
         // The first layout, none, has the context models' sample. Beyond it
         // both coders learn, not always alike: near ties are coded whole. For
@@ -5284,38 +5574,48 @@ std::vector<std::uint8_t> encode_binary(std::span<const std::uint8_t> input, con
         // context models.
         const std::uint64_t code = std::uint64_t{done[best].code.size()} * done[0].bytes / done[best].bytes;
         const std::uint64_t most = text * 4 >= std::uint64_t{input.size()} * 3 ? 95 : 103;
-        if (code * 100 >= std::uint64_t{models} * most || code * 100 >= std::uint64_t{done[0].bytes} * 99)
-            return {};
+        const bool good = code * 100 < std::uint64_t{models} * most && code * 100 < std::uint64_t{done[0].bytes} * 99;
+        if (as_tables)
+            start_tables(std::min<std::uint64_t>(models, std::uint64_t{done[best].code.size()} * done[0].bytes / done[best].bytes), good ? Progress() : told);
+        if (!good)
+            return smallest_of({});
         start_wide();
-        return smaller_of(encode_records(input, layouts[best], bits, false, wide ? Progress() : told));
+        return smallest_of(encode_records(input, layouts[best], bits, false, wide ? Progress() : told));
     };
     Pace other_pace = pace != nullptr ? *pace : Pace{};
     auto beside = std::async(std::launch::async, [&] {
-        std::vector<std::uint8_t> code = records();
+        Coded code = records();
         shares.finish(1);
         return code;
     });
     std::vector<std::uint8_t> other = encode_numbers(input, telling(options, shares, 0), both_ways, pace != nullptr ? &other_pace : nullptr);
-    std::vector<std::uint8_t> code;
+    Coded coded;
     try {
-        code = beside.get();
+        coded = beside.get();
     } catch (const std::bad_alloc&) {
-        code.clear();  // no memory for the record coder: the stream already made
+        coded = {};  // no memory for the record coder: the stream already made
     }
+    const std::vector<std::uint8_t>& code = coded.code;
     std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
-    write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kRecords}});
+    write_code_regions(out, {CodeRegion{0, input.size(), coded.tables ? CodeKind::kNumberTables : CodeKind::kRecords}});
     // The context models unpack several times as fast on data that packs well:
     // the records of a large input are kept only where they are a fiftieth
     // smaller at least, unless time is of no concern.
     const std::size_t least = live > kWholeInput && options.time_allowed != kNoTimeLimit ? other.size() / 50 : 0;
-    if (code.empty() || out.size() + code.size() >= other.size() - least) {
+    // The rules of tables foresee numbers from what is unpacked before them, and a
+    // plan that went by more than that would give other data: so it is unpacked once.
+    const auto comes_back = [&] {
+        std::vector<std::uint8_t> back(input.size());
+        return decode_number_tables(code, back) && std::equal(back.begin(), back.end(), input.begin());
+    };
+    if (code.empty() || out.size() + code.size() >= other.size() - least || (coded.tables && !comes_back())) {
         if (pace != nullptr)
             *pace = other_pace;
         return other;
     }
     out.insert(out.end(), code.begin(), code.end());
     if (pace != nullptr)
-        pace->take(time);
+        pace->take(coded.tables ? table_time : time);
     return out;
 }
 
@@ -5327,18 +5627,21 @@ std::vector<std::uint8_t> encode_binary(std::span<const std::uint8_t> input, con
 // of the text, as compiled scripts beside their sources do: of 13 archives of
 // programs and libraries, it repeated less than a 31st of its size in six, of
 // which five packed up to 1.8% smaller with the text apart and one 0.4%
-// larger; the other seven packed 0.4% to 12% larger. Where there is less of
-// either, which of the two is smaller depends on the file: some packed 10%
-// smaller with the text apart, others 9% larger. Such an input is packed both
-// ways, as long as it is small, and the smaller stream is kept.
+// larger; the other seven packed 0.4% to 12% larger. But which of the two is
+// smaller depends on the file: some pack 10% smaller with the text apart,
+// others 9% larger. So an input that is not large is packed both ways, and the
+// smaller stream is kept; the text of a large one goes apart where there is
+// enough of both.
 std::vector<std::uint8_t> encode_mixed(std::span<const std::uint8_t> input, const CompressOptions& options, bool both_ways, Pace* pace = nullptr)
 {
     constexpr std::size_t kMinPart = std::size_t{1} << 16, kMostRepeats = 31;
-    // The least of either and the most of both that is packed both ways.
-    constexpr std::size_t kMinTried = std::size_t{1} << 13, kMostTried = std::size_t{1} << 21;
+    // The least of either that is taken apart, and the most of both that is packed both ways.
+    constexpr std::size_t kMinTried = std::size_t{1} << 13, kMostTried = std::size_t{1} << 22;
     if (!goes_slowest(options, pace) || (pace != nullptr && pace->memory != 0) || input.size() < 2 * kMinTried || !may_transform(input, options))
         return encode_binary(input, options, both_ways, pace);
-    const std::vector<SampleRange> stretches = find_text_stretches(input, [](std::span<const std::uint8_t> block) { return text_bytes(block); });
+    std::vector<SampleRange> stretches = find_text_stretches(input, [](std::span<const std::uint8_t> block) { return text_bytes(block); });
+    if (!stretches.empty())
+        keep_apart(stretches, pictures_of(input));
     const std::vector<std::uint8_t> text = text_of(input, stretches);
     if (text.size() < kMinTried || input.size() - text.size() < kMinTried)
         return encode_binary(input, options, both_ways, pace);
@@ -5346,14 +5649,14 @@ std::vector<std::uint8_t> encode_mixed(std::span<const std::uint8_t> input, cons
     std::size_t rest = other.size();
     for (const SampleRange& r : record_detail::zero_runs(other))
         rest -= r.end - r.begin;
-    const bool doubtful = text.size() < kMinPart || rest < kMinPart;
-    if (rest < kMinTried || (doubtful && text.size() + rest > kMostTried) || repeats_of_text(text, other) * kMostRepeats >= rest)
+    const bool tried = text.size() + rest <= kMostTried;
+    if (rest < kMinTried || (!tried && (text.size() < kMinPart || rest < kMinPart)) || repeats_of_text(text, other) * kMostRepeats >= rest)
         return encode_binary(input, options, both_ways, pace);
-    const ProgressShares shares(options.progress, {work_of(options, text.size()), work_of(options, other.size()), doubtful ? work_of(options, input.size()) : 0});
+    const ProgressShares shares(options.progress, {work_of(options, text.size()), work_of(options, other.size()), tried ? work_of(options, input.size()) : 0});
     const CompressOptions rest_options = telling(options, shares, 1);
     Pace as_is_pace = pace != nullptr ? *pace : Pace{};
     std::future<std::vector<std::uint8_t>> whole;
-    if (doubtful)
+    if (tried)
         whole = std::async(std::launch::async, [&] { return encode_binary(input, telling(options, shares, 2), both_ways, pace != nullptr ? &as_is_pace : nullptr); });
     CompressOptions text_options = telling(options, shares, 0);
     text_options.member_starts.clear();
@@ -5762,6 +6065,7 @@ std::vector<std::uint8_t> encode_bitmaps(std::span<const std::uint8_t> input, co
     for (std::size_t k = t.pictures.size(); k-- > 0;)
         if (pays[k] == 0)
             t.pictures.erase(t.pictures.begin() + static_cast<std::ptrdiff_t>(k));
+    bound_faxes(t.pictures, input.size());
     if (t.pictures.empty())
         return otherwise();
     join_bitmaps(t.pictures);
@@ -5950,6 +6254,28 @@ std::vector<std::uint8_t> encode_gifs(std::span<const std::uint8_t> input, const
     return encode_documents(input, options, both_ways, pace);
 }
 
+// Which tables of Alpha programs in `input` are coded by coders of their own
+// (object_tables.hpp): where unpacking may take long, as far as the memory and
+// the time reach; the time they take is taken off the pace.
+TableChoice choose_tables(const TableSizes& sizes, std::span<const std::uint8_t> input, const CompressOptions& options, Pace* pace)
+{
+    if (!goes_slowest(options, pace))
+        return {};
+    if (pace == nullptr)
+        return {true, true};
+    const auto take = [&](std::uint64_t memory, std::int64_t time) {
+        if (!pace->memory_fits(memory + input.size()) || !leaves_enough(*pace, input, time))
+            return false;
+        pace->take(time);
+        return true;
+    };
+    TableChoice choice;
+    choice.others = take(table_memory(sizes), static_cast<std::int64_t>(sizes.functions) * unpack_time::kTableFunction + static_cast<std::int64_t>(sizes.symbols) * unpack_time::kTableSymbolByte +
+                                                  static_cast<std::int64_t>(sizes.words) * unpack_time::kTableDataByte + static_cast<std::int64_t>(sizes.relocations) * unpack_time::kTableRelocation);
+    choice.names = take(table_name_memory(sizes), static_cast<std::int64_t>(sizes.names) * unpack_time::kTableNameByte);
+    return choice;
+}
+
 // SQLite databases (database_coding.hpp): the stream of the input with each
 // database as the columns of its tables, after the table that says where they
 // stood; the transformed input is coded as the input would be. Every database
@@ -6020,7 +6346,7 @@ std::vector<std::uint8_t> encode_objects(std::span<const std::uint8_t> input, co
 {
     std::optional<ObjectStreams> streams;
     if (may_transform(input, options))
-        streams = split_objects(input, find_programs(input));
+        streams = split_objects(input, find_programs(input), [&](const TableSizes& sizes) { return choose_tables(sizes, input, options, pace); });
     std::uint64_t held = 0;
     if (streams)
         for (const std::vector<std::uint8_t>& stream : *streams)
@@ -6035,10 +6361,10 @@ std::vector<std::uint8_t> encode_objects(std::span<const std::uint8_t> input, co
     for (const std::vector<std::uint8_t>& stream : *streams)
         work_of_streams.push_back(work_of(options, stream.size()));
     const ProgressShares shares(options.progress, std::move(work_of_streams));
-    std::array<std::vector<std::uint8_t>, kObjectStreams> packed;
+    std::array<std::vector<std::uint8_t>, kPackedObjectStreams> packed;
     std::atomic<std::size_t> next{0};
     const auto work = [&] {
-        for (std::size_t n; (n = next++) < kObjectStreams;) {
+        for (std::size_t n; (n = next++) < kPackedObjectStreams;) {
             const std::size_t k = object_detail::kStreamOrder[n];
             if (!(*streams)[k].empty())
                 packed[k] = encode_databases((*streams)[k], telling(inner, shares, k), both_ways, pace);
@@ -6056,14 +6382,17 @@ std::vector<std::uint8_t> encode_objects(std::span<const std::uint8_t> input, co
     }
     std::vector<std::uint8_t> out{static_cast<std::uint8_t>(kByteCodes | kCodeRegions)};
     write_code_regions(out, {CodeRegion{0, input.size(), CodeKind::kObjects}});
-    out.push_back(pace != nullptr && pace->memory != 0 ? std::uint8_t{1} : kMaxObjectThreads);
-    for (std::size_t k = 0; k < kObjectStreams; ++k) {
+    const bool tables = !(*streams)[static_cast<std::size_t>(ObjectStream::kBegins)].empty();
+    out.push_back(static_cast<std::uint8_t>((pace != nullptr && pace->memory != 0 ? std::uint8_t{1} : kMaxObjectThreads) | (tables ? kTableStreams : 0)));
+    for (std::size_t k = 0; k < (tables ? kObjectStreams : kPlainObjectStreams); ++k) {
         write_varint(out, (*streams)[k].size());
-        if (!(*streams)[k].empty())
+        if (k < kPackedObjectStreams && !(*streams)[k].empty())
             write_varint(out, packed[k].size());
     }
-    for (const std::vector<std::uint8_t>& p : packed)
-        out.insert(out.end(), p.begin(), p.end());
+    for (std::size_t k = 0; k < kObjectStreams; ++k) {
+        const std::vector<std::uint8_t>& stream = k < kPackedObjectStreams ? packed[k] : (*streams)[k];
+        out.insert(out.end(), stream.begin(), stream.end());
+    }
     return out;
 }
 
@@ -6117,11 +6446,20 @@ std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, c
         }
     }
     // The code of one machine: the sections found by the headers of programs
-    // for the first of these, the Alpha files' for the last.
+    // for the first of these, the Alpha files' for the last. It is coded by
+    // the light, the plain or the ranked version of the model, which weighs
+    // candidates; each of them has smaller code than the one before, for
+    // which it takes more memory or more time, and so has the wide model of each.
+    struct Version {
+        bool light = false, ranked = false, wide = false;
+        int bits = 0;  // the size of the tables
+        bool operator==(const Version&) const = default;
+    };
     struct Part {
         std::vector<std::uint8_t> bytes;
-        std::int64_t time = 0;
+        Version version;
         bool taken = false;
+        std::uint64_t instructions = 0;  // known with the code; 0: not yet
         std::future<std::vector<std::uint8_t>> code;
         std::future<std::size_t> rival;
     };
@@ -6136,6 +6474,103 @@ std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, c
             t.machines[k] = {};
         }
     };
+    const auto of_4_bytes = [](std::size_t k) { return k == kAlpha || static_cast<Machine>(k) == Machine::kArm; };  // all instructions
+    const auto time_of = [&](const Part& part, std::size_t k) {
+        const unpack_time::CodeTimes& ranked = k == kAlpha ? unpack_time::kAlphaInstruction : of_4_bytes(k) ? unpack_time::kArmInstruction : unpack_time::kX86Byte;
+        const unpack_time::CodeTimes& each = part.version.ranked ? ranked : of_4_bytes(k) ? unpack_time::kPlainInstruction : unpack_time::kPlainX86Byte;
+        return static_cast<std::int64_t>(of_4_bytes(k) ? part.bytes.size() / 4 : part.bytes.size()) * (part.version.wide ? each.wide : each.narrow);
+    };
+    std::uint64_t alpha_tables = 0;  // the memory beside the model for Alpha's code
+    const auto time_fits = [&] {
+        std::int64_t all = 0;
+        for (std::size_t k = 0; k < parts.size(); ++k)
+            all += parts[k].taken ? time_of(parts[k], k) : 0;
+        return pace == nullptr || all + unpack_time::context_models(pace->packed()) <= pace->left();
+    };
+    const auto memory_fits = [&] {
+        std::uint64_t all = unpack_memory::kByteCodes + held;
+        for (std::size_t k = 0; k < parts.size(); ++k) {
+            const Part& part = parts[k];
+            const Version& v = part.version;
+            if (!part.taken)
+                continue;
+            if (k == kAlpha) {
+                all += alpha_tables + alpha_memory(part.bytes.size(), v.bits, v.wide, v.light);
+            } else {
+                MachineCode m;
+                m.light = v.light, m.ranked = v.ranked, m.wide = v.wide, m.bits = v.bits;
+                all += code_memory(static_cast<Machine>(k), m, part.bytes.size(), part.instructions);
+            }
+        }
+        return pace == nullptr || pace->memory_fits(all);
+    };
+    // Chooses the versions for all code in `parts` that is `taken`, and
+    // whether it still is. Under a pace, each gets the best one for which the
+    // time left is enough, and for the context models of all the rest, and
+    // for which the memory is. No code gets a better one before all others
+    // have got the one below it, where they can: it gains more there.
+    const auto choose = [&] {
+        std::array<bool, kMachines + 1> wanted{};
+        std::array<int, kMachines + 1> usual{};
+        for (std::size_t k = 0; k < parts.size(); ++k) {
+            wanted[k] = parts[k].taken;
+            usual[k] = program_detail::table_bits(of_4_bytes(k) ? Machine::kArm : Machine::kX86, parts[k].bytes.size());
+            parts[k].taken = false;
+        }
+        enum Round { kLightOnes, kPlainOnes, kRankedOnes, kWideOnes };
+        for (const Round round : {kLightOnes, kPlainOnes, kRankedOnes, kWideOnes})
+            for (std::size_t k = 0; k < parts.size(); ++k) {
+                Part& part = parts[k];
+                if (!wanted[k] || (k == kAlpha && round == kPlainOnes) || (round == kWideOnes && (!part.taken || !may_go_wide(options, pace))))
+                    continue;
+                const bool was_taken = part.taken;
+                const Version old = part.version;
+                if (round == kWideOnes)
+                    part.version.wide = true;
+                else
+                    part.version = {.light = round == kLightOnes, .ranked = round == kRankedOnes};
+                // The wide model of the ranked version gains no more than half the tables cost: it is taken with whole ones only.
+                part.version.bits = part.version.ranked && part.version.wide ? usual[k] : program_detail::kMinTableBits;
+                part.taken = true;
+                if (!time_fits() || !memory_fits()) {
+                    part.taken = was_taken;
+                    part.version = old;
+                }
+            }
+        // The largest tables that fit: halved as often for each machine, and then larger one by one.
+        std::array<int, kMachines + 1> least{};
+        for (std::size_t k = 0; k < parts.size(); ++k)
+            least[k] = parts[k].version.bits;
+        for (int less = 0; less <= instruction_detail::kMaxTableBits; ++less) {
+            for (std::size_t k = 0; k < parts.size(); ++k)
+                parts[k].version.bits = std::max(usual[k] - less, least[k]);
+            if (memory_fits())
+                break;
+        }
+        for (std::size_t k = 0; k < parts.size(); ++k)
+            while (parts[k].taken && parts[k].version.bits < usual[k]) {
+                ++parts[k].version.bits;
+                if (!memory_fits()) {
+                    --parts[k].version.bits;
+                    break;
+                }
+            }
+        for (std::size_t k = 0; k < parts.size(); ++k) {
+            const Version& v = parts[k].version;
+            if (!parts[k].taken) {
+                drop(k);
+                continue;
+            }
+            if (pace != nullptr)
+                pace->take(time_of(parts[k], k));
+            if (k == kAlpha) {
+                t.alpha_light = v.light, t.alpha_wide = v.wide, t.alpha_bits = v.bits;
+            } else {
+                MachineCode& m = t.machines[k];
+                m.light = v.light, m.ranked = v.ranked, m.wide = v.wide, m.bits = v.bits;
+            }
+        }
+    };
     const Pace before = pace != nullptr ? *pace : Pace{};
     if (goes_slowest(options, pace) && !programs.empty()) {
         const auto gather = [&](const auto& sections, std::uint64_t unit) {
@@ -6146,55 +6581,25 @@ std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, c
             }
             return bytes;
         };
-        // Under a pace, the code is taken where the time left is enough for
-        // it and for the context models of all the rest, by the wide model
-        // where it is enough for that, and with the largest tables that fit.
-        const auto take = [&](Part& part, Machine machine, int& bits, bool& wide, const auto& memory) {
-            const std::uint64_t size = part.bytes.size();
-            if (size < kMinCode)
-                return false;
-            const int most_bits = program_detail::table_bits(machine, size);
-            for (const bool w : {true, false}) {
-                if (w && !may_go_wide(options, pace))
-                    continue;
-                wide = w;
-                bits = most_bits;
-                part.time = machine == Machine::kArm ? static_cast<std::int64_t>(size / 4) * (w ? unpack_time::kWideInstruction : unpack_time::kInstruction)
-                                                     : static_cast<std::int64_t>(size) * (w ? unpack_time::kWideX86Byte : unpack_time::kX86Byte);
-                if (pace == nullptr)
-                    return true;
-                const auto memory_fits = [&] { return pace->memory_fits(unpack_memory::kByteCodes + held + memory(size)); };
-                while (bits > program_detail::kMinTableBits && !memory_fits())
-                    --bits;
-                if (part.time + unpack_time::context_models(pace->packed()) <= pace->left() && memory_fits()) {
-                    pace->take(part.time);
-                    held += memory(size);
-                    return true;
-                }
-            }
-            return false;
-        };
         auto sections = find_code_sections(input, programs);
         for (std::size_t k = 0; k < kMachines; ++k) {
-            const auto machine = static_cast<Machine>(k);
             parts[k].bytes = gather(sections[k], 1);
-            MachineCode& m = t.machines[k];
-            m.sections = std::move(sections[k]);
-            const auto memory = [&](std::uint64_t size) { return code_memory(machine, m, size); };
-            parts[k].taken = take(parts[k], machine, m.bits, m.wide, memory);
-            // Where the memory is not enough, it may be for the light version.
-            if (m.light = !parts[k].taken && pace != nullptr; m.light)
-                parts[k].taken = take(parts[k], machine, m.bits, m.wide, memory);
+            t.machines[k].sections = std::move(sections[k]);
         }
         for (const ProgramFile& f : programs)
             if (f.format == ProgramFormat::kEcoff)
                 t.alpha.push_back(f.range);
-        // Instructions of 4 bytes, like Arm's.
-        parts[kAlpha].bytes = gather(find_alpha_code(input, t.alpha), 4);
-        parts[kAlpha].taken = take(parts[kAlpha], Machine::kArm, t.alpha_bits, t.alpha_wide, [&](std::uint64_t size) { return alpha_memory(size, t.alpha_bits, t.alpha_wide); });
-        for (std::size_t k = 0; k < parts.size(); ++k)
-            if (!parts[k].taken)
-                drop(k);
+        const std::vector<AlphaCode> alpha = find_alpha_code(input, t.alpha, false);
+        parts[kAlpha].bytes = gather(alpha, 4);
+        // While the code is unpacked, what the tables of the files took is not all given back: up to the size of the files and 4 MiB.
+        alpha_tables = std::uint64_t{4} << 20;
+        for (const AlphaCode& c : alpha)
+            alpha_tables += c.memory();
+        for (const FileRange& f : t.alpha)
+            alpha_tables += f.end - f.begin;
+        for (Part& part : parts)
+            part.taken = part.bytes.size() >= kMinCode;
+        choose();
     }
     if (t.empty())
         return encode_objects(input, options, both_ways, pace);
@@ -6259,19 +6664,20 @@ std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, c
         // What is coded here is unpacked after the rest: the two are never in memory at once.
         return encode_objects(marked, telling(options, shares, 2 * parts.size()), both_ways, pace);
     };
+    std::array<std::uint64_t, kMachines + 1> instructions{};
     for (std::size_t k = 0; k < parts.size(); ++k) {
         Part& part = parts[k];
         if (!part.taken)
             continue;
         if (k == kAlpha)
             part.code = std::async(std::launch::async, [&, k] {
-                std::vector<std::uint8_t> code = encode_alpha(input, t.alpha, t.alpha_bits, t.alpha_wide, shares[k]);
+                std::vector<std::uint8_t> code = encode_alpha(input, t.alpha, t.alpha_bits, t.alpha_wide, t.alpha_light, shares[k]);
                 shares.finish(k);
                 return code;
             });
         else
             part.code = std::async(std::launch::async, [&, k] {
-                std::vector<std::uint8_t> code = encode_machine_code(static_cast<Machine>(k), t.machines[k], part.bytes, hints, shares[k]);
+                std::vector<std::uint8_t> code = encode_machine_code(static_cast<Machine>(k), t.machines[k], part.bytes, hints, shares[k], &instructions[k]);
                 shares.finish(k);
                 return code;
             });
@@ -6284,41 +6690,43 @@ std::vector<std::uint8_t> encode_programs(std::span<const std::uint8_t> input, c
         });
     }
     // Waits for the code, and leaves in the input what the context models make
-    // smaller, as they do of code of which there are several copies; whether
-    // any was.
+    // smaller, as they do of code of which there are several copies. Then, and
+    // where some code has so many instructions that the memory allowed is not
+    // enough, the versions are chosen again. Returns whether `rest` has to be packed again.
     const auto settle = [&] {
         bool dropped = false;
+        std::array<Version, kMachines + 1> old{};
         for (std::size_t k = 0; k < parts.size(); ++k) {
             Part& part = parts[k];
             if (!part.taken)
                 continue;
             std::vector<std::uint8_t>& code = k == kAlpha ? t.alpha_code : t.machines[k].code;
             code = part.code.get();
+            part.instructions = instructions[k];
+            old[k] = part.version;
             if (code.size() >= part.rival.get()) {
                 drop(k);
                 dropped = true;
             }
         }
-        if (dropped && pace != nullptr) {
+        if (!dropped && memory_fits())
+            return false;
+        if (pace != nullptr) {
             *pace = before;
-            for (const Part& part : parts)
-                if (part.taken)
-                    pace->take(part.time);
+            choose();
         }
-        if (dropped) {
-            std::vector<std::uint8_t> now = leave_out();
-            // A header may lie in what it calls code: it is there only where
-            // that code is left in the input.
-            if (t.asks()) {
-                const std::vector<CodeHints> other = find_code_hints(now);
-                for (std::size_t k = 0; k < kMachines; ++k)
-                    if (parts[k].taken && !t.machines[k].light && !same_code_hints(hints, other))
-                        t.machines[k].code = encode_machine_code(static_cast<Machine>(k), t.machines[k], parts[k].bytes, other);
-            }
-            rest = std::move(now);
-            hints = t.asks() ? find_code_hints(rest) : std::vector<CodeHints>();
-        }
-        return dropped;
+        // A header may lie in what it calls code: it is there only where that code is left in the input.
+        std::vector<std::uint8_t> now = leave_out();
+        std::vector<CodeHints> other = t.asks() ? find_code_hints(now) : std::vector<CodeHints>();
+        const bool same = same_code_hints(hints, other);
+        for (std::size_t k = 0; k < kMachines; ++k)
+            if (parts[k].taken && (!same || parts[k].version != old[k]))
+                t.machines[k].code = encode_machine_code(static_cast<Machine>(k), t.machines[k], parts[k].bytes, other);
+        if (parts[kAlpha].taken && parts[kAlpha].version != old[kAlpha])
+            t.alpha_code = encode_alpha(input, t.alpha, t.alpha_bits, t.alpha_wide, t.alpha_light);
+        rest = std::move(now);
+        hints = std::move(other);
+        return true;
     };
     // Little code is waited for, as packing the rest twice would take longer.
     std::uint64_t code_bytes = 0;

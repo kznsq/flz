@@ -53,9 +53,15 @@ inline constexpr std::int64_t kBitmapPixel = 750;     // a pixel of a black-and-
 inline constexpr std::int64_t kFaxByte = 60;          // a byte of a fax code (fax_coding.hpp) that is written again
 inline constexpr std::int64_t kRecordByte = 2300;     // a byte of binary data by the record coder (record_coding.hpp)
 inline constexpr std::int64_t kWideRecordByte = 3500; // the same by the wide model
-inline constexpr std::int64_t kInstruction = 7000;   // an instruction of machine code by the model of instructions (instruction_coding.hpp), its tables far larger than the caches
-inline constexpr std::int64_t kX86Byte = 2300;       // a byte of Intel machine code by its model (x86_coding.hpp)
-inline constexpr std::int64_t kWideInstruction = 11500, kWideX86Byte = 4000;  // the same by the wide models
+inline constexpr std::int64_t kNumberTableByte = 4000; // and as tables of numbers (number_table_coding.hpp)
+// Machine code by the narrow and by the wide model, its tables far larger than
+// the caches: an instruction for Arm (instruction_coding.hpp), one for Alpha
+// (alpha_coding.hpp), and a byte for Intel (x86_coding.hpp).
+struct CodeTimes {
+    std::int64_t narrow = 0, wide = 0;
+};
+inline constexpr CodeTimes kArmInstruction{14000, 20000}, kAlphaInstruction{10000, 11500}, kX86Byte{4200, 6000};
+inline constexpr CodeTimes kPlainInstruction{7000, 11500}, kPlainX86Byte{2300, 4000};  // the same by the plain and the light versions
 inline constexpr std::int64_t kSearchedByte = 1;      // a byte of a Windows program searched for the places in its relocation table (relocation_coding.hpp)
 inline constexpr std::int64_t kRelocation = 200;      // and a place in that table
 inline constexpr std::int64_t kSummedByte = 4;        // a byte of the pages of a signed program, for their checksums, on one core (program_coding.hpp)
@@ -73,6 +79,10 @@ inline constexpr std::int64_t kMixedWordByte = 5870;                    // besid
 inline constexpr std::int64_t kAddress = 4000;
 // A symbol of a program, whose name says what follows (name_tables.hpp).
 inline constexpr std::int64_t kSymbol = 100;
+// The tables of Alpha programs by coders of their own (object_tables.hpp): a
+// byte of the names; a function, with its record; a byte of the symbols and
+// addresses; a byte of the data; a relocation.
+inline constexpr std::int64_t kTableNameByte = 1800, kTableFunction = 18'000, kTableSymbolByte = 250, kTableDataByte = 110, kTableRelocation = 500;
 // The primer that a short text may be coded after (word_primer.hpp), once.
 inline constexpr std::int64_t kPrimer = 170'000'000;
 // The list of words that is asked after it (word_list.hpp), once.

@@ -388,9 +388,11 @@ mode but `-1`, with no further option.
   registers, that is, it keeps for each of them how the value in it came to be.
   Where a program loads a field of an object, the model knows where the pointer
   to the object came from, and so which fields are likely; it follows the
-  values that functions keep on the stack too. It finds a piece of code again
-  that was there before with other registers, tells where a branch leads only
-  when the code gets there, knows that the end of a function undoes its start,
+  values that functions keep on the stack too. Which register or which place of
+  the stack comes next it asks of each of them in turn: was it just written and
+  not read yet, was it read twice already, who used it last? It finds a piece of
+  code again that was there before with other registers, tells where a branch
+  leads only when the code gets there, knows that the end of a function undoes its start,
   and reads from the program's own tables where its functions and its strings
   start, and where the code goes on when a C++ exception is thrown. It starts
   with what other programs taught it about which signs to trust, so that small
@@ -398,11 +400,10 @@ mode but `-1`, with no further option.
   what each part of the model saves, in
   [docs/machine-code.md](docs/machine-code.md). Code of 16 KB and more, in
   whatever file, archive or disk image it lies. Ten Mac programs of 1.5 to 4.5
-  MB pack 30% smaller than without it for Arm and 31% for x86. Unpacking takes
-  about 5 µs for each Arm instruction (4 bytes), so 4 s for the largest of the
-  Mac programs, and about 1.7 µs for each byte of x86 code. `-smax`, and `-sN`
-  where the time allows, give the model more to look at: the code gets 1% to 3%
-  smaller again, in one and a half to two times the time.
+  MB pack 36% smaller than without it for Arm and 38% for x86. Unpacking takes
+  about 9 µs for each Arm instruction (4 bytes) and 3 µs for each byte of x86
+  code. `-smax`, and `-sN` where the time allows, give the model more to look at:
+  the code gets up to 0.7% smaller again, in up to one and a half times the time.
 - **Addresses of functions in the data of these programs** (not of Windows
   programs), in the same modes. Tables of virtual functions, of commands and of
   the functions that a library gives to others hold such addresses. FLZ knows
@@ -430,13 +431,15 @@ mode but `-1`, with no further option.
   `-y`.
 - **Programs for Alpha processors** (the ECOFF files of Tru64 UNIX, as in
   Mozilla's tar file in the Silesia corpus). Their sections are sorted by
-  kind, so that the symbol tables of all files stand together, the tables that
-  find a function by its name are left out and built again from the names, and
-  with `-x -m4`, `-smax` and `-sN` the instructions are coded by the same
-  model as Arm's; a load through the table of addresses is known by the name
-  it stands for. Mozilla's tar file packs to 6.07 MB with `-smax` and
-  6.38 MB with `-x -m4`, where `xz -9e` makes 13.38 MB, and to 11.16 MB with
-  `-y`.
+  kind, so that the symbol tables of all files stand together, and the tables
+  that find a function by its name are left out and built again from the names.
+  With `-x -m4`, `-smax` and `-sN` the instructions are coded by a model like
+  Arm's, which knows a load through the table of addresses by the name it
+  stands for, and what each function does at its start and end. The tables of
+  symbols, addresses, relocations and classes are then foreseen from each
+  other, by the rules by which the compiler and the linker made them. Mozilla's
+  tar file packs to 4.29 MB with `-x -m4`, where `xz -9e` makes 13.38 MB, and to
+  11.16 MB with `-y`.
 - **Tables of records, databases and other binary data**, with `-x -m4`,
   `-smax` and, where the time allows, `-sN`. Rows of a table line up when
   written under each other, and then the byte above often says more than the
@@ -449,6 +452,14 @@ mode but `-1`, with no further option.
   Where a byte is as good as certain, as in rows that repeat, one decision
   settles it instead of eight. Unpacking takes 0.9 to 2 µs for each byte, less
   the more the rows repeat; with `-smax`, which looks at more, 1.4 to 2.6 µs.
+- **Tables of numbers that follow from each other**, in the same modes. A program
+  that turns the characters of one set into those of another has a table for
+  it, and mostly a second one for the way back, which says nothing new. FLZ
+  finds such pairs in any data and foresees the one from the other: the modules
+  of Python for East Asian character sets take half of what they took before,
+  libiconv 16% less. Beside that, each stretch of the data gets rows of
+  a length of its own, which makes fonts and time zone data 3% to 12% smaller.
+  Unpacking takes about 3 µs for each byte.
 - **Text among other data**, in the same modes. In an archive of programs and
   their manuals, or a disk image, the text is packed apart, so that the words
   of all documents help each other. Only where the other data repeats little of

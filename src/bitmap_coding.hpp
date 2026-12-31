@@ -59,6 +59,7 @@
 #include <future>
 #include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "code_filter.hpp"
@@ -89,6 +90,11 @@ inline constexpr int kMostRight = 32, kMostUp = 24;
 
 inline constexpr std::uint8_t kPaperOnes = 1, kFollows = 2, kFax = 4, kFaxAligned = 8, kFaxReversed = 16, kFaxEndMark = 32, kFaxOthers = 64;
 inline constexpr std::uint64_t kMaxSheet = std::uint64_t{1} << 23;  // bytes of rows that the encoder joins
+// The most bytes that the rows of all fax codes of an input of so many bytes
+// may take (Bitmap::held). A few bytes of code can stand for a large blank page,
+// and each of its rows is coded: without a limit, a tiny file could take hours
+// to unpack.
+constexpr std::uint64_t most_fax_rows(std::uint64_t input) { return input * 128 + (std::uint64_t{1} << 24); }
 
 struct Bitmap {
     std::uint64_t begin = 0;       // in the input
@@ -99,6 +105,8 @@ struct Bitmap {
     std::uint64_t fax_bytes = 0;   // in the input, for one in a fax code of the form `fax`
     FaxForm fax;
     std::uint64_t bytes() const { return std::uint64_t{row} * rows; }
+    // What its rows take while they are coded (Rows).
+    std::uint64_t held() const { return (std::uint64_t{row} + 40) * rows; }
     std::uint64_t in_input() const { return fax_bytes != 0 ? fax_bytes : bytes(); }
 };
 
@@ -179,7 +187,8 @@ public:
     }
 
     // Codes the picture at `in`, or unpacks it to `out`.
-    void run(const std::uint8_t* in, std::uint8_t* out)
+    // False for a code that ends before the picture does.
+    bool run(const std::uint8_t* in, std::uint8_t* out)
     {
         const std::uint8_t flip = b_.ones ? 255 : 0;
         for (std::size_t y = 0; y < b_.rows; ++y) {
@@ -189,8 +198,11 @@ public:
             code_row(static_cast<std::ptrdiff_t>(y), now);
             if constexpr (kDecode)
                 Rows::write(now, out + y * b_.row, b_.row, flip);
+            if (kDecode && port_.past_end())
+                return false;
         }
         port_.finish();
+        return true;
     }
     std::uint64_t pixels() const { return pixels_; }  // that were a decision of their own
 
@@ -585,9 +597,9 @@ inline std::vector<std::uint8_t> encode_bitmap(const Bitmap& b, const std::uint8
         *pixels = coder->pixels();
     return code;
 }
-inline void decode_bitmap(const Bitmap& b, std::span<const std::uint8_t> code, std::uint8_t* out)
+inline bool decode_bitmap(const Bitmap& b, std::span<const std::uint8_t> code, std::uint8_t* out)
 {
-    std::make_unique<Coder<true>>(b, nullptr, code)->run(nullptr, out);
+    return std::make_unique<Coder<true>>(b, nullptr, code)->run(nullptr, out);
 }
 
 // Runs `work(k)` for every k below `count`, `at_once` at the same time.
@@ -671,64 +683,101 @@ inline std::vector<bitmap_detail::Bitmap> find_bitmaps(std::span<const std::uint
         const std::uint64_t from = std::max(free_from, cut == cuts.begin() ? std::uint64_t{0} : *(cut - 1)), to = cut == cuts.end() ? input.size() : *cut;
         // Of the next blocks like it, 16 spread over 128 tell the length of a
         // row: where the input is most like itself, and far more than elsewhere.
+        // Those before the first gap tell it by themselves when they can, as
+        // another picture may follow the gap.
         std::vector<std::size_t> probes;
+        std::size_t near = 0;  // of them, those before the first gap
         for (std::size_t b = first; b < blocks && b < first + 128 && (b + 1) * kJudged <= to; ++b)
-            if (kind[b] == kLike)
+            if (kind[b] == kLike) {
                 probes.push_back(b * kJudged);
-            else if (kind[b] == kOther && b * kJudged - probes.back() > kWidestGap)
-                break;
-        if (probes.size() < 2)
-            continue;
-        if (const std::size_t many = probes.size(); many > 16) {
-            for (std::size_t k = 0; k < 16; ++k)
-                probes[k] = probes[k * (many - 1) / 15];
-            probes.resize(16);
-        }
+            } else if (kind[b] == kOther) {
+                if (near == 0)
+                    near = probes.size();
+                if (b * kJudged - probes.back() > kWidestGap)
+                    break;
+            }
         std::vector<std::uint64_t> miss;
         std::size_t row = 0;
-        for (std::size_t r = kMinRow; r <= kMaxRow / 2 && r <= probes.back(); ++r) {
-            std::uint64_t n = 0;
-            for (const std::size_t p : probes)
-                n += unlike(input, p, r);
-            miss.push_back(n);
-            if (row == 0 || n < miss[row - kMinRow])
-                row = r;
-        }
-        if (row == 0)
+        std::uint64_t much = 0;
+        const auto look = [&](std::vector<std::size_t> places) {
+            if (const std::size_t many = places.size(); many > 16) {
+                for (std::size_t k = 0; k < 16; ++k)
+                    places[k] = places[k * (many - 1) / 15];
+                places.resize(16);
+            }
+            miss.clear();
+            row = 0;
+            for (std::size_t r = kMinRow; r <= kMaxRow / 2 && r <= places.back(); ++r) {
+                std::uint64_t n = 0;
+                for (const std::size_t p : places)
+                    n += unlike(input, p, r);
+                miss.push_back(n);
+                if (row == 0 || n < miss[row - kMinRow])
+                    row = r;
+            }
+            if (row == 0)
+                return false;
+            std::vector<std::uint64_t> sorted = miss;
+            std::nth_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(sorted.size() / 2), sorted.end());
+            much = sorted[sorted.size() / 2] * 3 / 5;
+            return miss[row - kMinRow] <= much;
+        };
+        if (probes.size() < 2)
             continue;
-        std::vector<std::uint64_t> sorted = miss;
-        std::nth_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(sorted.size() / 2), sorted.end());
-        const std::uint64_t much = sorted[sorted.size() / 2] * 3 / 5;
-        if (miss[row - kMinRow] > much) {
-            first += ++failures / kFailuresPerSkip;
+        constexpr std::size_t kLeastNear = 4;
+        if (!(near >= kLeastNear && near < probes.size() && look({probes.begin(), probes.begin() + static_cast<std::ptrdiff_t>(near)})) && !look(probes)) {
+            if (row != 0)
+                first += ++failures / kFailuresPerSkip;
             continue;
         }
         // A pattern may repeat after several rows. One row is the shortest part
         // of that length that fits, and better than up to three bytes less or more.
-        for (std::size_t parts = row / (kMinRow + 3); parts > 1; --parts)
-            if (row % parts == 0) {
-                const auto m = miss.begin() + static_cast<std::ptrdiff_t>(row / parts - kMinRow);
-                if (*m <= much && std::min_element(m - 3, m + 4) == m && *m < m[-1] && *m < m[1]) {
-                    row /= parts;
-                    break;
+        const auto shorten = [&] {
+            for (std::size_t parts = row / (kMinRow + 3); parts > 1; --parts)
+                if (row % parts == 0) {
+                    const auto m = miss.begin() + static_cast<std::ptrdiff_t>(row / parts - kMinRow);
+                    if (*m <= much && std::min_element(m - 3, m + 4) == m && *m < m[-1] && *m < m[1]) {
+                        row /= parts;
+                        break;
+                    }
                 }
-            }
+        };
+        shorten();
         // Whether a place goes on with the picture: it is more like what lies
         // one to six rows before (the dots of a halftone repeat after several)
         // than what lies half a row off that; or, with `ahead`, after.
-        const auto fits = [&](std::uint64_t place, std::size_t size, std::size_t step, bool ahead = false) {
+        const auto fits = [&](std::uint64_t place, std::size_t size, std::size_t step, bool ahead = false, std::size_t most_rows = 6) {
             const auto at = static_cast<std::size_t>(place);
             std::uint64_t rows_off = UINT64_MAX, between = UINT64_MAX;
-            for (std::size_t k = 1; k <= 6 && (ahead ? at + k * row + size <= input.size() : k * row <= at); ++k) {
+            for (std::size_t k = 1; k <= most_rows && (ahead ? at + k * row + size <= input.size() : k * row <= at); ++k) {
                 const std::size_t far = k * row, off = far - row / 2 - 1;
                 rows_off = std::min(rows_off, unlike(input, ahead ? at + far : at, far, size, step));
                 between = std::min(between, unlike(input, ahead ? at + off : at, off, size, step));
             }
             return rows_off != UINT64_MAX && rows_off * 5 <= between * 3;
         };
+        // After a gap, whether a block goes on with the picture: it fits the
+        // next row, or one of six and the blocks from it on tell no other
+        // length of a row, as that of another picture may be half as long again.
+        const auto fits_after_gap = [&](std::size_t b) {
+            if (fits(b * kJudged, kJudged, 40, false, 1))
+                return true;
+            if (!fits(b * kJudged, kJudged, 40))
+                return false;
+            std::vector<std::size_t> after;
+            for (std::size_t c = b; c < blocks && c < b + 6 && (c + 1) * kJudged <= to; ++c)
+                if (kind[c] != kPlain)
+                    after.push_back(c * kJudged);
+            const std::size_t own = row;
+            const bool told = look(after);
+            if (told)
+                shorten();
+            const std::size_t other = std::exchange(row, own);
+            return !told || other % own == 0;
+        };
         std::size_t last = first;  // block that does
         for (std::size_t b = first + 1; b < blocks && (b + 1) * kJudged <= to && (b - last) * kJudged <= kWidestGap; ++b)
-            if (kind[b] == kPlain ? b == last + 1 : fits(b * kJudged, kJudged, 40))
+            if (kind[b] == kPlain ? b == last + 1 : b == last + 1 ? fits(b * kJudged, kJudged, 40) : fits_after_gap(b))
                 last = b;
         // Then row by row at both ends, while a row is like the one beside it,
         // or some rows together are more like that than like others.
@@ -852,6 +901,20 @@ inline std::vector<Sheet> sheets_of(const std::vector<Bitmap>& pictures)
 
 }  // namespace bitmap_detail
 
+// Leaves out the fax codes whose rows go past the limit for an input of `size` bytes.
+inline void bound_faxes(std::vector<bitmap_detail::Bitmap>& pictures, std::uint64_t size)
+{
+    std::uint64_t rows = 0;
+    std::erase_if(pictures, [&](const bitmap_detail::Bitmap& p) {
+        if (p.fax_bytes == 0)
+            return false;
+        if (rows + p.held() > bitmap_detail::most_fax_rows(size))
+            return true;
+        rows += p.held();
+        return false;
+    });
+}
+
 // Joins pictures that lie one after the other into sheets.
 inline void join_bitmaps(std::vector<bitmap_detail::Bitmap>& pictures)
 {
@@ -971,7 +1034,7 @@ inline bool read_bitmap_table(std::span<const std::uint8_t> in, std::size_t& at,
     if (!read_varint(in, at, count) || count == 0 || count > (in.size() - at) / 4)
         return false;
     std::vector<std::uint64_t> sizes;
-    std::uint64_t end = 0, sheet = 0;
+    std::uint64_t end = 0, sheet = 0, fax_rows = 0;
     t.rest_size = output_size;
     for (std::uint64_t k = 0; k < count; ++k) {
         std::uint64_t gap = 0, width = 0, rows = 0, size = 0;
@@ -992,6 +1055,8 @@ inline bool read_bitmap_table(std::span<const std::uint8_t> in, std::size_t& at,
         if (fax) {
             // A row of the code takes a bit or more.
             if (!read_varint(in, at, p.fax_bytes) || p.fax_bytes > output_size - p.begin || (rows + 7) / 8 > p.fax_bytes || at >= in.size() || in[at] > 127)
+                return false;
+            if ((fax_rows += p.held()) > most_fax_rows(output_size))
                 return false;
             p.fax.columns = static_cast<std::uint32_t>(width);
             p.fax.aligned = (flags & kFaxAligned) != 0;
@@ -1046,11 +1111,15 @@ inline bool put_bitmaps(const BitmapTable& t, std::span<std::uint8_t> output)
     for_each_bitmap(t.sheets.size(), t.at_once, [&](std::size_t k) {
         const Sheet& s = t.sheets[k];
         if (s.last - s.first == 1 && t.pictures[s.first].fax_bytes == 0) {
-            decode_bitmap(s.all, t.codes[k], output.data() + t.pictures[s.first].begin);
+            if (!decode_bitmap(s.all, t.codes[k], output.data() + t.pictures[s.first].begin))
+                good = false;
             return;
         }
         std::vector<std::uint8_t> rows(static_cast<std::size_t>(s.all.bytes()));
-        decode_bitmap(s.all, t.codes[k], rows.data());
+        if (!decode_bitmap(s.all, t.codes[k], rows.data())) {
+            good = false;
+            return;
+        }
         const std::uint8_t* from = rows.data();
         for (std::size_t i = s.first; i < s.last; ++i) {
             const Bitmap& p = t.pictures[i];
