@@ -3065,10 +3065,11 @@ two bytes with texts in them), then the length less 1, the byte, or both bytes,
 and with layout 4 a byte with the room of a text, a byte with the number of
 texts (1 to 16) and one with the column of each one's length, rising; a byte
 with *t* (10 to 18, and at most the bit length of the unpacked size less 5),
-plus 64 for the wide model and plus 128 where a byte that is as good as certain
-is one decision; a varint with the number of runs of zeros, per run a varint with its distance from the end of the one
-before (or the start) and a varint with its length; and the stream of the range
-coder. The runs lie in order inside the data, and are written as they are read.
+plus 32 where a map of the parts follows, plus 64 for the wide model and plus 128
+where a byte that is as good as certain is one decision; the map; a varint with
+the number of runs of zeros, per run a varint with its distance from the end of
+the one before (or the start) and a varint with its length; and the stream of the
+range coder. The runs lie in order inside the data, and are written as they are read.
 
 The engine is that of kind 28, with 24 contexts: the one to six and the eight
 bytes before; the column, that is the place in the record, alone, with the
@@ -3096,6 +3097,35 @@ rows repeat a third to a half of the bytes go this way, and unpacking takes a
 third to a half less time; data that repeats little takes as long as before.
 Archives without the flag 128 code every byte bit by bit, the narrow model of
 them in the coarser steps of its first format.
+
+Few files hold one kind of data throughout. The *map* names parts of the data
+that have rows of their own, up to 2^20 bytes long, from the first byte of the
+part on, or that are blocks which begin like the last block of the same kind. The
+layout of the whole goes on beside it, so that columns learned once serve all of
+the data; where a part is marked plain, its records of one length do not count.
+From the part come 8 more contexts (its column, the byte above in its rows with
+the neighbours of that and with the bytes before, or in a block the byte at the same of the
+first 64 places of the one before), one more expected value and one more set of
+weights, chosen by the column. The map is written as a varint with the size of a
+list, a varint with the size of its record code, or 0 where the list follows as it
+is, and the one or the other. The list: varints with the bytes from the start of
+one part to that of the next, the first counted from the start of the data plus
+one, and a 0 behind the last; per part a varint with the length of its rows (0:
+none); and per part a varint with its kind times 8, plus 4 where the column says
+little, as in a picture, 2 for a block and 1 for a plain part. A part reaches to
+the next. The code of the list has no map itself, and a map needs the flag 128.
+
+The encoder prices 88 lengths of rows (1 to 64, and of those up to 4,096 the 24
+at which bytes come again the most) for every 256 bytes of the data, by counts of
+the bytes in a column, under the byte above, and between that and the byte before,
+and takes the cheapest way through them, where a change costs 600 bits. It codes
+the data with this map beside the layout found, beside none, and beside the
+layout with those parts plain in which it saves little, and without a map, and
+keeps the smallest. It names neither blocks nor pictures. As that doubles the
+time to pack such data and saves little on most files, it looks for a map only
+where the wide model is used too (`-smax`, and `-sN` with time for it). With a
+map, unpacking takes a fifth more time. With `-smax` the database osdb of the
+Silesia corpus packs to 1,256,733 bytes with one, against 1,267,491.
 
 The encoder counts, over four parts of 32 KiB of the data, what adaptive
 counts per column and per byte above would spend on each byte, for every length

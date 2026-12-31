@@ -5465,6 +5465,11 @@ std::vector<std::uint8_t> encode_binary(std::span<const std::uint8_t> input, con
     };
     if (live < kMinRecords || (!(may_go_wide(options, pace) && fits(true)) && !fits(false)) || holds_pictures(input, options))
         return otherwise(pace);
+    // A map of the parts of the data doubles the time to pack and saves little on
+    // most files: it is looked for where the wide model is used too, which
+    // takes a fifth more time with one.
+    const std::int64_t map_time = time + time / 5;
+    const bool may_map = wide && (pace == nullptr || (leaves_enough(*pace, input, map_time) && pace->memory_fits(record_detail::memory(input.size(), bits, true, true))));
 
     // As tables of numbers, where the time and the memory allow that.
     const std::int64_t table_time = static_cast<std::int64_t>(live) * unpack_time::kNumberTableByte;
@@ -5477,12 +5482,12 @@ std::vector<std::uint8_t> encode_binary(std::span<const std::uint8_t> input, con
         as_tables = leaves_enough(*pace, input, table_time) && memory_fits();
     }
 
-    const ProgressShares shares(options.progress, {work_of(options, input.size()), static_cast<std::int64_t>(live) * (wide ? 2 * kFieldWork : kFieldWork)});
-    // Of the records, only the model that takes the longest tells how far it is.
+    const ProgressShares shares(options.progress, {work_of(options, input.size()), static_cast<std::int64_t>(live) * (wide ? 3 * kFieldWork : kFieldWork)});
+    // Of the records, only the models that take the longest tell how far they are.
     const Progress told = Progress(shares[1]).part(1, 5, 5);
     struct Coded {
         std::vector<std::uint8_t> code;
-        bool tables = false;
+        bool tables = false, mapped = false;
     };
     const auto records = [&]() -> Coded {
         std::vector<std::span<const std::uint8_t>> parts;
@@ -5528,11 +5533,6 @@ std::vector<std::uint8_t> encode_binary(std::span<const std::uint8_t> input, con
         for (std::size_t i = 1; i < done.size(); ++i)
             if (smaller(done[i], done[best]))
                 best = i;
-        std::future<std::vector<std::uint8_t>> by_wide;
-        const auto start_wide = [&] {
-            if (wide)
-                by_wide = std::async(std::launch::async, [&] { return encode_records(input, layouts[best], bits, true, told); });
-        };
         std::future<std::vector<std::uint8_t>> by_tables;
         // Data that repeats itself may take less as one stretch without a layout
         // than by its plan. `most`: what the tried parts of a large input may
@@ -5555,33 +5555,64 @@ std::vector<std::uint8_t> encode_binary(std::span<const std::uint8_t> input, con
                 return encode_tables(input, std::move(found), table_bits, progress);
             });
         };
-        const auto smallest_of = [&](std::vector<std::uint8_t> narrow) {
-            Coded least{std::move(narrow)};
-            for (auto* const other : {&by_wide, &by_tables})
-                if (other->valid())
-                    if (std::vector<std::uint8_t> code = other->get(); !code.empty() && (least.code.empty() || code.size() < least.code.size()))
-                        least = {std::move(code), other == &by_tables};
+        const auto smallest_of = [&](std::vector<std::uint8_t> code, bool with_map) {
+            Coded least{std::move(code), false, with_map};
+            if (by_tables.valid())
+                if (std::vector<std::uint8_t> tables = by_tables.get(); !tables.empty() && (least.code.empty() || tables.size() < least.code.size()))
+                    least = {std::move(tables), true, false};
             return least;
         };
-        if (whole) {
-            start_wide();
-            if (as_tables)
-                start_tables(0, {});
-            return smallest_of(std::move(done[best].code));
-        }
         // The first layout, none, has the context models' sample. Beyond it
         // both coders learn, not always alike: near ties are coded whole. For
         // what is mostly text the other coder is the word code, ahead of the
         // context models.
-        const std::uint64_t code = std::uint64_t{done[best].code.size()} * done[0].bytes / done[best].bytes;
-        const std::uint64_t most = text * 4 >= std::uint64_t{input.size()} * 3 ? 95 : 103;
-        const bool good = code * 100 < std::uint64_t{models} * most && code * 100 < std::uint64_t{done[0].bytes} * 99;
-        if (as_tables)
-            start_tables(std::min<std::uint64_t>(models, std::uint64_t{done[best].code.size()} * done[0].bytes / done[best].bytes), good ? Progress() : told);
-        if (!good)
-            return smallest_of({});
-        start_wide();
-        return smallest_of(encode_records(input, layouts[best], bits, false, wide ? Progress() : told));
+        if (whole) {
+            if (as_tables)
+                start_tables(0, {});
+        } else {
+            const std::uint64_t code = std::uint64_t{done[best].code.size()} * done[0].bytes / done[best].bytes;
+            const std::uint64_t most = text * 4 >= std::uint64_t{input.size()} * 3 ? 95 : 103;
+            const bool good = code * 100 < std::uint64_t{models} * most && code * 100 < std::uint64_t{done[0].bytes} * 99;
+            if (as_tables)
+                start_tables(std::min<std::uint64_t>(models, code), good ? Progress() : told);
+            if (!good)
+                return smallest_of({}, false);
+        }
+        // Without a map, and with one of the rows that cost the least in every
+        // part: beside the layout found, beside that one where it says
+        // something, and beside none.
+        struct Way {
+            RecordLayout layout;
+            RecordMap map;
+            std::vector<std::uint8_t> code;
+        };
+        std::vector<Way> ways{{layouts[best], {}, whole ? std::move(done[best].code) : std::vector<std::uint8_t>{}}};
+        if (may_map) {
+            const RecordLayout base = layouts[best];
+            const std::uint32_t length = base.kind == LayoutKind::kFixed ? base.length : 0;
+            const record_detail::RowCosts costs = record_detail::row_costs(input, length);
+            if (const RecordMap rows = record_detail::cheapest_rows(costs); !rows.empty()) {
+                ways.push_back({base, rows, {}});
+                if (base.kind != LayoutKind::kNone)
+                    ways.push_back({RecordLayout{}, rows, {}});
+                if (length != 0)
+                    ways.push_back({base, record_detail::with_plain_parts(rows, costs, length), {}});
+            }
+        }
+        // All of them take about as long: the last one tells how far they are.
+        std::vector<std::future<void>> running;
+        for (std::size_t k = 0; k < ways.size(); ++k)
+            if (ways[k].code.empty())
+                running.push_back(std::async(std::launch::async, [&, k] {
+                    ways[k].code = encode_records(input, ways[k].layout, bits, false, ways[k].map, k + 1 < ways.size() ? Progress() : wide ? told.part(0, 1, 3) : told);
+                }));
+        for (std::future<void>& r : running)
+            r.get();
+        Way& chosen = *std::min_element(ways.begin(), ways.end(), [](const Way& x, const Way& y) { return x.code.size() < y.code.size(); });
+        if (wide)
+            if (std::vector<std::uint8_t> by_wide = encode_records(input, chosen.layout, bits, true, chosen.map, told.part(1, 3, 3)); by_wide.size() < chosen.code.size())
+                chosen.code = std::move(by_wide);
+        return smallest_of(std::move(chosen.code), !chosen.map.empty());
     };
     Pace other_pace = pace != nullptr ? *pace : Pace{};
     auto beside = std::async(std::launch::async, [&] {
@@ -5616,7 +5647,7 @@ std::vector<std::uint8_t> encode_binary(std::span<const std::uint8_t> input, con
     }
     out.insert(out.end(), code.begin(), code.end());
     if (pace != nullptr)
-        pace->take(coded.tables ? table_time : time);
+        pace->take(coded.tables ? table_time : coded.mapped ? map_time : time);
     return out;
 }
 

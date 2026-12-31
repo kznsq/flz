@@ -452,6 +452,8 @@ mode but `-1`, with no further option.
   Where a byte is as good as certain, as in rows that repeat, one decision
   settles it instead of eight. Unpacking takes 0.9 to 2 µs for each byte, less
   the more the rows repeat; with `-smax`, which looks at more, 1.4 to 2.6 µs.
+  `-smax` also looks for parts of a file that have rows of another length, which
+  makes a database 0.8% smaller, and most other files not at all.
 - **Tables of numbers that follow from each other**, in the same modes. A program
   that turns the characters of one set into those of another has a table for
   it, and mostly a second one for the way back, which says nothing new. FLZ

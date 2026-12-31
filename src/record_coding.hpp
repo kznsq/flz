@@ -21,13 +21,21 @@
 // runs of zeros, such as stand in place of code that is coded elsewhere, are
 // left out and written back.
 //
+// Few files are of one kind of data throughout. So a map may tell of the parts
+// of the data: rows of another length, from the first byte of the part on, or
+// blocks that begin alike. What lies above a byte in its part is handed to the
+// model beside what the layout of the whole says (kMapContexts), which holds
+// on: columns learned once serve all of the data. The encoder looks for the
+// rows that cost the least, step by step (cheapest_rows); any map unpacks.
+//
 // Region of kind kRecords (format.hpp), after the code region table: a byte
 // with the layout (LayoutKind), then for kFixed a byte with the length of the
 // records less one, for kAfterByte the byte that a record starts after, for
 // kAfterPair and kAfterPairTexts both, the first one first, for
 // kAfterPairTexts a byte with the room of a text, one with the number of texts
 // and one with the column of each one's length; a byte with the binary
-// logarithm of the number of the model's buckets per context, plus 64
+// logarithm of the number of the model's buckets per context, plus 32
+// (kMapped) where a map of the parts follows it (encode_map), plus 64
 // (kWide) for the wide model and plus 128 (kOneDecision) where a byte that is
 // as good as certain is one decision; a varint with the number of runs of
 // zeros, and for each, in order, a varint with the bytes from the end of the
@@ -71,6 +79,21 @@ struct RecordLayout {
     std::uint32_t marker_mask() const { return kind == LayoutKind::kAfterByte ? 0xFFu : 0xFFFFu; }
 };
 
+// A part of the data that has a layout of its own beside the one of the whole:
+// rows of `row` bytes from its first byte on, or a block that begins like the
+// one before it of the same kind. It reaches to the next part.
+struct RecordPart {
+    std::size_t begin = 0;
+    std::uint32_t row = 0;   // 0: no rows
+    std::uint32_t kind = 0;  // parts alike have the same one; 0: like no other
+    bool picture = false;    // the column says little
+    bool block = false;      // begins like the block before it
+    bool plain = false;      // the records of the whole do not reach here
+
+    bool operator==(const RecordPart&) const = default;
+};
+using RecordMap = std::vector<RecordPart>;
+
 namespace record_detail {
 
 using field_detail::class_of;
@@ -109,16 +132,28 @@ inline constexpr FieldSettings kWideSettings2 = [] {
     s.promising = 32768;
     return s;
 }();
-inline constexpr std::uint32_t kWide = 64, kOneDecision = 128;  // flags beside the size of the tables
+inline constexpr std::uint32_t kMapped = 32, kWide = 64, kOneDecision = 128;  // flags beside the size of the tables
+// Both with what a map of the parts says: kMapContexts more contexts, and weights by it.
+inline constexpr std::size_t kMapContexts = 8;
+inline constexpr FieldSettings with_map(FieldSettings s)
+{
+    s.contexts += kMapContexts;
+    s.others = 1;
+    return s;
+}
+inline constexpr FieldSettings kNarrowMapSettings = with_map(kNarrowSettings2), kWideMapSettings = with_map(kWideSettings2);
+inline constexpr std::uint32_t kMaxRow = 1u << 20, kMaxKinds = 1u << 16;
 
 // The binary logarithm of the number of buckets per context for `size` bytes.
 constexpr int table_bits(std::uint64_t size) { return std::clamp(static_cast<int>(std::bit_width(size)) - 5, kMinTableBits, kMaxTableBits); }
 // That of the number of places a search for the same bytes keeps.
 constexpr int place_bits(std::uint64_t size) { return std::clamp(static_cast<int>(std::bit_width(size)), 12, 22); }
 // About the bytes that unpacking `size` bytes takes beside them.
-constexpr std::uint64_t memory(std::uint64_t size, int bits, bool wide)
+constexpr std::uint64_t memory(std::uint64_t size, int bits, bool wide, bool mapped = false)
 {
-    return (wide ? FieldModel<true, kWideSettings2>::bytes(bits) : FieldModel<true, kNarrowSettings2>::bytes(bits)) + (std::uint64_t{12} << place_bits(size));
+    const std::uint64_t model = mapped ? (wide ? FieldModel<true, kWideMapSettings>::bytes(bits) : FieldModel<true, kNarrowMapSettings>::bytes(bits))
+                                       : (wide ? FieldModel<true, kWideSettings2>::bytes(bits) : FieldModel<true, kNarrowSettings2>::bytes(bits));
+    return model + (std::uint64_t{12} << place_bits(size));
 }
 
 // The column of the next byte of a row whose texts are given room (RecordLayout::texts).
@@ -164,13 +199,25 @@ struct Around {
 // Columns beyond these are taken as the last.
 inline constexpr std::uint32_t kRowColumns = 512;
 
-// Codes the bytes of `data` outside `zeros`, which are runs of zeros.
+// Codes the bytes of `data` outside `zeros`, which are runs of zeros. The map
+// counts only with the settings that have contexts for it.
 template <bool kDecode, FieldSettings kSettings>
-void code_records(FieldModel<kDecode, kSettings>& model, const RecordLayout& layout, const std::vector<SampleRange>& zeros,
+void code_records(FieldModel<kDecode, kSettings>& model, const RecordLayout& layout, const RecordMap& map, const std::vector<SampleRange>& zeros,
                   std::span<std::conditional_t<kDecode, std::uint8_t, const std::uint8_t>> data)
 {
-    constexpr std::size_t kContexts = kSettings.contexts;
-    const std::size_t size = data.size(), length = layout.kind == LayoutKind::kFixed ? layout.length : 0;
+    constexpr bool kHasMap = kSettings.others != 0;
+    constexpr std::size_t kContexts = kSettings.contexts - (kHasMap ? kMapContexts : 0);
+    const std::size_t size = data.size(), whole_length = layout.kind == LayoutKind::kFixed ? layout.length : 0;
+    std::size_t length = whole_length;
+    // The part of the map that the byte is in, and where the block before it of its kind begins.
+    constexpr std::size_t kNowhere = ~std::size_t{0};
+    RecordPart part;
+    std::size_t next_part = 0, block_before = kNowhere;
+    std::vector<std::size_t> latest;
+    if constexpr (kHasMap)
+        for (const RecordPart& p : map)
+            if (p.kind >= latest.size())
+                latest.resize(std::size_t{p.kind} + 1, kNowhere);
     const bool marked = layout.marked(), texts = layout.kind == LayoutKind::kAfterPairTexts;
     const std::uint32_t mask = layout.marker_mask();
     // The bytes of this row and of the two above by their columns, with texts.
@@ -187,6 +234,13 @@ void code_records(FieldModel<kDecode, kSettings>& model, const RecordLayout& lay
             i = static_cast<std::size_t>(zeros[next_zeros++].end) - 1;
             continue;
         }
+        if constexpr (kHasMap)
+            for (; next_part < map.size() && map[next_part].begin <= i; ++next_part) {
+                part = map[next_part];
+                length = part.plain ? 0 : whole_length;
+                block_before = part.kind != 0 ? latest[part.kind] : kNowhere;
+                latest[part.kind] = part.begin;
+            }
         model.coded.add(1);
         const auto at = [&](std::size_t back) -> std::uint64_t { return i >= back ? data[i - back] : 0u; };
         const std::uint64_t c1 = at(1), c2 = at(2), c3 = at(3), c4 = at(4), c5 = at(5), c6 = at(6);
@@ -320,6 +374,48 @@ void code_records(FieldModel<kDecode, kSettings>& model, const RecordLayout& lay
             add(hash(first, two));
             add(hash(first, three));
         }
+        if constexpr (kHasMap) {
+            // What lies around the byte in its part: in the row above, or at the same place of the block before; else what the whole says.
+            constexpr std::uint64_t kStart = 64;  // the bytes of a block that are alike in blocks of a kind
+            const std::uint64_t part_row = part.row, place_in_part = i - part.begin;
+            std::uint64_t up = around.up, up2 = around.up2, up_left = around.up_left, up_right = around.up_right, col = around.column, how = 0, choice = 0;
+            int trust = -1;
+            if (part_row != 0) {
+                const std::uint64_t in_row = place_in_part % part_row;
+                const bool first_row = place_in_part < part_row;
+                up = first_row ? 0 : at(part_row);
+                up2 = place_in_part < 2 * part_row ? 0 : at(2 * part_row);
+                up_left = place_in_part <= part_row ? 0 : at(part_row + 1);
+                up_right = part_row == 1 || place_in_part + 1 < part_row ? 0 : at(part_row - 1);
+                col = part.picture ? 256 : in_row;
+                how = 1;
+                trust = first_row ? -1 : (up == up2 ? 1 : 0) + (c1 == up_left ? 2 : 0) + 4;
+                choice = part.picture ? (first_row ? 9 : 10) : 1 + std::min<std::uint64_t>(in_row, 7);
+            } else if (part.block) {
+                const bool near_start = place_in_part < kStart;
+                const auto old = [&](std::uint64_t p) -> std::uint64_t { return near_start && block_before != kNowhere && block_before + p < part.begin ? data[block_before + p] : 0u; };
+                col = std::min<std::uint64_t>(place_in_part, kStart - 1) | 512;
+                up = old(place_in_part);
+                up2 = 0;
+                up_left = place_in_part != 0 ? old(place_in_part - 1) : 0;
+                up_right = old(place_in_part + 1);
+                how = near_start ? 2 : 3;
+                trust = near_start && block_before != kNowhere ? (c1 == up_left ? 1 : 0) + 2 : -1;
+                choice = near_start ? 16 + std::min<std::uint64_t>(place_in_part, 31) : 48;
+            }
+            const std::uint64_t id = std::uint64_t{part.kind} << 2 | how;
+            add(hash(id, col, up));
+            add(hash(id, col, c1));
+            add(hash(how, up, c1, up_left));
+            add(hash(how, up, up_right, c1));
+            add(hash(id, col));
+            add(hash(how, up, up2, c1));
+            add(hash(id, (up + c1 - up_left) & 255, c1 >> 4));
+            add(hash(id, col, two));
+            if (trust >= 0)
+                model.expected[5] = {static_cast<std::uint32_t>(up), trust};
+            model.others[0] = static_cast<std::size_t>(choice);
+        }
         model.kind = class_of(c2) * 6 + (far.found() ? 3u : 0u) + (middle.found() ? (middle.length() > 16 ? 2u : 1u) : 0u);
         model.choice = length != 0 || marked ? column & 255 : static_cast<std::size_t>(c1);
         const std::uint32_t v = model.code(field, 8, kDecode ? 0u : data[i]);
@@ -351,6 +447,21 @@ void code_records(FieldModel<kDecode, kSettings>& model, const RecordLayout& lay
             word = 0;
         }
     }
+}
+
+// Runs fn(k) for every k below n on a few threads.
+template <class F>
+void parallel_ranges(std::size_t n, F&& fn)
+{
+    constexpr std::size_t kThreads = 4;
+    std::array<std::future<void>, kThreads> threads;
+    for (std::size_t t = 0; t < kThreads; ++t)
+        threads[t] = std::async(std::launch::async, [&, t] {
+            for (std::size_t k = t; k < n; k += kThreads)
+                fn(k);
+        });
+    for (std::future<void>& t : threads)
+        t.get();
 }
 
 // How well a layout foresees `parts` of data: the cost of their bytes, in
@@ -532,6 +643,166 @@ inline std::vector<RecordLayout> find_layouts(std::span<const std::span<const st
     return found;
 }
 
+// What the bytes of every step of `data` cost with rows of each of some
+// lengths, in 256ths of a bit.
+struct RowCosts {
+    std::size_t step = 256;
+    std::vector<std::uint32_t> rows;
+    std::vector<std::vector<std::uint32_t>> cost;  // of each row length, step by step
+};
+// The lengths of rows that are tried: the short ones, and of the longer ones
+// those at which bytes come again the most.
+inline std::vector<std::uint32_t> row_lengths(std::span<const std::uint8_t> data)
+{
+    constexpr std::uint32_t kAllUpTo = 64, kLongest = 4096;
+    constexpr std::size_t kLonger = 24, kProbes = std::size_t{1} << 18;
+    std::vector<std::uint32_t> rows;
+    for (std::uint32_t r = 1; r <= std::min<std::size_t>(kAllUpTo, data.size() / 4); ++r)
+        rows.push_back(r);
+    const std::uint32_t longest = static_cast<std::uint32_t>(std::min<std::size_t>(kLongest, data.size() / 4));
+    if (longest <= kAllUpTo)
+        return rows;
+    // Places spread over all of the data, at steps that no row length divides.
+    const std::size_t step = std::max<std::size_t>(data.size() / kProbes, 1) | 1;
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> again(longest - kAllUpTo);
+    parallel_ranges(again.size(), [&](std::size_t k) {
+        const std::uint32_t r = kAllUpTo + 1 + static_cast<std::uint32_t>(k);
+        std::uint64_t same = 0, all = 0;
+        for (std::size_t i = r; i < data.size(); i += step, ++all)
+            same += data[i] == data[i - r] && data[i] != 0 ? 1u : 0u;
+        again[k] = {(same << 32) / std::max<std::uint64_t>(all, 1), r};
+    });
+    std::sort(again.begin(), again.end(), [](const auto& x, const auto& y) { return x.first != y.first ? x.first > y.first : x.second < y.second; });
+    for (std::size_t k = 0; k < std::min(kLonger, again.size()); ++k)
+        rows.push_back(again[k].second);
+    return rows;
+}
+// The costs of `data` with rows of `row` bytes: by counts, which fade, of the
+// bytes in the column, of those there under the byte above, and of those
+// between the byte above and the one before, each filled up with the one
+// before it.
+inline std::vector<std::uint32_t> costs_of_row(std::span<const std::uint8_t> data, std::uint32_t row, std::size_t step)
+{
+    constexpr std::size_t kColumns = 512, kUnder = 2048, kBetween = 4096, kCounts = 257;
+    constexpr std::uint32_t kMost = 400, kLong = 64;
+    std::vector<std::uint16_t> column(kColumns * kCounts), under(kUnder * kCounts), between(kBetween * kCounts);
+    const auto count = [](std::uint16_t* n, std::uint8_t v) {
+        n[v] = static_cast<std::uint16_t>(n[v] + 2);
+        n[256] = static_cast<std::uint16_t>(n[256] + 2);
+        if (n[256] > kMost) {
+            std::uint32_t all = 0;
+            for (std::size_t k = 0; k < 256; ++k)
+                all += n[k] = static_cast<std::uint16_t>(n[k] / 2);
+            n[256] = static_cast<std::uint16_t>(all);
+        }
+    };
+    std::vector<std::uint32_t> costs((data.size() + step - 1) / step);
+    std::uint64_t cost = 0;
+    std::uint32_t in_row = 0;
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        const std::uint32_t up = i >= row ? data[i - row] : 0u, left = i != 0 ? data[i - 1] : 0u;
+        std::uint16_t* const a = &column[(row <= kColumns ? in_row : std::size_t{in_row} * kColumns / row) * kCounts];
+        // In long rows, as those of pictures are, a column comes too seldom to tell much.
+        std::uint16_t* const b = &under[(((row > kLong ? 0 : std::size_t{in_row}) * 31 + up * 977) & (kUnder - 1)) * kCounts];
+        std::uint16_t* const c = &between[((std::size_t{up} * 4099 + left * 131) & (kBetween - 1)) * kCounts];
+        const std::uint8_t v = data[i];
+        // Chances as 2^24ths.
+        const std::uint64_t alone = ((std::uint64_t{a[v]} * 20 + 1) << 24) / (std::uint64_t{a[256]} * 20 + 256);
+        const std::uint64_t below = ((std::uint64_t{b[v]} << 24) + 3 * alone) / (std::uint64_t{b[256]} + 3);
+        const std::uint64_t mixed = ((std::uint64_t{c[v]} << 24) + 3 * below) / (std::uint64_t{c[256]} + 3);
+        cost += (std::uint64_t{24} << 16) - sample_detail::log2_16(static_cast<std::uint32_t>(std::max<std::uint64_t>(mixed, 1)));
+        count(a, v);
+        count(b, v);
+        count(c, v);
+        in_row = in_row + 1 == row ? 0 : in_row + 1;
+        if ((i + 1) % step == 0 || i + 1 == data.size()) {
+            costs[i / step] = static_cast<std::uint32_t>(cost >> 8);
+            cost = 0;
+        }
+    }
+    return costs;
+}
+// Those with the rows of row_lengths, and with rows of `also` bytes, if not 0.
+inline RowCosts row_costs(std::span<const std::uint8_t> data, std::uint32_t also)
+{
+    constexpr std::size_t kMostSteps = std::size_t{1} << 16;
+    RowCosts found;
+    while (data.size() / found.step > kMostSteps)
+        found.step *= 2;
+    found.rows = row_lengths(data);
+    if (also != 0 && std::find(found.rows.begin(), found.rows.end(), also) == found.rows.end())
+        found.rows.push_back(also);
+    found.cost.resize(found.rows.size());
+    parallel_ranges(found.rows.size(), [&](std::size_t k) { found.cost[k] = costs_of_row(data, found.rows[k], found.step); });
+    return found;
+}
+// What another row costs, in 256ths of a bit: more than it takes to write
+// down, as the model has to learn it.
+inline constexpr std::uint64_t kNewRow = 600 << 8;
+// The rows that cost the least, part by part.
+inline RecordMap cheapest_rows(const RowCosts& costs)
+{
+    const std::size_t steps = costs.cost.empty() ? 0 : costs.cost[0].size(), rows = costs.rows.size();
+    std::vector<std::uint64_t> now(rows);
+    std::vector<std::uint16_t> from(steps * rows);
+    for (std::size_t s = 0; s < steps; ++s) {
+        const std::size_t best = static_cast<std::size_t>(std::min_element(now.begin(), now.end()) - now.begin());
+        const std::uint64_t change = now[best] + (s != 0 ? kNewRow : 0);
+        for (std::size_t k = 0; k < rows; ++k) {
+            const bool stays = now[k] <= change;
+            from[s * rows + k] = static_cast<std::uint16_t>(stays ? k : best);
+            now[k] = (stays ? now[k] : change) + costs.cost[k][s];
+        }
+    }
+    RecordMap map;
+    std::size_t k = static_cast<std::size_t>(std::min_element(now.begin(), now.end()) - now.begin());
+    for (std::size_t s = steps; s-- > 0;) {
+        const std::size_t before = from[s * rows + k];
+        if (s == 0 || before != k)
+            map.push_back({.begin = s * costs.step, .row = costs.rows[k], .kind = 1});
+        k = before;
+    }
+    std::reverse(map.begin(), map.end());
+    return map;
+}
+// `map` with the parts marked plain in which records of `length` bytes, those
+// of the whole, foresee the bytes hardly better than those before them do.
+inline RecordMap with_plain_parts(const RecordMap& map, const RowCosts& costs, std::uint32_t length)
+{
+    const auto of_row = [&](std::uint32_t row) { return static_cast<std::size_t>(std::find(costs.rows.begin(), costs.rows.end(), row) - costs.rows.begin()); };
+    // Rows of one and of two bytes foresee a byte by the one and the two before it.
+    const std::vector<std::uint32_t>&with = costs.cost[of_row(length)], &one = costs.cost[of_row(1)], &two = costs.cost[of_row(2)];
+    const std::size_t steps = with.size();
+    std::array<std::uint64_t, 2> now{};  // the cheapest ways that end with the records, and without
+    std::vector<std::array<bool, 2>> changed(steps);
+    for (std::size_t s = 0; s < steps; ++s) {
+        const std::array<std::uint64_t, 2> before = now, cost{std::uint64_t{with[s]} * 26 / 25, std::min(one[s], two[s])};
+        for (std::size_t k = 0; k < 2; ++k) {
+            changed[s][k] = before[1 - k] + kNewRow < before[k];
+            now[k] = (changed[s][k] ? before[1 - k] + kNewRow : before[k]) + cost[k];
+        }
+    }
+    std::vector<bool> plain(steps);
+    std::size_t k = now[1] < now[0] ? 1 : 0;
+    for (std::size_t s = steps; s-- > 0;) {
+        plain[s] = k == 1;
+        k = changed[s][k] ? 1 - k : k;
+    }
+    RecordMap out;
+    std::size_t next = 0;
+    for (std::size_t s = 0; s < steps; ++s) {
+        bool starts = s != 0 && plain[s] != plain[s - 1];
+        for (; next < map.size() && map[next].begin <= s * costs.step; ++next)
+            starts = true;
+        if (starts) {
+            out.push_back(map[next - 1]);
+            out.back().begin = s * costs.step;
+            out.back().plain = plain[s];
+        }
+    }
+    return out;
+}
+
 // The runs of kMinZeros zeros or more of `data`.
 inline std::vector<SampleRange> zero_runs(std::span<const std::uint8_t> data)
 {
@@ -560,10 +831,14 @@ inline std::vector<SampleRange> zero_runs(std::span<const std::uint8_t> data)
 
 }  // namespace record_detail
 
+inline std::vector<std::uint8_t> encode_map(const RecordMap& map);
+inline bool decode_map(std::span<const std::uint8_t> in, std::size_t& at, std::size_t size, RecordMap& map);
+
 // The record code of `input`, which is not empty, in the layout `layout`, by
 // the wide model or the narrow one, with 2^bits buckets per context: what
-// follows the code region table. `progress` is told how far the coder is.
-inline std::vector<std::uint8_t> encode_records(std::span<const std::uint8_t> input, const RecordLayout& layout, int bits, bool wide, const Progress& progress = {})
+// follows the code region table. With the map of its parts, unless it is
+// empty. `progress` is told how far the coder is.
+inline std::vector<std::uint8_t> encode_records(std::span<const std::uint8_t> input, const RecordLayout& layout, int bits, bool wide, const RecordMap& map = {}, const Progress& progress = {})
 {
     std::vector<std::uint8_t> out{static_cast<std::uint8_t>(layout.kind)};
     if (layout.kind == LayoutKind::kFixed)
@@ -577,7 +852,11 @@ inline std::vector<std::uint8_t> encode_records(std::span<const std::uint8_t> in
         out.push_back(static_cast<std::uint8_t>(layout.count));
         out.insert(out.end(), layout.texts.begin(), layout.texts.begin() + layout.count);
     }
-    out.push_back(static_cast<std::uint8_t>(static_cast<std::uint32_t>(bits) | (wide ? record_detail::kWide : 0) | record_detail::kOneDecision));
+    out.push_back(static_cast<std::uint8_t>(static_cast<std::uint32_t>(bits) | (map.empty() ? 0 : record_detail::kMapped) | (wide ? record_detail::kWide : 0) | record_detail::kOneDecision));
+    if (!map.empty()) {
+        const std::vector<std::uint8_t> code = encode_map(map);
+        out.insert(out.end(), code.begin(), code.end());
+    }
     const std::vector<SampleRange> zeros = record_detail::zero_runs(input);
     write_varint(out, zeros.size());
     std::uint64_t end = 0;
@@ -590,10 +869,13 @@ inline std::vector<std::uint8_t> encode_records(std::span<const std::uint8_t> in
     const auto run = [&]<field_detail::FieldSettings kSettings>() {
         const auto model = std::make_unique<field_detail::FieldModel<false, kSettings>>(bits, &code, std::span<const std::uint8_t>{});
         model->coded = {.progress = progress, .all = input.size()};
-        record_detail::code_records(*model, layout, zeros, input);
+        record_detail::code_records(*model, layout, map, zeros, input);
         model->finish();
     };
-    wide ? run.template operator()<record_detail::kWideSettings2>() : run.template operator()<record_detail::kNarrowSettings2>();
+    if (map.empty())
+        wide ? run.template operator()<record_detail::kWideSettings2>() : run.template operator()<record_detail::kNarrowSettings2>();
+    else
+        wide ? run.template operator()<record_detail::kWideMapSettings>() : run.template operator()<record_detail::kNarrowMapSettings>();
     out.insert(out.end(), code.begin(), code.end());
     return out;
 }
@@ -603,19 +885,21 @@ inline std::string describe_records(std::span<const std::uint8_t> code)
 {
     const auto digit = [](std::uint32_t v) { return static_cast<char>(v < 10 ? '0' + v : 'a' + v - 10); };
     const auto two = [&](std::uint32_t v) { return std::string{digit(v >> 4 & 15), digit(v & 15)}; };
+    // The byte with the flags follows the layout.
+    const auto in_parts = [&](std::size_t at) { return std::string(at < code.size() && (code[at] & record_detail::kMapped) != 0 ? ", in parts" : ""); };
     if (code.size() >= 2 && code[0] == static_cast<std::uint8_t>(LayoutKind::kFixed))
-        return "records of " + std::to_string(code[1] + 1) + " bytes";
+        return "records of " + std::to_string(code[1] + 1) + " bytes" + in_parts(2);
     if (code.size() >= 2 && code[0] == static_cast<std::uint8_t>(LayoutKind::kAfterByte))
-        return "records after " + two(code[1]);
+        return "records after " + two(code[1]) + in_parts(2);
     if (code.size() >= 5 && code[0] == static_cast<std::uint8_t>(LayoutKind::kAfterPairTexts))
-        return "records after " + two(code[1]) + " " + two(code[2]) + " with " + std::to_string(code[4]) + (code[4] == 1 ? " text" : " texts");
+        return "records after " + two(code[1]) + " " + two(code[2]) + " with " + std::to_string(code[4]) + (code[4] == 1 ? " text" : " texts") + in_parts(std::size_t{5} + code[4]);
     if (code.size() >= 3 && code[0] == static_cast<std::uint8_t>(LayoutKind::kAfterPair))
-        return "records after " + two(code[1]) + " " + two(code[2]);
-    return "binary data";
+        return "records after " + two(code[1]) + " " + two(code[2]) + in_parts(3);
+    return "binary data" + in_parts(1);
 }
 
 // Unpacks into `output` what encode_records made; false for what is truncated or impossible.
-inline bool decode_records(std::span<const std::uint8_t> in, std::span<std::uint8_t> output)
+inline bool decode_records(std::span<const std::uint8_t> in, std::span<std::uint8_t> output, bool may_have_map = true)
 {
     using namespace record_detail;
     std::size_t at = 0;
@@ -653,8 +937,11 @@ inline bool decode_records(std::span<const std::uint8_t> in, std::span<std::uint
     std::uint64_t count = 0, end = 0;
     if (!byte(bits))
         return false;
-    const bool wide = (bits & kWide) != 0, one_decision = (bits & kOneDecision) != 0;
-    bits &= ~(kWide | kOneDecision);
+    const bool wide = (bits & kWide) != 0, one_decision = (bits & kOneDecision) != 0, mapped = (bits & kMapped) != 0;
+    bits &= ~(kWide | kOneDecision | kMapped);
+    RecordMap map;
+    if (mapped && (!may_have_map || !one_decision || !decode_map(in, at, output.size(), map)))
+        return false;
     if (static_cast<int>(bits) < kMinTableBits || static_cast<int>(bits) > table_bits(output.size()) || !read_varint(in, at, count) || count > in.size() - at)
         return false;
     std::vector<SampleRange> zeros;
@@ -668,13 +955,92 @@ inline bool decode_records(std::span<const std::uint8_t> in, std::span<std::uint
     }
     const auto run = [&]<FieldSettings kSettings>() {
         const auto model = std::make_unique<FieldModel<true, kSettings>>(static_cast<int>(bits), nullptr, in.subspan(at));
-        code_records(*model, layout, zeros, output);
+        code_records(*model, layout, map, zeros, output);
     };
-    if (one_decision)
+    if (mapped)
+        wide ? run.template operator()<kWideMapSettings>() : run.template operator()<kNarrowMapSettings>();
+    else if (one_decision)
         wide ? run.template operator()<kWideSettings2>() : run.template operator()<kNarrowSettings2>();
     else
         wide ? run.template operator()<kWideSettings>() : run.template operator()<kNarrowSettings>();
     return true;
+}
+
+// The map as it is written down: a varint with the size of the list of its
+// parts, one with the size of the record code of that list, or 0 where the
+// list follows as it is, and the one or the other. The list: the bytes from
+// the start of one part to the next, as varints, a 0 behind the last, but the
+// first part counts from the start of the data plus one; then for every part
+// two varints: its row, and its kind times 8 plus 4 for a picture, 2 for a
+// block and 1 for a plain part.
+inline std::vector<std::uint8_t> encode_map(const RecordMap& map)
+{
+    std::vector<std::uint8_t> list;
+    std::size_t before = 0;
+    for (std::size_t k = 0; k < map.size(); ++k) {
+        write_varint(list, map[k].begin - before + (k == 0 ? 1 : 0));
+        before = map[k].begin;
+    }
+    write_varint(list, 0);
+    for (const RecordPart& p : map)
+        write_varint(list, p.row);
+    for (const RecordPart& p : map)
+        write_varint(list, std::uint64_t{p.kind} << 3 | (p.picture ? 4u : 0u) | (p.block ? 2u : 0u) | (p.plain ? 1u : 0u));
+    std::vector<std::uint8_t> best;
+    const std::span<const std::uint8_t> all(list);
+    for (const RecordLayout& layout : record_detail::find_layouts(std::span(&all, 1))) {
+        std::vector<std::uint8_t> code = encode_records(list, layout, record_detail::table_bits(list.size()), false);
+        if (best.empty() || code.size() < best.size())
+            best = std::move(code);
+    }
+    std::vector<std::uint8_t> out;
+    write_varint(out, list.size());
+    const bool coded = best.size() < list.size();
+    write_varint(out, coded ? best.size() : 0);
+    const std::vector<std::uint8_t>& body = coded ? best : list;
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+// Reads the map of `size` bytes of data at `at`; false for what is truncated or impossible.
+inline bool decode_map(std::span<const std::uint8_t> in, std::size_t& at, std::size_t size, RecordMap& map)
+{
+    std::uint64_t bytes = 0, coded = 0;
+    // A part takes more bytes of data than of the list.
+    if (!read_varint(in, at, bytes) || !read_varint(in, at, coded) || bytes == 0 || bytes > std::uint64_t{size} + 16 || (coded != 0 ? coded : bytes) > in.size() - at)
+        return false;
+    std::vector<std::uint8_t> list(static_cast<std::size_t>(bytes));
+    const std::span<const std::uint8_t> body = in.subspan(at, static_cast<std::size_t>(coded != 0 ? coded : bytes));
+    if (coded == 0)
+        std::copy(body.begin(), body.end(), list.begin());
+    else if (!decode_records(body, list, false))
+        return false;
+    at += body.size();
+    std::size_t place = 0;
+    std::uint64_t v = 0, begin = 0;
+    for (;;) {
+        if (!read_varint(list, place, v))
+            return false;
+        if (v == 0)
+            break;
+        if (v > size - begin)
+            return false;
+        begin += map.empty() ? v - 1 : v;
+        map.push_back({.begin = static_cast<std::size_t>(begin)});
+    }
+    for (RecordPart& p : map) {
+        if (!read_varint(list, place, v) || v > record_detail::kMaxRow)
+            return false;
+        p.row = static_cast<std::uint32_t>(v);
+    }
+    for (RecordPart& p : map) {
+        if (!read_varint(list, place, v) || v >> 3 >= record_detail::kMaxKinds)
+            return false;
+        p.kind = static_cast<std::uint32_t>(v >> 3);
+        p.picture = (v & 4) != 0;
+        p.block = (v & 2) != 0;
+        p.plain = (v & 1) != 0;
+    }
+    return !map.empty() && place == list.size();
 }
 
 }  // namespace flz::detail
