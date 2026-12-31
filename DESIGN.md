@@ -2100,7 +2100,7 @@ repeated. Types that come fewer than four times are rare here. It is written by
 coder alone is as small, version 6 or 7 is written.
 
 Versions 14 and 15 are version 10 and version 8 or 13 with a coder of bytes that
-reads the structure of the text: 40 contexts instead of 32, and one more set of
+reads the structure of the text: 48 contexts instead of 32, and one more set of
 weights, chosen by the kind of place in source code. Version 15 has the present
 primer and list where flag 16 says that it comes after a primer. What it reads
 it finds in the text before, the same way on both sides, so nothing is written
@@ -2117,12 +2117,25 @@ for it:
   whether the place is code, a comment, a string, a character or a directive;
   the function whose arguments are written and which of them; and the type of
   the object whose field comes, by the last declaration of its name.
+- The shape of source code ([src/code_shape.hpp](src/code_shape.hpp)): the signs
+  of the statement so far, where a keyword is a sign, and so are any other word,
+  any number and any string, whatever they say; the last two, three, five and
+  eight signs, the statement before, the keyword that opened the block, the
+  brackets that are open, and how far in the lines of this block start. What a
+  program writes between its names follows from these as the code of a machine
+  instruction follows from the codes before it, whatever the registers. The word
+  coder has eight contexts of them too. After a name, its type and what last
+  happened to it say what is done with it. In comments, in strings and where
+  fewer than one sign of 16 is one of a program's, the contexts are pairs of
+  words that are not neighbours, the last letters of the words before, and the
+  first word of the sentence.
 - The names in use there ([src/names_in_scope.hpp](src/names_in_scope.hpp)): the
-  last 192 names of the code, or the last 32 fields of a type, each weighed by 14
+  last 192 names of the code, or the last 32 fields of a type, each weighed by 19
   things known of it: what last happened to it (declared, given a value, called,
   asked for a field, indexed, passed), how long ago, in this function or not,
-  whether its type fits, and how often it came in eight kinds of places like
-  this one and whether it was the last to do so there. A score is 2 to the sum
+  whether its type fits, how often it came in ten kinds of places like this one
+  and whether it was the last to do so there, and whether at this place of a
+  statement of this shape the name came that was used as many names ago. A score is 2 to the sum
   of its weights; after each name every weight moves by how far the shares of
   the names it speaks for were off. The shares of the names that go on with the
   letters so far vote on every bit of the next one, against the chance, learned
@@ -2134,8 +2147,8 @@ for it:
 
 With flag 128 a number may there also be as far from one of the eight numbers
 before it as the last time at its place. `-smax` writes these versions: on 2 MB
-of each, C headers pack 1.0% smaller, XML 3.2%, manual pages 0.4%, an
-encyclopedia 0.2%; a set of manuals with its sources and its web pages 16%.
+of each, C headers pack 2.2% smaller, XML 3.3%, HTML 0.9%, manual pages 0.5%, an
+encyclopedia 0.4%; the source archives of two programs 1.8 and 2.9%; a set of manuals with its sources and its web pages 16%.
 
 In versions 8 and 10, flag 128 says that the coder of bytes follows the rules
 between the numbers of the text

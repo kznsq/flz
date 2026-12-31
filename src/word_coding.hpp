@@ -209,9 +209,10 @@
 // kReadTableVersion and kReadVersion are kTableVersion and the mixed version,
 // after the present primer (flag 16) or without one, with a coder of bytes that
 // reads the structure of the text (TokenBytes in text_mixing.hpp): repeats of
-// the same words in other markup, source code and its names, columns of
-// numbers that each stand once. In about a sixth more time, source code gets
-// 1% smaller, manuals beside their own web pages up to a sixth.
+// the same words in other markup, source code with its names and the shape of
+// its statements, which the word coder sees too, columns of numbers that each
+// stand once. In about a sixth more time, source code gets 2 to 3% smaller,
+// manuals beside their own web pages up to a sixth.
 #pragma once
 
 #include <algorithm>
@@ -492,7 +493,7 @@ private:
 // finer steps throughout (field_model.hpp).
 class FinePredictor {
 public:
-    static constexpr std::size_t kMaxContexts = 30;
+    static constexpr std::size_t kMaxContexts = 38;
 
     std::array<std::uint64_t, kMaxContexts> context{};
 
@@ -1907,7 +1908,7 @@ inline constexpr std::uint8_t kTakesCase = 1, kHasLineBreak = 2, kMayBeBreak = 4
 template <class Decider> class Coder {
 public:
     static constexpr bool kFine = std::is_same_v<Decider, FinePredictor>;
-
+    static constexpr std::size_t kShapes = 8;  // contexts of the shape of source code
 
     // `pairs`: separator-and-word pairs. The trees of `kept_` must be made.
     // `scale`: the tables may grow 2^scale times past their first limits.
@@ -1932,6 +1933,8 @@ public:
         for (std::size_t c = 0; c < is_word.size(); ++c)
             is_word[c] = is_word_byte(static_cast<std::uint8_t>(c), !split);
         mixing_ = std::make_unique<Mixing>(bytes, mixing_detail::table_bits(bytes, scale_), is_word, split, numbers, reads);
+        if (reads)
+            code_ = std::make_unique<mixing_detail::ShapedCode>();
     }
     // From here on, before the first token: both coders ask the list `words` (word_list.hpp) about words that come for the first time.
     void ask_word_list(const word_list::List& words)
@@ -1981,6 +1984,26 @@ public:
         run(primer, of_type, primer != nullptr ? primer->type.size() : 0, output);
     }
 
+    // The contexts from `at` on that the shape of the code gives, before a word or (`after` a word, as a sign) before what stands between words.
+    template <class Contexts> void shapes(Contexts& c, std::size_t at, std::uint64_t after, std::uint64_t word) const
+    {
+        const mixing_detail::CodeShape& s = code_->shape;
+        if (!code_->in_code()) {
+            for (std::size_t k = 0; k < kShapes; ++k)
+                c[at + k] = 80 + k;
+            return;
+        }
+        const std::uint64_t here = hash(after, s.blanks());
+        c[at] = hash(70, s.last(0), here);
+        c[at + 1] = hash(71, s.last(1), here);
+        c[at + 2] = hash(72, s.last(2), here);
+        c[at + 3] = hash(73, s.statement(), here);
+        c[at + 4] = hash(74, hash(s.statement(), s.statement_before()), here);
+        c[at + 5] = hash(75, hash(s.block(), s.indent(), s.last(0)), here);
+        c[at + 6] = hash(76, s.last(3), here);
+        c[at + 7] = hash(77, hash(s.last(1), word), here);
+    }
+
     // The sizes of the tables: per context of each model the binary logarithm
     // of its buckets, and the binary logarithms of the other tables, from the
     // number of tokens, the scale and the version's parts.
@@ -1990,7 +2013,7 @@ public:
         int spelled = 0, last = 0, match = 0, followed = 0;
         std::size_t history = 0;  // tokens kept to look back at
     };
-    static Sizes sizes(std::size_t tokens, int scale, bool second, bool structure)
+    static Sizes sizes(std::size_t tokens, int scale, bool second, bool structure, bool reads = false)
     {
         Sizes z;
         const int bits = width(static_cast<std::uint32_t>(std::min<std::size_t>(tokens, std::size_t{1} << 30)));
@@ -2005,7 +2028,7 @@ public:
         z.separators = {sl, sh, sl, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh, sh};
         // The fourth version has six contexts more of the text's structure.
         if (structure) {
-            constexpr std::size_t more = kFine ? 14 : 6;  // and kMixedVersion eight more of the tokens before
+            const std::size_t more = kFine ? (reads ? 14 + kShapes : 14) : 6;  // and kMixedVersion eight more of the tokens before, and where it reads the shape of code, those of it
             z.words.insert(z.words.end(), more, high);
             z.separators.insert(z.separators.end(), more, sh);
         }
@@ -2029,7 +2052,7 @@ public:
     static std::size_t table_bytes(std::size_t tokens, int scale, std::uint8_t version)
     {
         const bool second = version >= kSecondVersion, network = version >= kThirdVersion, structure = version >= kFourthVersion;
-        const Sizes z = sizes(tokens, scale, second, structure);
+        const Sizes z = sizes(tokens, scale, second, structure, version == kReadVersion || version == kReadTableVersion);
         std::size_t bytes = 0;
         // Buckets of 64 bytes; per model a refining table of 65,536 contexts
         // of 33 values, and others far smaller.
@@ -2043,6 +2066,8 @@ public:
         };
         model(z.words);
         model(z.separators);
+        if (version == kReadVersion || version == kReadTableVersion)
+            bytes += mixing_detail::ShapedCode::kBytes;
         model(z.spelling);
         model(z.spelling);
         model(z.cases);
@@ -2287,7 +2312,7 @@ private:
 
     void set_up()
     {
-        const Sizes z = sizes(tokens_, scale_, second_, structure_);
+        const Sizes z = sizes(tokens_, scale_, second_, structure_, code_ != nullptr);
         const int bits = z.bits;
         const int s = scale_;
         const std::vector<int>& wb = z.words;
@@ -2684,6 +2709,8 @@ private:
                     c[27] = hash(65, a1, a4);
                     c[28] = hash(66, a6, k1);
                     c[29] = hash(67, hash(a1, a2, a4), hash(a3, a5), a6);
+                    if (code_ != nullptr)
+                        shapes(c, 30, 0, a2);
                 }
             } else {  // a1, a3, a5: the words before; a2, a4: the separators before
                 const std::uint64_t k1 = class_before(1), k2 = class_before(3), f1 = form_before(1);
@@ -2722,6 +2749,8 @@ private:
                     c[25] = hash(65, a2, a3);
                     c[26] = hash(66, k1, k2, a2);
                     c[27] = hash(67, hash(a1, a2, a3), a4);
+                    if (code_ != nullptr)
+                        shapes(c, 28, code_->shape.word_as_sign() + 1, a1);
                 }
             }
             model.begin();
@@ -3148,6 +3177,9 @@ private:
                 }
             }
 
+            if (code_ != nullptr)
+                for (const char b : *text)
+                    code_->follow(static_cast<std::uint8_t>(b));
             if (structure_) {
                 layout_.line[static_cast<std::size_t>(std::clamp<std::int64_t>(column, 0, 255))] = static_cast<std::uint32_t>(before(i + 1, 1));
                 if (word == 0) {
@@ -3261,6 +3293,7 @@ private:
     std::array<Network, 2> networks_;                          // separators, words
     std::array<Recall, 2> recalls_;                            // separators, words
     Structure layout_;
+    std::unique_ptr<mixing_detail::ShapedCode> code_;  // where it reads the shape of source code
     Decider case_model_, break_model_;
     // The second spelling's match, per kind: every byte spelled so far, where
     // the same three letters were last followed, and how far the match is to

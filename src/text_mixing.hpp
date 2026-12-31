@@ -44,6 +44,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "code_shape.hpp"
 #include "code_state.hpp"
 #include "decision_coding.hpp"
 #include "field_model.hpp"
@@ -305,7 +306,7 @@ inline int table_bits(std::size_t size, int scale)
 // `reads`: with what a reader of the text's structure knows (TokenBytes).
 constexpr field_detail::FieldSettings token_settings(bool reads)
 {
-    return {.contexts = reads ? std::size_t{40} : std::size_t{32}, .last_pace = 6, .first_pace = 200, .node_fields = 32, .by_choice = true, .field_in_contexts = false, .refiner_bits = 16, .fine = true, .others = reads ? std::size_t{7} : std::size_t{6}, .first_weight = 800, .advised = true};
+    return {.contexts = reads ? std::size_t{48} : std::size_t{32}, .last_pace = 6, .first_pace = 200, .node_fields = 32, .by_choice = true, .field_in_contexts = false, .refiner_bits = 16, .fine = true, .others = reads ? std::size_t{7} : std::size_t{6}, .first_weight = 800, .advised = true};
 }
 
 // The fields of a text and what stood in each the last time: in markup what
@@ -387,10 +388,33 @@ private:
     bool in_tag_ = false, named_ = false;
 };
 
+// The state of source code with its shape, read together.
+struct ShapedCode {
+    static constexpr std::uint64_t kBytes = CodeState::kBytes + sizeof(CodeShape);  // of memory
+
+    void follow(std::uint8_t c)
+    {
+        const CodeState::Mode before = code.mode();
+        code.follow(c);
+        const CodeState::Mode mode = code.mode();
+        const auto is_comment = [](CodeState::Mode m) { return m == CodeState::Mode::kBlockComment || m == CodeState::Mode::kLineComment; };
+        const auto is_string = [](CodeState::Mode m) { return m == CodeState::Mode::kString || m == CodeState::Mode::kCharacter; };
+        shape.follow(c, is_comment(before) || is_comment(mode) ? CodeShape::Where::kComment : is_string(before) || is_string(mode) ? CodeShape::Where::kString : CodeShape::Where::kCode);
+        if (before == CodeState::Mode::kDirective && mode == CodeState::Mode::kCode)
+            shape.end_directive();
+    }
+    // Whether the place is code, or a directive.
+    bool in_code() const { return code.mode() == CodeState::Mode::kCode || code.mode() == CodeState::Mode::kDirective; }
+
+    CodeState code;
+    CodeShape shape;
+};
+
 // The coder of the bytes of tokens. Its text is that of the tokens as they
 // are coded: where a space may stand for a line break, the space.
 // With `kReads`, it also follows a repeat of the words alone past markup that
-// differs (text_alignment.hpp), the structure of source code (code_state.hpp),
+// differs (text_alignment.hpp), the structure and the shape of source code
+// (code_state.hpp, code_shape.hpp),
 // the names in use there (names_in_scope.hpp), and columns in which each
 // number stands once (unused_numbers.hpp).
 template <bool kReads> class TokenBytes {
@@ -527,17 +551,19 @@ private:
     using Model = field_detail::FieldModel<false, token_settings(kReads), Handle>;
     struct Reader {
         explicit Reader(std::size_t size) : aligned(size) {}
-        static std::uint64_t bytes(std::size_t size) { return AlignedText::bytes(size) + CodeState::kBytes + NamesInScope::kBytes + sizeof(UnusedNumbers); }
+        static std::uint64_t bytes(std::size_t size) { return AlignedText::bytes(size) + ShapedCode::kBytes + NamesInScope::kBytes + sizeof(UnusedNumbers); }
         void follow(std::uint8_t c, const std::vector<std::uint8_t>& text)
         {
             aligned.follow(c);
-            code.follow(c);
+            shaped.follow(c);
             unused.follow(c);
             names.follow(c, code, text);
         }
 
         AlignedText aligned;
-        CodeState code;
+        ShapedCode shaped;
+        CodeState& code = shaped.code;
+        CodeShape& shape = shaped.shape;
         UnusedNumbers unused;
         NamesInScope names;
     };
@@ -682,12 +708,12 @@ private:
         follow_byte(static_cast<std::uint8_t>(c));
         return static_cast<int>(c);
     }
-    // Before a byte, gives the model what the reader knows: eight contexts and
+    // Before a byte, gives the model what the reader knows: 16 contexts and
     // up to two expected values, of which `first` tells the surest. Returns
     // the kind of place in source code, below 256.
     std::size_t ask_reader(bool word, std::size_t part, std::uint64_t c1, std::uint64_t state, std::uint32_t& first)
     {
-        constexpr std::size_t k = 32;  // the first of the eight
+        constexpr std::size_t k = 32;  // the first of the contexts
         Reader& r = reader_;
         const auto goes_on = [&](std::uint8_t b) { return is_word_[b] == word && !(split_ && word && part > 0 && b >= 'A' && b <= 'Z' && c1 >= 'a' && c1 <= 'z'); };
         const AlignedText::Says likely = r.aligned.says();
@@ -712,8 +738,26 @@ private:
             model_.context[k + 6] = mixed(214, r.code.call(), c1, word_, words_[0]);
             model_.context[k + 7] = mixed(216, r.code.statement(), r.code.before(), word_);
         }
+        const CodeShape& shape = r.shape;
+        const std::uint64_t ended = !word && part == 0 ? shape.word_as_sign() : 0;  // a word that ends here counts as its sign
+        if (in == 0 && ended != 0) {
+            // What is done with a name follows from what it holds.
+            const std::uint64_t held = r.names.held(), type = r.code.type_of_current();
+            model_.context[k + 5] = mixed(217, mixed(type, held), ended, shape.last(0));
+            model_.context[k + 6] = mixed(218, mixed(type, shape.last(1)), ended);
+            model_.context[k + 7] = mixed(219, mixed(held, shape.statement()), ended);
+        }
+        const std::uint64_t here = mixed(shape.blanks(), ended != 0 ? ended + (std::uint64_t{1} << 40) : word_);
+        const bool prose = !r.shaped.in_code() || !shape.in_program();
+        const std::array<std::uint64_t, 8> more = prose
+            ? std::array<std::uint64_t, 8>{mixed(word_, words_[1]), mixed(word_, words_[0], words_[2]), mixed(word_, words_[1], words_[2]), mixed(word_, endings_ & 0xFFFFFF, separator_),
+                  mixed(word_, endings_ & 0xFFFFFFFFFFFF), mixed(letters_, classes_[0], classes_[2]), mixed(word_, classes_[1], separator_), mixed(letters_, first_of_sentence_, separator_)}
+            : std::array<std::uint64_t, 8>{mixed(shape.last(0), here), mixed(shape.last(1), here), mixed(shape.last(2), here), mixed(shape.last(3), here), mixed(shape.statement(), here),
+                  mixed(shape.statement(), shape.statement_before(), here), mixed(shape.block(), shape.last(0), shape.brackets(), here), mixed(shape.indent(), c1, here)};
+        for (std::size_t q = 0; q < more.size(); ++q)
+            model_.context[k + 8 + q] = mixed((prose ? 260 : 240) + q, more[q], state);
         // Inside code the names in use are asked before the list of words.
-        r.names.ask(word, part, kEndValue, [&](std::uint8_t b) { return is_word_[b] && !(split_ && part > 0 && b >= 'A' && b <= 'Z' && c1 >= 'a' && c1 <= 'z'); }, r.code, text_);
+        r.names.ask(word, part, kEndValue, [&](std::uint8_t b) { return is_word_[b] && !(split_ && part > 0 && b >= 'A' && b <= 'Z' && c1 >= 'a' && c1 <= 'z'); }, r.code, r.shape, text_);
         if (r.names.asked()) {
             unseen_.pass();
             model_.context[k + 6] = mixed(231, r.names.likely(), word_, state);
@@ -751,9 +795,14 @@ private:
         if (is_word_[c] || c == '_') {
             word_ = mixed(word_, c);
             letters_ = mixed(letters_, c | 32);
+            last_letters_ = last_letters_ << 8 | (c | 32);
         } else {
             if (word_ != 0) {
                 words_ = {word_, words_[0], words_[1]};
+                endings_ = endings_ << 24 | (last_letters_ & 0xFFFFFF);
+                last_letters_ = 0;
+                if (first_of_sentence_ == 0)
+                    first_of_sentence_ = word_;
                 if (leading_) {
                     first_of_line_ = word_;
                     leading_ = false;
@@ -764,6 +813,8 @@ private:
                 separator_ = 0;
             }
             separator_ = separator_ * 0x2F0B4C47u + c + 1;
+            if (c == '.' || c == '!' || c == '?')
+                first_of_sentence_ = 0;
             if (c == '(' || c == '{' || c == '[' || c == '<' || c == '"')
                 open_ = open_ * 16 + (c & 15) + 1;
             else if (c == ')' || c == '}' || c == ']' || c == '>')
@@ -793,6 +844,7 @@ private:
     bool split_;
     word_list::Unseen unseen_;
     std::uint32_t new_word_ = 3277;                        // the chance, of 65536, that a word is one of the list that has not come
+    std::uint64_t endings_ = 0, last_letters_ = 0, first_of_sentence_ = 0;  // the last three letters of the last two words, those of this one; the first word of the sentence
     std::array<std::uint32_t, 2> capital_{13107, 52429};  // that such a word starts with a capital letter: inside a sentence, at its start
     [[no_unique_address]] std::conditional_t<kReads, Reader, NoReader> reader_;
     Model model_;

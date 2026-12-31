@@ -42,6 +42,8 @@ public:
     // Of the last whole name: whether it was declared there, and its type.
     bool just_declared() const { return just_declared_; }
     std::uint64_t type_of_last() const { return last_type_; }
+    // Of the name that stands right before, or is being written: its type.
+    std::uint64_t type_of_current() const { return name_ != 0 ? types_[place(name_)] : last_type_; }
 
     void follow(std::uint8_t c)
     {

@@ -3,7 +3,10 @@
 // value, passed to a call, asked for a field), by how long ago that was, by
 // whether its type fits the place, and by how often it stood in such places:
 // after the same names, at the same argument of the same function, in a
-// statement that starts alike. The weights are learned as the text goes. The
+// statement that starts alike, at the same place of a statement of the same
+// shape; there also by how many names ago it came the last time, so that
+// `for (i = 0; i < n; i++)` tells what comes in the next loop, whatever its
+// names are. The weights are learned as the text goes. The
 // fields of an object are weighed in the same way among the fields that
 // objects of its type were asked for.
 #pragma once
@@ -15,6 +18,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "code_shape.hpp"
 #include "code_state.hpp"
 #include "decision_coding.hpp"
 
@@ -35,7 +39,7 @@ public:
     // Before a byte of a word or of what stands between words: weighs the
     // names that may come, or go on, from here. `goes_on(b)`: whether the
     // byte `b` can follow in the same word; `end` is the value that ends it.
-    template <class GoesOn> void ask(bool word, std::size_t part, std::uint32_t end, const GoesOn& goes_on, const CodeState& state, const std::vector<std::uint8_t>& text)
+    template <class GoesOn> void ask(bool word, std::size_t part, std::uint32_t end, const GoesOn& goes_on, const CodeState& state, const CodeShape& shape, const std::vector<std::uint8_t>& text)
     {
         if (asked_)  // the token before ended here
             others_ = others_now_;
@@ -43,7 +47,7 @@ public:
         if (length_ == 0) {
             if (!word || part != 0 || state.mode() != CodeState::Mode::kCode || in_number_)
                 return;
-            gather(state);
+            gather(state, shape);
         }
         if (!gathered_ || alive_.empty())
             return;
@@ -128,6 +132,16 @@ public:
         (bit != 0 ? low_ : high_) = middle_;
     }
 
+    // Of the name that stands right before the place, where it is among those known: what last happened to it, from 1; 0: nothing known.
+    std::uint64_t held() const
+    {
+        if (gathered_ && length_ != 0)
+            for (const std::uint32_t i : alive_)
+                if (const Name& n = (*all_)[i]; n.length == length_)
+                    return static_cast<std::uint64_t>(n.event) + 1 + (n.function == function_ ? 8u : 0u);
+        return 0;
+    }
+
     // After `state` followed the byte `c`, the last of `text`.
     void follow(std::uint8_t c, const CodeState& state, const std::vector<std::uint8_t>& text)
     {
@@ -183,7 +197,7 @@ public:
 
 private:
     enum class Event : std::uint8_t { kOther, kAssigned, kCalled, kAsked, kIndexed, kPassed, kDeclared, kIsType };
-    static constexpr std::size_t kMost = 192, kOwners = 1024, kFields = 32, kPlaces = 8, kInputs = 14, kRow = 256, kNone = ~std::size_t{0};
+    static constexpr std::size_t kMost = 192, kOwners = 1024, kFields = 32, kPlaces = 8, kInputs = 19, kRow = 256, kNone = ~std::size_t{0}, kFarthest = 48;  // of the names ago that a name of a shape is told by
     static constexpr int kSeenBits = 20, kCameBits = 16, kNameBits = 12;
     struct Name {
         std::uint64_t hash = 0, type = 0;
@@ -244,7 +258,7 @@ private:
     std::size_t place_of(std::uint64_t h) const { return static_cast<std::size_t>(h >> (64 - kSeenBits)); }
 
     // Gathers and weighs the names for a place where one starts.
-    void gather(const CodeState& state)
+    void gather(const CodeState& state, const CodeShape& shape)
     {
         field_ = state.in_field();
         place_ = field_ ? 6 : state.before();
@@ -268,6 +282,8 @@ private:
                  hashed(hashed(wanted != 0 ? wanted : last_type_, place_), 7),
                  hashed(hashed(hashed(last_type_, last_[0]), separator_), 8)};
         typed_ = {hashed(call, 21), hashed(hashed(last_[0], separator_), 22)};
+        shaped_ = {hashed(hashed(shape.statement(), place_), 31), hashed(hashed(shape.last(2), place_), 32)};
+        moved_ = {hashed(hashed(shape.statement(), place_), 41), hashed(hashed(shape.last(3), place_), 42), hashed(hashed(hashed(shape.statement(), shape.statement_before()), place_), 43)};
         const std::vector<Name>& all = *all_;
         alive_.resize(all.size());
         scores_.resize(all.size());
@@ -288,6 +304,10 @@ private:
                 add(place_ * 16 + seen_[place_of(hashed(key, n.hash))] + (came_[key >> (64 - kCameBits)] == static_cast<std::uint32_t>(n.hash) ? 8u : 0u));
             for (const std::uint64_t key : typed_)
                 add(place_ * 8 + (n.type != 0 ? seen_[place_of(hashed(key, n.type))] : 0u));
+            for (std::size_t q = 0; q < shaped_.size(); ++q)
+                add(place_ * 16 + seen_[place_of(hashed(shaped_[q], n.hash))] + (came_[shaped_[q] >> (64 - kCameBits)] == static_cast<std::uint32_t>(n.hash) ? 8u : 0u));
+            for (std::size_t q = 0; q < moved_.size(); ++q)
+                add(ago > kFarthest ? 0 : 1 + std::min<std::size_t>(place_, 6) * 16 + seen_[place_of(hashed(moved_[q], ago))] + (came_[moved_[q] >> (64 - kCameBits)] == ago ? 8u : 0u));
             add(place_ * 3 + (wanted == 0 || n.type == 0 ? 0u : wanted == n.type ? 1u : 2u));
             add(static_cast<std::size_t>(hashed(n.hash, place_) >> (64 - kNameBits)));
             std::int64_t z = 0;
@@ -348,6 +368,15 @@ private:
                 count(hashed(key, name));
                 came_[key >> (64 - kCameBits)] = static_cast<std::uint32_t>(name);
             }
+            for (const std::uint64_t key : shaped_) {
+                count(hashed(key, name));
+                came_[key >> (64 - kCameBits)] = static_cast<std::uint32_t>(name);
+            }
+            const std::size_t ago = all.size() - old;  // 0 for a name that is not among them
+            for (const std::uint64_t key : moved_) {
+                count(hashed(key, ago));
+                came_[key >> (64 - kCameBits)] = static_cast<std::uint32_t>(ago);
+            }
             if (type != 0 && !field_)
                 for (const std::uint64_t key : typed_)
                     count(hashed(key, type));
@@ -392,7 +421,8 @@ private:
     std::vector<std::uint32_t> learned_;
     std::array<std::uint32_t, kPlaces> listed_{49152, 49152, 49152, 49152, 49152, 49152, 49152, 49152};  // the chance that a name is among them, by place
     std::array<std::uint64_t, 8> keys_{};
-    std::array<std::uint64_t, 2> typed_{};
+    std::array<std::uint64_t, 2> typed_{}, shaped_{};  // places by the type that fits there, and by the shape of the statement
+    std::array<std::uint64_t, 3> moved_{};  // the same, for how many names ago one came
     std::array<std::uint64_t, 129> sums_{}, below_{};
     std::array<std::uint32_t, 129> value_{};
     std::array<std::uint64_t, 3> last_{};  // names
