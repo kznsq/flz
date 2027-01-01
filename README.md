@@ -42,6 +42,7 @@ each of them from the start.
 | `-s` | byte codes, and in the time they leave over the quickest coders that know the data: uncompressed pictures, sound, raw photographs | unpacks no slower than xz on four cores or more, and packs uncompressed pictures, sound and raw photographs far smaller than xz does |
 | `-sN` | as `-s`, with N times as much time to unpack as xz would need: more of the coders that know the data, then for whole streams token cells, context models and the word code, as far as the time reaches | one setting from xz's unpacking time up to the smallest output: on the Silesia corpus 43.5 MB unpacked in 0.8 s with `-s`, 37.6 MB in 12 s with `-s16`, 28.5 MB in 116 s with `-s128`, 25.4 MB in ten minutes with `-s1000` (xz: 48.1 MB in 1.9 s) |
 | `-smax` | no limit on the time: every slow coder there is, each stream coded as with `-x -m4` too, the smaller kept | the smallest output: on the Silesia corpus 25.29 MB, 5% smaller than `-x -m4` (26.55 MB). Texts gain most, 3% to 13%. Packs 3.1 times as long as `-x -m4` on 12 cores, unpacks 3.8 times as long, and a file of 51 MB took 13.6 GB of memory to pack and 5.8 GB to unpack |
+| `-n` | with `-smax`: text is coded with two memories of it that learn as it is coded, one voting where the word coder is unsure, the other on every byte | on the Silesia corpus 0.6% smaller than `-smax` alone (the dictionary 2.1%, the novels of Dickens 1.1%, the source code of Samba 0.4%), in about twice the time to pack and three quarters more to unpack |
 | `-MN` | with `-s`, `-sN` or `-smax`: unpacking takes at most N MiB of memory besides the data itself (a MiB, mebibyte, is 1,048,576 bytes; an MB, megabyte, 1,000,000); coders that would take more are left out, and the word code and token cells take smaller tables | with about xz's memory, smaller and as fast: on the Silesia corpus 42.0 MB unpacked in 1.7 s with `-s16 -M64`, with at most 54 MiB besides the data (xz: 48.1 MB in 1.9 s, with its 64 MiB window); 31.7 MB with `-s1000 -M256`. The packed and unpacked data are still held whole, which xz streams |
 | `-r` | as `-s`, but the sensor data of every raw photograph by the quick coder, what the camera compressed undone first and done again when unpacking | raw photographs unpack at hundreds of megabytes a second, packed only a few percent larger than with the slow coders |
 | `-1` | the format of FLZ 1.0, the first version: repeats and bytes written in plain bit fields, with no statistics | the fastest to unpack (249 MB/s), but the largest output; for programs that read only FLZ 1.0 |
@@ -981,6 +982,10 @@ Options:
               without a limit, and each stream coded as with -x -m4 too,
               the smaller kept (packs both at once: twice the memory and
               more than twice the processor time of -x -m4)
+  -n          with -smax: text is coded with two memories of it that learn
+              as it is coded, one votes where the word coder is unsure, the
+              other on every byte: text 0.3% to 2.1% smaller, in about twice
+              the time to pack and three quarters more to unpack
   -MN         with -s, -sN or -smax: unpacking takes at most N MiB of memory
               besides the packed and the unpacked data (such as -M64):
               coders that would take more are left out, and the word

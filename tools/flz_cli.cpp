@@ -72,6 +72,10 @@ void usage()
         "              without a limit, and each stream coded as with -x -m4 too,\n"
         "              the smaller kept (packs both at once: twice the memory and\n"
         "              more than twice the processor time of -x -m4)\n"
+        "  -n          with -smax: text is coded with two memories of it that learn\n"
+        "              as it is coded, one votes where the word coder is unsure, the\n"
+        "              other on every byte: text 0.3% to 2.1% smaller, in about twice\n"
+        "              the time to pack and three quarters more to unpack\n"
         "  -MN         with -s, -sN or -smax: unpacking takes at most N MiB of memory\n"
         "              besides the packed and the unpacked data (such as -M64):\n"
         "              coders that would take more are left out, and the word\n"
@@ -198,7 +202,7 @@ fs::path without_trailing_separator(const fs::path& p)
 enum class ArchiveTask { kPack, kTest, kUnpack };
 
 int run_archive(ArchiveTask task, const fs::path& input, std::optional<fs::path> output, int level, bool smallest, bool xz_speed,
-                bool raw_speed, std::uint32_t time_allowed, std::uint64_t memory_allowed, bool force, bool verbose, bool low_memory)
+                bool raw_speed, std::uint32_t time_allowed, std::uint64_t memory_allowed, bool text_memory, bool force, bool verbose, bool low_memory)
 {
     const auto start = std::chrono::steady_clock::now();
     std::optional<flz_console::ProgressBar> bar;
@@ -237,6 +241,7 @@ int run_archive(ArchiveTask task, const fs::path& input, std::optional<fs::path>
         options.raw_speed = raw_speed;
         options.time_allowed = time_allowed;
         options.memory_allowed = memory_allowed;
+        options.text_memory = text_memory;
         options.report = report;
         options.position = position;
         bar.emplace("Packing");
@@ -309,6 +314,7 @@ int main(int argc, char* argv[])
     bool force = false;
     bool verbose = false;
     bool low_memory = false;
+    bool text_memory = false;  // -n
     std::optional<fs::path> input, output;
 
     for (int i = 1; i < argc; ++i) {
@@ -377,6 +383,8 @@ int main(int argc, char* argv[])
             force = true;
         else if (a == "-l")
             low_memory = true;
+        else if (a == "-n")
+            text_memory = true;
         else if (a == "-v" || a == "-debug")
             verbose = true;
         else if (a == "-h" || a == "--help") {
@@ -427,7 +435,7 @@ int main(int argc, char* argv[])
             }
             return run_archive(mode == Mode::Compress ? ArchiveTask::kPack : mode == Mode::Test ? ArchiveTask::kTest : ArchiveTask::kUnpack, *input, output, level,
                                coding == Coding::ContextModel, coding == Coding::XzSpeed || coding == Coding::RawSpeed, coding == Coding::RawSpeed,
-                               coding == Coding::XzSpeed ? time_allowed : 100, memory_allowed, force,
+                               coding == Coding::XzSpeed ? time_allowed : 100, memory_allowed, text_memory, force,
                                verbose, low_memory);
         }
     } catch (const std::exception& e) {
@@ -472,6 +480,7 @@ int main(int argc, char* argv[])
             options.raw_speed = coding == Coding::RawSpeed;
             options.time_allowed = coding == Coding::XzSpeed ? time_allowed : 100;
             options.memory_allowed = memory_allowed;
+            options.text_memory = text_memory;
             if (flz_console::in_terminal())
                 options.progress = [&](double fraction) { bar->at(fraction); };
             result = flz::compress(in, options);

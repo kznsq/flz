@@ -2150,6 +2150,67 @@ before it as the last time at its place. `-smax` writes these versions: on 2 MB
 of each, C headers pack 2.2% smaller, XML 3.3%, HTML 0.9%, manual pages 0.5%, an
 encyclopedia 0.4%; the source archives of two programs 1.8 and 2.9%; a set of manuals with its sources and its web pages 16%.
 
+Versions 16 and 17 are versions 14 and 15 with two memories of the text
+([src/token_memory.hpp](src/token_memory.hpp)), one for the word coder and one
+for the coder of bytes, written by `-smax -n` (the library's `text_memory`) in
+their place; `-smax` alone writes versions 14 and 15, as they cost much time for
+their gain. They learn as the text is coded, the same way on both sides, and
+nothing of them is written:
+
+- A gated recurrent layer of 192 cells steps once a token. Its inputs are rows
+  of four tables, added: the token before, the one before that (a rare token
+  by its kind alone), the pair of them (by hashes, 65,536 rows each), their
+  classes with their kinds, and the kind of the token that comes. The layer's
+  update and reset gates and its candidate come from these and from the state
+  before, through a matrix of 192 by 576 weights.
+- Where the word coder's chance of a decision on the class or the place of a
+  token is less sure than 0.95, the state votes on it: the state times a row of
+  votes, found by hashing the node of the class tree, or the class with the
+  place bits so far. A mixer of four weights, chosen by the kind of token, the
+  kind of decision and how sure the coder was (below 0.7, 0.9 or 0.95), takes
+  the coder's chance and the vote, stretched, the vote limited to 2 either way,
+  and a constant, and gives the chance that codes the decision. The coder itself
+  still learns from its own chance. The row of votes and the mixer learn after
+  each such decision.
+- The layer learns back through windows of 32 tokens: the error of the votes
+  goes back through the gates, every weight of the matrix and every bias moves
+  by 0.001 times its gradient over the root of the running mean square of its
+  gradients (the mean over about 1,000 windows, corrected for its start, the
+  ratio limited to 4), and every row of the inputs by the same with one mean
+  square for the row. These changes are worked out while the next window is
+  coded, on a thread of its own, and made at the end of that window, so the code
+  is the same with the thread and without it.
+- All of it is in whole numbers: weights in 20 fractional bits, the state in 16,
+  gradients in 24; the gates by the curve of `squash16`. Whatever is cut in the
+  back pass is rounded to the nearest: cut down, the changes all moved the same
+  way, which over a whole book lost half of what the memory saves.
+- After the first 262,144 tokens of the text, where the memory has saved less
+  than 0.002 bit per token (the cost of those decisions at the coder's own
+  chances against the chances coded, counted by the same table on both sides),
+  it is asked no more in that text.
+- The coder of bytes has a memory of its own, of 128 cells, stepped by its own
+  tokens (the token before and the one before that as it has read them, their
+  classes, the kind of the token that comes): when packing, it codes a block of
+  text ahead of the word coder on a thread of its own, so it cannot share the
+  word coder's. It votes on every decision of every byte, by a row found by
+  hashing the kind of token, the place in it (up to 3), the byte before, the
+  node of the byte's tree and the bits left; the vote and the vote limited to 2
+  either way enter its mix as those of the list of words do, and how large the
+  vote is (up to 7 steps) chooses among its weights. It learns as the other.
+
+On Silesia's dictionary the code gets 2.1% smaller, on the novels of Dickens
+1.1%, on the source code of Samba 0.4%, on the Polish novel 0.4%, on the XML
+0.3%; all twelve files together 129,590 bytes, 0.58%. To unpack, the dictionary
+and the novels take about half more time with the word coder's memory and about
+three quarters more with both (Dickens 80 s, 119 s, 139 s; the dictionary 333 s,
+504 s, 611 s, on the small cores of an M3 Pro); to pack, where `-smax` codes a
+text two ways at once, memories run in each. The first tries in floating point
+gave the memory about what it gives here; much less than 192 cells, groups of
+cells that see only their own group, or no reset gate lose a fifth of the gain or
+more. Tried without effect, or worse: the state's sign patterns as contexts of
+the word coder, votes on the spelling of new words, the markup and the token
+three back as further inputs, and one mean square per column of the matrix.
+
 In versions 8 and 10, flag 128 says that the coder of bytes follows the rules
 between the numbers of the text
 ([src/number_rules.hpp](src/number_rules.hpp)), as a program leaves them that

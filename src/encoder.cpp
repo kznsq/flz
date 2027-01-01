@@ -4679,7 +4679,7 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
         const ProgressShares told_words(told[0], {alone ? 1 : 0, primed ? 1 : 0});
         // The word code of a version, after the primer or not.
         const auto words_of = [&](std::uint8_t of, bool after, std::vector<std::uint8_t>* without_table = nullptr) {
-            return encode_words(input, kScaleBySize, of, memory, slowest, after, true, true, without_table, told_words[after ? 1 : 0], slowest);
+            return encode_words(input, kScaleBySize, of, memory, slowest, after, true, true, without_table, told_words[after ? 1 : 0], slowest, slowest && options.text_memory);
         };
         // The word code, the smaller of the two for a text that is coded both
         // ways; empty when no tables are small enough.
@@ -4714,7 +4714,7 @@ std::vector<std::uint8_t> encode_input(std::span<const std::uint8_t> input, cons
             using Code = std::vector<std::uint8_t>;
             const auto with_table = [&](bool after, Code& without) {
                 Code code = words_of(word_detail::kTableVersion, after, &without);
-                if (code.empty() || (code[0] != word_detail::kTableVersion && code[0] != word_detail::kReadTableVersion))
+                if (code.empty() || (code[0] != word_detail::kTableVersion && code[0] != word_detail::kReadTableVersion && code[0] != word_detail::kMemoryTableVersion))
                     code.clear();
                 return code;
             };

@@ -85,6 +85,8 @@ struct PackOptions {
     std::uint32_t time_allowed = 100;
     // With xz_speed, the memory unpacking may take (CompressOptions::memory_allowed).
     std::uint64_t memory_allowed = 0;
+    // With xz_speed and no limit on the time, memories of the text (CompressOptions::text_memory).
+    bool text_memory = false;
     std::uint64_t piece_size = kPieceSize;           // byte-coded streams
     std::uint64_t slow_piece_size = kSlowPieceSize;  // text and small binary data with context models or token cells
     std::function<void(const std::string&)> report;  // progress lines, or none

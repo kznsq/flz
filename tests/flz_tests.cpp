@@ -10448,7 +10448,8 @@ void test_mixed_words(const fs::path& dir)
     const auto two_coders = [](int v) { return v == w::kMixedVersion || v == w::kPrimedMixedVersion; };
     CHECK(version(by_level, prose.size()) != 0 && !two_coders(version(by_level, prose.size())) && flz::decompress(by_level) == prose);
     const int by_time_version = version(by_time, prose.size());
-    CHECK((two_coders(by_time_version) || by_time_version == w::kTableVersion) && by_time.size() < by_level.size() && flz::decompress(by_time) == prose);
+    const bool slowest_version = two_coders(by_time_version) || by_time_version == w::kTableVersion || by_time_version == w::kReadVersion || by_time_version == w::kReadTableVersion;
+    CHECK(slowest_version && by_time.size() < by_level.size() && flz::decompress(by_time) == prose);
     // Archives fixed when the first list of words was introduced, and when the
     // renamed repeat was; both still unpack. The slowest coding of the same
     // letter takes the table (test_table_words).
@@ -10563,6 +10564,70 @@ void test_number_rules(const fs::path& dir)
     const Bytes small = generated_districts(60000, 105), packed = flz::compress(small, slowest), kept = read_file(dir / "number_rules_slow.flz");
     CHECK(flz::describe(packed).find("words, version ") != std::string::npos && flz::decompress(packed) == small);
     CHECK(flz::decompress(kept) == small && packed == kept);
+}
+
+// The memories of the text (token_memory.hpp; word_coding.hpp, kMemoryVersion
+// and kMemoryTableVersion): the same chances with the learning on a thread of
+// its own as without; codes of both versions are exact on prose, source code
+// and XML, after the primer too, and are written only where they are asked
+// for (CompressOptions::text_memory); in a text where the word coder's memory
+// saves too little it is switched off, and the code is exact.
+void test_text_memory(const fs::path&)
+{
+    namespace d = flz::detail;
+    namespace w = d::word_detail;
+    {
+        auto beside = std::make_unique<w::TokenMemory>(true), alone = std::make_unique<w::TokenMemory>(false);
+        std::mt19937_64 rng(7);
+        bool same = true, asked = false;
+        for (int i = 0; i < 6000; ++i) {
+            const std::uint64_t s = rng();
+            const std::array<std::uint64_t, w::TokenMemory::kInputs> in{s % 700, (s >> 11) % 700, (s >> 22) % 300, (s >> 33) % 300, static_cast<std::uint64_t>(i & 1), s % 5000};
+            beside->begin_token(in);
+            alone->begin_token(in);
+            for (int k = 0; k < 4; ++k) {
+                const int p = static_cast<int>(1 + (s >> (8 * k)) % 65535);
+                const std::uint64_t key = (s >> 44) % 900 + static_cast<std::uint64_t>(k);
+                const std::size_t set = static_cast<std::size_t>(k) % w::TokenMemory::kSets;
+                const int a = beside->ask(p, key, set), b = alone->ask(p, key, set);
+                same = same && a == b;
+                asked = asked || a != p;
+                const int bit = static_cast<int>((s >> (40 + k)) & 1);
+                beside->learn(bit);
+                alone->learn(bit);
+            }
+        }
+        CHECK(same && asked);
+    }
+    const auto exact = [](const Bytes& data, const Bytes& code) {
+        Bytes back(data.size());
+        return !code.empty() && d::decode_words(code, back) && back == data;
+    };
+    const auto reading = [](const Bytes& data, std::uint8_t version, bool primed, bool remembers = true) {
+        return d::encode_words(data, 0, version, 0, true, primed, true, true, nullptr, {}, true, remembers);
+    };
+    for (const Bytes& data : {generated_prose(300000, 3, false), generated_source(200000, 5), generated_xml(200000, 9)}) {
+        const Bytes mixed = reading(data, w::kMixedVersion, false), table = reading(data, w::kTableVersion, false);
+        CHECK(!mixed.empty() && mixed[0] == w::kMemoryVersion && exact(data, mixed));
+        CHECK(!table.empty() && table[0] == w::kMemoryTableVersion && exact(data, table));
+    }
+    const Bytes small = generated_prose(20000, 11, true), primed = reading(small, w::kMixedVersion, true);
+    CHECK(!primed.empty() && primed[0] == w::kMemoryVersion && (primed[1] & w::kAfterPrimer) != 0 && exact(small, primed));
+    const Bytes unasked = reading(small, w::kMixedVersion, true, false);
+    CHECK(!unasked.empty() && unasked[0] == w::kReadVersion && exact(small, unasked));
+    // Lines of one pattern with random names, each written twice: the coder
+    // of bytes has the second, nothing can foresee the first, and after its
+    // trial of 262,144 tokens the memory, which saved nearly nothing, is
+    // asked no more, on both sides alike.
+    std::string lines;
+    std::mt19937 rng(17);
+    while (lines.size() < 1200000) {
+        char name[16];
+        std::snprintf(name, sizeof name, "%08x", static_cast<unsigned>(rng()));
+        lines += std::string("key_") + name + " = key_" + name + ";\n";
+    }
+    const Bytes named(lines.begin(), lines.end()), code = reading(named, w::kMixedVersion, false);
+    CHECK(!code.empty() && code[0] == w::kMemoryVersion && exact(named, code));
 }
 
 // The word code with the table (word_table.hpp, kTableVersion): the table
@@ -10751,9 +10816,16 @@ void test_table_words(const fs::path& dir)
                                   "rain, and the children of the village tell each other stories about the old man who lived there alone. I should be glad "
                                   "to know whether you would sell it, and at what price, before the winter comes.\n\nYours faithfully,\nThomas Hale\n");
         const Bytes packed = flz::compress(letter, slowest), code = word_code(packed, letter.size());
-        CHECK(code.size() > 0 && code[0] == w::kTableVersion && flz::decompress(packed) == letter);
+        // The slowest coding writes the table's version whose coder of bytes reads the text, and asked
+        // for them, with the memories of the text (token_memory.hpp).
+        CHECK(code.size() > 0 && code[0] == w::kReadTableVersion && flz::decompress(packed) == letter);
         CHECK(code.size() < d::encode_words(letter, 0, w::kMixedVersion, 0, true, true).size());
-        CHECK(flz::describe(packed).find("words, version 10, with the books table") != std::string::npos);
+        CHECK(flz::describe(packed).find("words, version 14, with the books table") != std::string::npos);
+        flz::CompressOptions remembering = slowest;
+        remembering.text_memory = true;
+        const Bytes remembered = flz::compress(letter, remembering);
+        CHECK(word_code(remembered, letter.size()).at(0) == w::kMemoryTableVersion && flz::decompress(remembered) == letter);
+        CHECK(flz::describe(remembered).find("words, version 16, with the books table, with the memory") != std::string::npos);
     }
     {
         // Words the table does not know, coded at the highest level of the
@@ -10778,12 +10850,17 @@ void test_table_words(const fs::path& dir)
             CHECK(code == (primed.size() < alone.size() ? primed : alone));
         }
     }
-    // Archives fixed when the table was introduced, made again byte for byte
-    // on every machine: the letter of words7_m4x.flz after the primer, and
-    // the prose of the mixed version's test without it.
+    // The archive fixed when the table was introduced still unpacks; those of
+    // the slowest coding as it is now, without and with the memories of the
+    // text, are made again byte for byte on every machine: the letter of
+    // words7_m4x.flz after the primer.
     const Bytes letter = flz::decompress(read_file(dir / "words7_m4x.flz"));
-    const Bytes fixed = read_file(dir / "words10_table_slow.flz");
-    CHECK(word_code(fixed, letter.size()).at(0) == w::kTableVersion && flz::decompress(fixed) == letter && flz::compress(letter, slowest) == fixed);
+    const Bytes fixed = read_file(dir / "words10_table_slow.flz"), fixed14 = read_file(dir / "words14_read_slow.flz"), fixed16 = read_file(dir / "words16_memory_slow.flz");
+    CHECK(word_code(fixed, letter.size()).at(0) == w::kTableVersion && flz::decompress(fixed) == letter);
+    CHECK(word_code(fixed14, letter.size()).at(0) == w::kReadTableVersion && flz::decompress(fixed14) == letter && flz::compress(letter, slowest) == fixed14);
+    flz::CompressOptions remembering = slowest;
+    remembering.text_memory = true;
+    CHECK(word_code(fixed16, letter.size()).at(0) == w::kMemoryTableVersion && flz::decompress(fixed16) == letter && flz::compress(letter, remembering) == fixed16);
     {
         // Under a limit on the time (here 100,000 times xz's) the table is
         // tried only where the time the input leaves over goes to nothing
@@ -15974,6 +16051,7 @@ int main(int argc, char* argv[])
         {"compression works", [](const fs::path&) { test_compression_works(); }},
         {"deterministic", [](const fs::path&) { test_deterministic(); }},
         {"golden files", test_golden},
+        {"text memory", test_text_memory},
         {"context model", test_context_model},
         {"head sources", test_head_sources},
         {"byte codes", test_byte_codes},

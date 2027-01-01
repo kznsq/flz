@@ -213,15 +213,21 @@
 // its statements, which the word coder sees too, columns of numbers that each
 // stand once. In about a sixth more time, source code gets 2 to 3% smaller,
 // manuals beside their own web pages up to a sixth.
+// kMemoryTableVersion and kMemoryVersion are kReadTableVersion and
+// kReadVersion with a memory of the text (TokenMemory in token_memory.hpp):
+// a gated recurrent layer that steps once a token and votes on the decisions
+// on class and place of which the word coder is unsure, mixed into its chance.
+// Where, after the first kMemoryTrial tokens of the text, the memory saved
+// less than kMemoryKeep of a bit per token, as the coder's own chances and the
+// mixed ones of those decisions count it, it is asked no more in that text:
+// both sides count alike, so nothing is written for it. The coder of bytes has
+// a memory of its own (BytesMemory), which votes on all its decisions and is
+// not switched off. Books and dictionaries get about 1 to 2% smaller, in about
+// half more time to unpack.
 #pragma once
 
 #include <algorithm>
 #include <array>
-#ifdef FLZ_COST_MAP
-#include <atomic>
-#include <cmath>
-#include <cstdio>
-#endif
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -245,6 +251,7 @@
 #include "text_mixing.hpp"
 #include "unpack_memory.hpp"
 #include "word_primer.hpp"
+#include "token_memory.hpp"
 #include "word_primer_first.hpp"
 #include "word_table.hpp"
 
@@ -268,6 +275,10 @@ inline constexpr std::uint8_t kPrimedVersion = 12;       // the sixth version af
 inline constexpr std::uint8_t kPrimedMixedVersion = 13;  // the mixed version after the primer
 inline constexpr std::uint8_t kReadTableVersion = 14;    // the version with the table, whose coder of bytes reads the structure of the text
 inline constexpr std::uint8_t kReadVersion = 15;         // and that without the table, after the primer or not
+inline constexpr std::uint8_t kMemoryTableVersion = 16;  // kReadTableVersion with a memory of the text
+inline constexpr std::uint8_t kMemoryVersion = 17;       // kReadVersion with it
+inline constexpr std::size_t kMemoryTrial = 262144;      // tokens after which a memory that saved too little is asked no more
+inline constexpr std::int64_t kMemoryKeep = 131;         // bits with 16 fractional bits per token it must have saved: 0.002
 inline constexpr int kMaxScale = 6;  // the largest scale a decoder takes; the encoder writes up to 4
 inline constexpr int kMinScale = -6;  // the smallest, from kFifthVersion on
 inline constexpr std::size_t kMaxToken = 32;  // bytes of a word or of a separator
@@ -1927,7 +1938,8 @@ public:
     // of `bytes` bytes with the primer's, its words split (tokenize) or whole.
     // With `numbers`, the coder of bytes follows the rules between the numbers.
     // With `reads`, it reads the structure of the text too.
-    void add_bytes_coder(std::size_t bytes, bool split, bool numbers = false, bool reads = false)
+    // With `memory`, a memory of the text votes on the decisions it is unsure of (kMemoryVersion).
+    void add_bytes_coder(std::size_t bytes, bool split, bool numbers = false, bool reads = false, bool memory = false)
     {
         std::array<bool, 256> is_word{};
         for (std::size_t c = 0; c < is_word.size(); ++c)
@@ -1935,6 +1947,10 @@ public:
         mixing_ = std::make_unique<Mixing>(bytes, mixing_detail::table_bits(bytes, scale_), is_word, split, numbers, reads);
         if (reads)
             code_ = std::make_unique<mixing_detail::ShapedCode>();
+        if (memory) {
+            memory_ = std::make_unique<TokenMemory>();
+            mixing_->bytes_coder.add_memory();
+        }
     }
     // From here on, before the first token: both coders ask the list `words` (word_list.hpp) about words that come for the first time.
     void ask_word_list(const word_list::List& words)
@@ -2052,7 +2068,8 @@ public:
     static std::size_t table_bytes(std::size_t tokens, int scale, std::uint8_t version)
     {
         const bool second = version >= kSecondVersion, network = version >= kThirdVersion, structure = version >= kFourthVersion;
-        const Sizes z = sizes(tokens, scale, second, structure, version == kReadVersion || version == kReadTableVersion);
+        const bool reads = version == kReadVersion || version == kReadTableVersion || version == kMemoryVersion || version == kMemoryTableVersion;
+        const Sizes z = sizes(tokens, scale, second, structure, reads);
         std::size_t bytes = 0;
         // Buckets of 64 bytes; per model a refining table of 65,536 contexts
         // of 33 values, and others far smaller.
@@ -2066,7 +2083,7 @@ public:
         };
         model(z.words);
         model(z.separators);
-        if (version == kReadVersion || version == kReadTableVersion)
+        if (reads)
             bytes += mixing_detail::ShapedCode::kBytes;
         model(z.spelling);
         model(z.spelling);
@@ -2210,9 +2227,6 @@ private:
         }
         if (!write)
             return;
-#ifdef FLZ_COST_MAP
-        cost_map_block(t, before, table_prior);
-#endif
         mixing_detail::Stack stack, plain;
         std::vector<std::uint8_t>* const plain_out = table ? plain_out_ : nullptr;
         const auto push = [](mixing_detail::Stack& s, const std::vector<mixing_detail::Decision>& d, std::size_t from, std::size_t to) {
@@ -2265,38 +2279,6 @@ private:
             plain.write(*plain_out);
         }
     }
-#ifdef FLZ_COST_MAP
-public:
-    std::FILE* cost_map_ = nullptr;
-private:
-    void cost_map_block(const Tokens& t, const std::vector<std::uint32_t>& before, const std::vector<std::uint32_t>& prior)
-    {
-        if (cost_map_ == nullptr)
-            return;
-        const typename Mixing::Block& b = mixing_->block;
-        const auto chance = [](std::int64_t c) { return std::exp2(-static_cast<double>(c) / 65536); };
-        for (std::size_t q = 0; q < before.size(); ++q) {
-            const std::size_t i = b.from + q, word = i & 1;
-            const double pw = chance(b.words_cost[q]), pb = chance(b.bytes_cost[q]), w = before[q] / 65536.0;
-            double p = w * pw + (1 - w) * pb;
-            if (word != 0 && !prior.empty()) {
-                const double v = prior[q] / 65536.0;
-                p = v * (b.spoken[q].can ? chance(b.spoken[q].cost) : 0) + (1 - v) * p;
-            }
-            double bits = -std::log2(std::max(p, 1e-300));
-            for (std::size_t k = b.words_end[q]; k < b.break_end[q]; ++k) {
-                const double one = (b.words[k] >> 1) / 65536.0;
-                bits -= std::log2((b.words[k] & 1) != 0 ? one : 1 - one);
-            }
-            const std::size_t soft = word == 0 ? t.form[i] : 0;
-            const auto size = static_cast<std::uint32_t>(t.types[word].text[t.type[i]].size() + (soft == 1 ? line_break_.size() - 1 : soft == 2 ? line_break_.size() : 0));
-            const std::array<float, 3> costs{static_cast<float>(bits), static_cast<float>(static_cast<double>(b.words_cost[q]) / 65536), static_cast<float>(static_cast<double>(b.bytes_cost[q]) / 65536)};
-            std::fwrite(&size, 4, 1, cost_map_);
-            std::fwrite(costs.data(), 4, 3, cost_map_);
-        }
-    }
-
-#endif
     // Unpacking: the stack of the next block.
     void read_block()
     {
@@ -2368,7 +2350,10 @@ private:
     int decide(Decider& model, std::uint64_t key, std::size_t slot, std::size_t index, std::size_t s1, std::size_t s2, int match, std::uint64_t token, int repeat, int bit,
                int network = 0, std::pair<int, int> recall = {}, int renamed = 0)
     {
-        const int p = model.predict(key, slot, index, s1, s2, match, token, repeat, network, recall, renamed);
+        int p = model.predict(key, slot, index, s1, s2, match, token, repeat, network, recall, renamed);
+        const int own = p;
+        if (memory_ask_ != kNoMemory)
+            p = memory_->ask(p, memory_ask_, memory_set_);
         chance_ = p;
         if (mixing_ != nullptr)
             bit = mixing_->words.code(bit, p);
@@ -2377,6 +2362,12 @@ private:
         else
             bit = decoder_->decode(p);
         model.update(bit);
+        if (memory_ask_ != kNoMemory) {
+            memory_->learn(bit);
+            // What the memory saved, as both sides count it: the coder's own chance against the one coded.
+            const mixing_detail::Costs& costs = mixing_detail::Costs::get();
+            memory_saved_ += costs.of(static_cast<std::uint32_t>(bit != 0 ? own : 65536 - own)) - costs.of(static_cast<std::uint32_t>(bit != 0 ? p : 65536 - p));
+        }
         return bit;
     }
 
@@ -2888,7 +2879,12 @@ private:
                     if (r_expected == 0)
                         renamed = -renamed;
                 }
+                if (memory_ != nullptr && !memory_off_) {
+                    memory_ask_ = hash(91, word, part, vote);
+                    memory_set_ = word * 3 + part;
+                }
                 bit = decide(model, key, slot, (ago0 * 32 + ago1) * 4 + part, s1, s2, match, token, repeat, bit, voted ? network.vote(vote) : 0, recalled, renamed);
+                memory_ask_ = kNoMemory;
                 if (r_expected >= 0) {
                     std::uint16_t& trust = renamed_trust_[word][part][r_state];
                     trust = static_cast<std::uint16_t>(trust + (((r_expected == bit ? 65535 : 0) - trust) >> 6));
@@ -2910,6 +2906,20 @@ private:
                 return bit;
             };
 
+            // The memory steps, where it is asked: not after a trial in which it saved too little.
+            if (memory_ != nullptr && !memory_off_ && i >= primed && i - primed == kMemoryTrial)
+                memory_off_ = memory_saved_ < static_cast<std::int64_t>(kMemoryTrial) * kMemoryKeep;
+            const bool asks_memory = memory_ != nullptr && !memory_off_;
+            if (asks_memory) {
+                const auto id = [&](std::size_t back) -> std::uint64_t {  // a rare token counts only by its kind
+                    if (back > i)
+                        return 2 + back;
+                    const std::uint32_t v = identity(i - back);
+                    return v >= kRareBase ? (i - back) & 1 : v;
+                };
+                const auto kind_of = [&](std::size_t back) -> std::uint64_t { return back <= i ? ((i - back) & 1) * 1024 : 0; };
+                memory_->begin_token({id(1), id(2), class_before(1) % 1024 + kind_of(1), class_before(2) % 1024 + kind_of(2), word, hash(id(1), id(2))});
+            }
             // The class: a path down the tree, four levels to a group.
             if (network_)
                 network.forward();
@@ -3293,6 +3303,12 @@ private:
     std::array<Network, 2> networks_;                          // separators, words
     std::array<Recall, 2> recalls_;                            // separators, words
     Structure layout_;
+    static constexpr std::uint64_t kNoMemory = ~std::uint64_t{0};
+    std::unique_ptr<TokenMemory> memory_;  // kMemoryVersion: the memory of the text
+    std::uint64_t memory_ask_ = kNoMemory;  // the decision it is asked about
+    std::size_t memory_set_ = 0;            // and the kind of token and of decision
+    std::int64_t memory_saved_ = 0;         // bits with 16 fractional bits
+    bool memory_off_ = false;
     std::unique_ptr<mixing_detail::ShapedCode> code_;  // where it reads the shape of source code
     Decider case_model_, break_model_;
     // The second spelling's match, per kind: every byte spelled so far, where
@@ -3619,8 +3635,11 @@ inline void read_moves(std::span<const std::uint8_t> in, std::size_t& at, const 
 // tables and the types by their text (about twice the text) count too, and
 // with `numbers` the rules between them. With the table (kTableVersion), the
 // table and the voice count too, and the list of words also without the primer.
-inline std::size_t unpack_memory(std::size_t bytes, std::size_t tokens, int scale, std::uint8_t version, bool primed = false, bool word_list = true, bool numbers = false, bool reads = false)
+inline std::size_t unpack_memory(std::size_t bytes, std::size_t tokens, int scale, std::uint8_t version, bool primed = false, bool word_list = true, bool numbers = false, bool reads = false,
+                                 bool memory = false)
 {
+    if (memory)
+        return unpack_memory(bytes, tokens, scale, version, primed, word_list, numbers, reads) + static_cast<std::size_t>(TokenMemory::kBytes + BytesMemory::kBytes);
     constexpr std::size_t kPrimerKept = std::size_t{4} << 20;
     if (version == kTableVersion)
         return unpack_memory(bytes, tokens, scale, kMixedVersion, primed, word_list, numbers, reads) + (!primed && word_list ? word_list::kMemory : 0) +
@@ -3662,6 +3681,7 @@ struct WordOptions {
     bool renamed = true;             // from kWordModelVersion on, the renamed repeat votes
     bool numbers = true;             // in both, the rules between numbers are followed where the text has numbers enough (has_numbers)
     bool reads = false;              // in both, the coder of bytes reads the structure of the text; written as kReadVersion and kReadTableVersion
+    bool text_memory = false;        // with reads, memories of the text vote too; written as kMemoryVersion and kMemoryTableVersion
     // In kTableVersion, where not null: the code that the same coder writes
     // without the table, in the same pass. After the primer it is the code
     // of kMixedVersion exactly; without the primer it asks the list of words,
@@ -3708,7 +3728,8 @@ inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> inpu
     const bool mixed = version == kMixedVersion, first = version == kFirstPrimedVersion || (mixed && !table && options.first_primer),
                primed = version == kPrimedVersion || first || (mixed && options.primed);
     const bool reads = mixed && options.reads && !first, numbers = mixed && options.numbers && has_numbers(input);
-    const std::uint8_t without_the_table = reads ? kReadVersion : mixed && primed && !first ? kPrimedMixedVersion : version;
+    const bool remembers = reads && options.text_memory;
+    const std::uint8_t without_the_table = remembers ? kMemoryVersion : reads ? kReadVersion : mixed && primed && !first ? kPrimedMixedVersion : version;
     // Whether the code without the table that this pass writes beside it has
     // the scale the code of kMixedVersion takes by itself: under a limit on
     // the memory the table's own memory may lower the scale further, and the
@@ -3716,7 +3737,7 @@ inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> inpu
     bool twin_scale = true;
     if (options.memory != 0) {
         const std::uint8_t measured = table ? kTableVersion : std::max(version, kWordModelVersion);
-        const auto memory = [&](int at, std::uint8_t of) { return unpack_memory(input.size(), t.type.size(), at, of, primed, options.word_list, numbers, reads); };
+        const auto memory = [&](int at, std::uint8_t of) { return unpack_memory(input.size(), t.type.size(), at, of, primed, options.word_list, numbers, reads, remembers); };
         const int wanted = scale;
         while (scale > kMinScale && memory(scale, measured) > options.memory)
             --scale;
@@ -3734,7 +3755,7 @@ inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> inpu
     const bool recall_separators = options.recall_separators && version >= kWordModelVersion;
     const bool renamed = options.renamed && version >= kWordModelVersion;
     const bool listed = (primed || table) && options.word_list;
-    std::vector<std::uint8_t> out{!table ? without_the_table : reads ? kReadTableVersion : kTableVersion,
+    std::vector<std::uint8_t> out{!table ? without_the_table : remembers ? kMemoryTableVersion : reads ? kReadTableVersion : kTableVersion,
                                   static_cast<std::uint8_t>((t.soft_breaks ? kSoftBreaks : 0) | (t.carriage_returns ? kCarriageReturns : 0) |
                                                             (recall_separators ? kRecallSeparators : 0) | (mixed && !split ? kWholeNames : 0) |
                                                             (mixed && primed ? kAfterPrimer : 0) | (listed ? kWordList : 0) | (renamed ? kRenamed : 0) |
@@ -3770,7 +3791,7 @@ inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> inpu
             }
             start_twin();
             if (mixed)
-                coder.add_bytes_coder(input.size() + p.bytes, split, numbers, reads);
+                coder.add_bytes_coder(input.size() + p.bytes, split, numbers, reads, remembers);
             if (table)
                 coder.add_table(twin);
             if (options.word_list)
@@ -3778,21 +3799,7 @@ inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> inpu
             if (renamed)
                 coder.follow_renamed();
             coder.tell(options.progress);
-#ifdef FLZ_COST_MAP
-            static std::atomic<int> cost_map_count{0};
-            if (const char* dir = std::getenv("FLZ_COST_DIR"); dir != nullptr && mixed) {
-                const std::string name = std::string(dir) + "/map" + std::to_string(cost_map_count++) + "_" + std::to_string(input.size()) + (split ? "_split" : "_whole") + (primed ? "_primed" : "") + (table ? "_table" : "");
-                std::FILE* text = std::fopen((name + ".txt").c_str(), "wb");
-                std::fwrite(input.data(), 1, input.size(), text);
-                std::fclose(text);
-                coder.cost_map_ = std::fopen((name + ".cost").c_str(), "wb");
-            }
-#endif
             coder.encode(all, of_type, out, p.tokens.type.size());
-#ifdef FLZ_COST_MAP
-            if (coder.cost_map_ != nullptr)
-                std::fclose(coder.cost_map_);
-#endif
         });
         if (twin != nullptr)
             *options.without_table = std::move(plain);
@@ -3806,7 +3813,7 @@ inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> inpu
         write_class_tree(out, coder.kept_[1].tree);
         start_twin();
         if (mixed)
-            coder.add_bytes_coder(input.size(), split, numbers, reads);
+            coder.add_bytes_coder(input.size(), split, numbers, reads, remembers);
         if (table)
             coder.add_table(twin);
         if (listed)
@@ -3815,21 +3822,7 @@ inline std::vector<std::uint8_t> encode_split(std::span<const std::uint8_t> inpu
         if (renamed)
             coder.follow_renamed();
         coder.tell(options.progress);
-#ifdef FLZ_COST_MAP
-            static std::atomic<int> cost_map_count{0};
-            if (const char* dir = std::getenv("FLZ_COST_DIR"); dir != nullptr && mixed) {
-                const std::string name = std::string(dir) + "/map" + std::to_string(cost_map_count++) + "_" + std::to_string(input.size()) + (split ? "_split" : "_whole") + (primed ? "_primed" : "") + (table ? "_table" : "");
-                std::FILE* text = std::fopen((name + ".txt").c_str(), "wb");
-                std::fwrite(input.data(), 1, input.size(), text);
-                std::fclose(text);
-                coder.cost_map_ = std::fopen((name + ".cost").c_str(), "wb");
-            }
-#endif
         coder.encode(t, of_type, out);
-#ifdef FLZ_COST_MAP
-            if (coder.cost_map_ != nullptr)
-                std::fclose(coder.cost_map_);
-#endif
         alone += coder.bytes_alone();
     });
     // Where the word coder alone is as good, it unpacks faster.
@@ -3906,10 +3899,12 @@ inline std::uint32_t repeated_quads(std::span<const std::uint8_t> input)
 // kWordModelVersion on, the renamed repeat votes (kRenamed); off only to
 // make codes written before it again. `progress` is told how far the coder is.
 // `reads`: the coder of the tokens' bytes reads the structure of the text too
-// (kReadVersion, kReadTableVersion).
+// (kReadVersion, kReadTableVersion). `text_memory`: with `reads`, memories of
+// the text vote too (kMemoryVersion, kMemoryTableVersion).
 inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> input, int scale = kScaleBySize, std::uint8_t version = 0, std::size_t memory = 0,
                                               bool recall_separators = false, bool primed = false, bool word_list = true, bool renamed = true,
-                                              std::vector<std::uint8_t>* without_table = nullptr, const Progress& progress = {}, bool reads = false)
+                                              std::vector<std::uint8_t>* without_table = nullptr, const Progress& progress = {}, bool reads = false,
+                                              bool text_memory = false)
 {
     using namespace word_detail;
     if (version == kFirstVersion)
@@ -3922,7 +3917,7 @@ inline std::vector<std::uint8_t> encode_words(std::span<const std::uint8_t> inpu
         version = kFifthVersion;
     // The primer's words are split, and the short texts it is for take after it.
     const WordOptions options{.scale = scale, .version = version, .memory = memory, .recall_separators = recall_separators, .primed = primed, .word_list = word_list,
-                              .renamed = renamed, .reads = reads, .without_table = without_table, .progress = progress};
+                              .renamed = renamed, .reads = reads, .text_memory = text_memory, .without_table = without_table, .progress = progress};
     if (version == kPrimedVersion || version == kFirstPrimedVersion || primed)
         return encode_split(input, true, options);
     const std::size_t n = input.size();
@@ -3952,8 +3947,9 @@ inline bool decode_words(std::span<const std::uint8_t> code, std::span<std::uint
     if (code.size() < 2 || output.empty() || output.size() > kMaxWordInput)
         return false;
     const std::uint8_t version = code[0];
-    const bool reads = version == kReadVersion || version == kReadTableVersion;
-    const bool table = version == kTableVersion || version == kReadTableVersion, mixed = version == kMixedVersion || version == kPrimedMixedVersion || reads || table;
+    const bool remembers = version == kMemoryVersion || version == kMemoryTableVersion;
+    const bool reads = version == kReadVersion || version == kReadTableVersion || remembers;
+    const bool table = version == kTableVersion || version == kReadTableVersion || version == kMemoryTableVersion, mixed = version == kMixedVersion || version == kPrimedMixedVersion || reads || table;
     const bool alone_primed = version == kPrimedVersion || version == kFirstPrimedVersion, primed = alone_primed || (mixed && (code[1] & kAfterPrimer) != 0);
     const std::uint8_t flags = kSoftBreaks | kCarriageReturns | (version >= kWordModelVersion ? kRecallSeparators | kRenamed : 0) |
                                (mixed ? kWholeNames | kAfterPrimer | kNumberRules : 0) | (primed || table ? kWordList : 0);
@@ -4001,7 +3997,7 @@ inline bool decode_words(std::span<const std::uint8_t> code, std::span<std::uint
                     read_moves(code, at, p.tree[k], of_type[k]);
                 }
                 if (mixed)
-                    coder.add_bytes_coder(output.size() + p.bytes, split, numbers, reads);
+                    coder.add_bytes_coder(output.size() + p.bytes, split, numbers, reads, remembers);
                 if (table)
                     coder.add_table();
                 if ((code[1] & kWordList) != 0)
@@ -4017,7 +4013,7 @@ inline bool decode_words(std::span<const std::uint8_t> code, std::span<std::uint
                 for (const Kept& k : coder.kept_)
                     if (k.tree.count > std::size_t{1} << mixing_detail::kClassBits)
                         throw Damaged{};
-                coder.add_bytes_coder(output.size(), split, numbers, reads);
+                coder.add_bytes_coder(output.size(), split, numbers, reads, remembers);
             }
             if (table)
                 coder.add_table();

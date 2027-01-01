@@ -2083,7 +2083,7 @@ std::string describe_stream(std::span<const std::uint8_t> s, std::uint64_t size,
             break;
         }
         case CodeKind::kWords:
-            return at < s.size() ? "words, version " + std::to_string(s[at]) + (s[at] == word_detail::kTableVersion || s[at] == word_detail::kReadTableVersion ? ", with the books table" : "") : "words";
+            return at < s.size() ? "words, version " + std::to_string(s[at]) + (s[at] == word_detail::kTableVersion || s[at] == word_detail::kReadTableVersion || s[at] == word_detail::kMemoryTableVersion ? ", with the books table" : "") + (s[at] == word_detail::kMemoryVersion || s[at] == word_detail::kMemoryTableVersion ? ", with the memory" : "") : "words";
         case CodeKind::kTextApart: {
             TextTable t;
             if (read_text_table(s, at, static_cast<std::size_t>(size), t)) {

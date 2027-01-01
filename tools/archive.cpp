@@ -860,6 +860,7 @@ private:
         o.token_cells = (stream_.coding & kTokenCells) != 0;
         o.xz_speed = options_.xz_speed;
         o.raw_speed = options_.raw_speed;
+        o.text_memory = options_.text_memory;
         o.time_allowed = options_.time_allowed;
         o.memory_allowed = options_.memory_allowed;
         o.spare_time = options_.xz_speed ? &spare_time : nullptr;

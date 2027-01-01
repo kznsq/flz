@@ -109,6 +109,11 @@ struct CompressOptions {
     // estimate: how much of the time each part of the work takes differs from
     // file to file.
     std::function<void(double)> progress;
+    // With xz_speed and kNoTimeLimit: text is coded with two memories of it
+    // that learn as it is coded (the word code's versions 16 and 17): on the
+    // Silesia corpus 0.6% smaller, texts 0.3% to 2.1%, in about twice the time
+    // to pack and three quarters more to unpack.
+    bool text_memory = false;
 };
 
 // Whether `input` is an executable whose machine code the context models and

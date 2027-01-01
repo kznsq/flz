@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "code_shape.hpp"
+#include "token_memory.hpp"
 #include "code_state.hpp"
 #include "decision_coding.hpp"
 #include "field_model.hpp"
@@ -424,7 +425,7 @@ public:
     // Tables of 2^bits buckets per context, for a text of `size` bytes. With
     // `numbers`, the rules between the numbers are followed.
     TokenBytes(std::size_t size, int bits, const std::array<bool, 256>& is_word, bool split, Port& port, bool numbers = false)
-        : is_word_(is_word), split_(split), reader_(size), model_(bits, Handle{&port, &unseen_, names()}), far_(20, place_bits(size)), middle_(9, place_bits(size)), near_(5, place_bits(size)),
+        : is_word_(is_word), split_(split), reader_(size), model_(bits, Handle{&port, &unseen_, names(), &memory_raw_, &memory_key_}), far_(20, place_bits(size)), middle_(9, place_bits(size)), near_(5, place_bits(size)),
           rules_(numbers ? number_rules::Rules::table_bits(size) : 0, kReads)
     {
         text_.reserve(size);
@@ -436,6 +437,12 @@ public:
                number_rules::Rules::bytes(numbers ? number_rules::Rules::table_bits(size) : 0) + (kReads ? Reader::bytes(size) : 0);
     }
 
+    // From here on, before the first token: a memory of its own votes on every decision (token_memory.hpp).
+    void add_memory()
+    {
+        memory_ = std::make_unique<word_detail::BytesMemory>();
+        memory_raw_ = memory_.get();
+    }
     // From here on, before the first token: asks the list `words` (word_list.hpp) what comes next in a word.
     void ask_word_list(const word_list::List& words) { unseen_.set_up(words); }
 
@@ -455,6 +462,10 @@ public:
         if (reading)
             token.clear();
         start_ = text_.size();
+        if (memory_raw_ != nullptr) {
+            const std::uint64_t before = word ? separator_ : word_, earlier = word ? words_[0] : separator_;
+            memory_raw_->begin_token({before, earlier, classes_[0] % 1024 + (word ? 0u : 1024u), classes_[1] % 1024 + (word ? 1024u : 0u), word ? 1u : 0u, mixed(before, earlier)});
+        }
         const bool asks = word && unseen_.is_set_up();
         const std::size_t place = asks && starts_sentence() ? 1 : 0;
         if (asks)
@@ -527,6 +538,9 @@ private:
         Port* port;
         word_list::Unseen* unseen;
         NamesInScope* names;
+        word_detail::BytesMemory* const* memory;
+        const std::uint64_t* memory_key;
+        bool memory_asked = false;
         int code(int bit, int chance)
         {
             bit = port->code(bit, chance);
@@ -534,6 +548,10 @@ private:
                 unseen->learn(bit, chance);
             else if (kReads && names->asked())
                 names->learn(bit, chance);
+            else if (memory_asked) {
+                (*memory)->learn_vote(bit);
+                memory_asked = false;
+            }
             return bit;
         }
         word_list::Unseen::Votes advice(std::uint32_t node, int left) 
@@ -543,6 +561,12 @@ private:
             if (kReads && names->asked()) {
                 const NamesInScope::Votes v = names->votes(node, left);
                 return {v.learned, v.counted, v.level};
+            }
+            if (*memory != nullptr) {
+                const int v = (*memory)->vote_on(mixed(*memory_key, node, static_cast<std::uint64_t>(left)));
+                memory_asked = true;
+                // The size of the vote chooses among the weights: at most 7, so that with the expected values that agree it stays within the field's 64 sets.
+                return {v, std::clamp(v, -512, 512), 1 + std::min<std::size_t>(6, static_cast<std::size_t>(v < 0 ? -v : v) >> 6)};
             }
             return {};
         }
@@ -693,6 +717,7 @@ private:
                          (mode * 2 + of_word) * 4 + std::min<std::size_t>(part, 3)};
         std::copy_n(others.begin(), model_.others.size(), model_.others.begin());
         const std::size_t field = (word ? 16u : 0u) + field_detail::class_of(c1) * 2 + (part > 1 ? 1u : 0u);
+        memory_key_ = mixed(word ? 1u : 0u, std::min<std::size_t>(part, 3), c1);
         std::uint32_t c = model_.template code<true>(field, 8, now == kEnd ? kEndValue : std::min(static_cast<std::uint32_t>(now), kHighValue));
         if (c == kEndValue)
             return kEnd;
@@ -847,6 +872,9 @@ private:
     std::uint64_t endings_ = 0, last_letters_ = 0, first_of_sentence_ = 0;  // the last three letters of the last two words, those of this one; the first word of the sentence
     std::array<std::uint32_t, 2> capital_{13107, 52429};  // that such a word starts with a capital letter: inside a sentence, at its start
     [[no_unique_address]] std::conditional_t<kReads, Reader, NoReader> reader_;
+    std::unique_ptr<word_detail::BytesMemory> memory_;  // with the memory of the text: one of its own, that votes on every decision
+    word_detail::BytesMemory* memory_raw_ = nullptr;
+    std::uint64_t memory_key_ = 0;
     Model model_;
     std::vector<std::uint8_t> text_;
     field_detail::Match far_, middle_, near_;
@@ -886,6 +914,7 @@ public:
     void code(bool word, std::string& token, bool reading) { reading_ ? reading_->code(word, token, reading) : plain_->code(word, token, reading); }
     std::uint32_t code_class(bool word, std::uint32_t cls) { return reading_ ? reading_->code_class(word, cls) : plain_->code_class(word, cls); }
     void follow(std::uint32_t cls) { reading_ ? reading_->follow(cls) : plain_->follow(cls); }
+    void add_memory() { reading_ ? reading_->add_memory() : plain_->add_memory(); }
 
 private:
     std::unique_ptr<TokenBytes<false>> plain_;
